@@ -1,0 +1,11 @@
+var o = { a: 1, b: "two", c: [10, 20, 30] };
+print(o.a, o.b, o.c[1], o.c.length);
+o.d = 4;
+print(o.d, o["a"]);
+var keys = "";
+for (var k in o) keys += k;
+print(keys);
+print("a" in o, delete o.d, "d" in o);
+var arr = [1, 2, 3];
+print(arr.join("-"), arr.push(4), arr.pop(), arr.length);
+print(Object.keys(o).join(","));

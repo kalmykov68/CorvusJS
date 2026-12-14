@@ -1,0 +1,1916 @@
+unit jsregex;
+{$mode objfpc}{$H+}
+
+{ jsregex — регулярные выражения ECMAScript 5.
+  Назначение: разбор шаблона, backtracking-матчер и объект TJSRegExp с
+  exec/test/toString, свойствами source/global/ignoreCase/multiline/lastIndex.
+  Устройство: шаблон компилируется в дерево alternation/sequence/term/node;
+  матчер рекурсивно перебирает варианты, поддерживает классы, группы, backrefs,
+  lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m; захваты
+  хранятся в фиксированном массиве TRegCaps (до 31 группы).
+  Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
+  replace/split использует jsstdlib. }
+
+interface
+
+uses
+  {$IFDEF UNIX}cwstring,{$ENDIF}
+  SysUtils, Classes, jscore;
+
+type
+  TRegRange = class
+  public
+    Lo, Hi: WideChar;
+    constructor Create(ALo, AHi: WideChar);
+  end;
+
+  TRegRangeList = class(TList)
+  public
+    function RangeAt(AIndex: Integer): TRegRange;
+    procedure AddRange(ALo, AHi: WideChar);
+  end;
+
+  TRegNodeKind = (rnEmpty, rnChar, rnAny, rnClass, rnStart, rnEnd,
+    rnWordBoundary, rnNotWordBoundary, rnGroup, rnBackref, rnLookahead);
+
+  TRegNode = class;
+  TRegTerm = class;
+  TRegSequence = class;
+  TRegAlternation = class;
+
+  TRegNode = class
+  public
+    Kind: TRegNodeKind;
+    Ch: WideChar;
+    Negated: Boolean;
+    Ranges: TRegRangeList;
+    GroupIndex: Integer;
+    Child: TRegAlternation;
+    LookNegative: Boolean;
+    constructor Create(AKind: TRegNodeKind);
+    destructor Destroy; override;
+  end;
+
+  TRegTerm = class
+  public
+    Atom: TRegNode;
+    HasQuant: Boolean;
+    Min, Max: Integer;
+    Greedy: Boolean;
+    constructor Create(AAtom: TRegNode);
+    destructor Destroy; override;
+  end;
+
+  TRegSequence = class(TList)
+  public
+    function TermAt(AIndex: Integer): TRegTerm;
+    procedure AddTerm(ATerm: TRegTerm);
+    destructor Destroy; override;
+  end;
+
+  TRegAlternation = class(TList)
+  public
+    function SeqAt(AIndex: Integer): TRegSequence;
+    procedure AddSeq(ASeq: TRegSequence);
+    destructor Destroy; override;
+  end;
+
+  TJSRegExp = class;
+
+  TRegCont = class
+  public
+    FRegExp: TJSRegExp;
+    constructor Create(ARegExp: TJSRegExp);
+    function Run(APos: Integer): Boolean; virtual; abstract;
+  end;
+
+  TRegCap = packed record
+    Valid: Boolean;
+    StartPos: Int32;
+    EndPos: Int32;
+  end;
+
+  TRegCaps = array[0..200] of TRegCap;
+
+  TJSRegExp = class(TJSObject)
+  private
+    FAlt: TRegAlternation;
+    FGroupCount: Integer;
+    FSource: UnicodeString;
+    FFlags: UnicodeString;
+    FGlobal: Boolean;
+    FIgnoreCase: Boolean;
+    FMultiline: Boolean;
+    FLastIndex: Integer;
+    FSubject: UnicodeString;
+    FCaps: TRegCaps;
+    procedure ResetCaps;
+    function MatchAlt(AAlt: TRegAlternation; APos: Integer;
+      out AEndPos: Integer): Boolean;
+    function MatchSeq(ASeq: TRegSequence; AIndex, APos: Integer;
+      out AEndPos: Integer): Boolean;
+    function TryQuant(ASeq: TRegSequence; AIndex: Integer; ATerm: TRegTerm;
+      APos, ACount: Integer; out AEndPos: Integer): Boolean;
+    function MatchAtom(ANode: TRegNode; APos: Integer;
+      out AEndPos: Integer): Boolean;
+    function MatchAltCont(AAlt: TRegAlternation; APos: Integer;
+      ACont: TRegCont): Boolean;
+    function MatchSeqCont(ASeq: TRegSequence; AIndex, APos: Integer;
+      ACont: TRegCont): Boolean;
+    function MatchQuantCont(ASeq: TRegSequence; AIndex: Integer;
+      ATerm: TRegTerm; APos, ACount: Integer; ACont: TRegCont): Boolean;
+    function MatchAtomCont(ANode: TRegNode; APos: Integer;
+      ACont: TRegCont): Boolean;
+    procedure ClearCapsInAlt(AAlt: TRegAlternation);
+    procedure ClearCapsInSeq(ASeq: TRegSequence);
+    procedure ClearCapsInNode(ANode: TRegNode);
+    function CharEq(A, B: WideChar): Boolean;
+    function IsWordChar(C: WideChar): Boolean;
+    function IsLineTerm(C: WideChar): Boolean;
+    function CharInClass(ANode: TRegNode; C: WideChar): Boolean;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const APattern, AFlags: UnicodeString);
+    destructor Destroy; override;
+    function Get(const AName: UnicodeString): TJSValue; override;
+    procedure Put(const AName: UnicodeString; AValue: TJSValue;
+      AThrow: Boolean); override;
+    function ExecAt(const S: UnicodeString; AStart: Integer;
+      out AMatchStart, AMatchEnd: Integer): Boolean;
+    function GroupStart(AGroup: Integer): Integer;
+    function GroupEnd(AGroup: Integer): Integer;
+    property GroupCount: Integer read FGroupCount;
+    property Source: UnicodeString read FSource;
+    property Flags: UnicodeString read FFlags;
+    property Global: Boolean read FGlobal;
+    property IgnoreCase: Boolean read FIgnoreCase;
+    property Multiline: Boolean read FMultiline;
+    property LastIndex: Integer read FLastIndex write FLastIndex;
+  end;
+
+  TRegExpSupport = class
+  private
+    FHeap: TJSHeap;
+    FGlobal: TJSObject;
+    function RegExpConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ExecCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function TestCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ToStringCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoSource(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoGlobal(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoIgnoreCase(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoMultiline(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
+      ACallback: TJSFunctionCallback; ALength: Integer);
+    procedure DefineAccessor(AObject: TJSObject; const AName: AnsiString;
+      AGetter: TJSFunctionCallback);
+  public
+    constructor Create(AHeap: TJSHeap; AGlobal: TJSObject);
+    procedure Setup;
+  end;
+
+function CreateRegExp(AHeap: TJSHeap; const APattern, AFlags: UnicodeString): TJSRegExp;
+function RegExpExecArray(AHeap: TJSHeap; ARegExp: TJSRegExp;
+  const S: UnicodeString; out AMatchStart, AMatchEnd: Integer): TJSArray;
+
+implementation
+
+constructor TRegRange.Create(ALo, AHi: WideChar);
+begin
+  inherited Create;
+  Lo := ALo;
+  Hi := AHi;
+end;
+
+function TRegRangeList.RangeAt(AIndex: Integer): TRegRange;
+begin
+  Result := TRegRange(Items[AIndex]);
+end;
+
+procedure TRegRangeList.AddRange(ALo, AHi: WideChar);
+begin
+  inherited Add(Pointer(TRegRange.Create(ALo, AHi)));
+end;
+
+constructor TRegNode.Create(AKind: TRegNodeKind);
+begin
+  inherited Create;
+  Kind := AKind;
+  Ch := #0;
+  Negated := False;
+  Ranges := nil;
+  GroupIndex := 0;
+  Child := nil;
+  LookNegative := False;
+end;
+
+destructor TRegNode.Destroy;
+var
+  I: Integer;
+begin
+  if Ranges <> nil then
+  begin
+    for I := 0 to Ranges.Count - 1 do
+      Ranges.RangeAt(I).Free;
+    Ranges.Free;
+  end;
+  if Child <> nil then
+    Child.Free;
+  inherited Destroy;
+end;
+
+constructor TRegTerm.Create(AAtom: TRegNode);
+begin
+  inherited Create;
+  Atom := AAtom;
+  HasQuant := False;
+  Min := 1;
+  Max := 1;
+  Greedy := True;
+end;
+
+destructor TRegTerm.Destroy;
+begin
+  Atom.Free;
+  inherited Destroy;
+end;
+
+function TRegSequence.TermAt(AIndex: Integer): TRegTerm;
+begin
+  Result := TRegTerm(Items[AIndex]);
+end;
+
+procedure TRegSequence.AddTerm(ATerm: TRegTerm);
+begin
+  inherited Add(Pointer(ATerm));
+end;
+
+destructor TRegSequence.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TermAt(I).Free;
+  inherited Destroy;
+end;
+
+function TRegAlternation.SeqAt(AIndex: Integer): TRegSequence;
+begin
+  Result := TRegSequence(Items[AIndex]);
+end;
+
+procedure TRegAlternation.AddSeq(ASeq: TRegSequence);
+begin
+  inherited Add(Pointer(ASeq));
+end;
+
+destructor TRegAlternation.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    SeqAt(I).Free;
+  inherited Destroy;
+end;
+
+type
+  TRegParser = class
+  private
+    FPattern: UnicodeString;
+    FIndex: Integer;
+    FGroupCount: Integer;
+    FTotalGroups: Integer;
+    function Peek: WideChar;
+    function PeekAt(AOffset: Integer): WideChar;
+    procedure Advance;
+    procedure Error(const AMessage: AnsiString);
+    function ParseAlternation: TRegAlternation;
+    function ParseSequence: TRegSequence;
+    function ParseTerm: TRegTerm;
+    function ParseAtom: TRegNode;
+    function ParseClass: TRegNode;
+    function ParseEscape(AInClass: Boolean): TRegNode;
+    procedure ParseQ(ATerm: TRegTerm);
+    function ReadHex(ACount: Integer): WideChar;
+  public
+    constructor Create(const APattern: UnicodeString);
+    property GroupCount: Integer read FGroupCount;
+  end;
+
+// Предварительный подсчёт capturing groups: нужен, чтобы отличить
+// multi-digit backreference от legacy-octal fallback. Игнорирует `(?:`,
+// lookahead, escaped-скобки и содержимое character class.
+function CountCapturingGroups(const APattern: UnicodeString): Integer;
+var
+  I: Integer;
+  C: WideChar;
+  InClass: Boolean;
+begin
+  Result := 0;
+  I := 1;
+  InClass := False;
+  while I <= Length(APattern) do
+  begin
+    C := APattern[I];
+    if C = '\' then
+    begin
+      Inc(I, 2);
+      Continue;
+    end;
+    if InClass then
+    begin
+      if C = ']' then
+        InClass := False;
+      Inc(I);
+      Continue;
+    end;
+    if C = '[' then
+    begin
+      InClass := True;
+      Inc(I);
+      Continue;
+    end;
+    if C = '(' then
+    begin
+      if (I < Length(APattern)) and (APattern[I + 1] = '?') then
+      begin
+        Inc(I, 2);
+        Continue;
+      end;
+      Inc(Result);
+    end;
+    Inc(I);
+  end;
+end;
+
+type
+  TRegFinalCont = class(TRegCont)
+  public
+    EndPos: Integer;
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+  TRegAcceptCont = class(TRegCont)
+  public
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+  TRegSeqCont = class(TRegCont)
+  public
+    Sequence: TRegSequence;
+    Index: Integer;
+    Outer: TRegCont;
+    constructor Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
+      AIndex: Integer; AOuter: TRegCont);
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+  TRegGroupCont = class(TRegCont)
+  public
+    GroupIndex: Integer;
+    StartPos: Integer;
+    Outer: TRegCont;
+    constructor Create(ARegExp: TJSRegExp; AGroupIndex, AStartPos: Integer;
+      AOuter: TRegCont);
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+  TRegQuantCont = class(TRegCont)
+  public
+    Sequence: TRegSequence;
+    Index: Integer;
+    Term: TRegTerm;
+    PrevPos: Integer;
+    Count: Integer;
+    Outer: TRegCont;
+    constructor Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
+      AIndex: Integer; ATerm: TRegTerm; APrevPos, ACount: Integer;
+      AOuter: TRegCont);
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+  TRegLookCont = class(TRegCont)
+  public
+    StartPos: Integer;
+    Outer: TRegCont;
+    constructor Create(ARegExp: TJSRegExp; AStartPos: Integer;
+      AOuter: TRegCont);
+    function Run(APos: Integer): Boolean; override;
+  end;
+
+constructor TRegCont.Create(ARegExp: TJSRegExp);
+begin
+  inherited Create;
+  FRegExp := ARegExp;
+end;
+
+function TRegFinalCont.Run(APos: Integer): Boolean;
+begin
+  EndPos := APos;
+  Result := True;
+end;
+
+function TRegAcceptCont.Run(APos: Integer): Boolean;
+begin
+  Result := True;
+end;
+
+constructor TRegSeqCont.Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
+  AIndex: Integer; AOuter: TRegCont);
+begin
+  inherited Create(ARegExp);
+  Sequence := ASequence;
+  Index := AIndex;
+  Outer := AOuter;
+end;
+
+function TRegSeqCont.Run(APos: Integer): Boolean;
+begin
+  Result := FRegExp.MatchSeqCont(Sequence, Index, APos, Outer);
+end;
+
+constructor TRegGroupCont.Create(ARegExp: TJSRegExp;
+  AGroupIndex, AStartPos: Integer; AOuter: TRegCont);
+begin
+  inherited Create(ARegExp);
+  GroupIndex := AGroupIndex;
+  StartPos := AStartPos;
+  Outer := AOuter;
+end;
+
+function TRegGroupCont.Run(APos: Integer): Boolean;
+begin
+  if GroupIndex > 0 then
+  begin
+    FRegExp.FCaps[GroupIndex].Valid := True;
+    FRegExp.FCaps[GroupIndex].StartPos := StartPos;
+    FRegExp.FCaps[GroupIndex].EndPos := APos;
+  end;
+  Result := Outer.Run(APos);
+end;
+
+constructor TRegQuantCont.Create(ARegExp: TJSRegExp;
+  ASequence: TRegSequence; AIndex: Integer; ATerm: TRegTerm;
+  APrevPos, ACount: Integer; AOuter: TRegCont);
+begin
+  inherited Create(ARegExp);
+  Sequence := ASequence;
+  Index := AIndex;
+  Term := ATerm;
+  PrevPos := APrevPos;
+  Count := ACount;
+  Outer := AOuter;
+end;
+
+// Zero-length атом не повторяем сверх Min: это защищает от бесконечности и
+// соответствует поведению `(a?)*` (лишние пустые захваты не создаются).
+function TRegQuantCont.Run(APos: Integer): Boolean;
+begin
+  if APos = PrevPos then
+  begin
+    if Count > Term.Min then
+      Exit(False);
+    Result := FRegExp.MatchQuantCont(Sequence, Index, Term, APos, Count, Outer);
+  end
+  else
+    Result := FRegExp.MatchQuantCont(Sequence, Index, Term, APos, Count, Outer);
+end;
+
+constructor TRegLookCont.Create(ARegExp: TJSRegExp; AStartPos: Integer;
+  AOuter: TRegCont);
+begin
+  inherited Create(ARegExp);
+  StartPos := AStartPos;
+  Outer := AOuter;
+end;
+
+// Positive lookahead: inner captures сохраняются, но outer продолжает с
+// исходной позиции.
+function TRegLookCont.Run(APos: Integer): Boolean;
+begin
+  Result := Outer.Run(StartPos);
+end;
+
+constructor TRegParser.Create(const APattern: UnicodeString);
+begin
+  inherited Create;
+  FPattern := APattern;
+  FIndex := 1;
+  FGroupCount := 0;
+  FTotalGroups := CountCapturingGroups(APattern);
+end;
+
+function TRegParser.Peek: WideChar;
+begin
+  Result := PeekAt(0);
+end;
+
+function TRegParser.PeekAt(AOffset: Integer): WideChar;
+var
+  P: Integer;
+begin
+  P := FIndex + AOffset;
+  if (P >= 1) and (P <= Length(FPattern)) then
+    Result := FPattern[P]
+  else
+    Result := #0;
+end;
+
+procedure TRegParser.Advance;
+begin
+  if FIndex <= Length(FPattern) then
+    Inc(FIndex);
+end;
+
+procedure TRegParser.Error(const AMessage: AnsiString);
+begin
+  raise EJSThrow.Create('SyntaxError: ' + AMessage, nil, 0, 0);
+end;
+
+function IsHexChar(C: WideChar): Boolean;
+begin
+  Result := ((C >= '0') and (C <= '9')) or
+    ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F'));
+end;
+
+function TRegParser.ReadHex(ACount: Integer): WideChar;
+var
+  I, V, D: Integer;
+  C: WideChar;
+begin
+  V := 0;
+  for I := 1 to ACount do
+  begin
+    C := Peek;
+    if (C >= '0') and (C <= '9') then D := Ord(C) - Ord('0')
+    else if (C >= 'a') and (C <= 'f') then D := Ord(C) - Ord('a') + 10
+    else if (C >= 'A') and (C <= 'F') then D := Ord(C) - Ord('A') + 10
+    else Error('invalid escape');
+    V := V * 16 + D;
+    Advance;
+  end;
+  Result := WideChar(V);
+end;
+
+// alternation := sequence ('|' sequence)*; порядок ветвей важен для backtracking.
+function TRegParser.ParseAlternation: TRegAlternation;
+begin
+  Result := TRegAlternation.Create;
+  Result.AddSeq(ParseSequence);
+  while Peek = '|' do
+  begin
+    Advance;
+    Result.AddSeq(ParseSequence);
+  end;
+end;
+
+// sequence — список термов до '|', ')' или конца шаблона.
+function TRegParser.ParseSequence: TRegSequence;
+begin
+  Result := TRegSequence.Create;
+  while (FIndex <= Length(FPattern)) and (Peek <> '|') and (Peek <> ')') do
+    Result.AddTerm(ParseTerm);
+end;
+
+// term := atom quantifier?; quantifier применяется к одному атому.
+function TRegParser.ParseTerm: TRegTerm;
+var
+  Node: TRegNode;
+begin
+  Node := ParseAtom;
+  Result := TRegTerm.Create(Node);
+  ParseQ(Result);
+end;
+
+// Квантификаторы *, +, ?, {m}, {m,}, {m,n}; '?' после них делает матч ленивым.
+procedure TRegParser.ParseQ(ATerm: TRegTerm);
+var
+  Min, Max, V: Integer;
+  C: WideChar;
+begin
+  C := Peek;
+  if C = '*' then
+  begin
+    Min := 0; Max := -1; Advance;
+  end
+  else if C = '+' then
+  begin
+    Min := 1; Max := -1; Advance;
+  end
+  else if C = '?' then
+  begin
+    Min := 0; Max := 1; Advance;
+  end
+  else if C = '{' then
+  begin
+    Advance;
+    if (Peek < '0') or (Peek > '9') then
+    begin
+      Dec(FIndex);
+      Exit;
+    end;
+    Min := 0;
+    while (Peek >= '0') and (Peek <= '9') do
+    begin
+      Min := Min * 10 + (Ord(Peek) - Ord('0'));
+      Advance;
+    end;
+    Max := Min;
+    if Peek = ',' then
+    begin
+      Advance;
+      if Peek = '}' then
+        Max := -1
+      else
+      begin
+        Max := 0;
+        while (Peek >= '0') and (Peek <= '9') do
+        begin
+          Max := Max * 10 + (Ord(Peek) - Ord('0'));
+          Advance;
+        end;
+      end;
+    end;
+    if Peek <> '}' then
+      Error('invalid quantifier');
+    Advance;
+    if (Max >= 0) and (Max < Min) then
+      Error('numbers out of order in quantifier');
+  end
+  else
+    Exit;
+  if (ATerm.Atom.Kind = rnStart) or (ATerm.Atom.Kind = rnEnd) or
+    (ATerm.Atom.Kind = rnWordBoundary) or
+    (ATerm.Atom.Kind = rnNotWordBoundary) then
+    Error('nothing to repeat');
+  ATerm.HasQuant := True;
+  ATerm.Min := Min;
+  ATerm.Max := Max;
+  ATerm.Greedy := True;
+  if Peek = '?' then
+  begin
+    ATerm.Greedy := False;
+    Advance;
+  end;
+  // Повторный квантификатор после уже применённого — SyntaxError.
+  if (Peek = '*') or (Peek = '+') or (Peek = '?') or
+    ((Peek = '{') and (FIndex < Length(FPattern)) and
+     (FPattern[FIndex + 1] >= '0') and (FPattern[FIndex + 1] <= '9')) then
+    Error('nothing to repeat');
+end;
+
+// Атомы: группы/захваты/lookahead, классы, точки, ^/$ и escapes.
+function TRegParser.ParseAtom: TRegNode;
+var
+  C: WideChar;
+  Child: TRegAlternation;
+  GroupIndex: Integer;
+begin
+  C := Peek;
+  if C = '(' then
+  begin
+    Advance;
+    Result := TRegNode.Create(rnGroup);
+    GroupIndex := 0;
+    if Peek = '?' then
+    begin
+      Advance;
+      C := Peek;
+      Advance;
+      if C = ':' then
+        GroupIndex := 0
+      else if C = '=' then
+        Result.LookNegative := False
+      else if C = '!' then
+        Result.LookNegative := True
+      else
+        Error('invalid group');
+      if (C = '=') or (C = '!') then
+      begin
+        Result.Kind := rnLookahead;
+      end;
+    end
+    else
+    begin
+      Inc(FGroupCount);
+      GroupIndex := FGroupCount;
+      if GroupIndex > 200 then
+        Error('too many groups');
+    end;
+    Child := ParseAlternation;
+    if Peek <> ')' then
+      Error('unterminated group');
+    Advance;
+    Result.Child := Child;
+    if Result.Kind = rnGroup then
+      Result.GroupIndex := GroupIndex;
+    Exit;
+  end;
+  if C = '[' then
+    Exit(ParseClass);
+  if C = '.' then
+  begin
+    Advance;
+    Exit(TRegNode.Create(rnAny));
+  end;
+  if C = '^' then
+  begin
+    Advance;
+    Exit(TRegNode.Create(rnStart));
+  end;
+  if C = '$' then
+  begin
+    Advance;
+    Exit(TRegNode.Create(rnEnd));
+  end;
+  if C = '\' then
+    Exit(ParseEscape(False));
+  if (C = '*') or (C = '+') or (C = '?') then
+    Error('nothing to repeat');
+  if FIndex > Length(FPattern) then
+    Error('unexpected end of pattern');
+  Advance;
+  Result := TRegNode.Create(rnChar);
+  Result.Ch := C;
+end;
+
+// Escape-последовательности: \d\w\s, backreferences, hex/unicode, управляющие
+// символы; AInClass меняет допустимость некоторых escape.
+function TRegParser.ParseEscape(AInClass: Boolean): TRegNode;
+var
+  C: WideChar;
+  N, Count, Digits, SaveIndex: Integer;
+begin
+  Advance;
+  if FIndex > Length(FPattern) then
+    Error('trailing backslash');
+  C := Peek;
+  Advance;
+  case C of
+    'd', 'D':
+      begin
+        Result := TRegNode.Create(rnClass);
+        Result.Ranges := TRegRangeList.Create;
+        if AInClass and (C = 'D') then
+        begin
+          Result.Ranges.AddRange(#0, WideChar(Ord('0') - 1));
+          Result.Ranges.AddRange(WideChar(Ord('9') + 1), #$FFFF);
+        end
+        else
+        begin
+          Result.Ranges.AddRange('0', '9');
+          Result.Negated := C = 'D';
+        end;
+      end;
+    'w', 'W':
+      begin
+        Result := TRegNode.Create(rnClass);
+        Result.Ranges := TRegRangeList.Create;
+        if AInClass and (C = 'W') then
+        begin
+          Result.Ranges.AddRange(#0, WideChar(Ord('0') - 1));
+          Result.Ranges.AddRange(WideChar(Ord('9') + 1), WideChar(Ord('A') - 1));
+          Result.Ranges.AddRange(WideChar(Ord('Z') + 1), WideChar(Ord('_') - 1));
+          Result.Ranges.AddRange(WideChar(Ord('_') + 1), WideChar(Ord('a') - 1));
+          Result.Ranges.AddRange(WideChar(Ord('z') + 1), #$FFFF);
+        end
+        else
+        begin
+          Result.Ranges.AddRange('a', 'z');
+          Result.Ranges.AddRange('A', 'Z');
+          Result.Ranges.AddRange('0', '9');
+          Result.Ranges.AddRange('_', '_');
+          Result.Negated := C = 'W';
+        end;
+      end;
+    's', 'S':
+      begin
+        Result := TRegNode.Create(rnClass);
+        Result.Ranges := TRegRangeList.Create;
+        if AInClass and (C = 'S') then
+        begin
+          Result.Ranges.AddRange(#0, WideChar(Ord(#9) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#13) + 1), WideChar(Ord(' ') - 1));
+          Result.Ranges.AddRange(WideChar(Ord(' ') + 1), WideChar(Ord(#$00A0) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$00A0) + 1), WideChar(Ord(#$1680) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$1680) + 1), WideChar(Ord(#$2000) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$200A) + 1), WideChar(Ord(#$2028) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$2029) + 1), WideChar(Ord(#$202F) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$202F) + 1), WideChar(Ord(#$205F) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$205F) + 1), WideChar(Ord(#$3000) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$3000) + 1), WideChar(Ord(#$FEFF) - 1));
+          Result.Ranges.AddRange(WideChar(Ord(#$FEFF) + 1), #$FFFF);
+        end
+        else
+        begin
+          Result.Ranges.AddRange(#9, #13);
+          Result.Ranges.AddRange(' ', ' ');
+          Result.Ranges.AddRange(#$00A0, #$00A0);
+          Result.Ranges.AddRange(#$1680, #$1680);
+          Result.Ranges.AddRange(#$2000, #$200A);
+          Result.Ranges.AddRange(#$2028, #$2029);
+          Result.Ranges.AddRange(#$202F, #$202F);
+          Result.Ranges.AddRange(#$205F, #$205F);
+          Result.Ranges.AddRange(#$3000, #$3000);
+          Result.Ranges.AddRange(#$FEFF, #$FEFF);
+          Result.Negated := C = 'S';
+        end;
+      end;
+    'b':
+      begin
+        if AInClass then
+        begin
+          Result := TRegNode.Create(rnChar);
+          Result.Ch := #8;
+        end
+        else
+          Result := TRegNode.Create(rnWordBoundary);
+      end;
+    'B':
+      begin
+        if AInClass then
+        begin
+          Result := TRegNode.Create(rnChar);
+          Result.Ch := 'B';
+        end
+        else
+          Result := TRegNode.Create(rnNotWordBoundary);
+      end;
+    'n':
+      begin Result := TRegNode.Create(rnChar); Result.Ch := #10; end;
+    'r':
+      begin Result := TRegNode.Create(rnChar); Result.Ch := #13; end;
+    't':
+      begin Result := TRegNode.Create(rnChar); Result.Ch := #9; end;
+    'f':
+      begin Result := TRegNode.Create(rnChar); Result.Ch := #12; end;
+    'v':
+      begin Result := TRegNode.Create(rnChar); Result.Ch := #11; end;
+    '0':
+      begin
+        Result := TRegNode.Create(rnChar);
+        Result.Ch := #0;
+        N := 0;
+        Count := 1;
+        while (Count < 3) and (Peek >= '0') and (Peek <= '7') do
+        begin
+          N := N * 8 + (Ord(Peek) - Ord('0'));
+          Advance;
+          Inc(Count);
+        end;
+        if Count > 1 then
+          Result.Ch := WideChar(N);
+      end;
+    'x':
+      begin
+        Result := TRegNode.Create(rnChar);
+        if (FIndex + 1 <= Length(FPattern)) and IsHexChar(FPattern[FIndex]) and
+          IsHexChar(FPattern[FIndex + 1]) then
+          Result.Ch := ReadHex(2)
+        else
+          Result.Ch := 'x';
+      end;
+    'u':
+      begin
+        Result := TRegNode.Create(rnChar);
+        if (FIndex + 3 <= Length(FPattern)) and IsHexChar(FPattern[FIndex]) and
+          IsHexChar(FPattern[FIndex + 1]) and IsHexChar(FPattern[FIndex + 2]) and
+          IsHexChar(FPattern[FIndex + 3]) then
+          Result.Ch := ReadHex(4)
+        else
+          Result.Ch := 'u';
+      end;
+    'c':
+      begin
+        C := Peek;
+        if ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) then
+        begin
+          Advance;
+          Result := TRegNode.Create(rnChar);
+          Result.Ch := WideChar(Ord(C) and 31);
+        end
+        else
+        begin
+          Result := TRegNode.Create(rnChar);
+          Result.Ch := '\';
+        end;
+      end;
+    '1'..'9':
+      begin
+        if AInClass then
+        begin
+          Result := TRegNode.Create(rnChar);
+          if C <= '7' then
+          begin
+            N := Ord(C) - Ord('0');
+            Count := 1;
+            while (Count < 3) and (Peek >= '0') and (Peek <= '7') do
+            begin
+              N := N * 8 + (Ord(Peek) - Ord('0'));
+              Advance;
+              Inc(Count);
+            end;
+            Result.Ch := WideChar(N);
+          end
+          else
+            Result.Ch := C;
+        end
+        else
+        begin
+          SaveIndex := FIndex;
+          N := Ord(C) - Ord('0');
+          Digits := 1;
+          while (Digits < 3) and (Peek >= '0') and (Peek <= '9') do
+          begin
+            N := N * 10 + (Ord(Peek) - Ord('0'));
+            Advance;
+            Inc(Digits);
+          end;
+          if (N >= 1) and (N <= FTotalGroups) then
+          begin
+            Result := TRegNode.Create(rnBackref);
+            Result.GroupIndex := N;
+            Exit;
+          end;
+          // legacy fallback: вернуть позицию после первой цифры и прочитать
+          // максимум три octal-цифры; остальные цифры станут литералами.
+          FIndex := SaveIndex;
+          Result := TRegNode.Create(rnChar);
+          if C <= '7' then
+          begin
+            N := Ord(C) - Ord('0');
+            Count := 1;
+            while (Count < 3) and (Peek >= '0') and (Peek <= '7') do
+            begin
+              N := N * 8 + (Ord(Peek) - Ord('0'));
+              Advance;
+              Inc(Count);
+            end;
+            Result.Ch := WideChar(N);
+          end
+          else
+            Result.Ch := C;
+        end;
+      end;
+  else
+    Result := TRegNode.Create(rnChar);
+    Result.Ch := C;
+  end;
+end;
+
+function TRegParser.ParseClass: TRegNode;
+var
+  C, Lo, Hi: WideChar;
+  Esc: TRegNode;
+  Ranges: TRegRangeList;
+  Negated: Boolean;
+  I: Integer;
+begin
+  Advance;
+  Negated := False;
+  if Peek = '^' then
+  begin
+    Negated := True;
+    Advance;
+  end;
+  Ranges := TRegRangeList.Create;
+  while (FIndex <= Length(FPattern)) and (Peek <> ']') do
+  begin
+    if Peek = '\' then
+    begin
+      Esc := ParseEscape(True);
+      if Esc.Kind = rnClass then
+      begin
+        for I := 0 to Esc.Ranges.Count - 1 do
+          Ranges.AddRange(Esc.Ranges.RangeAt(I).Lo, Esc.Ranges.RangeAt(I).Hi);
+        Esc.Free;
+      end
+      else
+      begin
+        Ranges.AddRange(Esc.Ch, Esc.Ch);
+        Esc.Free;
+      end;
+      Continue;
+    end;
+    Lo := Peek;
+    Advance;
+    if (Peek = '-') and (PeekAt(1) <> ']') then
+    begin
+      Advance;
+      if Peek = '\' then
+      begin
+        Esc := ParseEscape(True);
+        Hi := Esc.Ch;
+        Esc.Free;
+      end
+      else
+      begin
+        Hi := Peek;
+        Advance;
+      end;
+      if Lo > Hi then
+        Error('invalid character class range');
+      Ranges.AddRange(Lo, Hi);
+    end
+    else
+      Ranges.AddRange(Lo, Lo);
+  end;
+  if Peek <> ']' then
+    Error('unterminated character class');
+  Advance;
+  Result := TRegNode.Create(rnClass);
+  Result.Ranges := Ranges;
+  Result.Negated := Negated;
+end;
+
+constructor TJSRegExp.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const APattern, AFlags: UnicodeString);
+var
+  Parser: TRegParser;
+  I: Integer;
+  C: WideChar;
+begin
+  inherited Create(AHeap, APrototype, 'RegExp');
+  FGlobal := False;
+  FIgnoreCase := False;
+  FMultiline := False;
+  for I := 1 to Length(AFlags) do
+  begin
+    C := AFlags[I];
+    case C of
+      'g':
+        begin
+          if FGlobal then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FGlobal := True;
+        end;
+      'i':
+        begin
+          if FIgnoreCase then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FIgnoreCase := True;
+        end;
+      'm':
+        begin
+          if FMultiline then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FMultiline := True;
+        end;
+    else
+      raise EJSThrow.Create('SyntaxError: invalid flag', nil, 0, 0);
+    end;
+  end;
+  FSource := APattern;
+  FFlags := AFlags;
+  FLastIndex := 0;
+  Parser := TRegParser.Create(APattern);
+  try
+    FAlt := Parser.ParseAlternation;
+    if Parser.FIndex <= Length(APattern) then
+      raise EJSThrow.Create('SyntaxError: invalid regular expression', nil, 0, 0);
+    FGroupCount := Parser.GroupCount;
+  finally
+    Parser.Free;
+  end;
+  // ES5 15.10.7: source/global/ignoreCase/multiline/lastIndex — собственные
+  // свойства экземпляра, а не только виртуальные значения.
+  DefineDataProperty('source', AHeap.NewString(FSource), False, False, False);
+  DefineDataProperty('global', AHeap.NewBoolean(FGlobal), False, False, False);
+  DefineDataProperty('ignoreCase', AHeap.NewBoolean(FIgnoreCase),
+    False, False, False);
+  DefineDataProperty('multiline', AHeap.NewBoolean(FMultiline),
+    False, False, False);
+  DefineDataProperty('lastIndex', AHeap.NewNumber(0), True, False, False);
+end;
+
+destructor TJSRegExp.Destroy;
+begin
+  if FAlt <> nil then
+    FAlt.Free;
+  inherited Destroy;
+end;
+
+function TJSRegExp.Get(const AName: UnicodeString): TJSValue;
+begin
+  if AName = 'lastIndex' then
+    Exit(inherited Get(AName));
+  if AName = 'source' then
+    Exit(Heap.NewString(FSource));
+  if AName = 'global' then
+    Exit(Heap.NewBoolean(FGlobal));
+  if AName = 'ignoreCase' then
+    Exit(Heap.NewBoolean(FIgnoreCase));
+  if AName = 'multiline' then
+    Exit(Heap.NewBoolean(FMultiline));
+  Result := inherited Get(AName);
+end;
+
+procedure TJSRegExp.Put(const AName: UnicodeString; AValue: TJSValue;
+  AThrow: Boolean);
+begin
+  if AName = 'lastIndex' then
+  begin
+    // Храним исходное значение; ToInteger выполняется только в exec.
+    inherited Put(AName, AValue, AThrow);
+    Exit;
+  end;
+  inherited Put(AName, AValue, AThrow);
+end;
+
+procedure TJSRegExp.ResetCaps;
+var
+  I: Integer;
+begin
+  for I := 0 to 200 do
+  begin
+    FCaps[I].Valid := False;
+    FCaps[I].StartPos := -1;
+    FCaps[I].EndPos := -1;
+  end;
+end;
+
+// Сравнение кодовых единиц с учётом ignoreCase; Unicode case folding ограничен
+// ASCII (см. §22).
+function TJSRegExp.CharEq(A, B: WideChar): Boolean;
+begin
+  if A = B then
+    Exit(True);
+  if FIgnoreCase then
+    Result := UnicodeLowerCase(A) = UnicodeLowerCase(B)
+  else
+    Result := False;
+end;
+
+function TJSRegExp.IsWordChar(C: WideChar): Boolean;
+begin
+  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
+    ((C >= '0') and (C <= '9')) or (C = '_');
+end;
+
+function TJSRegExp.IsLineTerm(C: WideChar): Boolean;
+begin
+  Result := (C = #10) or (C = #13) or (C = #$2028) or (C = #$2029);
+end;
+
+// Проверка символа в классе [...] с negated и ignoreCase; диапазоны хранятся
+// в TRegRangeList.
+function TJSRegExp.CharInClass(ANode: TRegNode; C: WideChar): Boolean;
+var
+  I: Integer;
+  InSet: Boolean;
+  R: TRegRange;
+  LC, UC: WideChar;
+  LTxt, UTxt: UnicodeString;
+begin
+  InSet := False;
+  LC := C;
+  UC := C;
+  if FIgnoreCase then
+  begin
+    LTxt := UnicodeLowerCase(C);
+    UTxt := UnicodeUpperCase(C);
+    if Length(LTxt) > 0 then LC := LTxt[1];
+    if Length(UTxt) > 0 then UC := UTxt[1];
+  end;
+  for I := 0 to ANode.Ranges.Count - 1 do
+  begin
+    R := ANode.Ranges.RangeAt(I);
+    if ((C >= R.Lo) and (C <= R.Hi)) or
+      (FIgnoreCase and (((LC >= R.Lo) and (LC <= R.Hi)) or
+        ((UC >= R.Lo) and (UC <= R.Hi)))) then
+    begin
+      InSet := True;
+      Break;
+    end;
+  end;
+  if ANode.Negated then
+    Result := not InSet
+  else
+    Result := InSet;
+end;
+
+// Сопоставление одного атома. Захваты/lookahead сохраняют FCaps и
+// восстанавливают их при неудаче, чтобы backtracking не оставлял мусор.
+function TJSRegExp.MatchAtom(ANode: TRegNode; APos: Integer;
+  out AEndPos: Integer): Boolean;
+var
+  C, C2: WideChar;
+  I, J: Integer;
+  Saved: TRegCaps;
+  Dummy: Integer;
+  OK: Boolean;
+begin
+  AEndPos := APos;
+  case ANode.Kind of
+    rnChar:
+      begin
+        if (APos < Length(FSubject)) and CharEq(FSubject[APos + 1], ANode.Ch) then
+        begin
+          AEndPos := APos + 1;
+          Exit(True);
+        end;
+        Exit(False);
+      end;
+    rnAny:
+      begin
+        if (APos < Length(FSubject)) and (not IsLineTerm(FSubject[APos + 1])) then
+        begin
+          AEndPos := APos + 1;
+          Exit(True);
+        end;
+        Exit(False);
+      end;
+    rnClass:
+      begin
+        if (APos < Length(FSubject)) and
+          CharInClass(ANode, FSubject[APos + 1]) then
+        begin
+          AEndPos := APos + 1;
+          Exit(True);
+        end;
+        Exit(False);
+      end;
+    rnStart:
+      begin
+        if (APos = 0) or (FMultiline and (APos > 0) and
+          IsLineTerm(FSubject[APos])) then
+          Exit(True);
+        Exit(False);
+      end;
+    rnEnd:
+      begin
+        if (APos = Length(FSubject)) or (FMultiline and (APos < Length(FSubject)) and
+          IsLineTerm(FSubject[APos + 1])) then
+          Exit(True);
+        Exit(False);
+      end;
+    rnWordBoundary, rnNotWordBoundary:
+      begin
+        OK := False;
+        if APos > 0 then OK := IsWordChar(FSubject[APos]);
+        if APos < Length(FSubject) then
+          OK := OK xor IsWordChar(FSubject[APos + 1]);
+        if ANode.Kind = rnNotWordBoundary then
+          OK := not OK;
+        Exit(OK);
+      end;
+    rnGroup:
+      begin
+        Saved := FCaps;
+        if MatchAlt(ANode.Child, APos, AEndPos) then
+        begin
+          if ANode.GroupIndex > 0 then
+          begin
+            FCaps[ANode.GroupIndex].Valid := True;
+            FCaps[ANode.GroupIndex].StartPos := APos;
+            FCaps[ANode.GroupIndex].EndPos := AEndPos;
+          end;
+          Exit(True);
+        end;
+        FCaps := Saved;
+        AEndPos := APos;
+        Exit(False);
+      end;
+    rnBackref:
+      begin
+        if not FCaps[ANode.GroupIndex].Valid then
+          Exit(APos = APos);
+        I := FCaps[ANode.GroupIndex].StartPos;
+        J := FCaps[ANode.GroupIndex].EndPos - I;
+        if APos + J > Length(FSubject) then
+          Exit(False);
+        while I < FCaps[ANode.GroupIndex].EndPos do
+        begin
+          if not CharEq(FSubject[I + 1], FSubject[APos + 1]) then
+            Exit(False);
+          Inc(I);
+          Inc(APos);
+        end;
+        AEndPos := APos;
+        Exit(True);
+      end;
+    rnLookahead:
+      begin
+        Saved := FCaps;
+        OK := MatchAlt(ANode.Child, APos, Dummy);
+        if ANode.LookNegative then
+        begin
+          FCaps := Saved;
+          Exit(not OK);
+        end;
+        if not OK then
+          FCaps := Saved;
+        Exit(OK);
+      end;
+  else
+    Result := True;
+  end;
+end;
+
+// Рекурсивное сопоставление последовательности; терм без квантора просто
+// передаёт позицию следующему.
+function TJSRegExp.MatchSeq(ASeq: TRegSequence; AIndex, APos: Integer;
+  out AEndPos: Integer): Boolean;
+var
+  Term: TRegTerm;
+  P1: Integer;
+begin
+  if AIndex >= ASeq.Count then
+  begin
+    AEndPos := APos;
+    Exit(True);
+  end;
+  Term := ASeq.TermAt(AIndex);
+  if not Term.HasQuant then
+  begin
+    if MatchAtom(Term.Atom, APos, P1) then
+      Exit(MatchSeq(ASeq, AIndex + 1, P1, AEndPos));
+    AEndPos := APos;
+    Exit(False);
+  end;
+  Result := TryQuant(ASeq, AIndex, Term, APos, 0, AEndPos);
+end;
+
+// Backtracking для жадных/ленивых кванторов: сначала пытается набрать/не
+// набрать повторения, затем продолжить последовательность.
+function TJSRegExp.TryQuant(ASeq: TRegSequence; AIndex: Integer;
+  ATerm: TRegTerm; APos, ACount: Integer; out AEndPos: Integer): Boolean;
+var
+  Saved: TRegCaps;
+  P1: Integer;
+begin
+  if ATerm.Greedy then
+  begin
+    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
+    begin
+      Saved := FCaps;
+      if MatchAtom(ATerm.Atom, APos, P1) and
+        ((P1 <> APos) or (ACount = 0)) and
+        TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
+        Exit(True);
+      FCaps := Saved;
+    end;
+    if ACount >= ATerm.Min then
+      Exit(MatchSeq(ASeq, AIndex + 1, APos, AEndPos));
+  end
+  else
+  begin
+    if ACount >= ATerm.Min then
+      if MatchSeq(ASeq, AIndex + 1, APos, AEndPos) then
+        Exit(True);
+    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
+    begin
+      Saved := FCaps;
+      if MatchAtom(ATerm.Atom, APos, P1) and
+        ((P1 <> APos) or (ACount = 0)) and
+        TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
+        Exit(True);
+      FCaps := Saved;
+    end;
+  end;
+  AEndPos := APos;
+  Result := False;
+end;
+
+// Continuation-passing matcher: каждый узел получает продолжение остатка
+// pattern и пробует варианты до тех пор, пока continuation не согласится.
+// Сбрасывает captures, принадлежащие атому quantifier-а, перед каждой
+// повторной попыткой: иначе `((a)|b)+` сохраняет group2 от предыдущей итерации.
+procedure TJSRegExp.ClearCapsInNode(ANode: TRegNode);
+var
+  I: Integer;
+begin
+  if ANode = nil then
+    Exit;
+  // Backreference хранит номер группы, но не должен сбрасывать её capture.
+  if (ANode.Kind = rnGroup) and (ANode.GroupIndex > 0) then
+  begin
+    FCaps[ANode.GroupIndex].Valid := False;
+    FCaps[ANode.GroupIndex].StartPos := -1;
+    FCaps[ANode.GroupIndex].EndPos := -1;
+  end;
+  if ANode.Child <> nil then
+    ClearCapsInAlt(ANode.Child);
+end;
+
+procedure TJSRegExp.ClearCapsInSeq(ASeq: TRegSequence);
+var
+  I: Integer;
+begin
+  for I := 0 to ASeq.Count - 1 do
+    ClearCapsInNode(ASeq.TermAt(I).Atom);
+end;
+
+procedure TJSRegExp.ClearCapsInAlt(AAlt: TRegAlternation);
+var
+  I: Integer;
+begin
+  for I := 0 to AAlt.Count - 1 do
+    ClearCapsInSeq(AAlt.SeqAt(I));
+end;
+
+function TJSRegExp.MatchAltCont(AAlt: TRegAlternation; APos: Integer;
+  ACont: TRegCont): Boolean;
+var
+  I: Integer;
+  Saved: TRegCaps;
+begin
+  for I := 0 to AAlt.Count - 1 do
+  begin
+    Saved := FCaps;
+    if MatchSeqCont(AAlt.SeqAt(I), 0, APos, ACont) then
+      Exit(True);
+    FCaps := Saved;
+  end;
+  Result := False;
+end;
+
+function TJSRegExp.MatchSeqCont(ASeq: TRegSequence; AIndex, APos: Integer;
+  ACont: TRegCont): Boolean;
+var
+  Term: TRegTerm;
+  Cont: TRegSeqCont;
+begin
+  if AIndex >= ASeq.Count then
+    Exit(ACont.Run(APos));
+  Term := ASeq.TermAt(AIndex);
+  if not Term.HasQuant then
+  begin
+    Cont := TRegSeqCont.Create(Self, ASeq, AIndex + 1, ACont);
+    try
+      Result := MatchAtomCont(Term.Atom, APos, Cont);
+    finally
+      Cont.Free;
+    end;
+    Exit;
+  end;
+  Result := MatchQuantCont(ASeq, AIndex, Term, APos, 0, ACont);
+end;
+
+function TJSRegExp.MatchQuantCont(ASeq: TRegSequence; AIndex: Integer;
+  ATerm: TRegTerm; APos, ACount: Integer; ACont: TRegCont): Boolean;
+var
+  Cont: TRegQuantCont;
+  Saved: TRegCaps;
+begin
+  if ATerm.Greedy then
+  begin
+    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
+    begin
+      Saved := FCaps;
+      Cont := TRegQuantCont.Create(Self, ASeq, AIndex, ATerm, APos,
+        ACount + 1, ACont);
+      try
+        ClearCapsInNode(ATerm.Atom);
+        if MatchAtomCont(ATerm.Atom, APos, Cont) then
+          Exit(True);
+      finally
+        Cont.Free;
+      end;
+      FCaps := Saved;
+    end;
+    if ACount >= ATerm.Min then
+      Exit(MatchSeqCont(ASeq, AIndex + 1, APos, ACont));
+  end
+  else
+  begin
+    if ACount >= ATerm.Min then
+      if MatchSeqCont(ASeq, AIndex + 1, APos, ACont) then
+        Exit(True);
+    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
+    begin
+      Saved := FCaps;
+      Cont := TRegQuantCont.Create(Self, ASeq, AIndex, ATerm, APos,
+        ACount + 1, ACont);
+      try
+        ClearCapsInNode(ATerm.Atom);
+        if MatchAtomCont(ATerm.Atom, APos, Cont) then
+          Exit(True);
+      finally
+        Cont.Free;
+      end;
+      FCaps := Saved;
+    end;
+  end;
+  Result := False;
+end;
+
+function TJSRegExp.MatchAtomCont(ANode: TRegNode; APos: Integer;
+  ACont: TRegCont): Boolean;
+var
+  Saved: TRegCaps;
+  ChildCont: TRegGroupCont;
+  LookCont: TRegLookCont;
+  Accept: TRegAcceptCont;
+  C, C2: WideChar;
+  I, J, P: Integer;
+  OK: Boolean;
+begin
+  case ANode.Kind of
+    rnEmpty:
+      Result := ACont.Run(APos);
+    rnChar:
+      begin
+        if (APos < Length(FSubject)) and CharEq(FSubject[APos + 1], ANode.Ch) then
+          Result := ACont.Run(APos + 1)
+        else
+          Result := False;
+      end;
+    rnAny:
+      begin
+        if (APos < Length(FSubject)) and (not IsLineTerm(FSubject[APos + 1])) then
+          Result := ACont.Run(APos + 1)
+        else
+          Result := False;
+      end;
+    rnClass:
+      begin
+        if (APos < Length(FSubject)) and
+          CharInClass(ANode, FSubject[APos + 1]) then
+          Result := ACont.Run(APos + 1)
+        else
+          Result := False;
+      end;
+    rnStart:
+      begin
+        if (APos = 0) or (FMultiline and (APos > 0) and
+          IsLineTerm(FSubject[APos])) then
+          Result := ACont.Run(APos)
+        else
+          Result := False;
+      end;
+    rnEnd:
+      begin
+        if (APos = Length(FSubject)) or (FMultiline and
+          (APos < Length(FSubject)) and IsLineTerm(FSubject[APos + 1])) then
+          Result := ACont.Run(APos)
+        else
+          Result := False;
+      end;
+    rnWordBoundary, rnNotWordBoundary:
+      begin
+        OK := False;
+        if APos > 0 then OK := IsWordChar(FSubject[APos]);
+        if APos < Length(FSubject) then
+          OK := OK xor IsWordChar(FSubject[APos + 1]);
+        if ANode.Kind = rnNotWordBoundary then
+          OK := not OK;
+        if OK then
+          Result := ACont.Run(APos)
+        else
+          Result := False;
+      end;
+    rnGroup:
+      begin
+        Saved := FCaps;
+        ChildCont := TRegGroupCont.Create(Self, ANode.GroupIndex, APos, ACont);
+        try
+          Result := MatchAltCont(ANode.Child, APos, ChildCont);
+        finally
+          ChildCont.Free;
+        end;
+        if not Result then
+          FCaps := Saved;
+      end;
+    rnBackref:
+      begin
+        if (ANode.GroupIndex < 0) or (ANode.GroupIndex > 200) or
+          (not FCaps[ANode.GroupIndex].Valid) then
+          Exit(ACont.Run(APos));
+        I := FCaps[ANode.GroupIndex].StartPos;
+        J := FCaps[ANode.GroupIndex].EndPos - I;
+        if APos + J > Length(FSubject) then
+          Exit(False);
+        P := APos;
+        while I < FCaps[ANode.GroupIndex].EndPos do
+        begin
+          if not CharEq(FSubject[I + 1], FSubject[P + 1]) then
+            Exit(False);
+          Inc(I);
+          Inc(P);
+        end;
+        Result := ACont.Run(P);
+      end;
+    rnLookahead:
+      begin
+        Saved := FCaps;
+        if ANode.LookNegative then
+        begin
+          Accept := TRegAcceptCont.Create(Self);
+          try
+            OK := MatchAltCont(ANode.Child, APos, Accept);
+          finally
+            Accept.Free;
+          end;
+          FCaps := Saved;
+          if OK then
+            Result := False
+          else
+            Result := ACont.Run(APos);
+        end
+        else
+        begin
+          // Positive lookahead атомарен: внутренние альтернативы не
+          // пересматриваются, если внешний continuation не сработал.
+          Accept := TRegAcceptCont.Create(Self);
+          try
+            OK := MatchAltCont(ANode.Child, APos, Accept);
+          finally
+            Accept.Free;
+          end;
+          if not OK then
+          begin
+            FCaps := Saved;
+            Result := False;
+          end
+          else
+            Result := ACont.Run(APos);
+        end;
+      end;
+  else
+    Result := ACont.Run(APos);
+  end;
+end;
+
+// Перебор альтернатив с восстановлением захватов при неудаче ветви.
+function TJSRegExp.MatchAlt(AAlt: TRegAlternation; APos: Integer;
+  out AEndPos: Integer): Boolean;
+var
+  I: Integer;
+  Saved: TRegCaps;
+begin
+  for I := 0 to AAlt.Count - 1 do
+  begin
+    Saved := FCaps;
+    if MatchSeq(AAlt.SeqAt(I), 0, APos, AEndPos) then
+      Exit(True);
+    FCaps := Saved;
+  end;
+  AEndPos := APos;
+  Result := False;
+end;
+
+// Поиск совпадения с AStart: для неглобального regexp перебирает стартовые
+// позиции, сбрасывая захваты перед каждой попыткой.
+function TJSRegExp.ExecAt(const S: UnicodeString; AStart: Integer;
+  out AMatchStart, AMatchEnd: Integer): Boolean;
+var
+  StartPos: Integer;
+  Final: TRegFinalCont;
+begin
+  FSubject := S;
+  if AStart < 0 then AStart := 0;
+  for StartPos := AStart to Length(S) do
+  begin
+    ResetCaps;
+    Final := TRegFinalCont.Create(Self);
+    try
+      if MatchAltCont(FAlt, StartPos, Final) then
+      begin
+        AMatchStart := StartPos;
+        AMatchEnd := Final.EndPos;
+        FCaps[0].Valid := True;
+        FCaps[0].StartPos := StartPos;
+        FCaps[0].EndPos := Final.EndPos;
+        Exit(True);
+      end;
+    finally
+      Final.Free;
+    end;
+  end;
+  AMatchStart := -1;
+  AMatchEnd := -1;
+  Result := False;
+end;
+
+function TJSRegExp.GroupStart(AGroup: Integer): Integer;
+begin
+  if FCaps[AGroup].Valid then Result := FCaps[AGroup].StartPos else Result := -1;
+end;
+
+function TJSRegExp.GroupEnd(AGroup: Integer): Integer;
+begin
+  if FCaps[AGroup].Valid then Result := FCaps[AGroup].EndPos else Result := -1;
+end;
+
+function RegExpExecArray(AHeap: TJSHeap; ARegExp: TJSRegExp;
+  const S: UnicodeString; out AMatchStart, AMatchEnd: Integer): TJSArray;
+var
+  I, GS, GE: Integer;
+  LI: Double;
+  Arr: TJSArray;
+begin
+  Arr := nil;
+  I := 0;
+  if ARegExp.Global then
+  begin
+    LI := ARegExp.Get('lastIndex').ToNumber;
+    if (LI <> LI) or (LI <= 0) then
+      I := 0
+    else if LI >= Length(S) then
+      I := Length(S) + 1
+    else
+      I := Trunc(LI);
+  end;
+  if not ARegExp.ExecAt(S, I, AMatchStart, AMatchEnd) then
+  begin
+    if ARegExp.Global then
+    begin
+      ARegExp.Put('lastIndex', AHeap.NewNumber(0), False);
+      ARegExp.LastIndex := 0;
+    end;
+    Exit(nil);
+  end;
+  if ARegExp.Global then
+  begin
+    ARegExp.Put('lastIndex', AHeap.NewNumber(AMatchEnd), False);
+    ARegExp.LastIndex := AMatchEnd;
+  end;
+  Arr := AHeap.NewArray(AHeap.ArrayPrototype);
+  for I := 0 to ARegExp.GroupCount do
+  begin
+    GS := ARegExp.GroupStart(I);
+    GE := ARegExp.GroupEnd(I);
+    if GS < 0 then
+      Arr.Put(IntToStr(I), AHeap.Undefined, False)
+    else
+      Arr.Put(IntToStr(I), AHeap.NewString(Copy(S, GS + 1, GE - GS)), False);
+  end;
+  Arr.Put('index', AHeap.NewNumber(AMatchStart), False);
+  Arr.Put('input', AHeap.NewString(S), False);
+  Result := Arr;
+end;
+
+function CreateRegExp(AHeap: TJSHeap; const APattern, AFlags: UnicodeString): TJSRegExp;
+begin
+  Result := TJSRegExp.Create(AHeap, AHeap.RegExpPrototype, APattern, AFlags);
+end;
+
+constructor TRegExpSupport.Create(AHeap: TJSHeap; AGlobal: TJSObject);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FGlobal := AGlobal;
+end;
+
+procedure TRegExpSupport.DefineMethod(AObject: TJSObject;
+  const AName: AnsiString; ACallback: TJSFunctionCallback; ALength: Integer);
+begin
+  AObject.DefineDataProperty(UnicodeString(AName),
+    FHeap.NewNativeFunction(UnicodeString(AName), ALength, ACallback, nil),
+    True, False, True);
+end;
+
+// Getter-ы RegExp.prototype.source/global/ignoreCase/multiline: свойства
+// прототипа — accessor-ы, а у экземпляров есть собственные data-свойства.
+function TRegExpSupport.ProtoSource(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.source on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewString(TJSRegExp(AThis).Source)
+  else
+    Result := FHeap.NewString('(?:)');
+end;
+
+function TRegExpSupport.ProtoGlobal(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.global on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).Global)
+  else
+    Result := FHeap.Undefined;
+end;
+
+function TRegExpSupport.ProtoIgnoreCase(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: RegExp.prototype.ignoreCase on non-object', nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).IgnoreCase)
+  else
+    Result := FHeap.Undefined;
+end;
+
+function TRegExpSupport.ProtoMultiline(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: RegExp.prototype.multiline on non-object', nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).Multiline)
+  else
+    Result := FHeap.Undefined;
+end;
+
+procedure TRegExpSupport.DefineAccessor(AObject: TJSObject;
+  const AName: AnsiString; AGetter: TJSFunctionCallback);
+var
+  Getter: TJSFunction;
+begin
+  Getter := FHeap.NewNativeFunction('get ' + UnicodeString(AName), 0,
+    AGetter, nil);
+  AObject.DefineAccessorProperty(UnicodeString(AName), Getter, nil,
+    False, True);
+end;
+
+procedure TRegExpSupport.Setup;
+var
+  Proto, Ctor: TJSObject;
+  Fn: TJSFunction;
+begin
+  Proto := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.RegExpPrototype := Proto;
+  DefineMethod(Proto, 'exec', @ExecCallback, 1);
+  DefineMethod(Proto, 'test', @TestCallback, 1);
+  DefineMethod(Proto, 'toString', @ToStringCallback, 0);
+  DefineAccessor(Proto, 'source', @ProtoSource);
+  DefineAccessor(Proto, 'global', @ProtoGlobal);
+  DefineAccessor(Proto, 'ignoreCase', @ProtoIgnoreCase);
+  DefineAccessor(Proto, 'multiline', @ProtoMultiline);
+  Fn := FHeap.NewNativeFunction('RegExp', 2, @RegExpConstructor, nil);
+  Fn.IsConstructor := True;
+  Fn.DefineDataProperty('prototype', Proto, False, False, False);
+  Proto.DefineDataProperty('constructor', Fn, True, False, True);
+  FGlobal.DefineDataProperty('RegExp', Fn, True, False, True);
+end;
+
+function TRegExpSupport.RegExpConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Pat, Flags: UnicodeString;
+  R: TJSRegExp;
+begin
+  if (AArgs.Count > 0) and (AArgs.ValueAt(0) is TJSRegExp) and
+    ((AArgs.Count < 2) or AArgs.ValueAt(1).IsUndefined) then
+    Exit(AArgs.ValueAt(0));
+  if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
+    Pat := AArgs.ValueAt(0).ToString
+  else
+    Pat := '';
+  if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
+    Flags := AArgs.ValueAt(1).ToString
+  else
+    Flags := '';
+  R := CreateRegExp(FHeap, Pat, Flags);
+  FHeap.Register(R);
+  Result := R;
+end;
+
+function TRegExpSupport.ExecCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  S: UnicodeString;
+  Start, MS, ME: Integer;
+  Arr: TJSArray;
+begin
+  if not (AThis is TJSRegExp) then
+    raise EJSThrow.Create('TypeError: exec on non-regexp', nil, 0, 0);
+  if AArgs.Count > 0 then S := AArgs.ValueAt(0).ToString else S := 'undefined';
+  Arr := RegExpExecArray(FHeap, TJSRegExp(AThis), S, MS, ME);
+  if Arr = nil then
+    Result := FHeap.Null
+  else
+    Result := Arr;
+end;
+
+function TRegExpSupport.TestCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  S: UnicodeString;
+  Arr: TJSArray;
+  MS, ME: Integer;
+begin
+  if not (AThis is TJSRegExp) then
+    raise EJSThrow.Create('TypeError: test on non-regexp', nil, 0, 0);
+  if AArgs.Count > 0 then S := AArgs.ValueAt(0).ToString else S := 'undefined';
+  Arr := RegExpExecArray(FHeap, TJSRegExp(AThis), S, MS, ME);
+  Result := FHeap.NewBoolean(Arr <> nil);
+end;
+
+function TRegExpSupport.ToStringCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSRegExp) then
+    raise EJSThrow.Create('TypeError: toString on non-regexp', nil, 0, 0);
+  Result := FHeap.NewString('/' + TJSRegExp(AThis).Source + '/' +
+    TJSRegExp(AThis).Flags);
+end;
+
+end.

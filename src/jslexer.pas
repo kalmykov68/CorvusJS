@@ -1,0 +1,1255 @@
+unit jslexer;
+{$mode objfpc}{$H+}
+
+{ jslexer — лексер ECMAScript 5.1.
+  Назначение: превращает UTF-16 исходник в поток токенов (числа, строки,
+  идентификаторы, ключевые слова, пунктуаторы, regexp-литералы, EOF).
+  Устройство: ручной сканер с позицией/строкой/колонкой, пропуском комментариев
+  и Unicode-пробелов; таблица ключевых слов создаётся на экземпляр лексера
+  (нет глобального изменяемого состояния); regexp-литерал распознаётся по
+  контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
+  флаг NewlineBefore используется для ASI.
+  Связи: токены потребляет jsparser; ошибки — EJSSyntaxError. }
+
+interface
+
+uses
+  SysUtils, Classes, Math;
+
+type
+  TTokenKind = (tkEOF, tkIdentifier, tkKeyword, tkNumber, tkString,
+    tkRegExp, tkPunctuator, tkTemplateHead, tkTemplateMiddle, tkTemplateTail,
+    tkNoSubTemplate);
+
+  TToken = class
+  public
+    Kind: TTokenKind;
+    Text: UnicodeString;
+    StringValue: UnicodeString;
+    NumberValue: Double;
+    RegExpPattern: UnicodeString;
+    RegExpFlags: UnicodeString;
+    IsLegacyOctal: Boolean;
+    HasEscape: Boolean;
+    HasOctalEscape: Boolean;
+    StartIndex: Integer;
+    StartLine: Integer;
+    StartColumn: Integer;
+    NewlineBefore: Boolean;
+    Line: Integer;
+    Column: Integer;
+  end;
+
+  TTokenList = class(TList)
+  public
+    function TokenAt(AIndex: Integer): TToken;
+    procedure AddToken(AToken: TToken);
+    procedure ClearTokens;
+  end;
+
+  EJSSyntaxError = class(Exception)
+  private
+    FLine: Integer;
+    FColumn: Integer;
+    FSourceName: UnicodeString;
+  public
+    constructor Create(const AMessage: AnsiString; ALine, AColumn: Integer;
+      const ASourceName: UnicodeString); overload;
+    property Line: Integer read FLine;
+    property Column: Integer read FColumn;
+    property SourceName: UnicodeString read FSourceName;
+  end;
+
+  TJSKeyword = (kwNone, kwBreak, kwCase, kwCatch, kwContinue, kwDebugger,
+    kwDefault, kwDelete, kwDo, kwElse, kwFinally, kwFor, kwFunction, kwIf,
+    kwIn, kwInstanceOf, kwNew, kwReturn, kwSwitch, kwThis, kwThrow, kwTry,
+    kwTypeof, kwVar, kwVoid, kwWhile, kwWith, kwClass, kwConst, kwEnum,
+    kwExport, kwExtends, kwImport, kwSuper, kwImplements, kwInterface,
+    kwLet, kwPackage, kwPrivate, kwProtected, kwPublic, kwStatic, kwYield,
+    kwTrue, kwFalse, kwNull);
+
+  TJSKeywordSet = set of TJSKeyword;
+
+  TJSKeywordMap = class(TList)
+  public
+    function Lookup(const AText: UnicodeString): TJSKeyword;
+  end;
+
+  TJSKeywordEntry = class
+  public
+    Text: UnicodeString;
+    Keyword: TJSKeyword;
+  end;
+
+  TJSLexer = class
+  private
+    FSource: UnicodeString;
+    FLength: Integer;
+    FIndex: Integer;
+    FLine: Integer;
+    FColumn: Integer;
+    FSourceName: UnicodeString;
+    FRegexAllowed: Boolean;
+    FNewlineBefore: Boolean;
+    FKeywords: TJSKeywordMap;
+    procedure InitKeywords;
+    function PeekChar(AOffset: Integer): WideChar;
+    procedure AdvanceChar;
+    procedure SkipWhitespaceAndComments;
+    procedure ScanIdentifier(AToken: TToken);
+    procedure ScanNumber(AToken: TToken);
+    procedure ScanString(AToken: TToken);
+    procedure ScanRegExp(AToken: TToken);
+    procedure ScanTemplate(AToken: TToken; AContinuation: Boolean);
+    procedure ScanPunctuator(AToken: TToken);
+    procedure UpdateRegexAllowed(AToken: TToken);
+    procedure Error(const AMessage: AnsiString);
+    procedure ErrorAt(const AMessage: AnsiString; ALine, AColumn: Integer);
+    function HexDigit(C: WideChar; out AValue: Integer): Boolean;
+    function OctalDigit(C: WideChar; out AValue: Integer): Boolean;
+  public
+    constructor Create(const ASource: UnicodeString;
+      const ASourceName: UnicodeString = '');
+    destructor Destroy; override;
+    function KeywordText(const AText: UnicodeString): TJSKeyword;
+    function IsKeywordText(const AText: UnicodeString): Boolean;
+    function NextToken: TToken;
+    function RescanRegExp(AToken: TToken): TToken;
+    function RescanTemplate(AToken: TToken): TToken;
+    property RegexAllowed: Boolean read FRegexAllowed write FRegexAllowed;
+    property SourceName: UnicodeString read FSourceName;
+  end;
+
+function JSIsIdentifierStart(C: WideChar): Boolean;
+function JSIsIdentifierPart(C: WideChar): Boolean;
+function JSIsLineTerminator(C: WideChar): Boolean;
+function JSIsWhitespace(C: WideChar): Boolean;
+implementation
+
+// ES5 LineTerminator включает LF, CR, LS (U+2028) и PS (U+2029).
+function JSIsLineTerminator(C: WideChar): Boolean;
+begin
+  Result := (C = #10) or (C = #13) or (C = #$2028) or (C = #$2029);
+end;
+
+// WhiteSpace ES5: TAB/VT/FF/SP и Unicode-пробелы (включая NBSP и BOM).
+function JSIsWhitespace(C: WideChar): Boolean;
+begin
+  if C <= ' ' then
+    Exit((C = ' ') or (C = #9) or (C = #11) or (C = #12));
+  case C of
+    #$0009, #$000B, #$000C, #$00A0, #$1680, #$2000, #$2001, #$2002,
+    #$2003, #$2004, #$2005, #$2006, #$2007, #$2008, #$2009, #$200A,
+    #$202F, #$205F, #$3000, #$FEFF:
+      Result := True;
+  else
+    Result := False;
+  end;
+end;
+
+// Упрощённая проверка IdentifierStart: латиница, _/$ и любые кодовые
+// единицы >= 128. Полный Unicode ID_Start намеренно не реализован.
+function JSIsIdentifierStart(C: WideChar): Boolean;
+begin
+  if JSIsWhitespace(C) or JSIsLineTerminator(C) then
+    Exit(False);
+  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
+    (C = '_') or (C = '$') or (C = '#') or (Ord(C) >= 128);
+end;
+
+function JSIsIdentifierPart(C: WideChar): Boolean;
+begin
+  if JSIsWhitespace(C) or JSIsLineTerminator(C) then
+    Exit(False);
+  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
+    ((C >= '0') and (C <= '9')) or (C = '_') or (C = '$') or
+    (Ord(C) >= 128);
+end;
+
+function TJSKeywordMap.Lookup(const AText: UnicodeString): TJSKeyword;
+var
+  I: Integer;
+  E: TJSKeywordEntry;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    E := TJSKeywordEntry(Items[I]);
+    if E.Text = AText then
+      Exit(E.Keyword);
+  end;
+  Result := kwNone;
+end;
+
+procedure AddKeyword(AMap: TJSKeywordMap; const AText: AnsiString;
+  AKeyword: TJSKeyword);
+var
+  E: TJSKeywordEntry;
+begin
+  E := TJSKeywordEntry.Create;
+  E.Text := UnicodeString(AText);
+  E.Keyword := AKeyword;
+  AMap.Add(Pointer(E));
+end;
+
+function TTokenList.TokenAt(AIndex: Integer): TToken;
+begin
+  Result := TToken(Items[AIndex]);
+end;
+
+procedure TTokenList.AddToken(AToken: TToken);
+begin
+  inherited Add(Pointer(AToken));
+end;
+
+procedure TTokenList.ClearTokens;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TokenAt(I).Free;
+  Clear;
+end;
+
+constructor EJSSyntaxError.Create(const AMessage: AnsiString;
+  ALine, AColumn: Integer; const ASourceName: UnicodeString);
+begin
+  inherited Create(AMessage);
+  FLine := ALine;
+  FColumn := AColumn;
+  FSourceName := ASourceName;
+end;
+
+constructor TJSLexer.Create(const ASource: UnicodeString;
+  const ASourceName: UnicodeString);
+begin
+  inherited Create;
+  FSource := ASource;
+  FLength := Length(ASource);
+  FIndex := 1;
+  FLine := 1;
+  FColumn := 1;
+  FSourceName := ASourceName;
+  FRegexAllowed := True;
+  FNewlineBefore := False;
+  InitKeywords;
+end;
+
+destructor TJSLexer.Destroy;
+var
+  I: Integer;
+begin
+  if FKeywords <> nil then
+  begin
+    for I := 0 to FKeywords.Count - 1 do
+      TJSKeywordEntry(FKeywords.Items[I]).Free;
+    FKeywords.Free;
+  end;
+  inherited Destroy;
+end;
+
+procedure TJSLexer.InitKeywords;
+begin
+  FKeywords := TJSKeywordMap.Create;
+  AddKeyword(FKeywords, 'break', kwBreak);
+  AddKeyword(FKeywords, 'case', kwCase);
+  AddKeyword(FKeywords, 'catch', kwCatch);
+  AddKeyword(FKeywords, 'continue', kwContinue);
+  AddKeyword(FKeywords, 'debugger', kwDebugger);
+  AddKeyword(FKeywords, 'default', kwDefault);
+  AddKeyword(FKeywords, 'delete', kwDelete);
+  AddKeyword(FKeywords, 'do', kwDo);
+  AddKeyword(FKeywords, 'else', kwElse);
+  AddKeyword(FKeywords, 'finally', kwFinally);
+  AddKeyword(FKeywords, 'for', kwFor);
+  AddKeyword(FKeywords, 'function', kwFunction);
+  AddKeyword(FKeywords, 'if', kwIf);
+  AddKeyword(FKeywords, 'in', kwIn);
+  AddKeyword(FKeywords, 'instanceof', kwInstanceOf);
+  AddKeyword(FKeywords, 'new', kwNew);
+  AddKeyword(FKeywords, 'return', kwReturn);
+  AddKeyword(FKeywords, 'switch', kwSwitch);
+  AddKeyword(FKeywords, 'this', kwThis);
+  AddKeyword(FKeywords, 'throw', kwThrow);
+  AddKeyword(FKeywords, 'try', kwTry);
+  AddKeyword(FKeywords, 'typeof', kwTypeof);
+  AddKeyword(FKeywords, 'var', kwVar);
+  AddKeyword(FKeywords, 'void', kwVoid);
+  AddKeyword(FKeywords, 'while', kwWhile);
+  AddKeyword(FKeywords, 'with', kwWith);
+  AddKeyword(FKeywords, 'class', kwClass);
+  AddKeyword(FKeywords, 'const', kwConst);
+  AddKeyword(FKeywords, 'enum', kwEnum);
+  AddKeyword(FKeywords, 'export', kwExport);
+  AddKeyword(FKeywords, 'extends', kwExtends);
+  AddKeyword(FKeywords, 'import', kwImport);
+  AddKeyword(FKeywords, 'super', kwSuper);
+  AddKeyword(FKeywords, 'implements', kwImplements);
+  AddKeyword(FKeywords, 'interface', kwInterface);
+  AddKeyword(FKeywords, 'let', kwLet);
+  AddKeyword(FKeywords, 'package', kwPackage);
+  AddKeyword(FKeywords, 'private', kwPrivate);
+  AddKeyword(FKeywords, 'protected', kwProtected);
+  AddKeyword(FKeywords, 'public', kwPublic);
+  AddKeyword(FKeywords, 'static', kwStatic);
+  AddKeyword(FKeywords, 'yield', kwYield);
+  AddKeyword(FKeywords, 'true', kwTrue);
+  AddKeyword(FKeywords, 'false', kwFalse);
+  AddKeyword(FKeywords, 'null', kwNull);
+end;
+
+function TJSLexer.KeywordText(const AText: UnicodeString): TJSKeyword;
+begin
+  Result := FKeywords.Lookup(AText);
+end;
+
+function TJSLexer.IsKeywordText(const AText: UnicodeString): Boolean;
+begin
+  Result := FKeywords.Lookup(AText) <> kwNone;
+end;
+
+function TJSLexer.PeekChar(AOffset: Integer): WideChar;
+var
+  P: Integer;
+begin
+  P := FIndex + AOffset;
+  if (P >= 1) and (P <= FLength) then
+    Result := FSource[P]
+  else
+    Result := #0;
+end;
+
+procedure TJSLexer.AdvanceChar;
+var
+  C: WideChar;
+begin
+  if FIndex > FLength then
+    Exit;
+  C := FSource[FIndex];
+  if C = #13 then
+  begin
+    Inc(FIndex);
+    if (FIndex <= FLength) and (FSource[FIndex] = #10) then
+      Inc(FIndex);
+    Inc(FLine);
+    FColumn := 1;
+    Exit;
+  end;
+  if (C = #10) or (C = #$2028) or (C = #$2029) then
+  begin
+    Inc(FIndex);
+    Inc(FLine);
+    FColumn := 1;
+    Exit;
+  end;
+  Inc(FIndex);
+  Inc(FColumn);
+end;
+
+procedure TJSLexer.Error(const AMessage: AnsiString);
+begin
+  ErrorAt(AMessage, FLine, FColumn);
+end;
+
+procedure TJSLexer.ErrorAt(const AMessage: AnsiString; ALine, AColumn: Integer);
+begin
+  raise EJSSyntaxError.Create(AMessage, ALine, AColumn, FSourceName);
+end;
+
+function TJSLexer.HexDigit(C: WideChar; out AValue: Integer): Boolean;
+begin
+  case C of
+    '0'..'9': AValue := Ord(C) - Ord('0');
+    'a'..'f': AValue := Ord(C) - Ord('a') + 10;
+    'A'..'F': AValue := Ord(C) - Ord('A') + 10;
+  else
+    AValue := 0;
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function TJSLexer.OctalDigit(C: WideChar; out AValue: Integer): Boolean;
+begin
+  if (C >= '0') and (C <= '7') then
+  begin
+    AValue := Ord(C) - Ord('0');
+    Result := True;
+  end
+  else
+  begin
+    AValue := 0;
+    Result := False;
+  end;
+end;
+
+// Пропускает пробелы/переводы строк и //, /* */ комментарии. Любой
+// LineTerminator внутри комментария взводит FNewlineBefore для ASI.
+procedure TJSLexer.SkipWhitespaceAndComments;
+var
+  C, N: WideChar;
+  Closed: Boolean;
+begin
+  while FIndex <= FLength do
+  begin
+    C := PeekChar(0);
+    N := PeekChar(1);
+    if JSIsLineTerminator(C) then
+    begin
+      FNewlineBefore := True;
+      AdvanceChar;
+      Continue;
+    end;
+    if JSIsWhitespace(C) then
+    begin
+      AdvanceChar;
+      Continue;
+    end;
+    if (C = '/') and (N = '/') then
+    begin
+      AdvanceChar;
+      AdvanceChar;
+      while (FIndex <= FLength) and (not JSIsLineTerminator(PeekChar(0))) do
+        AdvanceChar;
+      Continue;
+    end;
+    if (C = '/') and (N = '*') then
+    begin
+      AdvanceChar;
+      AdvanceChar;
+      Closed := False;
+      while FIndex <= FLength do
+      begin
+        if (PeekChar(0) = '*') and (PeekChar(1) = '/') then
+        begin
+          AdvanceChar;
+          AdvanceChar;
+          Closed := True;
+          Break;
+        end;
+        if JSIsLineTerminator(PeekChar(0)) then
+          FNewlineBefore := True;
+        AdvanceChar;
+      end;
+      if not Closed and (FIndex > FLength) then
+        Error('unterminated comment');
+      Continue;
+    end;
+    Break;
+  end;
+end;
+
+// Главный вход лексера. Выбор regex/деления зависит от FRegexAllowed,
+// который обновляется по предыдущему токену; FNewlineBefore нужен парсеру
+// для automatic semicolon insertion.
+function TJSLexer.NextToken: TToken;
+var
+  C: WideChar;
+  L, Col: Integer;
+begin
+  FNewlineBefore := False;
+  SkipWhitespaceAndComments;
+  L := FLine;
+  Col := FColumn;
+  if FIndex > FLength then
+  begin
+    Result := TToken.Create;
+    Result.Kind := tkEOF;
+    Result.Text := '';
+    Result.NewlineBefore := FNewlineBefore;
+    Result.Line := L;
+    Result.Column := Col;
+    Result.StartIndex := FIndex;
+    Result.StartLine := L;
+    Result.StartColumn := Col;
+    Exit;
+  end;
+  Result := TToken.Create;
+  Result.Line := L;
+  Result.Column := Col;
+  Result.NewlineBefore := FNewlineBefore;
+  Result.StartIndex := FIndex;
+  Result.StartLine := L;
+  Result.StartColumn := Col;
+  C := PeekChar(0);
+  if JSIsIdentifierStart(C) or ((C = '\') and (PeekChar(1) = 'u')) then
+    ScanIdentifier(Result)
+  else if ((C >= '0') and (C <= '9')) or
+    ((C = '.') and (PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
+    ScanNumber(Result)
+  else if (C = '"') or (C = '''') then
+    ScanString(Result)
+  else if C = '`' then
+    ScanTemplate(Result, False)
+  else if (C = '/') and FRegexAllowed then
+    ScanRegExp(Result)
+  else
+    ScanPunctuator(Result);
+  UpdateRegexAllowed(Result);
+end;
+
+// Идентификатор или ключевое слово; Unicode-часть пока принимается широко.
+procedure TJSLexer.ScanIdentifier(AToken: TToken);
+var
+  C: WideChar;
+  Value: UnicodeString;
+  Code, Digit, I: Integer;
+begin
+  Value := '';
+  while FIndex <= FLength do
+  begin
+    C := PeekChar(0);
+    if (C = '\') and (PeekChar(1) = 'u') then
+    begin
+      AdvanceChar;
+      AdvanceChar;
+      Code := 0;
+      for I := 1 to 4 do
+      begin
+        if not HexDigit(PeekChar(0), Digit) then
+          Error('invalid unicode escape in identifier');
+        Code := Code * 16 + Digit;
+        AdvanceChar;
+      end;
+      if Value = '' then
+      begin
+        if not JSIsIdentifierStart(WideChar(Code)) then
+          Error('invalid unicode escape in identifier');
+      end
+      else if not JSIsIdentifierPart(WideChar(Code)) then
+        Error('invalid unicode escape in identifier');
+      Value := Value + WideChar(Code);
+      Continue;
+    end;
+    if Value = '' then
+    begin
+      if not JSIsIdentifierStart(C) then
+        Break;
+    end
+    else if not JSIsIdentifierPart(C) then
+      Break;
+    Value := Value + C;
+    AdvanceChar;
+  end;
+  if Value = '' then
+    Error('invalid identifier');
+  AToken.Text := Value;
+  if IsKeywordText(AToken.Text) then
+    AToken.Kind := tkKeyword
+  else
+    AToken.Kind := tkIdentifier;
+end;
+
+// Числовой литерал: hex, decimal/exponent, .5, а также legacy octal
+// (помечается IsLegacyOctal для strict-проверки).
+procedure TJSLexer.ScanNumber(AToken: TToken);
+var
+  Start, IntStart, D, P, E, Dot, First, Exp10: Integer;
+  C: WideChar;
+  Mant, ExpText, Sig: UnicodeString;
+  Value: Double;
+  HasDigits: Boolean;
+  Text: UnicodeString;
+  FS: TFormatSettings;
+begin
+  Start := FIndex;
+  AToken.IsLegacyOctal := False;
+  if (PeekChar(0) = '0') and ((PeekChar(1) = 'x') or (PeekChar(1) = 'X')) then
+  begin
+    AdvanceChar;
+    AdvanceChar;
+    Value := 0;
+    HasDigits := False;
+    while FIndex <= FLength do
+    begin
+      C := PeekChar(0);
+      if not HexDigit(C, D) then
+        Break;
+      Value := Value * 16 + D;
+      HasDigits := True;
+      AdvanceChar;
+    end;
+    if not HasDigits then
+      Error('invalid hexadecimal literal');
+    if JSIsIdentifierPart(PeekChar(0)) then
+      Error('invalid character after number');
+    AToken.Kind := tkNumber;
+    AToken.NumberValue := Value;
+    AToken.Text := Copy(FSource, Start, FIndex - Start);
+    Exit;
+  end;
+  IntStart := FIndex;
+  while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
+    AdvanceChar;
+  if (PeekChar(0) = '.') then
+  begin
+    AdvanceChar;
+    while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
+      AdvanceChar;
+  end;
+  if (PeekChar(0) = 'e') or (PeekChar(0) = 'E') then
+  begin
+    AdvanceChar;
+    if (PeekChar(0) = '+') or (PeekChar(0) = '-') then
+      AdvanceChar;
+    HasDigits := False;
+    while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
+    begin
+      HasDigits := True;
+      AdvanceChar;
+    end;
+    if not HasDigits then
+      Error('invalid exponent');
+  end;
+  if JSIsIdentifierPart(PeekChar(0)) then
+    Error('invalid character after number');
+  Text := Copy(FSource, Start, FIndex - Start);
+  if (Length(Text) > 1) and (Text[1] = '0') and
+    (Pos('.', Text) = 0) and (Pos('e', Text) = 0) and (Pos('E', Text) = 0) then
+  begin
+    HasDigits := True;
+    for D := 2 to Length(Text) do
+      if (Text[D] < '0') or (Text[D] > '7') then
+        HasDigits := False;
+    if HasDigits then
+    begin
+      Value := 0;
+      for D := 2 to Length(Text) do
+        Value := Value * 8 + (Ord(Text[D]) - Ord('0'));
+      AToken.IsLegacyOctal := True;
+      AToken.Kind := tkNumber;
+      AToken.NumberValue := Value;
+      AToken.Text := Text;
+      Exit;
+    end;
+  end;
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  if Text[1] = '.' then
+    Text := '0' + Text;
+  if not TryStrToFloat(UTF8Encode(Text), Value, FS) then
+  begin
+    // TryStrToFloat не различает overflow/underflow. Для положительного
+    // литерала оцениваем десятичный порядок старшей цифры.
+    P := Pos('e', Text);
+    if P = 0 then
+      P := Pos('E', Text);
+    if P > 0 then
+    begin
+      ExpText := Copy(Text, P + 1, Length(Text) - P);
+      if (ExpText <> '') and (ExpText[1] = '+') then
+        Delete(ExpText, 1, 1);
+      E := StrToIntDef(ExpText, 0);
+    end
+    else
+      E := 0;
+    Mant := Text;
+    if P > 0 then
+      Mant := Copy(Text, 1, P - 1);
+    Dot := Pos('.', Mant);
+    if Dot = 0 then
+      Dot := Length(Mant) + 1;
+    First := 1;
+    while (First <= Length(Mant)) and
+      ((Mant[First] = '0') or (Mant[First] = '.')) do
+      Inc(First);
+    if First > Length(Mant) then
+      Value := 0
+    else
+    begin
+      Exp10 := (Dot - First - 1) + E;
+      if Exp10 > 308 then
+        Value := Infinity
+      else if (Exp10 = 308) and
+        (Copy(StringReplace(Mant, '.', '', [rfReplaceAll]), First,
+          Min(17, Length(Mant) - First)) > '17976931348623157') then
+        Value := Infinity
+      else if Exp10 < -324 then
+        Value := 0
+      else
+        Error('invalid numeric literal');
+    end;
+  end;
+  AToken.Kind := tkNumber;
+  AToken.NumberValue := Value;
+  AToken.Text := Copy(FSource, Start, FIndex - Start);
+  // Ведущий ноль делает литерал legacy octal только без дробной части и
+  // экспоненты; например 0e1 — обычный десятичный литерал.
+  if (IntStart < FIndex) and (FSource[IntStart] = '0') and
+    (FIndex - IntStart > 1) and (Pos('.', AToken.Text) = 0) and
+    (Pos('e', AToken.Text) = 0) and (Pos('E', AToken.Text) = 0) then
+    AToken.IsLegacyOctal := True;
+end;
+
+// Строковый литерал с escapes x/u/octal и line continuation; флаги
+// HasEscape/HasOctalEscape нужны strict-валидации.
+procedure TJSLexer.ScanString(AToken: TToken);
+var
+  Quote, C: WideChar;
+  Value: UnicodeString;
+  Code, Digit, I: Integer;
+begin
+  Quote := PeekChar(0);
+  AdvanceChar;
+  Value := '';
+  AToken.HasEscape := False;
+  AToken.HasOctalEscape := False;
+  while True do
+  begin
+    if FIndex > FLength then
+      Error('unterminated string literal');
+    C := PeekChar(0);
+    if JSIsLineTerminator(C) then
+      Error('unterminated string literal');
+    if C = Quote then
+    begin
+      AdvanceChar;
+      Break;
+    end;
+    if C = '\' then
+    begin
+      AToken.HasEscape := True;
+      AdvanceChar;
+      if FIndex > FLength then
+        Error('unterminated string literal');
+      C := PeekChar(0);
+      if JSIsLineTerminator(C) then
+      begin
+        AdvanceChar;
+        Continue;
+      end;
+      case C of
+        'b': begin Value := Value + #8; AdvanceChar; end;
+        'f': begin Value := Value + #12; AdvanceChar; end;
+        'n': begin Value := Value + #10; AdvanceChar; end;
+        'r': begin Value := Value + #13; AdvanceChar; end;
+        't': begin Value := Value + #9; AdvanceChar; end;
+        'v': begin Value := Value + #11; AdvanceChar; end;
+        'x':
+          begin
+            AdvanceChar;
+            if not HexDigit(PeekChar(0), Code) then
+              Error('invalid hexadecimal escape');
+            AdvanceChar;
+            if not HexDigit(PeekChar(0), I) then
+              Error('invalid hexadecimal escape');
+            AdvanceChar;
+            Value := Value + WideChar(Code shl 4 or I);
+          end;
+        'u':
+          begin
+            AdvanceChar;
+            Code := 0;
+            if PeekChar(0) = '{' then
+            begin
+              // ES6 code point escape: \u{...}; кодируем в UTF-16 surrogate pair.
+              AdvanceChar;
+              I := 0;
+              while (FIndex <= FLength) and (PeekChar(0) <> '}') do
+              begin
+                if not HexDigit(PeekChar(0), Digit) then
+                  Error('invalid unicode escape');
+                Code := Code * 16 + Digit;
+                if Code > $10FFFF then
+                  Error('invalid unicode code point');
+                Inc(I);
+                AdvanceChar;
+              end;
+              if (I = 0) or (PeekChar(0) <> '}') then
+                Error('invalid unicode escape');
+              AdvanceChar;
+              if Code <= $FFFF then
+                Value := Value + WideChar(Code)
+              else
+              begin
+                Dec(Code, $10000);
+                Value := Value + WideChar($D800 + (Code shr 10));
+                Value := Value + WideChar($DC00 + (Code and $3FF));
+              end;
+            end
+            else
+            begin
+              for I := 1 to 4 do
+              begin
+                if not HexDigit(PeekChar(0), Digit) then
+                  Error('invalid unicode escape');
+                Code := Code * 16 + Digit;
+                AdvanceChar;
+              end;
+              Value := Value + WideChar(Code);
+            end;
+          end;
+        '0'..'7':
+          begin
+            // \0 без следующей десятичной цифры — допустимый NUL даже в strict.
+            if (C <> '0') or
+              ((PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
+              AToken.HasOctalEscape := True;
+            Code := 0;
+            I := 0;
+            while (I < 3) and OctalDigit(PeekChar(0), Digit) do
+            begin
+              Code := Code * 8 + Digit;
+              AdvanceChar;
+              Inc(I);
+            end;
+            Value := Value + WideChar(Code);
+          end;
+      else
+        Value := Value + C;
+        AdvanceChar;
+      end;
+      Continue;
+    end;
+    Value := Value + C;
+    AdvanceChar;
+  end;
+  AToken.Kind := tkString;
+  AToken.StringValue := Value;
+  AToken.Text := Value;
+end;
+
+// Regex-литерал сканируется как текст: учитываются escapes и классы [...],
+// чтобы '/' внутри класса не закрывал литерал. Флаги только g/i/m.
+procedure TJSLexer.ScanRegExp(AToken: TToken);
+var
+  Pattern, Flags: UnicodeString;
+  C: WideChar;
+  InClass: Boolean;
+  I: Integer;
+  SeenG, SeenI, SeenM: Boolean;
+begin
+  AdvanceChar;
+  Pattern := '';
+  InClass := False;
+  while True do
+  begin
+    if FIndex > FLength then
+      Error('unterminated regular expression literal');
+    C := PeekChar(0);
+    if JSIsLineTerminator(C) then
+      Error('unterminated regular expression literal');
+    if C = '\' then
+    begin
+      Pattern := Pattern + C;
+      AdvanceChar;
+      if FIndex > FLength then
+        Error('unterminated regular expression literal');
+      if JSIsLineTerminator(PeekChar(0)) then
+        Error('unterminated regular expression literal');
+      Pattern := Pattern + PeekChar(0);
+      AdvanceChar;
+      Continue;
+    end;
+    if C = '[' then
+      InClass := True
+    else if C = ']' then
+      InClass := False
+    else if (C = '/') and (not InClass) then
+    begin
+      AdvanceChar;
+      Break;
+    end;
+    Pattern := Pattern + C;
+    AdvanceChar;
+  end;
+  Flags := '';
+  while (FIndex <= FLength) and JSIsIdentifierPart(PeekChar(0)) do
+  begin
+    C := PeekChar(0);
+    if not (C in ['g', 'i', 'm']) then
+      Error('invalid regular expression flag');
+    Flags := Flags + C;
+    AdvanceChar;
+  end;
+  SeenG := False;
+  SeenI := False;
+  SeenM := False;
+  for I := 1 to Length(Flags) do
+  begin
+    case Flags[I] of
+      'g':
+        begin
+          if SeenG then
+            Error('duplicate regular expression flag');
+          SeenG := True;
+        end;
+      'i':
+        begin
+          if SeenI then
+            Error('duplicate regular expression flag');
+          SeenI := True;
+        end;
+      'm':
+        begin
+          if SeenM then
+            Error('duplicate regular expression flag');
+          SeenM := True;
+        end;
+    end;
+  end;
+  AToken.Kind := tkRegExp;
+  AToken.RegExpPattern := Pattern;
+  AToken.RegExpFlags := Flags;
+  AToken.Text := '/' + Pattern + '/' + Flags;
+end;
+
+// Парсер вызывает это, когда в позиции выражения нужно перечитать '/.../'
+// как regexp вместо деления: курсор возвращается к StartIndex токена.
+// Шаблонный литерал: сканирует сегмент до ${ или `.
+// Text хранит raw-сегмент, StringValue — cooked (с раскрытыми escapes).
+procedure TJSLexer.ScanTemplate(AToken: TToken; AContinuation: Boolean);
+var
+  C, N: WideChar;
+  Value, Raw: UnicodeString;
+  RawStart, RawEnd, Code, Digit, I, Count: Integer;
+  Closed: Boolean;
+begin
+  if AContinuation then
+  begin
+    if PeekChar(0) = '}' then
+      AdvanceChar
+    else
+      Error('expected } in template literal');
+  end
+  else
+  begin
+    if PeekChar(0) = '`' then
+      AdvanceChar
+    else
+      Error('expected template literal');
+  end;
+  RawStart := FIndex;
+  Value := '';
+  Closed := False;
+  while FIndex <= FLength do
+  begin
+    C := PeekChar(0);
+    if C = '`' then
+    begin
+      RawEnd := FIndex;
+      AdvanceChar;
+      if AContinuation then
+        AToken.Kind := tkTemplateTail
+      else
+        AToken.Kind := tkNoSubTemplate;
+      Closed := True;
+      Break;
+    end;
+    if (C = '$') and (PeekChar(1) = '{') then
+    begin
+      RawEnd := FIndex;
+      AdvanceChar;
+      AdvanceChar;
+      if AContinuation then
+        AToken.Kind := tkTemplateMiddle
+      else
+        AToken.Kind := tkTemplateHead;
+      Closed := True;
+      Break;
+    end;
+    if C = '\' then
+    begin
+      AdvanceChar;
+      if FIndex > FLength then
+        Error('unterminated template literal');
+      C := PeekChar(0);
+      if JSIsLineTerminator(C) then
+      begin
+        AdvanceChar;
+        Continue;
+      end;
+      case C of
+        'n': begin Value := Value + #10; AdvanceChar; end;
+        'r': begin Value := Value + #13; AdvanceChar; end;
+        't': begin Value := Value + #9; AdvanceChar; end;
+        'b': begin Value := Value + #8; AdvanceChar; end;
+        'f': begin Value := Value + #12; AdvanceChar; end;
+        'v': begin Value := Value + #11; AdvanceChar; end;
+        '`': begin Value := Value + '`'; AdvanceChar; end;
+        '$': begin Value := Value + '$'; AdvanceChar; end;
+        '\': begin Value := Value + '\'; AdvanceChar; end;
+        'x':
+          begin
+            AdvanceChar;
+            if not HexDigit(PeekChar(0), Code) then
+              Error('invalid hexadecimal escape');
+            AdvanceChar;
+            if not HexDigit(PeekChar(0), Digit) then
+              Error('invalid hexadecimal escape');
+            AdvanceChar;
+            Value := Value + WideChar(Code shl 4 or Digit);
+          end;
+        'u':
+          begin
+            AdvanceChar;
+            Code := 0;
+            if PeekChar(0) = '{' then
+            begin
+              AdvanceChar;
+              Count := 0;
+              while (FIndex <= FLength) and (PeekChar(0) <> '}') do
+              begin
+                if not HexDigit(PeekChar(0), Digit) then
+                  Error('invalid unicode escape');
+                Code := Code * 16 + Digit;
+                if Code > $10FFFF then
+                  Error('invalid unicode code point');
+                Inc(Count);
+                AdvanceChar;
+              end;
+              if (Count = 0) or (PeekChar(0) <> '}') then
+                Error('invalid unicode escape');
+              AdvanceChar;
+              if Code <= $FFFF then
+                Value := Value + WideChar(Code)
+              else
+              begin
+                Dec(Code, $10000);
+                Value := Value + WideChar($D800 + (Code shr 10));
+                Value := Value + WideChar($DC00 + (Code and $3FF));
+              end;
+            end
+            else
+            begin
+              for I := 1 to 4 do
+              begin
+                if not HexDigit(PeekChar(0), Digit) then
+                  Error('invalid unicode escape');
+                Code := Code * 16 + Digit;
+                AdvanceChar;
+              end;
+              Value := Value + WideChar(Code);
+            end;
+          end;
+        '0'..'7':
+          begin
+            Code := Ord(C) - Ord('0');
+            Count := 1;
+            AdvanceChar;
+            while (Count < 3) and (PeekChar(0) >= '0') and
+              (PeekChar(0) <= '7') do
+            begin
+              Code := Code * 8 + (Ord(PeekChar(0)) - Ord('0'));
+              AdvanceChar;
+              Inc(Count);
+            end;
+            Value := Value + WideChar(Code);
+          end;
+      else
+        Value := Value + C;
+        AdvanceChar;
+      end;
+      Continue;
+    end;
+    if JSIsLineTerminator(C) then
+    begin
+      // Cooked-значение нормализует CR/CRLF/LS/PS к LF; raw ниже берётся
+      // из исходного диапазона.
+      AdvanceChar;
+      Value := Value + #10;
+      Continue;
+    end;
+    Value := Value + C;
+    AdvanceChar;
+  end;
+  if not Closed then
+    Error('unterminated template literal');
+  Raw := Copy(FSource, RawStart, RawEnd - RawStart);
+  AToken.StringValue := Value;
+  AToken.Text := Raw;
+end;
+
+function TJSLexer.RescanTemplate(AToken: TToken): TToken;
+begin
+  FIndex := AToken.StartIndex;
+  FLine := AToken.StartLine;
+  FColumn := AToken.StartColumn;
+  Result := TToken.Create;
+  Result.Line := FLine;
+  Result.Column := FColumn;
+  Result.StartIndex := FIndex;
+  Result.StartLine := FLine;
+  Result.StartColumn := FColumn;
+  ScanTemplate(Result, True);
+  UpdateRegexAllowed(Result);
+end;
+
+function TJSLexer.RescanRegExp(AToken: TToken): TToken;
+begin
+  FIndex := AToken.StartIndex;
+  FLine := AToken.StartLine;
+  FColumn := AToken.StartColumn;
+  Result := TToken.Create;
+  Result.Line := FLine;
+  Result.Column := FColumn;
+  Result.StartIndex := FIndex;
+  Result.StartLine := FLine;
+  Result.StartColumn := FColumn;
+  ScanRegExp(Result);
+  UpdateRegexAllowed(Result);
+end;
+
+// Максимальное «жадное» распознавание пунктуаторов ES5 (>>>=, === и т.п.).
+procedure TJSLexer.ScanPunctuator(AToken: TToken);
+var
+  C, N, N2, N3: WideChar;
+  S: UnicodeString;
+
+  procedure TakeOne;
+  begin
+    S := S + PeekChar(0);
+    AdvanceChar;
+  end;
+
+  procedure TakeTwo;
+  begin
+    TakeOne;
+    TakeOne;
+  end;
+
+  procedure TakeThree;
+  begin
+    TakeOne;
+    TakeOne;
+    TakeOne;
+  end;
+
+  procedure TakeFour;
+  begin
+    TakeOne;
+    TakeOne;
+    TakeOne;
+    TakeOne;
+  end;
+
+begin
+  C := PeekChar(0);
+  N := PeekChar(1);
+  N2 := PeekChar(2);
+  N3 := PeekChar(3);
+  S := '';
+  case C of
+    '{', '}', '(', ')', '[', ']', ';', ',', '~', '?', ':':
+      TakeOne;
+    '.':
+      if (N = '.') and (N2 = '.') then
+        TakeThree
+      else
+        TakeOne;
+    '<':
+      if (N = '<') and (N2 = '=') then
+        TakeThree
+      else if N = '<' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '>':
+      if (N = '>') and (N2 = '>') and (N3 = '=') then
+        TakeFour
+      else if (N = '>') and (N2 = '>') then
+        TakeThree
+      else if (N = '>') and (N2 = '=') then
+        TakeThree
+      else if N = '>' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '=':
+      if (N = '=') and (N2 = '=') then
+        TakeThree
+      else if N = '=' then
+        TakeTwo
+      else if N = '>' then
+        TakeTwo
+      else
+        TakeOne;
+    '!':
+      if (N = '=') and (N2 = '=') then
+        TakeThree
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '+':
+      if N = '+' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '-':
+      if N = '-' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '*':
+      if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '%':
+      if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '&':
+      if N = '&' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '|':
+      if N = '|' then
+        TakeTwo
+      else if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '^':
+      if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+    '/':
+      if N = '=' then
+        TakeTwo
+      else
+        TakeOne;
+  else
+    Error('unexpected character');
+  end;
+  AToken.Kind := tkPunctuator;
+  AToken.Text := S;
+end;
+
+// После литерала/идентификатора '/' означает деление; после операторов и
+// ')' ']' '}' '++' '--' — тоже деление, иначе допускается regexp.
+procedure TJSLexer.UpdateRegexAllowed(AToken: TToken);
+begin
+  case AToken.Kind of
+    tkNumber, tkString, tkRegExp, tkIdentifier, tkTemplateTail,
+    tkNoSubTemplate:
+      FRegexAllowed := False;
+    tkTemplateHead, tkTemplateMiddle:
+      FRegexAllowed := True;
+    tkKeyword:
+      FRegexAllowed := not (AToken.Text = 'this') and
+        not (AToken.Text = 'true') and not (AToken.Text = 'false') and
+        not (AToken.Text = 'null');
+    tkPunctuator:
+      FRegexAllowed := not ((AToken.Text = ')') or (AToken.Text = ']') or
+        (AToken.Text = '}') or (AToken.Text = '++') or (AToken.Text = '--'));
+  else
+    FRegexAllowed := True;
+  end;
+end;
+
+end.

@@ -1,0 +1,2941 @@
+# JScript — архитектура и план
+
+## 0. Быстрый ориентир для нового чата
+
+**Состояние:** рабочий движок ES5.1 плюс ES6-подмножество (let/const, классы,
+стрелки, spread, default/rest/pattern-параметры и destructuring) с байт-кодом,
+стековой VM и mark & sweep GC; сборка и тесты зелёные. Публичный API — один
+класс `TJSEngine` (`src/jsengine.pas`).
+
+**Проверка:**
+```
+./compile.sh
+./tests/run_tests.sh
+```
+`run_tests.sh` собирает CLI, прогоняет `tests/cases/*.js` против `.expected`,
+pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`, `host_test`,
+`deferred_test`, `debug_test`, `budget_test`, `events_test`, `protect_test`,
+`fs_test`, `memory_test`. ES5.1-срез Test262 запускается отдельно:
+`python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000`.
+Релиз: `./scripts/package_release.sh`. Микробенчмарки:
+`python3 bench/run_compare.py --runs 3`; application-level:
+`python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
+Практический perf-ориентир — application-level сценарий и отставание от BESEN;
+точные абсолютные числа микробенчмарков не являются целью проекта.
+
+**С чего читать код:**
+1. `AGENTS.md` — жёсткие ограничения и правила.
+2. `src/jsengine.pas` — точка входа и владение подсистемами.
+3. `src/jscore.pas` — значения, объекты, свойства, окружения, арена.
+4. `src/jslexer.pas` → `jsparser.pas` → `jscompiler.pas` → `jsvm.pas` — конвейер.
+5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jsjson.pas` / `jsdate.pas` /
+   `jsregex.pas` — встроенные объекты.
+
+**Ближайшие задачи:** этап крупных оптимизаций завершён; идёт консолидация,
+финальная документация и сопровождение. Добавлен per-engine `MemoryLimit`
+(§15.54). Bindings/Array/VM-hot-path оптимизированы, ES5.1 Test262 полностью
+зелёный (8087/8087 файлов, 15269/15269 запусков). M10–M58 и REPL завершены;
+remote/DAP/профайлер и модули/async/generators остаются вне текущего
+подмножества. Новые крупные оптимизации — только по реальному профилю
+FPC-приложения. Подробнее — §15.48–§15.54 и §22.
+
+**Порядок работы над задачей:** обновить решение/план в этом документе → реализовать
+в `src/` → добавить/обновить тест в `tests/cases/` → `./compile.sh` и
+`./tests/run_tests.sh` → обновить заголовки модулей, комментарии и чек-лист.
+
+## 1. Цель
+
+Реализовать на Free Pascal движок JavaScript, совместимый с **ECMA-262 5.1**
+(в ранних черновиках — ES3.1), пригодный для:
+
+- запуска сценариев из командной строки (`JScript file.js`, `JScript -e`);
+  REPL — в планах;
+- встраивания в приложения на Lazarus/FPC через публичный API `jsengine.pas`.
+
+Движок не зависит от LCL. Внешние зависимости — только RTL/FCL из поставки FPC.
+
+## 2. Принятые решения
+
+| Решение | Выбор | Причина |
+|---|---|---|
+| Целевая спецификация | ECMA-262 5.1 полностью | Требование заказчика |
+| Модель значений | `TJSValue` — класс; объекты — наследники | TList хранит указатели; нет динмассивов и дженериков |
+| Коллекции | изменяемые — только наследники `TList`; статические массивы — для фиксированных таблиц | Жёсткое ограничение проекта; нет динмассивов и дженериков |
+| Потоки/буферы | `TMemoryStream` (байт-код), `TFileStream` (I/O) | RTL-потоки не являются коллекциями объектов |
+| Память | арена `TJSHeap` + точный mark & sweep GC; `Protect/Unprotect` для хоста | Долгоживущий движок не должен расти линейно; GC управляет значениями, окружениями и прототипами |
+| Строки | `UnicodeString` (UTF-16) внутри, UTF-8 на границах | Семантика ES: длина/индексы/RegExp в кодовых единицах UTF-16 |
+| Исполнение | AST → байт-код → стековая VM | Требование заказчика; AST-интерпретатора нет |
+| Байт-код | упакованный поток: 1 байт опкод + int32-операнды, `TMemoryStream` | Компактность и скорость; TMemoryStream — буфер RTL |
+| Разрешение имён | динамически по `TJSEnv`; простые функции — frame slots | Нужно для `with`, direct `eval`, hoisting, `arguments`; slots убирают env для обычных locals |
+| RegExp | собственный backtracking-движок (`jsregex.pas`) | Точная семантика ECMAScript |
+| Управление потоком | переходы для `return/break/continue`; исключения только для `throw` | Стек VM; `finally` компилируется инлайн |
+| Массивы | dense `FElements` для обычных индексов + sparse `TJSPropertyMap` fallback; поле `Length` | Скорость обычных массивов при корректных holes/descriptors/length |
+| Исходники | `src/`, CLI — корневой `JScript.lpr` | Чистое разделение движка и CLI |
+| Комментарии модулей | обязательный заголовок с назначением и принципом работы | Быстрый поиск причин ошибок и точек расширения |
+| Комментарии кода | обязательны для нетривиальных функций и ключевых точек | Понимание алгоритмов и безопасное расширение |
+| Публичный API | один класс `TJSEngine` | Движок подключается как единый класс |
+| Параллелизм | несколько экземпляров в разных потоках | Нет глобального изменяемого состояния; изоляция heap/env/VM |
+
+## 3. Структура проекта
+
+```
+README.md                  быстрый старт, сборка, CLI, API, release
+LICENSE                    MIT
+.gitignore                 сборочные артефакты и временные каталоги
+.github/workflows/ci.yml   GitHub Actions: сборка + run_tests + smoke benchmark
+compile.sh.orig            исходный скрипт сборки (не изменять)
+compile.sh                 сборка JScript
+JScript.lpi / JScript.lpr  проект Lazarus + CLI
+scripts/package_release.sh release-архив с датой, checksum и составом
+AGENTS.md                  правила проекта
+docs/ARCHITECTURE.md       этот документ
+src/
+  jscore.pas               значения, объекты, свойства, среда, арена, GC,
+                           Protect/free-list, конверсии и числа
+  jslexer.pas              лексер ES5 (контекстные regex-литералы, ASI)
+  jsast.pas                узлы AST
+  jsparser.pas             парсер ES5.1
+  jsopcode.pas             опкоды, TJSChunk, writer/reader, таблица pc/строк
+  jscompiler.pas           AST → байт-код, патчинг переходов, hoisting
+  jsvm.pas                 стековая VM: вызовы, замыкания, исключения, eval
+  jsdefer.pas              очередь отложенных вызовов/timers (M13)
+  jsdebug.pas              состояние отладчика, breakpoints, source registry
+  jsfs.pas                 opt-in файловый I/O, sandbox-root и fs.* (M16)
+  jsdisasm.pas             дизассемблер (тесты компилятора, отладка)
+  jsregex.pas              RegExp: шаблон, backtracking-матчер, exec/test
+  jsbuiltins.pas           базовые Object/Function/Array/String/Error
+  jsstdlib.pas             String/Number/Boolean/Math/Function/Object statics,
+                           Array extras, глобальные функции
+  jsjson.pas               JSON.parse / JSON.stringify
+  jsdate.pas               Date
+  jsengine.pas             публичный API встраивания (TJSEngine)
+tests/
+  cases/*.js, *.expected    функциональные тесты
+  run_tests.sh              сборка, JS/REPL-тесты и все auxiliary-тесты
+  thread_test.lpr           изоляция нескольких движков в потоках (с авто-GC)
+  gc_test.lpr               GC, Protect/Unprotect, прототипы, bound-функции
+  host_test.lpr             API Pascal-объектов (M12)
+  deferred_test.lpr         очередь/timers/M13.4/M17
+  debug_test.lpr            breakpoints/stepping/stack/variables/M14/M57
+  budget_test.lpr           StepLimit/TimeLimit/Cancel/deferred budget
+  events_test.lpr           host-events EmitEvent/подписчики
+  protect_test.lpr          DebugValueLifetime/карантин
+  fs_test.lpr               opt-in I/O/sandbox/M16/M23
+  memory_test.lpr           MemoryLimit/EJSMemoryLimitExceeded
+  bench_bindings.lpr        dev-замер стоимости поиска binding-ов
+  lexer_dump.lpr            dev-утилита: дамп токенов
+  parser_test.lpr           dev-утилита: разбор и проверка AST
+  compile_test.lpr          dev-утилита: компиляция и дизассемблер
+  test262/run_es5.py        ES5.1 Test262 runner
+bench/
+  bench.js                  ES5.1-набор: loop/call/bindings/property/array/regexp
+  app_bench.js              application-level сценарий (формулы/циклы/вызовы)
+  run_compare.py            запуск на JScript/QuickJS/Duktape/MuJS/BESEN/Node
+  op_profile_report.py      анализ JS_OP_PROFILE
+docs/
+  ARCHITECTURE.md           архитектура и план
+  USER_API_MANUAL.md        руководство по публичному API для хоста
+  BINDING_LOOKUP_PERFORMANCE.md  исследование поиска binding-ов и NameId
+  CROSS_ENGINE_BENCHMARKS.md     сравнение с внешними движками
+  PERFORMANCE_PROFILING.md       журнал профилирования и hotspots
+```
+
+Отдельного `jsnum.pas` нет: `JSNumberToString`/`JSStringToNumber` находятся в
+`jscore.pas`, а `parseInt`/`parseFloat`/`toFixed` и т.п. — в `jsstdlib.pas`.
+
+## 4. Модель значений
+
+`TJSValue = class` — базовый класс значения. Поле `Kind`:
+
+- `jvkUndefined`, `jvkNull`, `jvkBoolean`, `jvkNumber`, `jvkString`, `jvkObject`.
+
+Примитивные значения неизменяемы; повторное использование ссылки безопасно.
+`TJSObject = class(TJSValue)` — объект; наследники: `TJSFunction`, `TJSArray`,
+`TJSRegExp`, `TJSDate`. Внутри VM есть служебный `TJSForInIterator`.
+Обёртки примитивов — `TJSStringObject`, `TJSNumberObject`, `TJSBooleanObject`
+(M58) с внутренним primitive value и ES5 String-индексами/`length`.
+
+Все значения создаются через `TJSHeap` и регистрируются в арене (`TJSValueList`).
+Освобождение выполняет только GC (mark & sweep) или `TJSHeap.Destroy`.
+Индивидуальное освобождение значений запрещено.
+
+### Конверсии
+
+- `ToBoolean` — по таблице ES5.
+- `ToNumber` — числа, строки (пробелы, radix 0x, Infinity), объекты через `ToPrimitive(Number)`.
+- `ToString` — по таблице ES5; числа — через `JSNumberToString` из `jscore`.
+- `ToPrimitive(hint)` — `valueOf`/`toString` в порядке подсказки.
+- `ToInt32`, `ToUint32` — локальные хелперы VM.
+- `StrictEquals`/`AbstractEquals` реализованы в VM и переиспользуются в stdlib;
+  `SameValue` отдельно не выделен.
+- Свойства примитивов (`length`, индексы строки, методы) разрешаются через
+  `String.prototype`/`Number.prototype`/`Boolean.prototype` в VM.
+
+## 5. Объекты и свойства
+
+`TJSProperty = class`:
+
+- `Name: UnicodeString`;
+- `Kind: (jpkData, jpkAccessor)`;
+- для data: `Value: TJSValue`, `Writable: Boolean`;
+- для accessor: `Getter`, `Setter: TJSValue`;
+- `Enumerable`, `Configurable: Boolean`.
+
+`TJSPropertyList = class(TList)` — упорядоченный список свойств с доступом по имени.
+`TJSPropertyMap` — хэш-таблица на `TList` бакетов; инкапсулирует поиск/добавление/удаление.
+Порядок обхода — порядок добавления (для `for-in` и `Object.keys`).
+
+Внутренние методы объекта (упрощённая модель):
+
+- `GetOwnProperty(Name)`, `DefineDataProperty(...)`, `DefineAccessorProperty(...)`,
+  `DeleteProperty(Name, Throw)`;
+- `Get(Name)`, `Put(Name, Value, Throw)`, `HasProperty(Name)`, `DefaultValue(Hint)`;
+- `Extensible` — флаг расширяемости (`preventExtensions/freeze/seal`);
+- `Call`, `Construct` — для функций; `DefaultValue` вызывает `valueOf`/`toString`.
+
+JS-путь `Object.defineProperty` использует полный `DefineOneProperty` (M18)
+для обычных объектов; exotic `Array.length`/mapped `arguments` остаются
+ограничениями (см. §15.8, §22).
+
+Прототипы:
+
+- `Object.prototype` — корень; `Function.prototype` — вызываемая функция без тела;
+- у script-функций есть `prototype` и `length`; `name` создаётся у нативных функций;
+- `TJSFunction` хранит `TJSFunctionCode` (обычно `TJSFunctionProto`), окружение
+  замыкания, strict-флаг, нативный колбэк и ссылку на `TJSFunctionHost` (VM);
+- через `TJSFunctionHost` объектная модель может вызывать script-функции
+  (`valueOf/toString`, getters/setters).
+
+## 6. Функции, окружения, вызовы
+
+- `TJSEnv` — цепочка окружений: декларативное (`TJSBindingList`), объектное (`with`),
+  функциональное, глобальное.
+- `TJSHeap.Names` — `TJSNameTable`: `UnicodeString -> NameId`; имена
+  интернируются при компиляции и на динамических границах (`eval`/`with`/debug).
+- `TJSBinding = class`: имя, `NameId`, значение, изменяемость,
+  инициализированность.
+- `TJSBindingList` хранит порядок binding-ов (`FOrder`) и инкрементальный
+  sorted-index по `NameId`; после порога 8 lookup идёт binary search, а
+  `AddBinding` вставляет в индекс. Это важно для `CreateMutableBinding`,
+  который проверяет дубликат перед добавлением.
+- `TJSEnv.ResolveBindingEx` возвращает найденный `TJSBinding` вместе с env;
+  hot-опкоды используют `NameId` и не делают повторный `Find`. Reference для
+  identifier кэширует binding и версию env (`TJSEnv.Version`); после
+  добавления/удаления binding-а кэш инвалидируется.
+- Hoisting: компилятор формирует пролог функции, создающий привязки `var` и функций.
+- `arguments` — массивоподобный `Arguments`: индексы, `length`, `callee`;
+  non-strict индексы mapped на параметры, strict — без mapping и с poison
+  `callee` (M15).
+- Вызов: создание окружения, биндинг параметров и `arguments`, нормализация `this`
+  (strict: как передано; non-strict: null/undefined → глобальный объект,
+  примитивы оборачиваются в wrapper по M58), рекурсивный запуск `RunFrame`.
+- `new`: создание объекта с прототипом `F.prototype`, вызов, возврат объекта или `this`.
+- Direct `eval(...)` использует текущее окружение (`FCurrentEnv`); alias/comma/
+  `eval.call`/`eval.apply` — глобальное окружение (M30).
+
+### 6.1. Байт-код
+
+- Формат инструкции: 1 байт опкода + фиксированные операнды `int32` (little-endian).
+- `TJSChunk`: буфер кода (`TMemoryStream`), пул констант (`TJSConstantList` на `TList`:
+  значения, имена, прототипы функций), таблица `pc → строка/колонка`.
+- Переходы — абсолютные байтовые смещения; прямые/обратные переходы патчатся
+  через сохранённые позиции writer'а.
+- `TJSFunctionProto`: chunk, имя, число параметров, strict-флаг, `max stack`,
+  список обработчиков исключений.
+- `jsopcode.pas` содержит опкоды, writer/reader и структуры chunk/прототипа.
+- `jsdisasm.pas` печатает инструкции, константы, таблицу строк и вложенные
+  прототипы; обработчики исключений в дамп пока не выводятся.
+- Базовые группы опкодов: загрузка констант/имён/`this`, арифметика и сравнения,
+  свойства и вызовы, переходы, `RETURN`/`THROW`, `FORIN_*`, `PUSH_SCOPE`/`POP_SCOPE`,
+  стековые операции `DUP`/`SWAP`/`POP`.
+
+### 6.2. Стековая VM
+
+- Операндный стек — `TJSValueList` (наследник `TList`). Кадры — явные `TJSFrame`
+  в `TJSFrameList` (proto, env, this, база стека, pc); вызовы script-функций
+  рекурсивны.
+- Переменные разрешаются по цепочке `TJSEnv`; операндный стек хранит только временные
+  значения. Текущее окружение для direct eval хранится в `FCurrentEnv`.
+- Вызов: стек `[this][callee][args...]` → `CALL argc`; вызов метода компилируется как
+  `push obj; dup; getprop`, поэтому `this` уже на стеке.
+- `new`: стек `[callee][args...]` → `CONSTRUCT argc`.
+- `RETURN` завершает кадр; `break/continue` — обычные переходы.
+- `with` — объектное окружение (`PUSH_SCOPE`/`POP_SCOPE`) с локальным стеком
+  окружений; `for-in` — служебный `TJSForInIterator` на операндном стеке
+  (`FORIN_INIT`/`FORIN_NEXT`).
+- Ошибки VM и JS-исключения — через `EJSThrow` с позицией; script-функции
+  вызываются через `TJSFunctionHost`.
+
+## 7. Управление потоком
+
+- `return`, `break`, `continue` компилируются в переходы (`RETURN` + `JMP`),
+  а не в Pascal-исключения.
+- Pascal-исключение используется только для JS `throw` — `EJSThrow`.
+- `try/catch`: таблица обработчиков прототипа; VM находит обработчик по `pc`,
+  сбрасывает операндный стек до базы кадра, кладёт значение исключения и прыгает.
+- `finally`: тело компилируется **инлайн** на всех путях выхода (нормальный,
+  `return`, `break`, `continue`); для `throw` компилятор синтезирует обработчик
+  «выполнить finally → rethrow».
+- `finally` с собственным завершением перекрывает предыдущее.
+
+Поддерживаются: `if`, `do-while`, `while`, `for`, `for-in`, `switch`, `break`,
+`continue`, `return`, `throw`, `try`, `with`, `debugger`, метки, пустой оператор,
+блок, выражение-оператор.
+
+## 8. Strict mode
+
+- Директива `"use strict"` в начале программы/функции.
+- Запрет `with`, octal-литералов и octal-escape в strict.
+- Запрет `delete` неквалифицированного идентификатора (ошибка парсинга).
+- Запрет дублирующихся имён параметров и `eval`/`arguments` как имён параметров/переменных.
+- Запрет присваивания `eval`/`arguments`.
+- `this` в strict-вызове не заменяется на глобальный объект.
+- `arguments` в strict не связан с параметрами; `arguments.callee` в strict —
+  poison accessor с `TypeError`.
+- Присваивание необъявленной переменной — `ReferenceError`.
+
+## 9. Числа
+
+Числа обрабатываются в двух местах:
+
+- `jscore.pas`: `JSNumberToString` (подбор кратчайшего round-trip представления
+  и экспоненциальные пороги ES5), `JSStringToNumber` (пробелы, `Infinity`, hex,
+  десятичные числа), `JSArrayIndex`.
+- `jsstdlib.pas`: `parseInt` (radix 2–36, префикс 0x), `parseFloat`, `isNaN`,
+  `isFinite`, `Number.prototype.toString/toFixed/toExponential/toPrecision`,
+  `NumberToRadix`.
+
+`Number::toString` покрывает ES5-пороги, кратчайшую round-trip запись normal/
+subnormal чисел и дробные radix 2–36; для radix ≠ 10 дробная запись
+implementation-defined (степени двойки точные, остальные radix — до 32
+разрядов). Остаточные пограничные случаи — §22.
+
+## 10. Строки
+
+- Внутреннее представление — `UnicodeString` (UTF-16, кодовые единицы).
+- Все индексы, длины, срезы, `charAt/charCodeAt/fromCharCode` — в кодовых единицах.
+- UTF-8 только в CLI, файлах и хост-API (`UTF8Encode`/`UTF8Decode`).
+- Методы: `charAt`, `charCodeAt`, `indexOf`, `lastIndexOf`, `substring`, `substr`, `slice`,
+  `toLowerCase`, `toUpperCase`, `toLocaleLowerCase`, `toLocaleUpperCase`,
+  `localeCompare`, `concat`, `split`, `replace`, `match`, `search`, `trim`,
+  `toString`, `valueOf`.
+- Регистр — RTL Unicode simple mapping + SpecialCasing для `ß`/ligatures/
+  `ŉ`/`ǰ`/final sigma (M27).
+
+## 11. RegExp
+
+`jsregex.pas`:
+
+- парсинг шаблона ES5: литералы, классы символов, escapes (включая
+  отрицательные `\D/\W/\S`, octal внутри класса и legacy-fallback вне его),
+  группы и захваты, single/multi-digit backreferences, `^`, `$`, `\b`, `\B`,
+  квантификаторы (жадные/ленивые), альтернатива, lookahead `(?=...)` / `(?!...)`;
+- флаги `g`, `i`, `m`;
+- backtracking-матчер по кодовым единицам UTF-16;
+- `exec`/`test`, `lastIndex`, массивы захватов, `index`, `input`;
+- `\s/\S` покрывают полный ES5 WhiteSpace, class ignoreCase сравнивает
+  Unicode lower/upper без мутации символа (M26);
+- backtracking continuation-passing: alternatives/groups/quantifiers
+  перебирают варианты, а не только первую удачную ветвь (M29).
+
+Интеграция: `String.prototype.match/search/replace/split` с шаблонами замены
+`$$`, `$&`, `` $` ``, `$'`, `$1…$99` и функцией-заменой.
+
+## 12. Date
+
+`jsdate.pas`:
+
+- `TJSDate` хранит time value как `Double` (мс от 1970-01-01 UTC);
+- конструктор: без аргументов, time value, ISO-строка, компоненты (local);
+- геттеры UTC/local: `getFullYear/Month/Date/Day/Hours/...` и `getUTC*`;
+- `Date.now`, `Date.parse` (базовый ISO-формат), `Date.UTC`;
+- `toString`, `toUTCString`, `toISOString`, `toJSON`, `getTimezoneOffset`;
+- `setTime`, локальные/UTC `set*`, `setYear`; `toLocaleString`,
+  `toLocaleDateString`, `toLocaleTimeString`;
+- локальная таймзона и форматирование — через `DateUtils`/`FormatDateTime`
+  (результат зависит от locale RTL).
+
+## 13. Встроенные объекты
+
+Обязательные для ES5.1:
+
+- `Object`, `Function`, `Array`, `String`, `Number`, `Boolean`;
+- `Math`, `JSON`, `Date`, `RegExp`, `Error` и наследники;
+- глобальные: `NaN`, `Infinity`, `undefined`, `parseInt`, `parseFloat`, `isNaN`,
+  `isFinite`, `eval`, `encodeURI`, `encodeURIComponent`, `decodeURI`,
+  `decodeURIComponent`, `escape`, `unescape`.
+
+Object: `defineProperty`, `defineProperties`, `create`, `getPrototypeOf`,
+`getOwnPropertyDescriptor`, `getOwnPropertyNames`, `keys`, `seal`, `freeze`,
+`preventExtensions`, `isSealed`, `isFrozen`, `isExtensible`.
+Object.prototype: `toString`, `toLocaleString`, `valueOf`, `hasOwnProperty`,
+`isPrototypeOf`, `propertyIsEnumerable`.
+
+Array: `isArray`; prototype: `toString`, `concat`, `join`, `pop`, `push`,
+`reverse`, `shift`, `slice`, `sort`, `splice`, `unshift`, `indexOf`,
+`lastIndexOf`, `every`, `some`, `forEach`, `map`, `filter`, `reduce`, `reduceRight`.
+
+Function.prototype: `toString`, `apply`, `call`, `bind`.
+String: `fromCharCode`; prototype — см. §10.
+Number: константы; prototype: `toString`, `valueOf`, `toFixed`,
+`toExponential`, `toPrecision`.
+Boolean.prototype: `toString`, `valueOf`.
+Math: константы и функции ES5.
+JSON: `parse`, `stringify` (reviver/replacer, `toJSON`).
+
+`Object.create` применяет второй аргумент через общий путь с
+`Object.defineProperties`; с M18 сохранение атрибутов, валидация и переходы
+descriptor-ов реализованы. `Number/Boolean.prototype.toLocaleString` и
+Array/Date locale-формы реализованы; exotic Array/arguments остаются
+ограничениями (см. §22).
+
+## 14. Память и GC
+
+Управляемые сущности: `TJSValue` (примитивы и объекты), `TJSEnv` и
+`TJSFunctionProto`. GC — точный **stop-the-world mark & sweep** на экземпляр
+движка; глобального состояния нет.
+
+### 14.1. Арена и владение
+
+- `TJSHeap` ведёт `FValues` (`TJSValueList`) и `FEnvs` (`TJSEnvList`).
+- Все значения создаются через `TJSHeap.New...`; индивидуальное освобождение
+  значений запрещено.
+- `TJSObject` владеет `TJSPropertyMap`; `TJSProperty`/бакеты освобождаются
+  деструктором объекта при sweep.
+- `TJSEnv` владеет `TJSBinding`; значения в binding-ах не принадлежат окружению.
+- `TJSHeap` владеет `TJSNameTable`; `NameId` уникален в пределах heap и не
+  переиспользуется.
+- `TJSFunctionProto` — отдельный refcount-объект (`TJSFunctionCode`), не `TJSValue`.
+- Нативные объекты (`TJSForInIterator`, `TJSRegExp`, `TJSDate`, bound-функции)
+  освобождают свои внутренние буферы деструкторами; пользовательских
+  финализаторов в ES5 нет.
+
+### 14.2. Корни
+
+GC помечает достижимое из:
+
+- глобального объекта и глобального окружения;
+- фиксированных прототипов `TJSHeap` и статических `undefined/null/true/false`;
+- защищённых хостом значений (`Protect`);
+- стека VM и `with`-окружений;
+- всех активных фреймов: `This`, окружение, `arguments`, прототип;
+- окружений функций (`TJSFunction.Env`) и bound-полей;
+- констант живых прототипов и вложенных прототипов;
+- pending-прототипов `TJSEngine` (верхнеуровневые `Evaluate`);
+- `EJSThrow.Value` не собирается, пока исключение активно.
+
+Корни активных фреймов регистрируются через явный стек `TJSFrame`; это
+исключает ситуацию, когда значение живёт только в Pascal-локальной переменной
+`RunFrame`.
+
+### 14.3. Триггер и безопасные точки
+
+- Авто-GC включён по умолчанию.
+- Счётчик `FAllocSinceGC` увеличивается на значения, окружения и прототипы.
+- Порог адаптивный: `max(базовый, 2 × выживших)`; базовый порог по умолчанию
+  100 000, минимум 10 000, настраивается хостом (`GCThreshold`).
+- При превышении порога выставляется `FGCRequested`.
+- Сборка разрешена только в безопасных точках VM:
+  - обратные переходы циклов (`opJump`/условные переходы с target <= PC);
+  - вход в `opCall`/`opConstruct` до снятия аргументов со стека;
+  - вход в script-фрейм (`RunFrame`) после регистрации фрейма.
+- Сборка не запускается, пока `FNativeDepth > 0` (нативные callbacks,
+  геттеры/сеттеры, JSON и т.п.).
+- Сборка не запускается, пока активно исключение (`FExceptionActive`).
+  После входа в обработчик значение уже лежит на стеке, флаг снимается.
+- Ручной `CollectGarbage` из нативного callback откладывается и возвращает 0.
+
+### 14.4. Sweep и free-list
+
+- Sweep уплотняет `FValues` и `FEnvs`; непомеченные объекты/окружения
+  освобождаются.
+- Непомеченные примитивы не уничтожаются, а попадают в `FFreeValues` (не более
+  10 000 объектов); `NewNumber/NewString` переиспользуют их. Статические значения
+  в free-list не попадают.
+- Ёмкости списков при необходимости уменьшаются после sweep.
+- `TJSHeap.Destroy` освобождает арену, окружения, free-list и защищённые записи.
+
+### 14.5. Protect/Unprotect и контракт хоста
+
+- `TJSEngine.Protect(Value): Int64` возвращает уникальный токен; токены не
+  переиспользуются.
+- Повторный `Protect` создаёт независимую защиту; `Unprotect` снимает ровно
+  один токен. Неизвестный токен — `EArgumentException`.
+- Защищённое значение и весь его достижимый граф не собираются.
+- Без `Protect` значение, полученное из `Evaluate`/`GetGlobal`/callback,
+  гарантированно живёт только до следующего `Evaluate`/GC. Хост обязан
+  защищать всё, что хранит дольше.
+- `UserData` не трассируется; если хост хранит там `TJSValue`, он обязан
+  использовать `Protect`.
+- Один экземпляр `TJSEngine` — один поток; `Protect`/`CollectGarbage` из другого
+  потока запрещены.
+
+### 14.6. Прототипы, константы и bound-функции
+
+- `TJSFunctionCode` содержит refcount (`AddRef/Release`).
+- `TJSFunction` script-функции делает `AddRef` на прототип; вложенные прототипы
+  удерживаются родительским chunk и выжившими функциями.
+- Верхнеуровневый прототип `Evaluate` отпускается на следующем `Evaluate`/GC.
+  Прототипы `eval`/`Function` отпускаются после выполнения: замыкания держат
+  вложенные прототипы через refcount.
+- `TJSConstant.Value` — только примитивы. Функции и regexp хранятся отдельными
+  видами констант; объектные литералы создаются опкодами. Это исключает
+  шаринг объектов и циклы refcount.
+- Bound-функции — обычные `TJSFunction` с `Target/BoundThis/BoundArgs`;
+  отдельного внешнего списка `TBoundFunction` нет, поэтому GC может их собирать.
+
+### 14.7. Статистика и отладка
+
+- Публичные счётчики: живые значения/окружения, число сборок, последний
+  собранный объём, количество защит.
+- Под `{$IFDEF DEBUG_GC}` включаются poison свободных примитивов, проверки
+  underflow refcount/native depth и запрет аллокаций во время sweep. В release
+  эти проверки отсутствуют.
+- Ограничения первой версии: STW-паузы, без поколений и инкрементальности;
+  забытый `Unprotect` удерживает значение до `Destroy`.
+
+## 15. Публичный API (`jsengine.pas`)
+
+Движок представлен **единственным публичным классом `TJSEngine`**. Внутренние
+классы (`TJSHeap`, `TJSObject`, `TJSVM`, ...) не входят в публичный API.
+Практическое руководство для пользовательских программ — `docs/USER_API_MANUAL.md`.
+
+```pascal
+type
+  TJSFunctionCallback = function(const This: TJSValue;
+    const Args: TJSValueList; UserData: Pointer): TJSValue of object;
+
+  TJSEngine = class
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
+    function ExecuteFile(const FileName: UTF8String): TJSValue;
+    procedure RegisterFunction(const Name: UnicodeString;
+      Callback: TJSFunctionCallback; UserData: Pointer = nil);
+    function GetGlobal(const Name: UnicodeString): TJSValue;
+    procedure SetGlobal(const Name: UnicodeString; const Value: TJSValue);
+
+    function Protect(const AValue: TJSValue): Int64;
+    procedure Unprotect(AToken: Int64);
+    function CollectGarbage: Int64;
+
+    property GCAutoEnabled: Boolean read GetGCAutoEnabled write SetGCAutoEnabled;
+    property GCThreshold: Integer read GetGCThreshold write SetGCThreshold;
+    property GCCollectionCount: Int64 read GetGCCollectionCount;
+    property GCLiveValueCount: Integer read GetGCLiveValueCount;
+    property GCLiveEnvCount: Integer read GetGCLiveEnvCount;
+    property GCProtectedCount: Integer read GetGCProtectedCount;
+    property GCLastCollectedCount: Int64 read GetGCLastCollectedCount;
+
+    property Global: TJSObject read FGlobal;
+    property LastError: UnicodeString read FLastError;
+  end;
+```
+
+Значения на границе API передаются как `TJSValue`. `Evaluate`/`ExecuteFile`
+возвращают completion value последнего выражения программы (или `undefined`);
+при ошибке заполняется `LastError` и исключение пробрасывается дальше
+(`EJSSyntaxError`, `EJSCompileError`, `EJSThrow`). `GetGlobal`/`SetGlobal`
+работают со свойствами глобального объекта. Движок не зависит от CLI и LCL.
+
+`Protect` возвращает токен защиты. Значение, полученное хостом, без защиты
+живёт только до следующего `Evaluate`/GC; для хранения между вызовами обязателен
+`Protect` и последующий `Unprotect`. `CollectGarbage` выполняет сборку вручную,
+возвращает число собранных значений/окружений и откладывается, если движок
+находится внутри нативного вызова или активного исключения.
+
+### 15.1. Изоляция и потоки
+
+- Каждый `TJSEngine` владеет собственными heap, глобальным объектом, окружениями,
+  компилятором и VM; экземпляры не разделяют изменяемое состояние.
+- Один экземпляр не потокобезопасен для одновременного использования из разных
+  потоков; разные потоки должны использовать разные экземпляры.
+- Запрещены глобальные изменяемые таблицы, кэши и синглтоны (включая таблицу
+  ключевых слов лексера). Ключевые слова — неизменяемая константная таблица или
+  данные экземпляра.
+- Ресурсы RTL должны использоваться в потокобезопасном режиме; никаких общих
+  `TStringList`/`TList` между движками.
+
+### 15.2. API Pascal-объектов (M12, реализовано)
+
+Реализовано в `src/jshost.pas`; пользовательское руководство — в
+`docs/USER_API_MANUAL.md` §6. FPC RTTI не даёт переносимого списка методов
+класса и вызова произвольного метода. Поэтому API строится так:
+
+- **методы регистрируются вручную** через типизированные адаптеры;
+- **published-свойства** могут автоматически подключаться через `TypInfo`;
+- движок не владеет Pascal-объектом: временем жизни управляет хост;
+- JS видит обычный `TJSObject`, а не сырой Pascal-указатель.
+
+#### Публичный API
+
+```pascal
+type
+  TJSHostGetter = function(AObject: TObject): TJSValue of object;
+  TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
+  TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
+    AArgs: TJSValueList): TJSValue of object;
+
+  TJSEngine = class
+  public
+    function NewNumber(const AValue: Double): TJSValue;
+    function NewString(const AValue: UnicodeString): TJSValue;
+    function NewBoolean(const AValue: Boolean): TJSValue;
+    function NewObject: TJSObject;
+    function NewArray: TJSArray;
+
+    function WrapObject(AObject: TObject): TJSObject;
+    procedure DetachObject(AWrapper: TJSObject);
+
+    procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; AGetter: TJSHostGetter;
+      ASetter: TJSHostSetter = nil;
+      AEnumerable: Boolean = True; AConfigurable: Boolean = False);
+
+    procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; ACallback: TJSHostMethod;
+      ALength: Integer = 0);
+
+    procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
+  end;
+```
+
+`WrapObject` создаёт wrapper; `BindProperty`/`BindMethod` добавляют свойства и
+методы; `DetachObject` обнуляет связь с Pascal-объектом, после чего обращения
+из JS дают `TypeError`. `BindPublished` — опциональная автоматизация только
+published-свойств; методы всё равно регистрируются через `BindMethod`.
+
+#### Контракты
+
+- **Владение.** Pascal-объект принадлежит хосту. GC освобождает только wrapper;
+  хост не должен освобождать объект, пока wrapper или извлечённый метод живы.
+  Перед освобождением нужно вызвать `DetachObject` или гарантировать, что JS
+  больше не имеет ссылок.
+- **GC.** Wrapper — обычный `TJSObject`; если хост хранит его между вызовами,
+  нужен `Protect` или глобальная ссылка. Если Pascal-объект хранит `TJSValue`,
+  хост обязан защищать его через `Protect`.
+- **Методы.** `BindMethod` создаёт нативную функцию; `AObject` фиксируется в
+  binding-записи, `AThis` — JS-wrapper. Извлечённый метод (`var f = obj.m`)
+  должен удерживать wrapper живым; это обеспечивается трассировкой owner-а.
+- **Ошибки.** Getter/setter/method поднимают `EJSThrow`, чтобы JS мог поймать
+  исключение; обычные Pascal-исключения не становятся JS-исключениями.
+- **Дескрипторы.** Свойства по умолчанию `configurable = false`; методы
+  не writable/configurable, чтобы скрипт не подменил binding.
+- **Потоки.** Binding принадлежит конкретному `TJSEngine`; обращения к
+  Pascal-объекту выполняются в потоке этого движка.
+- **Типы.** Явные адаптеры сами выполняют проверку и конверсию. Автоматический
+  `BindPublished` поддерживает только простые published-свойства: Boolean,
+  целые, Float/Double, string/UnicodeString, enum. `TDateTime`, records,
+  collections, `TObject`-свойства и `var/out` — через явные binding-и.
+
+#### Внутренняя реализация
+
+Новый внутренний юнит `src/jshost.pas`; публичный класс движка остаётся один.
+
+- `TJSHostObject = class(TJSObject)` хранит `FHost: TObject`, список
+  binding-записей и флаг detached.
+- `TJSHostFunction = class(TJSFunction)` хранит owner-wrapper и binding-запись;
+  `TraceChildren` помечает owner, поэтому извлечённый метод не оставляет
+  висячий указатель на запись.
+- Getter/setter/method — нативные функции с общей binding-записью; wrapper
+  владеет записями, а функции удерживают wrapper через GC-трассировку.
+- `NewNumber/NewString/NewBoolean/NewObject/NewArray` дают хосту значения без
+  доступа к `TJSHeap`; возвращённые значения подчиняются общему контракту
+  `Protect`.
+- `BindPublished` использует `TypInfo.GetPropList`/`GetPropValue`/
+  `SetPropValue`; методы не обходятся, потому что FPC не предоставляет
+  переносимого method-RTTI.
+
+#### Этапы M12
+
+1. **M12.1.** Публичные callback-типы и value factory; документация §15.2.
+2. **M12.2.** `jshost.pas`: wrapper, entries, `WrapObject`, `DetachObject`,
+   `BindProperty`, `BindMethod`; GC-трассировка owner-а.
+3. **M12.3.** `BindPublished`: published-свойства и конверсии простых типов;
+   неподдерживаемые типы пропускаются с диагностикой/исключением.
+4. **M12.4.** `tests/host_test.lpr` + интеграция в `tests/run_tests.sh`:
+   свойства, read-only, методы, извлечённый метод, GC, `DetachObject`, `nil`,
+   ошибки типов, RTTI, многопоточность.
+5. **M12.5.** Обновить `docs/ARCHITECTURE.md`, `AGENTS.md`, заголовки и
+   комментарии; проверить `./compile.sh`, `./tests/run_tests.sh`, `-dDEBUG_GC`.
+
+#### Критерии готовности M12
+
+- JS читает/пишет bound-свойства и вызывает bound-методы.
+- Извлечённый метод продолжает работать после потери JS-ссылки на wrapper.
+- `DetachObject` превращает последующие обращения в `TypeError`.
+- Read-only свойства и запрет `delete` соблюдаются.
+- Wrapper и Pascal-объект не освобождаются преждевременно; нет утечек записей.
+- `BindPublished` работает для простых published-свойств; методы остаются
+  ручными.
+- Все тесты, включая `host_test`, `gc_test`, `thread_test`, зелёные.
+
+### 15.3. Очередь отложенных вызовов (M13/M13.4/M17, реализовано)
+
+Движок не должен запускать таймеры или фоновые потоки самостоятельно. Вместо
+этого добавляется **per-engine очередь отложенных вызовов**: JS-функции
+ставятся в очередь, а хост вызывает их, когда движок свободен.
+
+Это даёт основу для:
+
+- `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`;
+- сообщений и событий между хостом и JS (`postMessage`, event bus);
+- completion-callback асинхронного I/O, сети, БД, файловых операций;
+- маршалинга вызовов из рабочих потоков в поток движка;
+- `requestAnimationFrame`, debounce/throttle и UI-очередей;
+- будущих `queueMicrotask`/Promise-задач;
+- детерминированных тестов с виртуальным временем.
+
+#### Публичный API
+
+```pascal
+type
+  TJSEngine = class
+  public
+    function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
+      AArgs: TJSValueList): Int64;
+    function PostMessage(const ACallback, AData: TJSValue): Int64;
+
+    function SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function SetInterval(const ACallback: TJSValue; AIntervalMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function ClearDeferred(AToken: Int64): Boolean;
+
+    function ProcessDeferred(AMaxCalls: Integer = 0;
+      AStopOnError: Boolean = False; ANowMs: Int64 = -1): Integer;
+    function NextDeferredDueMs: Int64;
+    property DeferredCount: Integer read ...;
+    property DeferredErrorCount: Int64 read ...;
+  end;
+```
+
+Семантика:
+
+- `PostCall` ставит один вызов в очередь немедленно; `PostMessage` — частный
+  случай с одним аргументом.
+- `SetTimeout`/`SetInterval` используют монотонное время (`GetTickCount64`).
+  `ADelayMs < 0` трактуется как 0; интервал меньше 1 мс — как 1 мс.
+- `ProcessDeferred` выполняет только готовые вызовы. `AMaxCalls = 0` означает
+  «все готовые на текущий момент», но не ждёт будущих таймеров.
+  `ANowMs >= 0` позволяет подставить виртуальное время для тестов.
+- `NextDeferredDueMs` возвращает абсолютное монотонное время ближайшего
+  таймера или -1, если очередь пуста; хост может использовать это для `select`/
+  `sleep` в своём event loop.
+- `ProcessDeferred` можно вызывать только когда движок свободен: нет активных
+  фреймов, нативных вызовов и активного исключения. Иначе — `EInvalidOp`.
+- Ошибка callback-а не должна ломать весь event loop: по умолчанию она
+  записывается в `LastError`, увеличивает `DeferredErrorCount`, очередь
+  продолжает работу. `AStopOnError = True` останавливает проход после первой
+  ошибки.
+- `ClearDeferred` возвращает `False` для неизвестного/уже выполненного токена.
+- Очередь не запускает потоки и не спит; хост сам вызывает `ProcessDeferred` из
+  своего event loop.
+
+#### Владение и GC
+
+- Записи очереди содержат `Callback`, `This` и аргументы. Пока запись жива,
+  `TJSEngine.MarkExtraRoots` помечает эти значения как GC-корни.
+- `TJSValueList` аргументов копируется в запись; вызывающий может освободить
+  свой список сразу после `PostCall`.
+- После извлечения записи из очереди она не является корнем; значения
+  защищены от GC на время вызова через обычный native-depth механизм.
+- Токены уникальны (`Int64`) и не переиспользуются.
+- Очередь принадлежит конкретному `TJSEngine`; глобального состояния нет.
+  Кросс-поточная постановка `PostCall`/`PostMessage` реализована в M13.4:
+  очередь защищена критической секцией. Callback/this/args должны быть
+  созданы и защищены `Protect` в потоке движка; `Evaluate`, `ProcessDeferred`,
+  отладчик и события по-прежнему вызываются только потоком-владельцем.
+
+#### Внутренняя реализация
+
+Новый внутренний юнит `src/jsdefer.pas`:
+
+- `TJSDeferredEntry` — вид (`call/timeout/interval`), callback, `this`, args,
+  `DueMs`, `IntervalMs`, `Token`, `Cancelled`;
+- `TJSDeferredList = class(TList)` — очередь; для таймеров хранится в порядке
+  возрастания `DueMs` (вставка с линейным поиском, без динмассивов);
+- `TJSDeferredQueue` — per-engine: `Post`, `Clear`, `NextDue`, `PopDue`,
+  `Reschedule`, `Count`;
+- `TJSEngine` владеет очередью, выделяет токены, маркирует записи в
+  `MarkExtraRoots`, освобождает очередь в `Destroy`;
+- `ProcessDeferred` извлекает запись, выполняет callback через
+  `TJSFunction.Call`, затем при необходимости переставляет interval;
+- при `setInterval` callback может отменить собственный токен: после вызова
+  проверяется `Cancelled`; если токен отменён, запись не возвращается в очередь;
+- при ошибке callback-а interval по умолчанию продолжает жить, если не был
+  отменён.
+
+#### Глобальные JS-функции таймеров (M17)
+
+`TJSEngine` устанавливает глобальные:
+
+- `setTimeout(callback, delay, ...args)`;
+- `clearTimeout(id)`;
+- `setInterval(callback, interval, ...args)`;
+- `clearInterval(id)`.
+
+Это host-extension, не часть ES5. Поддерживаются только function-callback;
+строковый код (`setTimeout("...")`) в первой версии не поддерживается.
+В базовой реализации host-API `SetTimeout`/`SetInterval` использует
+`this = undefined`. Без вызова `ProcessDeferred` таймеры не срабатывают: CLI по
+умолчанию остаётся синхронным, а встраиваемое приложение само управляет event
+loop. Глобальные JS-функции `setTimeout`/`setInterval`/`clearTimeout`/
+`clearInterval` установлены в M17 и работают только через `ProcessDeferred`.
+
+#### Что ещё даёт эта техника
+
+- `postMessage`/очередь UI-событий;
+- `requestAnimationFrame`/`setImmediate` как host-расширения;
+- отложенные команды «выполнить после текущего Evaluate»;
+- событийные шины и подписки (host → JS и JS → host);
+- асинхронные completion-callback-и без изменения VM на корутины;
+- ограничение/приоритизация задач (несколько очередей или приоритет в записи);
+- тестовый event loop с виртуальным временем.
+
+Не входит в M13: Promise/async/await, корутины, вытесняющая многозадачность и
+автоматический фоновый таймер-поток.
+
+#### Этапы M13
+
+1. **M13.1 (готово).** Публичные типы/методы, `jsdefer.pas`, immediate
+   `PostCall`/`PostMessage`, GC-корни, `ClearDeferred`, `ProcessDeferred` в
+   idle-состоянии.
+2. **M13.2 (готово, JS-обёртки добавлены в M17).** `SetTimeout`/`SetInterval`,
+   `NextDeferredDueMs`, виртуальное время, перестановка интервалов.
+3. **M13.3 (готово).** Политика ошибок, лимиты `AMaxCalls`, защита от
+   бесконечной самоперепостановки, тесты `deferred_test`.
+4. **M13.4 (готово).** Кросс-поточная постановка `PostCall`/`PostMessage`
+   через per-engine lock/очередь; значения предварительно защищаются
+   `Protect`, остальные методы остаются в потоке-владельце.
+5. **M13.5 (готово).** Документация, заголовки/комментарии, финальный прогон.
+   Глобальные таймеры установлены в M17.
+
+#### Критерии готовности M13
+
+- Отложенные вызовы выполняются только через `ProcessDeferred`, в порядке
+  готовности/постановки.
+- Callback, `this` и аргументы не собираются GC, пока запись в очереди.
+- Таймеры работают с монотонным временем и виртуальным `ANowMs` в тестах.
+- `clearTimeout`/`clearInterval` и отмена из callback-а работают.
+- Ошибка одного callback-а не ломает очередь (или останавливает при
+  `AStopOnError`).
+- Нет бесконечного зависания при `ProcessDeferred(0)`: лимит/политика
+  перепостановки описаны и покрыты тестами.
+- Очередь изолирована per-engine; `thread_test` и `deferred_test` зелёные.
+
+### 15.4. Отладчик и пошаговое выполнение (M14)
+
+Отладчик встраивается в VM и публичный API `TJSEngine`; отдельного публичного
+класса нет. Режим отладки выключен по умолчанию и не влияет на обычное
+исполнение.
+
+#### Возможности
+
+- точки останова по `sourceName:line`, по входу в функцию и условные
+  (`condition`);
+- `ignore count`, temporary breakpoint, включение/выключение;
+- пауза по исключению (`throw`/uncaught), ручная пауза, pause on entry;
+- пошаговое выполнение: step into, step over, step out, run to line;
+- стек вызовов: имя функции, source/line/column, `this`, выбор кадра;
+- просмотр переменных: locals, closure, global, `arguments`, `with`;
+- изменение переменных в выбранном кадре;
+- вычисление выражения в выбранном кадре (debug eval);
+- watch-выражения — на стороне хоста через `DebugEvaluate`;
+- отладочные события через callback хоста.
+
+#### Публичный API (реализовано)
+
+```pascal
+type
+  TJSDebugPauseReason = (dprBreakpoint, dprStep, dprPause, dprEntry,
+    dprException, dprCall, dprReturn, dprThrow);
+  TJSDebugEvent = procedure(AEngine: TJSEngine;
+    AReason: TJSDebugPauseReason) of object;
+
+  TJSEngine = class
+  public
+    property DebugEnabled: Boolean;
+    property DebugPaused: Boolean;
+    property DebugCurrentSource: UnicodeString;
+    property DebugCurrentLine: Integer;
+    property DebugCurrentColumn: Integer;
+    property DebugBreakOnException: Boolean;
+    property DebugBreakOnUncaughtException: Boolean;
+    property DebugBreakOnCall: Boolean;
+    property DebugBreakOnReturn: Boolean;
+    property DebugPauseReason: TJSDebugPauseReason;
+    property DebugCurrentException: TJSValue;
+    property DebugReturnValue: TJSValue;
+    property OnDebugPause: TJSDebugEvent;
+
+    function SetBreakpoint(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString = ''): Integer;
+    function SetBreakpointEx(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString; AIgnoreCount: Integer;
+      ATemporary: Boolean): Integer;
+    function SetFunctionBreakpoint(const AFunctionName: UnicodeString;
+      const ACondition: UnicodeString = ''): Integer;
+    procedure SetBreakpointEnabled(AId: Integer; AEnabled: Boolean);
+    procedure ClearBreakpoint(AId: Integer);
+    procedure ClearAllBreakpoints;
+    function DebugBreakpointCount: Integer;
+    function DebugBreakpointHitCount(AId: Integer): Int64;
+
+    procedure DebugPause;
+    procedure DebugContinue;
+    procedure DebugStepInto;
+    procedure DebugStepOver;
+    procedure DebugStepOut;
+    procedure DebugRunToLine(ALine: Integer);
+
+    function DebugSourceText(const ASourceName: UnicodeString): UnicodeString;
+    function DebugFrameCount: Integer;
+    function DebugFrameName(AIndex: Integer): UnicodeString;
+    function DebugFrameSource(AIndex: Integer): UnicodeString;
+    function DebugFrameLine(AIndex: Integer): Integer;
+    function DebugFrameColumn(AIndex: Integer): Integer;
+    function DebugFrameThis(AIndex: Integer): TJSValue;
+
+    function DebugLocalCount(AIndex: Integer): Integer;
+    function DebugLocalName(AIndex, AItem: Integer): UnicodeString;
+    function DebugLocalValue(AIndex, AItem: Integer): TJSValue;
+    function DebugGetVariable(const AName: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+    procedure DebugSetVariable(const AName: UnicodeString;
+      const AValue: TJSValue; AFrame: Integer = 0);
+    function DebugEvaluate(const ASource: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+  end;
+```
+
+Публичный движок остаётся одним классом; типы причин паузы и callback
+доступны через `jsengine`.
+
+#### Семантика
+
+- `OnDebugPause` вызывается в потоке движка в безопасной точке; хост из
+  callback-а вызывает `DebugContinue`/`DebugStep*`. Call/return паузы
+  включаются `DebugBreakOnCall`/`DebugBreakOnReturn`, throw — 
+  `DebugBreakOnException`, uncaught — `DebugBreakOnUncaughtException`.
+- Пока движок на паузе, `Evaluate`, `ProcessDeferred` и `CollectGarbage`
+  запрещены; просмотр/изменение значений разрешены.
+- Точки останова проверяются только при `DebugEnabled`; вне отладки VM не
+  платит за проверки.
+- Step over использует глубину фреймов: не останавливаться во вложенных
+  вызовах; step out — до возврата в кадр вызывающего; run-to-line — до
+  указанной строки текущего source.
+- Условные breakpoint-ы вычисляются в кадре остановки; ошибка условия даёт
+  паузу и `LastError`.
+- Значения, полученные хостом при паузе, живут, пока жив кадр/движок; для
+  хранения после `Continue` их нужно `Protect`.
+- Отладчик однопоточный; удалённый протокол/UI — отдельный слой.
+
+#### Внутренняя реализация
+
+- `TJSFunctionProto` имеет `SourceName` и таблицу PC→line/column; реестр
+  `sourceName → text` хранится в `TJSDebugger`.
+- В `TJSVM.RunFrame` debug-hooks стоят перед инструкцией (line breakpoint/step/
+  pause), при входе в кадр (function breakpoint/call event) и на `opReturn`
+  (return event); `opThrow`/`ThrowError` дают throw/uncaught pause.
+- Line breakpoint-ы проверяются на входе в строку, а не на каждой инструкции;
+  обратный переход (`PC <= предыдущего`) снова открывает строку.
+- Состояние отладчика — поля `TJSEngine`/`TJSVM`/`TJSDebugger`: breakpoint-ы,
+  step-frame depth, pause reason, выбранный кадр; без глобального состояния.
+- Инспекция переменных идёт по `TJSFrame.Env` и цепочке `TJSEnv`; изменение
+  выполняется через `SetMutableBinding`/`TJSObject.Put`.
+- `DebugEvaluate` компилирует выражение и исполняет его в окружении и `this`
+  выбранного кадра, импортируя private source→target mapping из прототипа
+  кадра; поэтому `this.#x` доступен внутри класса. На время вычисления debug
+  hooks и GC подавлены.
+- Breakpoint-ы хранятся в per-engine списке; source/line сравниваются после
+  `LineForPC`; условные выражения кэшируются как прототипы.
+
+#### Уточнения реализации M14 (принято до кодирования)
+
+- Состояние отладчика вынесено во внутренний юнит `src/jsdebug.pas`
+  (`TJSDebugger`, `TJSDebugBreakpoint`, реестр исходников); публичный класс
+  по-прежнему один — `TJSEngine`.
+- Индексация кадров: `0` — текущий/верхний кадр, далее наружу. Для каждого
+  кадра хранится `PC` последней инструкции; строка/колонка берутся из
+  `TJSFunctionProto.Chunk.LineForPC`.
+- `OnDebugPause` синхронный: вызывается в VM-hook. Хост может вызывать
+  `DebugContinue`/`DebugStep*` прямо из callback-а; если он этого не сделал,
+  выполнение продолжается как после `DebugContinue`.
+- `DebugPaused = True` только на время callback-а. Пока он активен,
+  `Evaluate`, `ProcessDeferred` и `CollectGarbage` дают `EInvalidOp`; GC не
+  запускается. Значения, полученные при паузе, валидны до `Continue`; для
+  хранения после него — `Protect`.
+- Условия breakpoint-ов компилируются лениво один раз в
+  `TJSFunctionProto` и кэшируются в breakpoint-е; ошибка условия трактуется
+  как срабатывание, текст пишется в `LastError` через debug callback.
+- `Temporary` реализуется как one-shot: после срабатывания breakpoint
+  выключается; `IgnoreCount` уменьшается на каждом совпадении, `HitCount`
+  увеличивается на всех совпадениях.
+- `DebugRunToLine` запоминает source/line текущего кадра и ждёт сначала смены
+  строки, затем совпадения с целью (защита от немедленной повторной паузы).
+- Пауза по исключению срабатывает для `opThrow` и VM-ошибок, создаваемых
+  через `ThrowError`; нативные исключения вне VM не перехватываются.
+
+#### Этапы M14
+
+1. **M14.1 (готово).** Включение/выключение, source registry, pause/resume,
+   step into/over/out, run-to-line; debug hook в VM.
+2. **M14.2 (готово).** Breakpoints (line/function/conditional/temporary/ignore),
+   пауза по исключениям, hit count.
+3. **M14.3 (готово).** Стек вызовов, locals/closures/global/arguments, get/set,
+   `DebugEvaluate`, защита значений при `Continue`.
+4. **M14.4 (готово).** Публичный API, callback событий, `tests/debug_test.lpr`,
+   документация `docs/USER_API_MANUAL.md`.
+5. **M14.5 (частично).** CLI-отладчик реализован в M28; удалённый
+   JSON/DAP-протокол и профилировщик остаются отдельными задачами.
+
+#### Критерии готовности M14
+
+- Breakpoint останавливает выполнение в нужной строке/функции.
+- Step into/over/out и run-to-line ведут себя по глубине фреймов.
+- Исключения можно остановить до/во время раскрутки.
+- Стек, переменные и `this` корректны для выбранного кадра.
+- Изменение переменной видно последующему коду; `DebugEvaluate` работает в
+  кадре.
+- При выключенном `DebugEnabled` поведение и производительность не меняются.
+- `debug_test`, `gc_test`, `thread_test`, `host_test`, `deferred_test` зелёные.
+
+### 15.5. ES5-пробелы: arguments, Object.create, locale (M15, реализовано)
+
+Следующий этап после M14 закрывает три практических пробела ES5.1.
+
+#### arguments
+
+- Non-strict `arguments` — экзотический объект `Arguments`:
+  индексированные свойства, `length`, `callee` (writable, non-enumerable).
+- Для `index < min(argc, paramCount)` индекс отображается на binding параметра:
+  чтение/запись `arguments[index]` и параметра видят одно значение.
+- `delete arguments[index]` удаляет свойство и разрывает отображение.
+- `arguments.length` — обычное writable/configurable data-свойство; его
+  изменение не выполняет ArraySetLength и не удаляет индексы.
+- Strict `arguments` не отображается на параметры; `callee` — accessor,
+  выбрасывающий `TypeError`.
+- `Object.prototype.toString.call(arguments)` даёт `[object Arguments]`.
+- Реализация: `TJSArguments` (наследник `TJSArray`) в `jsvm`, с трассировкой
+  окружения и refcount-ом прототипа функции.
+- Ленивое создание: `TJSFunctionProto.NeedsArguments` выставляется
+  компилятором при обращениях к `arguments` (включая `typeof`, assignment,
+  destructuring, delete, for-in); arrow-функции наследуют owner внешней
+  non-arrow функции, direct `eval`/`with` форсируют флаг. VM создаёт объект
+  только при флаге; при активном отладчике — всегда, чтобы кадр видел
+  `arguments`. Параметр с именем `arguments` по-прежнему подавляет объект.
+
+#### Object.create / defineProperties
+
+- `Object.create(proto, properties)` при наличии второго аргумента применяет
+  дескрипторы так же, как `Object.defineProperties`.
+- Перебираются все собственные имена свойств объекта дескрипторов, а не только
+  enumerable; каждый дескриптор обязан быть объектом, иначе `TypeError`.
+- Общий helper используется `Object.create` и `Object.defineProperties`.
+- Полный `[[DefineOwnProperty]]` по-прежнему остаётся отдельной задачей.
+
+#### Locale-методы
+
+- `Array.prototype.toLocaleString`: элементы через их `toLocaleString`,
+  `null/undefined` дают пустую строку, разделитель — запятая.
+- `Number.prototype.toLocaleString` и `Boolean.prototype.toLocaleString`
+  пока эквивалентны `toString` (без RTL-форматирования).
+- `String.prototype.toLocaleLowerCase/toLocaleUpperCase` используют RTL
+  Unicode simple case mapping (M24).
+- `Date.prototype.toLocale*` уже реализованы через RTL `FormatDateTime`.
+- Special casing и locale-специфичное числовое форматирование остаются
+  ограничением.
+
+#### Критерии готовности M15
+
+- Mapped/strict arguments покрыты JS-тестами, включая delete/length/callee.
+- `Object.create` со вторым аргументом создаёт свойства с заданными
+  дескрипторами; `defineProperties` валидирует дескрипторы.
+- Locale-методы присутствуют и дают детерминированный результат для текущей
+  реализации.
+- `run_tests.sh` зелёный, включая `debug_test`.
+
+### 15.6. Файловый ввод-вывод как opt-in расширение (M16, реализовано)
+
+Файловые операции не входят в ECMA-262 5.1 и не должны быть частью базового
+движка. Этап оформляется как расширение, которое хост подключает только при
+необходимости; без подключения глобальные `fs`/`readFile`/`writeFile`
+отсутствуют.
+
+#### Принципы
+
+- Публичный класс остаётся один — `TJSEngine`; включение расширения — его
+  явные методы, реализация — внутренний юнит `src/jsfs.pas`.
+- Расширение per-engine: корневой каталог, права и состояние — поля экземпляра;
+  глобального состояния и общих файловых кэшей нет.
+- По умолчанию выключено. При включении требуется явный sandbox-root; пути
+  трактуются относительно него.
+- Абсолютные пути вне root, `..`-выход и (в первой версии) symlink-выходы
+  отклоняются. Проверка канонического пути выполняется до операции.
+- Строки — UTF-8 на границе файловой системы и `UnicodeString` внутри движка.
+- Ошибки — типизированные JS-исключения (`EJSThrow`), без `Halt` и утечек
+  Pascal-исключений наружу.
+- Файловые значения никогда не становятся неявными GC-корнями; возвращаемые
+  строки/массивы принадлежат heap движка.
+
+#### Публичный API
+
+```pascal
+type
+  TJSFileSystemOptions = set of (fsoRead, fsoWrite, fsoCreate, fsoDelete,
+    fsoList, fsoMeta);
+
+  TJSEngine = class
+  public
+    procedure EnableFileSystem(const ARootDir: UnicodeString;
+      AOptions: TJSFileSystemOptions);
+    procedure DisableFileSystem;
+    property FileSystemEnabled: Boolean;
+    property FileSystemRoot: UnicodeString;
+  end;
+```
+
+После включения в глобальный объект устанавливается `fs` (если он ещё не
+занят). Реализованный набор синхронных функций:
+
+- `fs.readFile(path[, encoding])` — текст (по умолчанию UTF-8);
+- `fs.writeFile(path, data[, encoding])`, `fs.appendFile(...)`;
+- `fs.exists(path)`, `fs.stat(path)` (size/mtime/isFile/isDirectory);
+- `fs.remove(path)`, `fs.rename(old, new)`;
+- `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
+
+Опции фильтруют доступ: например, `fsoRead` без `fsoWrite` делает запись
+`TypeError`/`Error`; `fsoList` управляет `readDir`. `stat` может возвращать
+обычный объект ES5.
+
+#### Асинхронность
+
+Синхронное ядро M16 не создаёт скрытых потоков. Async callback-формы (M23)
+выполняют операцию сразу, а `(err, result?)` ставят в per-engine deferred-
+очередь; callback вызывается только из `ProcessDeferred`. Успех даёт
+`err = null`, ошибка — JS-значение исключения или строка. Настоящий
+параллельный/worker I/O и кросс-поточный дизайн остаются отдельной задачей.
+
+#### Этапы M16
+
+1. **M16.1 (готово).** `jsfs.pas`, per-engine options/root, нормализация и
+   sandbox-проверка путей, `Enable/DisableFileSystem`.
+2. **M16.2 (готово).** Синхронные read/write/append, UTF-8, ошибки и тесты.
+3. **M16.3 (готово).** `stat`, `exists`, `remove`, `rename`, каталоги/`readDir`.
+4. **M16.4 (готово как M23).** Async callback API поверх deferred-очереди.
+5. **M16.5 (готово).** Документация `USER_API_MANUAL`, `fs_test` с временным
+   каталогом внутри проекта, финальная проверка.
+
+#### Критерии готовности M16
+
+- Без `EnableFileSystem` никаких файловых глобалов нет.
+- Операции не выходят за sandbox-root; absolute/`..`/symlink-выходы отклоняются.
+- Read-only конфигурация не позволяет write/create/delete.
+- Файловые ошибки приходят как JS-исключения и не ломают движок.
+- Два экземпляра `TJSEngine` с разными root не влияют друг на друга.
+- `fs_test` использует только каталог внутри проекта и проходит в
+  `run_tests.sh`.
+
+### 15.7. Глобальные JS-таймеры (M17, реализовано)
+
+Поверх очереди M13 добавляются привычные JS-функции `setTimeout`,
+`setInterval`, `clearTimeout`, `clearInterval`. Фоновых потоков нет: callback
+выполняется только через `ProcessDeferred`, когда хост вызывает его в своём
+event loop.
+
+- `setTimeout(callback, delay[, ...args])` и
+  `setInterval(callback, delay[, ...args])` возвращают числовой token.
+- `delay` приводится к числу: NaN/negative → 0, верхняя граница — `Integer`.
+- Дополнительные аргументы копируются в запись очереди (GC-корни).
+- `clearTimeout`/`clearInterval` принимают token; неизвестный/некорректный
+  token — no-op.
+- Callback не-функция даёт `TypeError`.
+- `this` для callback-а остаётся `undefined`/глобальным для non-strict, как в
+  текущем `SetTimeout`.
+- CLI/REPL сами таймеры не крутят: для срабатывания хост обязан вызвать
+  `ProcessDeferred`; это сохраняет однопоточную модель M13.
+- Состояние таймеров per-engine, глобального изменяемого состояния нет.
+
+Реализовано в `TJSEngine`: `SetupTimerFunctions` ставит четыре глобальные
+функции, token-ы соответствуют M13. Критерии покрыты `deferred_test`:
+аргументы, очистка interval, TypeError для не-функции и GC-корни.
+
+### 15.8. Полный DefineOwnProperty (M18, реализовано)
+
+`Object.defineProperty`/`defineProperties`/`create` используют полный
+`DefineOneProperty` для JS-дескрипторов. Внутренние вызовы
+`DefineDataProperty`/`DefineAccessorProperty` для встроенных объектов не
+изменены.
+
+- Валидация: нельзя смешивать `value/writable` с `get/set`; `get/set` должны
+  быть функциями или undefined; иначе `TypeError`.
+- Для нового свойства отсутствующие атрибуты — false/undefined; для
+  существующего — сохраняются, если поле не указано.
+- Non-configurable: запрещены смена enumerable/configurable, смена типа
+  data/accessor, включение writable и изменение значения при writable=false;
+  одинаковое значение/функция допускаются.
+- Configurable: разрешены переходы data↔accessor и изменение присутствующих
+  полей с ES5-дефолтами.
+- SameValue для значений/функций (NaN равен NaN).
+- Ошибки — `TypeError`; неудачное определение не должно частично менять
+  свойство.
+- Ограничения первой версии: exotic `Array.length` и mapped `arguments`
+  обрабатываются только на уровне обычных свойств; их специальные алгоритмы
+  остаются отдельной задачей.
+
+Реализовано и покрыто `define_property.js`: сохранение атрибутов,
+non-configurable переходы, data/accessor, невалидные дескрипторы и
+nonextensible-объект; `freeze/getset/objects` остаются зелёными.
+
+### 15.9. Точность Number-форматирования (M19, реализовано)
+
+Два практических пробела `Number::toString`:
+
+1. `Number.prototype.toString(radix)` сейчас печатает только целую часть и
+   теряет дробь.
+2. Для subnormal-чисел RTL `FloatToStrF` даёт не кратчайшую запись
+   (`4.9e-324` вместо `5e-324`, `9.9e-324` вместо `1e-323`).
+
+M19 исправляет оба случая, не меняя общий алгоритм для нормальных чисел.
+
+- Radix 2–36: целая часть переводится длинным делением decimal-строки (работает
+  и для больших double), дробная — multiply-by-radix. Для 2/4/8/16/32 запись
+  точная, включая subnormal; для остальных radix — до 32 разрядов.
+- Subnormal: из RTL-строки извлекаются digits/decimal exponent, затем
+  перебираются более короткие округления; выбирается первая запись, которая
+  читается обратно в тот же `Double` (round-trip).
+- Отрицательный знак, NaN/Infinity и radix=10 сохраняют поведение.
+- Остаточное ограничение: «идеальная» кратчайшая запись для не-степеней
+  двойки остаётся приближённой.
+
+Реализовано и покрыто `numbers2.js`: дробные radix 2/8/16, длинная binary-
+дробь, `Number.MIN_VALUE`, соседние subnormal и отрицательный subnormal.
+
+### 15.10. RegExp: class escapes и валидация (M20, реализовано)
+
+В `ParseClass` escape-классы упрощены: `\D/\W/\S` внутри `[...]` теряли
+дополнение, `\B` и `\1..\9` внутри класса давали NUL, а `{m,n}` с `m>n` не
+проверялся.
+
+M20 исправляет:
+
+- `\d/\w/\s` и их отрицательные варианты внутри character class дают
+  корректное объединение диапазонов; `[^\D]` работает как пересечение с
+  дополнением.
+- `\b` в классе — backspace; `\B` — литерал `B`; `\8/\9` — литералы.
+- `\0` и `\1..\7` в классе читают до трёх octal-цифр (legacy-поведение).
+- `{m,n}` с `n < m` даёт `SyntaxError`.
+- Вне класса сохраняется текущая семантика backreference; multi-digit
+  backreference и полный legacy-fallback для `\12` — отдельная задача.
+
+Реализовано и покрыто `regex2.js`: отрицательные классы, `[^\D]`, `\B`,
+octal в классе и `{2,1}`; `regex.js` остаётся зелёным.
+
+### 15.11. RegExp: multi-digit backrefs и legacy octal (M21, реализовано)
+
+Вне character class `\1..\9` читается как одна цифра, поэтому `\12` не
+работает как backref на группу 12 и не откатывается в legacy octal.
+
+M21 добавляет предварительный подсчёт capturing groups и разрешает decimal
+escape после полного разбора шаблона:
+
+- Сначала число читается как decimal (до 3 цифр). Если `1 <= N <= groupCount`,
+  это backref N.
+- Иначе включается legacy-fallback: `\1..\7` читают до трёх octal-цифр,
+  `\8/\9` — identity; оставшиеся цифры становятся обычными литералами.
+- `\0` и octal внутри класса ограничиваются тремя цифрами.
+- Counting pass игнорирует `(?:`, lookahead, escaped-скобки и скобки в классах.
+
+Реализовано и покрыто `regex3.js`: `\12` при 12 группах, `(a)\12` как octal,
+`\1234`, `\8`, `\18`, octal в классе и fallback `\2`; `regex.js`/`regex2.js`
+остаются зелёными.
+
+### 15.12. Exotic DefineOwnProperty: Array.length и arguments (M22, реализовано)
+
+M18 реализовал полный descriptor-путь для обычных объектов. Остались два
+exotic-случая:
+
+- `Array.length` — non-enumerable/non-configurable data-свойство с особым
+  writable и truncation-поведением; сейчас его нет в `GetOwnProperty`, а
+  `defineProperty` создаёт обычное свойство, не меняя реальную длину.
+- mapped `arguments[index]` — после `Object.defineProperty` с data-value
+  должен обновляться binding параметра; accessor-дескриптор должен разрывать
+  mapping.
+
+M22 добавляет:
+
+- `TJSArray.LengthWritable`; `Put('length')` уважает флаг; defineProperty
+  валидирует value/configurable/enumerable и запрещает writable=false→true.
+- `Object.getOwnPropertyDescriptor(array, 'length')` и `getOwnPropertyNames`
+  включают length; `freeze/seal` делают length non-writable.
+- Виртуальный hook `TJSObject.PropertyDefined`; `TJSArguments` переопределяет
+  его для mapped-index data/accessor.
+- Полный ArraySetLength с остановкой на non-configurable индексе реализован
+  в M25; отдельный boolean-результат наружу по-прежнему не возвращается.
+
+Реализовано и покрыто `exotic.js`: defineProperty length, writable transitions,
+getOwnPropertyDescriptor/getOwnPropertyNames, freeze и defineProperty на
+mapped arguments; `arguments/define_property/freeze` остаются зелёными.
+
+### 15.13. Async fs API поверх deferred-очереди (M23, реализовано)
+
+Синхронное ядро M16 готово. M23 добавляет callback-формы без фоновых потоков:
+операция выполняется сразу, результат/ошибка ставятся в per-engine очередь M13,
+а JS-callback вызывается только из `ProcessDeferred`.
+
+- `fs.readFile(path, callback)` / `fs.readFile(path, encoding, callback)`.
+- `fs.writeFile`/`appendFile` с callback последним аргументом.
+- `fs.stat/readDir/remove/rename/mkdir/rmdir` с callback последним.
+- Callback получает `(err, result?)`; успех — `err = null`, ошибка — JS-значение
+  из `EJSThrow.Value` или строка сообщения.
+- Если операция/ошибка возникла до постановки, callback всё равно получает err.
+- `exists` остаётся sync (deprecated-style в Node).
+- `jsfs` получает `PostCallback` от `TJSEngine`; jsfs не знает deferred-класс
+  напрямую и не хранит глобального состояния.
+- Ограничение: операция блокирует поток до постановки callback; это async API
+  по контракту, но не параллельный I/O. Настоящий worker I/O — отдельный этап.
+
+Реализовано и покрыто `fs_test`: read/write/stat/error callback, отсутствие
+вызова до `ProcessDeferred`, аргументы и работа после Disable/re-enable.
+
+### 15.14. Unicode case mapping и locale-методы (M24, реализовано)
+
+`StrUpper/StrLower` сейчас ASCII-only, поэтому `String.prototype.toUpperCase/
+toLowerCase` и regex `ignoreCase` не работают с кириллицей/латиницей с
+диакритикой.
+
+M24:
+
+- На Unix подключается RTL-менеджер `cwstring`; `StrUpper/StrLower`
+  используют `UnicodeUpperCase/UnicodeLowerCase`.
+- `toLocaleLowerCase/toLocaleUpperCase` идут тем же путём.
+- `regex ignoreCase` для одиночных символов использует Unicode lower-case
+  сравнение (ASCII-ветка остаётся быстрым путём).
+- `localeCompare` может использовать `UnicodeCompareText` (результат
+  нормализуется к -1/0/1).
+- Ограничение: RTL simple case mapping не делает special casing (`ß` не
+  разворачивается в `SS`), а locale-специфичное числовое форматирование
+  Number/Boolean остаётся отдельной задачей.
+
+Реализовано и покрыто `unicode.js`: Latin-1/кириллица в upper/lower,
+locale-формы, `/i` и `localeCompare`; `stdlib2`/`regex` остаются зелёными.
+
+### 15.15. Полный ArraySetLength (M25, реализовано)
+
+Текущий truncate массива удаляет все индексы `>= newLen` без учёта
+non-configurable элементов. ES5 ArraySetLength должен идти от старшего индекса
+вниз, удалять configurable-элементы и при первой неудаче остановиться,
+выставить `length = failedIndex + 1` и вернуть failure.
+
+M25:
+
+- `SetLengthValue(AValue, AThrow=True)` получает флаг throw.
+- Сначала ищется максимальный non-configurable индекс `>= newLen`; удаляются
+  только индексы выше него, length остаётся `badIndex + 1`.
+- Если таких нет — удаляются все `>= newLen` и length обновляется.
+- Non-strict assignment `arr.length = n` при неудаче не бросает; strict/
+  defineProperty — `TypeError`.
+- `TJSArguments.SetLengthValue` разрывает mapping даже при частичном/неудачном
+  truncate через `finally`.
+- Известное ограничение: ArraySetLength всё ещё не возвращает отдельный
+  boolean наружу; JS-путь передаёт исключение через `AThrow`.
+
+Реализовано и покрыто `array_length.js`: non-configurable хвост,
+strict/non-strict assignment, defineProperty length и успешный truncate;
+`exotic/freeze` остаются зелёными.
+
+### 15.16. ES5 WhiteSpace и class ignoreCase (M26, реализовано)
+
+`JSTrim` и regex `\s` покрывают только ASCII-пробелы, NBSP и line separators.
+ES5 WhiteSpace включает U+1680, U+2000–U+200A, U+202F, U+205F, U+3000, U+FEFF.
+
+M26:
+
+- Добавляет `JSIsWhitespaceOrLineTerm` в jscore и использует его в `JSTrim`
+  (`trim`, ToNumber/parseInt/parseFloat).
+- Расширяет regex `\s` и complement `\S` (в т.ч. внутри класса) полным ES5
+  WhiteSpace + LineTerminator.
+- Исправляет `CharInClass` ignoreCase: вместо мутации `CC` на каждом диапазоне
+  проверяются исходный символ и его Unicode lower/upper варианты.
+- Остаточное ограничение: special casing (`ß`→`SS`) не входит.
+
+Реализовано и покрыто `whitespace.js`: trim/parseInt, regex `\s`/`\S` на
+U+1680/U+2000/U+3000/U+FEFF и class ignoreCase; остальные тесты зелёные.
+
+### 15.17. Unicode special casing (M27, реализовано)
+
+RTL `UnicodeUpperCase/UnicodeLowerCase` делает simple mapping, поэтому:
+- `ß` остаётся `ß`, а не `SS`;
+- лигатуры `ﬀﬁﬂﬃﬄﬅﬆ` не разворачиваются;
+- греческая `Σ` в lower-case всегда `σ`, без final sigma.
+
+M27 добавляет поверх RTL-маппинга минимальный ES5/Unicode SpecialCasing:
+
+- upper: `ß→SS`, `ŉ→ʼN`, `ǰ→J̌`, ligatures `FB00–FB06`;
+- lower: final sigma `Σ→ς` при наличии предыдущей cased-буквы и отсутствии
+  следующей cased-буквы;
+- остальные символы — simple mapping;
+- regex `/i` продолжает использовать simple case folding (как в ES5 non-unicode).
+
+Реализовано и покрыто `special_case.js`: ß, ligatures, ŉ, ǰ и три варианта Σ;
+`unicode.js` и остальные тесты зелёные.
+
+### 15.18. CLI-отладчик (M28, реализовано)
+
+M14 дал программный debug API. M28 добавляет минимальный CLI поверх него:
+
+- `JScript --debug file.js` (`-d`) запускает файл с `DebugEnabled`, паузой на
+  входе и `DebugBreakOnException`.
+- В паузе читаются команды из stdin: `b line [condition]`, `d id`,
+  `c/continue/run`, `s/step`, `n/next`, `o/out`, `r line`, `bt`, `l`,
+  `p expr`, `q/quit`, `h/help`.
+- `b` использует `DebugCurrentSource`; при остановке печатается reason и
+  source:line:column.
+- Prompts `(dbg) ` только на TTY; pipe-режим даёт детерминированный вывод.
+- `q`/EOF бросают внутренний `EDebugQuit` и раскручивают выполнение.
+- Ограничение: это line-oriented CLI без history/remote protocol/UI.
+
+Реализовано и покрыто pipe-тестом `debug_cli`: initial pause, breakpoint,
+`p i`, удаление breakpoint и продолжение; `debug_test` и остальные тесты
+зелёные.
+
+### 15.19. Полный RegExp backtracking (M29, реализовано)
+
+Текущий backtracking не продолжает альтернативу после успешного выбора ветви:
+`/(a|ab)c/` на `abc` сначала берёт `a`, затем не умеет вернуться к `ab` и даёт
+`null`. Аналогично quantifier не переоткрывает альтернативы внутри атома.
+
+M29 заменяет первый-success matcher на continuation-passing:
+
+- `TRegCont.Run(pos)` — продолжение остатка pattern;
+- `MatchSeqCont/MatchAltCont/MatchAtomCont/MatchQuantCont` пробрасывают
+  continuation и перебирают варианты до успеха;
+- groups/lookahead/backrefs восстанавливают captures при неудаче;
+- quantifier перебирает повторы и альтернативы атома, zero-length защищён от
+  бесконечности;
+- top-level `ExecAt` использует final-continuation для фиксации end pos.
+
+Реализовано и покрыто `regex4.js`: `(a|ab)c`, вложенные альтернативы,
+greedy/lazy quantifiers, captures/lookahead и сброс captures между итерациями.
+Корпус сравнения с Node не даёт расхождений в поддерживаемом наборе.
+
+### 15.20. Direct/indirect eval (M30, реализовано)
+
+Сейчас `eval` всегда исполняет код в текущем окружении, поэтому alias и
+косвенный вызов ошибочно получают доступ к локальным переменным вызывающего.
+
+M30:
+
+- Compiler помечает call-site `eval(...)` специальным опкодом `opCallEval`;
+  member/alias/comma-вызовы остаются обычным `opCall`.
+- `opCallEval` делает direct eval только если callee — оригинальная встроенная
+  eval-функция (`TJSFunction.IsEval`); иначе обычный вызов.
+- Direct eval использует `FCurrentEnv`; indirect eval/alias/eval.call используют
+  глобальное окружение.
+- Non-string аргумент и отсутствие аргумента сохраняют текущую семантику.
+- Остаточное ограничение: strict-наследование direct eval и полная специфика
+  eval-кода — отдельная задача.
+
+Реализовано и покрыто `eval2.js`: direct/alias/comma/`eval.call`/`apply`/
+shadow/global var; `eval.js` и остальные тесты зелёные.
+
+### 15.21. Generic Array methods и holes (M31, реализовано)
+
+Array-методы были привязаны к `TJSArray`. M31 переводит их на ES5 array-like
+контракт:
+
+- `ToObject(this)` + `length` для `join/push/pop/forEach/map/filter/every/
+  some/reduce/reduceRight/indexOf/lastIndexOf/slice/concat/reverse/shift/
+  unshift/splice/sort/toLocaleString`;
+- callback-методы пропускают holes через `HasProperty`;
+- `map/slice/concat` сохраняют длину/дыры результата, `filter` уплотняет;
+- `push/pop/shift/unshift/splice/sort` работают через `Put/DeleteProperty` и
+  запись `length`, поэтому применимы к `arguments` и array-like объектам;
+- `Array.prototype.join/toString/push/pop` в `jsbuiltins` тоже generic.
+
+M58 переводит length на ES5 ToUint32 (Int64 0..2^32-1) и уточняет
+`sort`: comparator валидируется, `undefined` и holes уходят в конец в
+ES5-порядке.
+
+Критерии: `array_generic.js` покрывает array-like/arguments/holes и mutating
+методы; `stdlib2/exotic/arguments` зелёные.
+
+### 15.22. let/const и блочные окружения (M32, реализовано)
+
+ES6 lexical declarations добавляются поверх текущей динамической цепочки
+`TJSEnv`.
+
+- AST/parser: `let`/`const` в statement и `for` init, `const` требует
+  инициализатор; `let`/`const` — lexical declarations.
+- Compiler: для program/function body и явных блоков создаётся declarative
+  lexical env; direct lexical declarations объявляются в TDZ в начале блока,
+  инициализируются в точке объявления.
+- Новые опкоды: `opPushLexScope`, `opDeclareLexical`, `opInitializeName`.
+- `TJSEnv` получает InitializeBinding; assignment до инициализации и чтение
+  TDZ дают ReferenceError; const assignment — TypeError.
+- Scope depth отслеживается в `TLoopContext`/`TJSHandler`; break/continue/
+  return/handler restore выполняют `opPopScope`.
+- `for (let ...)` получает lexical env вокруг цикла; per-iteration copy
+  реализован в M36 (см. §15.26).
+- `var` hoisting остаётся function/global, lexical declarations — block.
+
+Реализовано и покрыто `let_const.js`: shadowing, TDZ, const, block, for-let,
+switch-let, return/break/throw cleanup. Per-iteration copy для `for (let ...)`
+реализован в M36 и покрыт `let_loop.js`.
+
+### 15.23. Классы (M33/M35, реализовано)
+
+Базовые классы: declarations/expressions, constructor, prototype/static
+methods, get/set, strict-by-default. `extends`/`super`/`new.target` добавлены в
+M35/M37, class fields/private/static blocks — в M46–M50/M56.
+
+- AST: `nkClass`, `nkClassElement`; parser поддерживает non-computed имена,
+  optional `static`, `constructor`, methods/get/set.
+- Class declaration — lexical binding (TDZ как let); named class expression
+  получает внутренний class scope.
+- Compiler lowering в существующие функции/прототипы: constructor closure,
+  non-enumerable prototype/static methods через `opDefineMethod`/getter/setter;
+  class constructor помечается `IsClassConstructor` и вызывается только с `new`.
+- Methods strict, constructor strict; `constructor` не создаётся как метод
+  prototype.
+- Instance/static fields, computed fields, static blocks и private
+  fields/methods добавлены в M46–M50/M56; см. §15.36–15.39.
+
+Реализовано и покрыто `classes.js`: declaration/expression, methods/static/
+get/set, non-enumerable prototype methods, methods без `prototype` и запрет
+`new method`, constructor-only-new, TDZ класса. `extends/super` реализованы в
+M35, `new.target` — в M37, computed super/receiver getters — в M38. Текущие
+ограничения: `extends null` и отдельные редкие формы.
+
+### 15.24. Стрелочные функции (M34, реализовано)
+
+- Parser: `x => expr`, `(a,b) => expr`, `() => expr`, block body; `=>` добавлен
+  в лексер, newline перед `=>` запрещён.
+- Arrow — `TJSFunctionNode.IsArrow`/`TJSFunctionProto.IsArrow`; VM сохраняет
+  `ArrowThis` при создании closure, не создаёт свой `arguments`, использует
+  внешний `arguments` и lexical `this`.
+- У arrow нет `prototype`; `new arrow()` даёт TypeError.
+- Ограничения: async arrows и генераторы не реализованы; default/rest/pattern
+  параметры реализованы в M54.
+
+Критерии: `arrows.js` (expression/block body, lexical this/arguments, no new,
+no prototype); остальные тесты зелёные.
+
+### 15.25. class extends/super (M35, реализовано)
+
+- Parser: `extends` expression, primary `super`, `super(...)`, `super.name`.
+- `TJSFunction.HomeObject` (traced): constructor → class function, method →
+  prototype/static home, arrow наследует HomeObject.
+- `opInitClass` связывает `C.[[Prototype]]=B` и `C.prototype.[[Prototype]]=B.prototype`.
+- `opCallSuper` вызывает `HomeObject.[[Prototype]]` как конструктор с текущим
+  `this`; `opLoadSuperProp` читает свойство с super-prototype.
+- Derived class поддерживает default derived constructor; `new.target`
+  добавлен в M37, computed super/receiver getters — в M38. `extends null`
+  остаётся ограничением.
+- Class methods остаются non-constructors, static наследование идёт через
+  `C.[[Prototype]]`.
+
+Реализовано и покрыто `classes2.js`: extends, super constructor/method/static,
+default derived constructor, prototype chain, instanceof и super через arrow.
+Ограничения: computed super property и super-getters с receiver.
+
+### 15.26. Per-iteration let bindings (M36, реализовано)
+
+До M36 `for (let ...)` использовал один binding на цикл, поэтому closures
+видели последнее значение. M36 вводит копирование loop environment на каждой
+итерации.
+
+- Новый `opRenewLexScope`: создаёт новый declarative env с тем же outer и
+  копирует все bindings (value/mutable/initialized/deletable); верх
+  `Frame.EnvStack` заменяется, старый env остаётся жив через closures.
+- В `for (let ...)`: `opRenewLexScope` эмитится перед update, поэтому body
+  closure видит pre-update значение; update выполняется в новой копии.
+- В `for-in` с let/const: renew перед присваиванием очередного ключа.
+- Break/continue/pop используют существующий scope-depth механизм.
+- Поддержано: `Symbol`/iterator protocol и `for-of` для Array, String,
+  arguments и пользовательских iterable; блоки/классы не затронуты.
+
+Реализовано и покрыто `let_loop.js`: closures в обычном for, continue,
+for-in и mutation внутри body; `let_const.js` и остальные тесты зелёные.
+
+### 15.27. new.target (M37, реализовано)
+
+- AST/parser: `new.target` как primary expression.
+- `TJSFrame.NewTarget`; `CallFunction` получает `ANewTarget`, `ConstructFunction`
+  передаёт сам конструктор, `opCallSuper` сохраняет исходный target.
+- Arrow захватывает `new.target` при создании closure (как `this`).
+- `opLoadNewTarget` вне функции/вызова без new даёт undefined.
+- Derived/default constructor и super(...) сохраняют target внешнего `new`.
+
+Реализовано и покрыто `new_target.js`: base/derived/default derived, arrow
+capture и global undefined; `classes*` зелёные.
+
+### 15.28. Computed super и receiver getters (M38, реализовано)
+
+- `super[name]` и `super[name]()` компилируются через `opLoadSuperPropDyn`.
+- `TJSObject.GetWithReceiver` ищет свойство по prototype chain и вызывает
+  getter с текущим `this` (receiver), а не с home/base объектом.
+- `opLoadSuperProp`/Dyn используют `GetWithReceiver`; data-свойства и методы
+  возвращаются как раньше.
+- Computed class method names реализованы в M42; `super.x = v`/setter и
+  `super[expr] = v` — в M43.
+
+Реализовано и покрыто `super_computed.js`: `super[expr]` method call и getter
+с корректным receiver; setter/computed class names — `super_set.js`/
+`class_computed.js`; `classes*` зелёные.
+
+### 15.29. Strict-наследование direct eval (M39, реализовано)
+
+- `TJSParser.Create` принимает strict-context; `Parse` не сбрасывает его в
+  false, поэтому eval-код наследует strict вызывающего.
+- `EvalInEnvEx` принимает `AStrict`; direct eval передаёт strict-флаг текущего
+  frame, indirect eval/Function constructor — false (только собственные
+  директивы).
+- Direct eval получает `this` текущего frame, включая strict `undefined`.
+- Тест `eval3.js`: sloppy assignment, strict ReferenceError, strict `this`,
+  indirect global var.
+
+### 15.30. Date component normalization (M40, реализовано)
+
+- `ComponentsToMs` больше не использует `TryEncodeDate/TryEncodeTime`, которые
+  отвергали overflow.
+- Месяц/день/часы нормализуются по ES5 MakeDay/MakeTime; реализован
+  `DaysFromCivil` для пролептического григорианского календаря.
+- Работает для `Date.UTC`, конструктора `new Date(y,m,...)` и всех
+  локальных/UTC `set*`.
+- M58 валидирует диапазоны компонентов, timezone offset и `24:00`; базовый
+  ES5 Date Time String Format покрыт, локализованные/расширенные строки —
+  отдельная задача.
+
+Критерии: `dates3.js` (месяц -1/12, день 0, часы 24, setUTC*, local ctor);
+`dates/dates2` зелёные.
+
+### 15.31. Date.parse offsets/fractions (M41, реализовано)
+
+- ISO-разбор принимает `Z`, `+HH:MM` и `-HH:MM`; смещение вычитается из
+  UTC-компонентов.
+- Дробные секунды длиннее 3 цифр больше не ломают разбор: лишние цифры
+  отбрасываются.
+- Date-only строка по-прежнему интерпретируется как UTC; date-time без
+  смещения — как local, как требует ES5-совместимая практика.
+- Невалидный/неподдерживаемый формат даёт NaN.
+
+Реализовано и покрыто `dates4.js`: Z, ±HH:MM, длинная дробь, date-only и
+NaN; `dates*` зелёные.
+
+### 15.32. Computed class method names (M42, реализовано)
+
+- `TJSClassElement.KeyExpr` для `[expr]`; constructor остаётся только
+  non-computed.
+- Parser принимает computed methods/get/set/static.
+- Новые опкоды `opDefineMethodDyn/GetterDyn/SetterDyn`: ключ вычисляется в
+  runtime и приводится к строке.
+- Getter/setter для одного ключа сохраняют вторую половину accessor-пары.
+- `++/-- super.x` реализованы в M45, class fields — в M46.
+
+Реализовано и покрыто `class_computed.js`: method/static/get/set с runtime key
+и computed `constructor` как обычный метод; `classes*` зелёные.
+
+### 15.33. Super setters (M43, реализовано)
+
+- `TJSObject.SetWithReceiver` ищет свойство по super-prototype, для accessor
+  вызывает setter с receiver, для writable data создаёт/меняет собственное
+  свойство receiver.
+- `opPutSuperProp`/`opPutSuperPropDyn` используют текущий `this` как receiver.
+- Compiler поддерживает `super.x = v`, `super[k] = v`, а также compound
+  `super.x += v`/`super[k] += v`.
+- `super.x++/--` реализованы в M45.
+- Ошибки setter-а/не-writable свойства идут через обычный strict-механизм.
+
+Реализовано и покрыто `super_set.js`: setter, computed setter, compound и
+data-property на receiver; `classes*`/`super_computed` зелёные.
+
+### 15.34. Locale-number formatting (M44, реализовано)
+
+- `Number.prototype.toLocaleString` использует `FormatFloat` с
+  `DefaultFormatSettings`: десятичный и тысячный разделители берутся из locale
+  RTL; grouping и дробная часть до 15 знаков.
+- NaN/Infinity остаются `NaN`/`Infinity`.
+- Boolean/Array locale-формы уже есть; Date использует RTL `FormatDateTime`.
+- Результат зависит от системной locale — это ожидаемое поведение host-REPL,
+  тест проверяет тип/цифры, а не конкретный разделитель.
+
+Реализовано и покрыто `locale_number.js`; остальные тесты зелёные.
+
+### 15.35. `++/-- super.x` (M45, реализовано)
+
+- Prefix/postfix обновления для `super.x` и `super[expr]`.
+- Postfix сохраняет старое значение через `opDup`/`opSwapUnder`.
+- Get/set идут через `GetWithReceiver`/`SetWithReceiver`.
+- `super_set.js` расширен prefix/postfix и computed-вариантами.
+
+### 15.36. Class fields (M46, реализовано)
+
+- Parser: `field = expr;`, `field;`, `static field = expr;`; field без
+  инициализатора получает undefined.
+- Instance-поля компилируются в скрытый `$fields` initializer; для base class
+  VM вызывает его до constructor body, для derived — после `super(...)` один раз.
+- Static-поля определяются на классе через обычный `opPutProp` (enumerable).
+- `constructor` не может быть полем; computed fields возвращают CompileError.
+- `class_fields.js` проверяет base/derived static fields, порядок
+  field-before-constructor-body и default derived.
+
+### 15.37. Computed fields и static blocks (M47/M48, реализовано)
+
+- Computed instance/static field names вычисляются один раз при определении
+  класса в скрытом lexical scope (`$ckN_I`); initializer/static code читают
+  готовый ключ.
+- Initializer instance-полей запускается VM: base — до constructor body,
+  derived — после `super(...)`; для superclass-полей — в её CallFunction.
+- `static { ... }` компилируется в скрытую функцию, вызываемую с `this=class`;
+  статические fields/blocks выполняются в порядке объявления.
+- `var` внутри static block локален и не утекает наружу.
+- `super`/class-name в static blocks реализованы в M49, private
+  fields/methods — в M50/M56. Ограничение: `new.target` в field initializer
+  пока даёт `undefined`.
+
+Критерии: `class_fields_computed.js`, `class_static_block.js`; `class_fields`
+и `classes*` зелёные.
+
+### 15.38. super/class-name в static blocks (M49, реализовано)
+
+- Class binding инициализируется до static fields/blocks, поэтому `C` доступен
+  внутри static block и static field initializer (при наличии опережающего
+  class binding).
+- `opSetHomeObject` устанавливает HomeObject static-block функции в сам класс;
+  `super.x`/`super[x]` из static block читает superclass через prototype chain
+  с `this=class`.
+- Static block остаётся скрытой функцией, вызываемой сразу при определении.
+- Private fields внутри static block поддержаны (M50/M56). `super()` в static block не поддержан.
+
+Реализовано и покрыто `class_static_block.js`: super static method, super
+getter и class name внутри static block; остальные `class*` зелёные.
+
+### 15.39. Private fields/methods (M50/M56, реализовано)
+
+- M50 ввёл `#name` fields/methods как non-enumerable свойства; M56 добавил
+  уникальные per-class ключи, лексический private-scope, brand-маркеры,
+  `opPrivateGet/Put/In` и запрет внешнего доступа/`delete`.
+- Private методы/get/set хранятся на prototype или constructor с внутренним
+  ключом; instance/static brand ставится до соответствующих initializer-ов.
+- Подробности и ограничения — §15.45.
+
+Реализовано и покрыто `class_private.js` и `class_private_brand.js`.
+
+### 15.40. ES6 object literal enhancements (M51, реализовано)
+
+- Shorthand property `{x}`.
+- Method shorthand `{m(){...}}` (function без prototype/new).
+- Computed keys `{[expr]: value}` и `{[expr](){...}}`.
+- Обычные `get/set` и spread/destructuring остаются как были/отдельными
+  задачами; computed accessors пока отклоняются.
+Реализовано и покрыто `object_literal_es6.js`: shorthand, method shorthand,
+computed keys, method без prototype/new.
+
+### 15.41. Array/object spread (M52, реализовано)
+
+- Lexer `...`, AST `nkSpread`, object property kind `opkSpread`.
+- Array literal с spread компилируется через `opArrayAppend/Hole/Spread`:
+  массивы, arguments, строки и array-like объекты раскрываются по элементам.
+- Object spread `{...src}` копирует own enumerable свойства через `Get`
+  (getter-ы вызываются) в порядке исходника.
+- Call spread реализован в M53; rest-параметры и destructuring — в M54/M55.
+
+Реализовано и покрыто `spread.js`: array/arguments/string/array-like/object;
+остальные тесты зелёные.
+
+### 15.42. Call/construct spread (M53, реализовано)
+
+- `ParseArguments` принимает `...expr` (nkSpread).
+- Compiler при наличии spread собирает временный array через
+  `opNewArray`/`opArrayAppend`/`opArraySpread`, затем вызывает
+  `opCallSpread`/`opConstructSpread`.
+- Обычные вызовы без spread остаются на статическом argc.
+- `eval(...args)`/`super(...args)` со spread пока не имеют специальной
+  семантики; rest-параметры и destructuring — отдельные задачи.
+
+Реализовано и покрыто `spread_call.js`: call, method, construct и mixed args;
+остальные тесты зелёные.
+
+### 15.43. ES6 parameters: default/rest/patterns (M54)
+
+Параметры функций расширяются без изменения AST-вида: pattern/default/rest
+выражаются существующими `nkArrayLiteral`, `nkObjectLiteral`, `nkSpread` и
+`nkAssignment`.
+
+- Parser: `ParseBindingPattern`/`ParseBindingElement` принимают identifier,
+  array/object pattern, `...rest` и `param = default`; rest обязан быть
+  последним, default после rest запрещён.
+- Функции с non-simple parameter list помечаются `HasComplexParams`; VM создаёт
+  все имена параметров (включая вложенные в patterns) неинициализированными,
+  `arguments` в таком случае не mapped, `length` считается до первого
+  default/rest.
+- Compiler прологом параметров эмитит `opLoadArgument`/`opLoadRest` и
+  инициализацию pattern-ов через `opInitializeName`; defaults вычисляются
+  последовательно и видят только уже инициализированные параметры.
+- Array pattern использует length/index (array, string, array-like), array rest
+  собирается `opArrayRest`; object pattern использует own/inherited `Get`,
+  object rest — `opObjectRest` с массивом исключённых ключей.
+- Для стрелок pattern-параметры извлекаются из expression-формы и
+  нормализуются тем же `ParseBindingPattern`-подобным преобразованием.
+- Параметр, инициализируемый позже, при чтении из default остаётся
+  неинициализированным и даёт ReferenceError; наружу это исключение
+  выбрасывается без JS Error-value (как и другие TDZ-ошибки движка).
+- `eval(...args)`/`super(...args)` остаются без специальной spread-семантики.
+
+Реализовано и покрыто `params_es6.js`: defaults, rest, array/object/nested
+patterns, function length, arguments, arrows, методы и конструкторы классов.
+
+### 15.44. Destructuring declarations/assignments (M55)
+
+- `TJSVariableDeclarator.Target` хранит binding pattern; `TJSVariableStatement`
+  и hoisting собирают все имена pattern-а.
+- Compiler применяет единый `CompileBindingPattern`: identifiers через
+  store/initialize, массивы/объекты рекурсивно, defaults через проверку
+  `undefined`, rest через `opArrayRest`/`opObjectRest`.
+- `var/let/const [..] = ...` и `({a} = ...)` используют тот же механизм;
+  destructuring assignment сохраняет RHS как результат выражения.
+- `catch` поддерживает binding pattern через скрытое имя исключения и
+  последующую инициализацию pattern-а; `for-in` — через общий pattern-store.
+- Assignment patterns поддерживают identifiers и member targets (object/key
+  вычисляются после RHS, запись через `opPutPropDyn`).
+- Ограничение: computed key в object pattern с object rest вычисляется дважды
+  (для чтения и для списка исключённых ключей); `super.x` как assignment target
+  внутри pattern не поддержан.
+
+Реализовано и покрыто `destructuring.js`: var/let/const, assignment, defaults,
+rest, nested, member targets, catch и for-in; остальные тесты зелёные.
+
+### 15.45. Private brand-checking (M56)
+
+- Private names получают уникальный per-class ключ `$p<id>$#name`; compiler
+  отслеживает лексический стек private-имён, поэтому `obj.#x` вне класса —
+  CompileError, а вложенные функции/стрелки внутри класса видят имя.
+- Для каждого класса с private-элементами создаётся скрытый brand-ключ
+  `$p<id>$#brand`; instance-brand ставится в скрытом field initializer до
+  private-полей, static-brand — на constructor до static-полей/блоков.
+- Чтение/запись `.#x` и compound/update операции идут через
+  `opPrivateGet/opPrivatePut`: проверяется own brand, затем свойство.
+- `#x in obj` разбирается как отдельный `nkPrivateIn` и проверяет own brand и
+  наличие private-slot; private `delete` отклоняется.
+- Ограничения: brand-свойство видно через `Object.getOwnPropertyNames` под
+  внутренним именем (source-код не может его назвать); приватное поле,
+  прочитанное до его field-initializer, даёт `undefined`, а не отдельную
+  TDZ-ошибку; private computed names не являются частью грамматики.
+
+Реализовано и покрыто `class_private_brand.js`: чужой объект, наследование,
+static private, `#x in`, private methods/accessors, compound/update, внешний
+доступ через `'#x'`/`hasOwnProperty`, `delete` (CompileError) и вложенный класс;
+`class_private.js` и остальные тесты зелёные.
+
+### 15.46. Расширение отладчика (M57, реализовано)
+
+M14 остаётся базовым API, M57 расширил события, private-aware inspection и CLI.
+
+#### M57.1. События и private-aware debug eval
+
+- Добавлены `dprCall`, `dprReturn`, `dprThrow`; `dprException` означает
+  uncaught. `DebugPauseReason` содержит причину текущей паузы.
+- `DebugBreakOnCall` останавливает на входе в script-функцию (после binding
+  параметров), `DebugBreakOnReturn` — перед возвратом; доступны
+  `DebugReturnValue`, `DebugCurrentException`, а также locals/this на обоих
+  событиях.
+- `DebugBreakOnException` даёт first-chance паузу на каждом throw
+  (`dprThrow`); `DebugBreakOnUncaughtException` — только если ни в текущем,
+  ни во внешних кадрах нет `hkCatch` (`dprException`).
+- `TJSFunctionProto` хранит private source→target mapping. `DebugEvaluate`
+  импортирует mapping из прототипа кадра, поэтому `this.#x`/private methods
+  работают в debug expression внутри класса. `DebugGetVariable('#x')` и
+  `DebugSetVariable('#x')` читают/пишут private storage текущего `this`.
+- `DebugSourceText` отдаёт зарегистрированный исходник для CLI `list`.
+
+#### M57.2. Stepping и CLI
+
+- Step over/out проверены на class methods и `finally`: step over вызова
+  метода не входит в него; `return` внутри `try` останавливается в `finally`,
+  затем у вызывающего кадра. Глубина фреймов остаётся основным критерием.
+- CLI-команды: `info`, `frame <n>`, `l/locals [frame]`, `list [line]`,
+  `p/log <expr>`, `watch <expr>`, `unwatch <n>`, `watches`; выбранный кадр
+  используется `p/log/watch`.
+- При call/return/throw CLI печатает имя функции, return value или exception
+  value; watch-выражения печатаются на каждой паузе (лимит 16).
+- `tests/debug_test.lpr` покрывает call/return, first-chance/uncaught,
+  private-aware eval/get/set, step over class method и finally.
+  `debug_cli` покрывает info/list/frame/watch/log/locals/unwatch.
+
+Критерии выполнены: события call/return/throw/uncaught, private-aware
+eval/get/set, step over через классы/finally, новые CLI-команды; полный
+`run_tests.sh` зелёный.
+
+### 15.47. ES5.1 wrappers и совместимость (M58, реализовано)
+
+- `TJSStringObject`/`TJSNumberObject`/`TJSBooleanObject` хранят primitive
+  value; `new String/Number/Boolean` возвращают обёртку, вызов без `new` —
+  примитив. `Object(primitive)` делает ToObject.
+- String-обёртка имеет ES5 `length` и индексы (non-writable, индексы
+  enumerable/non-configurable), корректный `Object.keys`/descriptors.
+- `DefaultValue`/`ToBoolean` wrapper-ов не допускают рекурсию; `valueOf`/
+  `toString` String/Number/Boolean проверяют receiver и больше не коэрсят
+  чужой primitive.
+- Non-strict вызов с primitive `this` боксит его; strict сохраняет primitive.
+- `Object.prototype.toString` даёт ES5-теги для primitive/Null/Undefined/
+  wrappers, Error/TypeError, Math и JSON.
+- `Object.keys/getOwnPropertyNames` на примитивах дают TypeError;
+  `Object.prototype.valueOf/hasOwnProperty/propertyIsEnumerable` выполняют
+  ToObject; `preventExtensions/isSealed/isFrozen` обрабатывают non-object по
+  ES5.
+- `Number.prototype.toFixed` использует точное округление binary double;
+  `toExponential/toPrecision` нормализуют `e`/экспоненту, диапазоны digits и
+  дополняют нули по precision.
+- Array-like `length`/`apply`/`split` используют ES5 ToUint32 (0..2^32-1);
+  `sort` выносит `undefined` и holes в конец и валидирует comparator.
+- `Date.parse` валидирует диапазоны компонентов, timezone offset и `24:00`.
+- Остаточные ограничения: RegExp сохраняет отдельные legacy/Unicode-case
+  нюансы; Number fractional radix для radix ≠ 10 является
+  implementation-defined и ограничен разрядностью; `Date.parse` не принимает
+  расширенные/сокращённые ISO-формы вне ES5 core.
+
+Критерии: `wrappers_es5.js` и `es5_conformance.js` (call/new, valueOf/toString,
+Boolean false, length/индексы, descriptors, Object(...), primitive this, tags,
+exact toFixed, ToUint32 length, sort/split, Date validation) и полный
+`run_tests.sh` зелёный.
+
+### 15.48. Оптимизация bindings: NameId, sorted-index и direct stores (реализовано)
+
+- `TJSHeap.Names` — per-heap `TJSNameTable` (`UnicodeString -> NameId`,
+  hash 16 buckets, load factor 2.0); `NameId` уникален в heap и начинается с 1.
+- `ckName` хранит `NameId` и текст; `TJSBinding` хранит `NameId`.
+- `TJSBindingList` хранит исходный порядок (`FOrder`) и инкрементальный
+  sorted-index по `NameId`; при `N < 8` поиск линейный, затем binary search.
+- `TJSEnv.ResolveBindingEx` возвращает env и `TJSBinding`; hot-опкоды
+  используют `NameId` и не делают повторный `Find`.
+- `TJSNameReference` кэширует binding и версию env; add/delete binding-а
+  инвалидируют кэш. `TJSFunctionProto.ParamNameIds` и mapped `arguments`
+  также используют `NameId`.
+- `TJSFunctionProto.HasDynamicScope` вычисляется pre-scan-ом AST (с учётом
+  `with` и direct `eval`, но без тел вложенных функций). Если флаг не
+  установлен, identifier-assignment/update компилируются через
+  `opLoadName`/`opStoreName` без материализации `TJSNameReference`; иначе
+  сохраняется reference-путь, фиксирующий цель LHS до RHS.
+- По `tests/bench_bindings.lpr`: lookup `N=256` — ~68 нс для
+  `TJSBindingList` и ~128 нс для `env_get` (было ~3.4 мкс и ~7.25 мкс);
+  построение env — ~72 мкс (было ~655 мкс); JS-level `sum N=256` — 384 мс
+  вместо 2437 мс.
+- Property lookup, global/with и строковые динамические ключи остаются
+  строковыми; числовые array-index ключи оптимизированы отдельно (§15.49).
+- Подробные таблицы, методика и ограничения — `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+
+### 15.49. Числовой PropertyKey (реализовано)
+
+- `TJSValue.PropertyKey` для числа, являющегося каноническим array index
+  (целое `0…2^32−2`, включая `-0`), формирует строку через `IntToStr`.
+- Для дробных, отрицательных, `NaN`, `Infinity` и чисел вне диапазона
+  сохраняется общий `JSNumberToString`: его результат должен совпадать с
+  `ToString` по ES5.
+- Оптимизация не меняет property map и не обходит accessor-свойства:
+  `TJSArray.Get/Put` по-прежнему проверяют дескрипторы и `length`.
+- Эффект: `PropertyKey` в callgrind 47.44%→5.85% (`array`) и 36.58%→5.66%
+  (`property`); benchmark `array` 3.80×, `property` 3.11× от исходного
+  baseline. Проверка — `tests/cases/numeric_keys.js`.
+
+### 15.50. VM hot path и TList (реализовано)
+
+- `RunFrame` держит один `try` на серию инструкций; `InOpcode` различает
+  исключение из opcode и из debug/budget-подготовки, поэтому JS-обработчик
+  текущего кадра перехватывает только первые.
+- `DebugActive` инлайнится в горячем цикле; `DebugCheckInstruction`
+  вызывается только при активном отладчике.
+- `Code.Memory`/`Code.Size` кэшируются на входе в кадр; опкод и операнд
+  читаются напрямую, без `TJSChunk.ReadOp/ReadOperand` на каждой инструкции.
+- Hot accessors списков (`TJSValueList`, `TJSStringList`, `TJSBindingList`,
+  `TJSPropertyList`, `TJSConstantList`, `TJSLineList`, `TJSHandlerList`)
+  читают элементы через `List^[i]`; индексы валидируются вызывающим кодом.
+- `TJSChunk.LineIndexForPC` получает `PPointerList` один раз и не вызывает
+  `LineAt`/`TList.Get` на каждом шаге бинарного поиска.
+- `TJSVM.Push/Pop/Peek`, `TJSValueList` accessors и
+  `TJSBindingList.IndexLowerBound` помечены inline.
+- `TJSValueStack` (VM operand stack) использует `TList` только как буфер,
+  хранит явный `FUsed` и кэширует `PPointerList` в `FData`;
+  `Push`/`Pop`/`Truncate` не вызывают `Add`/`Delete`/`Notify`. Наследный
+  `TList.Count` у стека не используется.
+- `LineIndexForPC` кэширует `FLineData` и проверяет соседние записи от
+  последнего индекса перед бинарным поиском.
+- Эффект: SEH в callgrind 10–13%→5–8%; итоговый benchmark от baseline
+  `loop` 7.19×, `call` 8.97×, `bindings` 3.20×, `property` 6.04×,
+  `array` 7.22×, `regexp` 1.81×.
+
+### 15.51. Dense elements Array (реализовано)
+
+- `TJSArray` имеет dense-режим: `FDense=True`, элементы индексов в
+  `TJSValueList` (nil = hole); property map остаётся для неиндексных свойств.
+- Инвариант: dense-массив не содержит индексных свойств в `FProperties`;
+  holes/length/descriptors/accessors разрешены только в sparse-режиме.
+- `Properties` — getter; `GetOwnProperty`/`DefineDataProperty`/
+  `DefineAccessorProperty` virtual. descriptors/keys/for-in/freeze/seal/
+  spread materialize-ят dense-элементы в property map.
+- Dense Put/Delete поддерживают holes и length; индексы `>= 65536`,
+  non-extensible создание дыр, defineProperty/accessor и инспекция переводят
+  массив в sparse-режим. `TryGetDenseIndex` участвует в поиске по цепочке
+  прототипов.
+- `TJSArguments` принудительно sparse и переопределяет `GetIndex/PutIndex`;
+  `TraceChildren` трассирует dense-элементы, `Destroy` освобождает список.
+- VM `opGetPropDyn`/`opPutPropDyn` используют числовой `GetIndex/PutIndex`
+  без `PropertyKey`/строкового property map.
+- Эффект: `array` +28%, `property` +17%; проверка —
+  `tests/cases/dense_array.js`, полный Test262 8087/8087 + 15269/15269.
+
+### 15.52. Superinstructions (пилот реализован)
+
+- Формат остаётся 5 байт: 1 байт opcode + int32 operand; side-table для
+  нескольких операндов пока не вводится.
+- Первые fused-опкоды: `opPreIncName`/`opPreDecName`/`opPostIncName`/
+  `opPostDecName` и `opBitAndConst`/`opBitOrConst`.
+- `CompileUpdate` для identifier без dynamic scope эмитит один update-opcode
+  вместо цепочки `load_name/pos/dup/inc/store_name/pop`.
+- `CompileBinary` для `&`/`|` с числовым литеральным правым операндом
+  использует const-opcode без `load_const`.
+- Семантика ToNumber/ToInt32, strict/global binding errors и `arguments`
+  сохраняется; при `with`/direct eval остаётся старый reference-путь.
+- Опкодный профилировщик показывает, какие пары реально горячие; новые
+  opcodes добавляются только после замера.
+- Эффект: `loop` +18%, `property` +11%, `array` +12%; от baseline `loop`
+  8.25×, `array` 10.04×. Проверка — `tests/cases/superinstructions.js`,
+  полный Test262 8087/8087 + 15269/15269.
+
+### 15.53. Frame slots для locals/params (реализовано)
+
+- Включается только для функций с простыми уникальными параметрами и без
+  вложенных функций/классов, `with`/direct eval, `arguments`, try/catch,
+  for-in, lexical declarations и destructuring.
+- `TJSFunctionProto.UseLocalSlots`, `SlotNames`, `SlotNameIds`;
+  `TJSFrame.Slots` содержит params (в порядке параметров), затем hoisted var.
+- `opLoadSlot`/`opStoreSlot` и fused `opPre/PostInc/DecSlot`; nil-слот
+  означает `undefined`.
+- Для slot-функции `CallFunction` не создаёт локальный `TJSEnv`; `Env`
+  указывает на внешнее окружение. GC трассирует слоты кадра.
+- При включённом отладчике компилятор консервативно отключает slots, чтобы
+  `DebugLocal*`/`DebugEvaluate` продолжали работать через env.
+- Fused slot-опкоды: `load_slot2` (два slot-индекса в int32),
+  `store_slot_pop`, `store_slot_const_pop`, `store_slot_completion`,
+  `add_slot`, `add_slot2`, `bit_and/or_const_slot`.
+- Эффект: `bindings` +141% от env-slots и ещё +32% от fused slot,
+  `call` +40%/+5%, `loop` +29%; application `18.8→27.1` ticks/s. Проверка —
+  `tests/cases/local_slots.js`, `superinstructions.js`, полный Test262
+  8087/8087 + 15269/15269.
+
+### 15.54. Лимит памяти (реализовано)
+
+- `TJSHeap` ведёт приблизительный `MemoryUsed`/`PeakMemory` и принимает
+  `MemoryLimit` (0 = без лимита). `TJSEngine` экспортирует эти свойства и
+  `EJSMemoryLimitExceeded`.
+- Учитываются значения/строки, env, bindings, свойства `TJSPropertyMap` и
+  dense-слоты Array. Байт-код, host-память и RTL-накладные расходы не входят.
+- `NoteMemory` вызывается при регистрации значений/env, изменении свойств,
+  bindings и dense-массивов; при превышении лимита бросается исключение до
+  добавления очередной порции. Исключение не является `EJSThrow` и не
+  перехватывается JS `catch`.
+- Счётчики per-engine; после исключения host может сбросить лимит, вызвать
+  `CollectGarbage` и продолжить работу. Проверка — `tests/memory_test.lpr`.
+- Цена всегда включённого учёта — несколько процентов на allocation-heavy
+  benchmark; это осознанный trade-off ради защиты host-процесса.
+
+## 16. CLI
+
+```
+JScript file.js
+JScript -e "code"
+JScript --debug file.js # line-oriented CLI debugger
+JScript                 # REPL, если stdin интерактивный или подан pipe
+JScript -h | --help
+```
+
+- Исходник читается как UTF-8 и преобразуется в `UnicodeString`.
+- Глобальный `print(...)` — host-расширение, вывод UTF-8 с переводом строки.
+- Коды выхода: 0 — успех; 1 — JS-исключение, ошибка компиляции или IO;
+  2 — ошибка использования (неизвестный режим/нет кода для `-e`).
+- Синтаксические ошибки печатаются с именем файла, строкой и колонкой; ошибки
+  выполнения выводят значение/сообщение исключения.
+- Дополнительные аргументы после имени файла не используются.
+
+### CLI debugger
+
+- `JScript --debug file.js` (`-d`) включает `DebugEnabled`, паузу на входе и
+  `DebugBreakOnException`.
+- В паузе читаются команды stdin: `b line [cond]`, `d id`, `c/continue/run`,
+  `s/step`, `n/next`, `o/out`, `r line`, `bt`, `info`, `frame n`,
+  `l/locals [frame]`, `list [line]`, `p/log expr`, `watch expr`,
+  `unwatch n`, `watches`, `q`.
+- При остановке печатается reason и source:line:column; prompts `(dbg) ` только
+  на TTY. `q`/EOF раскручивают выполнение через внутренний `EDebugQuit`.
+
+### REPL
+
+- Без аргументов запускается REPL с одним `TJSEngine` на сессию; глобальные
+  `var`/функции сохраняются между введёнными фрагментами.
+- В интерактивном режиме печатаются prompts `js> ` и `...> `; при поданном
+  pipe prompts не печатаются, поэтому вывод детерминирован.
+- Завершённое выражение печатает completion value, если это не `undefined`.
+- Незавершённый ввод (открытые скобки, незакрытые строка/комментарий/regexp)
+  продолжается на следующей строке. Признак незавершённости определяется
+  пробным парсингом накопленного буфера и позицией `EJSSyntaxError` в конце
+  источника.
+- Ошибки не завершают REPL; они печатаются и сессия продолжается.
+- Команды: `.help`, `.exit`, `.quit`, `.clear` (сбросить контекст, создав новый
+  движок). Пустая строка игнорируется.
+- EOF исполняет оставшийся буфер (если он есть) и завершает сессию с кодом 0.
+
+## 17. Лексер, парсер, компилятор
+
+- Лексер: UnicodeString, позиция, строка/колонка; токены — классы.
+- Контекстные regex-литералы: парсер при необходимости вызывает `RescanRegExp`
+  в позиции выражения, чтобы `/` трактовался как деление или начало шаблона.
+- ASI: правила вставки `;` на основе переводов строк, `}`, EOF и ограничений грамматики.
+- Парсер: рекурсивный спуск с приоритетами; AST — классы, списки — `TJSNodeList`.
+- Компилятор `jscompiler.pas` обходит AST и генерирует `TJSFunctionProto`:
+  пролог hoisting, тела функций, переходы и инлайн-`finally`.
+- AST освобождается после компиляции; байт-код и прототипы живут в арене движка.
+
+## 18. Тестирование
+
+- `tests/cases/*.js` + `*.expected`; `tests/run_tests.sh` собирает CLI, сравнивает
+  stdout/stderr с эталонами, запускает `thread_test`, `gc_test`, `host_test`,
+  `deferred_test`, `debug_test`, `budget_test`, `events_test`, `protect_test`,
+  `fs_test`. ES5.1 Test262 запускается отдельно через
+  `tests/test262/run_es5.py` (полный прогон: 8087/8087 файлов,
+  15269/15269 запусков, timeout 40с).
+- Покрыто: литералы/операторы, функции и замыкания, циклы, объекты/массивы,
+  `for-in`, `with`, `switch`, `try/catch/finally`, get/set, дескрипторы,
+  freeze/seal, `eval`/`Function`, RegExp и строковые regex-методы, Date (UTC),
+  JSON, прототипы/`instanceof`, computed `++/--`, многопоточная изоляция.
+- Dev-утилиты: `tests/lexer_dump.lpr`, `tests/parser_test.lpr`,
+  `tests/compile_test.lpr` (собираются вручную через `fpc`, не входят в
+  автоматический прогон).
+- Date: `tests/cases/dates2.js` покрывает UTC-сеттеры, `getYear` и наличие
+  locale-методов; `dates3.js` — overflow-нормализацию, `dates4.js` — ISO
+  offsets/дроби.
+- GC-тесты: порог и авто-сборка, `Protect/Unprotect`, выживание замыканий,
+  освобождение прототипов, bound-функции, отложенная сборка в callback и при
+  исключении; отдельно `gc_test` прогоняется при сборке с `-dDEBUG_GC`.
+- `tests/host_test.lpr` (M12): свойства/методы Pascal-объекта, извлечённые
+  методы, GC, `DetachObject`, RTTI published-свойств.
+- `tests/deferred_test.lpr` (M13/M13.4/M17): очередь вызовов, timers,
+  отмена, ошибки, виртуальное время, GC-корни, глобальные
+  `setTimeout/setInterval/clear*`, cross-thread `PostCall`/`PostMessage`.
+- `arguments.js`: mapped/strict `arguments`, delete/length/callee.
+- `es5_extras.js`: `Object.create` со вторым аргументом,
+  `defineProperties`, locale-методы.
+- `tests/repl_input.txt` + `repl.expected`: pipe-сессия REPL с многострочной
+  функцией, completion value, ошибкой и `.exit`.
+- `tests/debug_cli_input.txt` + `debug_cli.expected`: pipe-сессия CLI-отладчика
+  с breakpoint/`p`/clear/continue (M28).
+- `tests/fs_test.lpr` (M16/M23): opt-in `fs.*`, sandbox/absolute/symlink,
+  read-only права, UTF-8, Disable/re-enable, извлечённые методы и async
+  callback-формы через `ProcessDeferred`.
+- `tests/budget_test.lpr`: `StepLimit`/`TimeLimitMs`/`EvalBudget`,
+  `RequestCancel`, бюджеты deferred/eval/debug.
+- `tests/events_test.lpr`: `RegisterEventHandler`/`EmitEvent`, подписчики,
+  ошибки и бюджет emit.
+- `tests/protect_test.lpr`: `DebugValueLifetime`, карантин и
+  `EJSValueLifetimeError`.
+- `tests/bench_bindings.lpr`: dev-замер binding lookup и структур
+  (`NameId`/sorted-index/hash); не входит в `run_tests.sh`.
+- `iterators_es6.js`, `template_es6.js`: `Symbol`/iterator protocol/`for-of`,
+  template literals/tagged templates/`strings.raw`.
+- `functions.js`: дополнительно duplicate parameters.
+- `define_property.js`: атрибуты, non-configurable, data/accessor,
+  невалидные дескрипторы и nonextensible (M18).
+- `numbers2.js`: дробные radix 2/8/16, binary-дробь, subnormal round-trip
+  (M19).
+- `regex2.js`: отрицательные class escapes, octal/`\B` в классе и `{2,1}` (M20).
+- `regex3.js`: multi-digit backrefs и legacy octal fallback (M21).
+- `exotic.js`: `Array.length` и mapped `arguments` в descriptor-пути (M22).
+- `unicode.js`: Unicode upper/lower, locale-формы, regex `/i` (M24).
+- `array_length.js`: полный ArraySetLength с non-configurable хвостом (M25).
+- `whitespace.js`: ES5 WhiteSpace в trim/regex и class ignoreCase (M26).
+- `special_case.js`: ß/ligatures/ŉ/ǰ и final sigma (M27).
+- `regex4.js`: полный backtracking alternation/quantifier/captures (M29).
+- `eval2.js`: direct/indirect eval через `opCallEval` (M30).
+- `array_generic.js`: array-like/arguments/holes и generic Array methods (M31).
+- `let_const.js`, `let_loop.js`, `classes.js`, `classes2.js`, `arrows.js`,
+  `new_target.js`, `super_computed.js`, `super_set.js`, `class_computed.js`,
+  `class_fields.js`, `class_fields_computed.js`, `class_static_block.js`,
+  `class_private.js`, `eval3.js`, `locale_number.js`: ES6 lexical bindings,
+  per-iteration let, classes/extends/super, arrows, `new.target`, computed super
+  и strict eval (M32–M39).
+- `tests/debug_test.lpr` (M14/M57): line/function/conditional/temporary/ignore
+  breakpoints, stepping/class/finally, call/return/throw/uncaught, stack,
+  locals/this, private get/set, debug eval,
+  exception pause и запрет `Evaluate`/GC во время паузы.
+- Регрессионные тесты добавляются на каждый исправленный дефект.
+
+## 19. Этапы
+
+- [x] M0. Документация, `compile.sh`, каркас модулей, `TJSValue`/объекты/арена/среда.
+- [x] M1. Лексер ES5.
+- [x] M2. AST + парсер ES5.1 (строгая валидация частично).
+- [x] M3. Байт-код (`jsopcode.pas`), компилятор, дизассемблер.
+- [x] M4. Стек VM, вызовы, замыкания, `arguments`, `try/catch/finally`.
+- [~] M5. Встроенные объекты: Object/Function/Array/String/Number/Boolean/Math/Error/JSON.
+- [~] M6. RegExp (базовый backtracking), строковые `match/search/replace/split`.
+- [x] M7. Date, `eval`, Function constructor; Date-сеттеры/locale добавлены позже.
+- [x] M8. CLI (`file`/`-e`/`-h`), REPL, API `TJSEngine`, тесты.
+- [x] M9. Ревизия заголовков всех модулей `src/*.pas`:
+  `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`, `jscompiler`, `jsvm`,
+  `jsdisasm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`, `jsregex`,
+  `jsengine` и `JScript.lpr`.
+- [x] M10. Ревизия комментариев к функциям и ключевым точкам алгоритмов
+  (VM, компилятор, свойства/дескрипторы, RegExp, Unicode, память).
+- [x] M11. Управление памятью: mark & sweep GC, `Protect/Unprotect`,
+  `CollectGarbage`, refcount прототипов, трассируемые bound-функции,
+  инвариант констант, безопасные точки VM.
+- [x] M12. Документированный API Pascal-объектов: wrapper, ручная регистрация
+  методов и свойств, `BindPublished` для published-свойств, `host_test`.
+- [x] M13. Очередь отложенных вызовов: `PostCall`/`PostMessage`,
+  `SetTimeout`/`SetInterval`, `ProcessDeferred`, GC-корни очереди,
+  `deferred_test`.
+- [x] M14. Отладчик: breakpoints, step into/over/out, run-to-line, stack,
+  переменные/get/set, `DebugEvaluate`, пауза по исключениям, `debug_test`.
+- [x] M15. ES5-пробелы: mapped/strict `arguments`, `Object.create` со вторым
+  аргументом, locale-методы Array/Number/Boolean/String, тесты `arguments`/
+  `es5_extras`.
+- [x] M16. Opt-in файловое расширение: `Enable/DisableFileSystem`, sandbox-root
+  и права, синхронный `fs.*`, UTF-8, `fs_test`. Async callback-формы
+  реализованы как M23.
+- [x] M17. Глобальные JS-таймеры `setTimeout/setInterval/clearTimeout/
+  clearInterval` поверх M13, тесты `deferred_test`.
+- [x] M18. Полный `DefineOwnProperty` для JS-дескрипторов: валидация,
+  сохранение атрибутов, non-configurable и data/accessor переходы,
+  `define_property.js`. Exotic Array/arguments — отдельная задача.
+- [x] M19. Точность `Number::toString`: дробные radix 2–36 и кратчайшая запись
+  subnormal, `numbers2.js`.
+- [x] M20. RegExp: отрицательные class escapes, `\B`/octal в классе,
+  валидация `{m,n}`, `regex2.js`.
+- [x] M21. RegExp: multi-digit backrefs и legacy octal fallback, `regex3.js`.
+- [x] M22. Exotic `Array.length`/mapped `arguments` в `DefineOwnProperty`,
+  `exotic.js`.
+- [x] M23. Async fs callback-формы поверх deferred-очереди, `fs_test`.
+- [x] M24. Unicode case mapping, locale-методы и regex `/i`, `unicode.js`.
+- [x] M25. Полный ArraySetLength с non-configurable хвостом, `array_length.js`.
+- [x] M26. ES5 WhiteSpace в trim/regex и class ignoreCase, `whitespace.js`.
+- [x] M27. Unicode special casing (`ß`/ligatures/final sigma), `special_case.js`.
+- [x] M28. CLI-отладчик `--debug`, pipe-тест.
+- [x] M29. Полный RegExp backtracking через continuations, `regex4.js`.
+- [x] M30. Direct/indirect eval (`opCallEval`/`IsEval`), `eval2.js`.
+- [x] M31. Generic Array methods/array-like и holes, `array_generic.js`.
+- [x] M32. let/const, блочные окружения и TDZ, `let_const.js`.
+- [x] M33. Классы без `extends/super`, `classes.js`.
+- [x] M34. Стрелочные функции, `arrows.js`.
+- [x] M35. `class extends/super`, `classes2.js`.
+- [x] M36. Per-iteration `let` bindings, `let_loop.js`.
+- [x] M37. `new.target`, `new_target.js`.
+- [x] M38. Computed super и receiver getters, `super_computed.js`.
+- [x] M39. Strict-наследование direct eval, `eval3.js`.
+- [x] M40. Date component normalization, `dates3.js`.
+- [x] M41. Date.parse offsets/fractions, `dates4.js`.
+- [x] M42. Computed class method names, `class_computed.js`.
+- [x] M43. Super setters, `super_set.js`.
+- [x] M44. Locale-number formatting, `locale_number.js`.
+- [x] M45. `++/-- super.x`, расширен `super_set.js`.
+- [x] M46. Class fields, `class_fields.js`.
+- [x] M47. Computed class fields, `class_fields_computed.js`.
+- [x] M48. Class static blocks, `class_static_block.js`.
+- [x] M49. super/class-name в static blocks, расширен `class_static_block.js`.
+- [x] M50. Private fields/methods (без brand-checking), `class_private.js`.
+- [x] M51. ES6 object literal shorthand/method/computed, `object_literal_es6.js`.
+- [x] M52. Array/object spread, `spread.js`.
+- [x] M53. Call/construct spread, `spread_call.js`.
+- [x] M54. ES6 default/rest/pattern параметры, `params_es6.js`.
+- [x] M55. Destructuring declarations/assignments, `destructuring.js`.
+- [x] M56. Private brand-checking и лексический private-scope, `class_private_brand.js`.
+- [x] M57. Отладчик: call/return/throw/uncaught events, private-aware eval,
+  step через class/finally, CLI info/frame/list/watch/log.
+- [x] M58. ES5.1 wrappers, boxing this, object tags/ToObject, exact
+  toFixed/toPrecision, ToUint32 length, sort/split/Date validation,
+  `wrappers_es5.js` + `es5_conformance.js`.
+- [x] Bindings performance: per-heap `TJSNameTable`/`NameId`, sorted-index,
+  `ResolveBindingEx`, Reference-кэш, `ParamNameIds`; benchmark
+  `bench_bindings`, см. §15.48. ES5.1 Test262 остаётся зелёным (round25).
+
+Критерий завершения каждого этапа: `./compile.sh` без ошибок и `./tests/run_tests.sh` зелёный.
+
+## 20. Риски
+
+- Точность `Number::toString` и разбора чисел.
+- Таймзоны, ISO-форматы и локали в `Date`.
+- Полнота и производительность RegExp, шаблоны замены.
+- Углы strict mode, ASI, hoisting и `arguments`.
+- STW-паузы GC и отсутствие поколений/инкрементальности в первой версии.
+- Контракт `Protect`: забытый `Unprotect` удерживает значение до `Destroy`.
+- M12: FPC не даёт method-RTTI — методы только вручную; published-свойства
+  ограничены простыми типами. Риск висячих Pascal-указателей при нарушении
+  контракта владения; извлечённые методы должны удерживать wrapper.
+- M13/M13.4/M17: бесконечная самоперепостановка callback-ов, ошибки в
+  таймерах; кросс-поточная постановка и GC-корни реализованы, но остальные
+  методы должны вызываться только из потока-владельца.
+- M14: точность source/line и step-семантики, реентерабельность debug callback,
+  безопасность изменения переменных и производительность debug hooks. Базовая
+  реализация покрыта `debug_test`; остаются ограничения из §15.4 (нативные
+  исключения вне VM, UI/протокол).
+- REPL: незавершённость ввода определяется эвристикой по позиции
+  `EJSSyntaxError` в конце буфера; редкие ошибки у EOF могут потребовать
+  дополнительную строку или `.clear`.
+- M16: sandbox/symlink-проверка реализована для Unix; на Windows symlink-выход
+  пока не проверяется. Async API (M23) откладывает только callback — сам I/O
+  синхронный, настоящий worker I/O не реализован. Остаются различия файловых
+  систем (регистр, права, атомарность rename).
+- Производительность линейных/хэш-структур на TList.
+- Сложность `DefineOwnProperty` и дескрипторов.
+- Корректность байт-кода: патчинг переходов, инлайн-`finally`, обработчики исключений.
+- Производительность property lookup/global/with, интерпретации байт-кода и call overhead.
+
+## 21. Журнал решений
+
+- 2026-12-11 — Цель: ECMA-262 5.1 (ES5, бывший ES3.1), полный объём.
+- 2026-12-11 — `TJSValue` реализуется классом; объекты — наследники.
+- 2026-12-11 — Память: арена движка с освобождением в `Destroy`; GC отложен.
+- 2026-12-11 — Строки: UTF-16 внутри, UTF-8 на границах.
+- 2026-12-11 — RegExp: собственный backtracking-движок.
+- 2026-12-11 — Коллекции: только наследники `TList`; без дженериков и динмассивов.
+- 2026-12-11 — Исходники в `src/`, CLI в корневом `JScript.lpr`.
+- 2026-12-11 — `compile.sh.orig` сохраняется как исходный скрипт сборки.
+- 2026-12-11 — Исполнение: компиляция AST в байт-код + стековая VM; AST-интерпретатора нет.
+- 2026-12-11 — Байт-код: упакованный поток (опкод + int32) в `TMemoryStream`.
+- 2026-12-11 — Переменные: динамическое разрешение по цепочке `TJSEnv`.
+- 2026-12-11 — `finally`: инлайн-дублирование; Pascal-исключения только для `throw`.
+- 2026-12-11 — Реализованы `jsopcode`, `jscompiler`, `jsvm`, `jsdisasm`.
+- 2026-12-11 — Публичный движок `TJSEngine`; добавлен многопоточный тест изоляции.
+- 2026-12-11 — Глобальные `var`/функции создают свойства глобального объекта.
+- 2026-12-11 — Реализованы JSON, Date, базовый RegExp и строковые regex-методы.
+- 2026-12-11 — `finally` выполняется и при `return`/`break`/`continue` (инлайн).
+- 2026-12-11 — Реализованы `eval`, `Function` constructor и completion value
+  последнего выражения программы.
+- 2026-12-11 — `TJSFunctionHost` связывает объектную модель с VM: геттеры/сеттеры
+  и `valueOf/toString` могут вызывать script-функции.
+- 2026-12-11 — Компилятор поддерживает get/set в объектных литералах.
+- 2026-12-11 — Script-функции получают `prototype` и `length`; исправлен порядок
+  создания `Function.prototype` (все функции наследуют его методы).
+- 2026-12-11 — Реализованы `Object.freeze/seal/preventExtensions` и checks,
+  а также computed `++/--` через `opRot4`.
+- 2026-12-11 — Введено обязательное правило: каждый модуль начинается с
+  комментария-заголовка; добавлен этап M9 (ревизия всех модулей).
+- 2026-12-11 — M9 выполнен: заголовки добавлены во все модули `src/*.pas`
+  и в `JScript.lpr`; сборка и тесты зелёные.
+- 2026-12-11 — Введено правило об обязательных комментариях к нетривиальным
+  функциям и ключевым точкам алгоритмов; добавлен этап M10.
+- 2026-12-11 — Публичный API: один класс `TJSEngine`; внутренние юниты скрыты.
+- 2026-12-11 — Несколько экземпляров движка в разных потоках; запрет глобального
+  изменяемого состояния.
+- 2026-12-12 — Документация актуализирована для нового чата: быстрый ориентир,
+  реальная структура модулей/тестов, уточнённые имена методов, известные
+  ограничения и приоритеты следующих задач.
+- 2026-12-12 — Память: принят точный stop-the-world mark & sweep GC; арена
+  освобождается сборщиком, а не только в `Destroy`.
+- 2026-12-12 — GC собирает `TJSValue`, `TJSEnv` и `TJSFunctionProto`; корни —
+  глобальный объект/окружение, стек VM, явные фреймы, прототипы, константы,
+  `Protect`-значения. Финализаторов нет, только деструкторы.
+- 2026-12-12 — Авто-GC включён по умолчанию, порог адаптивный по числу
+  аллокаций; safe points — обратные переходы и вызовы; внутри нативных вызовов
+  и при активном исключении сборка откладывается.
+- 2026-12-12 — Хост хранит `TJSValue` только через `Protect/Unprotect`;
+  токены `Int64`, вложенные, неизвестный токен — `EArgumentException`.
+  `CollectGarbage` публичный; из callback откладывается.
+- 2026-12-12 — `TJSFunctionProto` получил refcount; `TJSFunction` удерживает
+  прототип. `TJSConstant.Value` — только примитивы. Bound-функции перенесены
+  в `TJSFunction` (`jfkBound`) и трассируются GC.
+- 2026-12-12 — VM использует явный стек фреймов; это даёт GC корни активных
+  `This`, окружений, `arguments` и прототипов.
+- 2026-12-12 — M11 завершён: добавлены mark & sweep GC, `Protect/Unprotect`,
+  `CollectGarbage`, статистика GC, refcount прототипов, трассируемые
+  bound-функции и инвариант примитивных констант; тесты `gc_test` и `thread_test`
+  проходят.
+- 2026-12-12 — Принят план M12: API Pascal-объектов через `TJSEngine`.
+  Методы регистрируются вручную (в FPC нет переносимого method-RTTI);
+  published-свойства могут автоматизироваться через `TypInfo`. Движок не
+  владеет Pascal-объектом, wrapper — обычный GC-объект; контракт времени жизни,
+  `Protect` и трассировка owner-а описаны в §15.2.
+- 2026-12-12 — Принят план M13: per-engine очередь отложенных вызовов для
+  таймеров, сообщений и асинхронных callback-ов. Движок не запускает фоновые
+  потоки; хост вызывает `ProcessDeferred` в своём event loop. Очередь является
+  GC-корнем; ошибки callback-ов не ломают цикл; детали — §15.3.
+- 2026-12-12 — M10 завершён: добавлены комментарии к нетривиальным функциям и
+  ключевым точкам в `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`,
+  `jscompiler`, `jsvm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`,
+  `jsregex`, `jsdisasm`, `jsengine`; сборка и тесты зелёные.
+- 2026-12-12 — M12 реализован: `src/jshost.pas`, `WrapObject`, `BindProperty`,
+  `BindMethod`, `BindPublished`, `DetachObject`, value factory в `TJSEngine`;
+  `tests/host_test.lpr` проверяет методы, извлечённые функции, read-only,
+  `DetachObject` и RTTI published-свойств.
+- 2026-12-12 — M13 (ядро) реализовано: `src/jsdefer.pas`, `PostCall`,
+  `PostMessage`, `SetTimeout`, `SetInterval`, `ClearDeferred`,
+  `ProcessDeferred`, `NextDeferredDueMs`; очередь является GC-корнем;
+  `tests/deferred_test.lpr` проверяет timers, отмену, ошибки и виртуальное время.
+  На этом этапе глобальные JS-функции таймеров ещё не устанавливаются;
+  они добавлены позже в M17.
+- 2026-12-12 — Принят план M14: отладчик в `TJSEngine`/VM (breakpoints,
+  stepping, stack, variables, `DebugEvaluate`, exception pause). Отладка
+  выключена по умолчанию; подробности — §15.4.
+- 2026-12-12 — Date: реализованы локальные/UTC `set*`, `setYear` и
+  `toLocaleString/toLocaleDateString/toLocaleTimeString`; `getYear` приведён
+  к legacy `year - 1900`; добавлен `tests/cases/dates2.js`.
+- 2026-12-12 — M14 реализован: `src/jsdebug.pas`, debug-hooks VM, line/function/
+  conditional breakpoints, step into/over/out, run-to-line, exception pause,
+  стек/кадры, locals/this, get/set и `DebugEvaluate`; `tests/debug_test.lpr`
+  входит в `run_tests.sh`. Debug hooks выключены по умолчанию.
+- 2026-12-12 — Принят и реализован M15: mapped/strict `arguments`
+  (`TJSArguments`, delete/length/callee), второй аргумент `Object.create`/
+  `defineProperties` (все собственные имена и валидация дескрипторов) и
+  locale-методы Array/Number/Boolean/String; добавлены `arguments.js` и
+  `es5_extras.js`. Детали — §15.5.
+- 2026-12-12 — Реализован REPL: один движок на сессию, completion value,
+  многострочный ввод по незавершённому парсингу, `.help/.exit/.quit/.clear`,
+  prompts только на TTY; добавлены `-h/--help` и pipe-тест.
+- 2026-12-12 — Принято: настоящий worker/async I/O отложен по решению
+  пользователя; приоритет — ES5-пробелы. Очередь M13 остаётся без фоновых
+  потоков.
+- 2026-12-12 — Реализован M58: String/Number/Boolean wrappers, `Object(...)`,
+  non-strict this boxing, ES5 tags/ToObject, точный toFixed/toPrecision,
+  ToUint32 length/apply/split, sort holes/undefined, Date range validation;
+  добавлены `wrappers_es5.js` и `es5_conformance.js`.
+- 2026-12-12 — Реализован M57: `dprCall/dprReturn/dprThrow`, uncaught-pause,
+  `DebugReturnValue`/`DebugCurrentException`, private-aware `DebugEvaluate` и
+  get/set, CLI info/frame/list/watch/log; расширены `debug_test`/`debug_cli`.
+- 2026-12-12 — Реализован M56: unique private storage/brand-ключи, lexical
+  private-scope, `opPrivateGet/Put/In/Brand`, запрет внешнего доступа/delete;
+  добавлен `class_private_brand.js`.
+- 2026-12-12 — Реализованы M54/M55: default/rest/pattern-параметры,
+  destructuring declarations/assignments, catch/for-in patterns; добавлены
+  `params_es6.js` и `destructuring.js`.
+- 2026-12-12 — Реализован M53: call/construct spread через временный args
+  array; добавлен `spread_call.js`.
+- 2026-12-12 — Реализован M52: `...` в array/object literals, append/spread
+  opcodes и object copy; добавлен `spread.js`.
+- 2026-12-12 — Реализован M51: object shorthand, method shorthand и
+  computed keys; добавлен `object_literal_es6.js`.
+- 2026-12-12 — Реализован M50: `#private` fields/methods как non-enumerable
+  свойства; добавлен `class_private.js`.
+- 2026-12-12 — Реализован M49: class binding до static blocks и
+  `opSetHomeObject` для `super` из static block.
+- 2026-12-12 — Реализованы M47/M48: computed fields через hidden key scope и
+  static blocks как скрытая функция с this=class.
+- 2026-12-12 — Реализован M46: instance/static class fields, скрытый
+  `$fields` initializer; добавлен `class_fields.js`.
+- 2026-12-12 — Реализован M45: prefix/postfix `super.x`/`super[expr]`.
+- 2026-12-12 — Реализован M44: locale `Number.prototype.toLocaleString`
+  через RTL FormatFloat; добавлен `locale_number.js`.
+- 2026-12-12 — Реализован M43: `SetWithReceiver`, `opPutSuperProp/Dyn`,
+  compound super assignment; добавлен `super_set.js`.
+- 2026-12-12 — Реализован M42: computed class method/static/get/set и
+  `opDefine*Dyn`; добавлен `class_computed.js`.
+- 2026-12-12 — Реализован M41: Date.parse `Z/±HH:MM` и длинные дробные
+  секунды; добавлен `dates4.js`.
+- 2026-12-12 — Реализован M40: ES5 MakeDay/MakeTime normalization через
+  DaysFromCivil; добавлен `dates3.js`.
+- 2026-12-12 — Реализован M39: strict-context parser/eval, direct eval this;
+  добавлен `eval3.js`.
+- 2026-12-12 — Реализован M38: `opLoadSuperPropDyn`, `GetWithReceiver` для
+  super-getters; добавлен `super_computed.js`.
+- 2026-12-12 — Реализован M37: `new.target` через frame/arrow capture;
+  добавлен `new_target.js`.
+- 2026-12-12 — Реализован M36: `opRenewLexScope`, per-iteration let в for/
+  for-in; добавлен `let_loop.js`.
+- 2026-12-12 — Реализован M35: `class extends/super`, HomeObject,
+  prototype-chain lowering, default derived constructor; добавлен `classes2.js`.
+- 2026-12-12 — Реализованы M32/M33/M34: let/const + block env/TDZ, классы
+  без extends/super и стрелочные функции с lexical this/arguments; добавлены
+  `let_const.js`, `classes.js`, `arrows.js`.
+- 2026-12-12 — Реализован M31: generic Array methods для array-like/arguments,
+  пропуск holes в callback-методах и generic push/pop/join; добавлен
+  `array_generic.js`.
+- 2026-12-12 — Реализован M30: `opCallEval`, `TJSFunction.IsEval`,
+  direct eval в текущем env, indirect/alias/`eval.call` в глобальном;
+  добавлен `eval2.js`.
+- 2026-12-12 — Реализован M29: continuation-passing matcher, полный
+  backtracking alternatives/groups/quantifiers, сброс captures между итерациями;
+  добавлен `regex4.js`.
+- 2026-12-12 — Реализован M28: `JScript --debug`/`-d`, line-oriented команды
+  поверх debug API, `EDebugQuit`, pipe-тест `debug_cli`.
+- 2026-12-12 — Реализован M27: минимальный Unicode SpecialCasing
+  (ß/ligatures/ŉ/ǰ/final sigma) поверх simple mapping; добавлен
+  `special_case.js`.
+- 2026-12-12 — Реализован M26: полный ES5 WhiteSpace в trim/ToNumber и
+  regex `\s/\S`, исправлен class ignoreCase; добавлен `whitespace.js`.
+- 2026-12-12 — Реализован M25: полный ArraySetLength с остановкой на
+  non-configurable индексе, частичным truncate, AThrow и обновлением mapping
+  arguments; добавлен `array_length.js`.
+- 2026-12-12 — Реализован M24: RTL Unicode simple case mapping
+  (`cwstring`/`UnicodeUpperCase/LowerCase`), locale-формы, `UnicodeCompareText`
+  и regex `/i`; добавлен `unicode.js`.
+- 2026-12-12 — Реализован M23: async callback-формы `fs.*` через
+  deferred-очередь, без фоновых потоков; операция синхронная, callback
+  отложенный. Покрыто `fs_test`.
+- 2026-12-12 — Реализован M22: `TJSArray.LengthWritable`, exotic
+  `Array.length` в getOwnPropertyDescriptor/getOwnPropertyNames/freeze/seal,
+  hook `PropertyDefined` для mapped `arguments`; добавлен `exotic.js`.
+- 2026-12-12 — Реализован M21: multi-digit backrefs и legacy octal fallback
+  через предварительный подсчёт capturing groups; добавлен `regex3.js`.
+- 2026-12-12 — Реализован M20: отрицательные `\D/\W/\S` внутри `[...]`,
+  `\B`/octal в классе и валидация `{m,n}`; добавлен `regex2.js`. Multi-digit
+  backrefs и полный legacy-fallback остаются отдельной задачей.
+- 2026-12-12 — Реализован M19: дробные `radix` 2–36 (целая часть длинным
+  делением, точные степени двойки), кратчайшая round-trip запись subnormal;
+  добавлен `numbers2.js`.
+- 2026-12-12 — Реализован M18: полный `DefineOwnProperty` для
+  `Object.defineProperty/defineProperties/create` с сохранением атрибутов,
+  валидацией дескрипторов, SameValue и ES5-переходами; тест
+  `define_property.js`. Exotic Array/arguments — отдельная задача.
+- 2026-12-12 — Реализован M17: глобальные `setTimeout/setInterval/
+  clearTimeout/clearInterval` поверх per-engine deferred-очереди, без фоновых
+  потоков; token-ы числовые, аргументы/очистка/ошибки покрыты `deferred_test`.
+  CLI/REPL callback-и не крутят — нужен `ProcessDeferred` хоста.
+- 2026-12-12 — Реализован M16 (синхронное ядро): `src/jsfs.pas`,
+  `Enable/DisableFileSystem`, per-engine sandbox-root и права, `fs.readFile/
+  writeFile/appendFile/exists/stat/remove/rename/mkdir/rmdir/readDir`,
+  UTF-8 и `fs_test`. Async callback-формы позже реализованы как M23; без
+  включения файловых глобалов нет.
+- 2026-12-12 — Исправлена таблица строк: при совпадении PC нескольких меток
+  (блок/try и первый оператор) сохраняется более поздняя внутренняя метка;
+  это улучшило source/line для breakpoint-ов и исключений.
+
+- 2026-12-12 — ES5.1-срез Test262 полностью зелёный: 8087/8087 файлов
+  (15269/15269 запусков, отчёт `tests/test262/report-es5-round25.json`).
+  Исправлены: выбор innermost try-обработчика по `TryStart` и глубина стека
+  try; вложенные catch-окружения; `finally` с `return/continue`; `for-in`
+  (затенение non-enumerable, удаление во время обхода); метки циклов;
+  Array.length/index в `defineProperty`; `SameValue` для `±0`; наследование
+  non-writable через прототип; strict-eval-окружения; `caller/arguments`
+  strict-функций; `arguments`/ErrorPrototype/getPrototypeOf; `concat`
+  generic-семантика; postfix `++/--` ToNumber; String slice/substring/
+  split/trim; unicode-escape в идентификаторах; NBSP/line terminators;
+  комментарии в конце eval-исходника. Дополнительно: Reference/PutValue для
+  `with`/eval, completion values циклов/eval, CreateDataProperty для литералов,
+  arguments length/indices, generic Array ToLength, ES-остаток и порядок
+  ToNumber, полный SpecialCasing для toUpperCase/toLowerCase, RegExp
+  lastIndex/exec без аргументов/SyntaxError квантификаторов, TimeClip и
+  Date-функция без аргументов, `\u{...}`, raw-режим Test262, timeout 20с.
+  Дополнительно закрыты: экстремальные годы Date Annex B (custom civil
+  conversion), атомарный positive lookahead, backreference-captures и
+  stack-переполнение XML-regexp (уменьшен TRegCaps), стресс-тесты проходят
+  при timeout 40с. Реализованы бюджеты исполнения и отмена
+  (`StepLimit`/`EvalBudget`/`TimeLimitMs`, `EJSBudgetExceeded`,
+  `RequestCancel`/`ResetCancel`) с проверками в safe points VM и
+  `ProcessDeferred`/`DebugEvaluate`; добавлен `budget_test`. Реализован API
+  хост-событий (`RegisterEventHandler`/`EmitEvent`) с `events_test`.
+  Реализован debug-контроль жизни значений (`DebugValueLifetime`,
+  карантин, `EJSValueLifetimeError`) с `protect_test`. Реализованы `Symbol`,
+  iterator protocol и `for-of` для Array/String/arguments/пользовательских
+  iterable; добавлен `iterators_es6.js`. Реализованы template literals
+  (интерполяция, raw/cooked, nested и tagged) с `template_es6.js`.
+  Debug API получил `DebugLocalState`/`DebugVariableState` (TDZ vs missing),
+  задокументирован контракт `DetachObject`/`UserData`. Оптимизирован горячий
+  путь строк: бинарный поиск и кэш диапазона PC->line, `LineForPC` больше не
+  вызывается на каждой инструкции. Реализован M13.4:
+  `PostCall`/`PostMessage` защищены критической секцией и допускают
+  кросс-поточную постановку при предварительном `Protect` значений.
+  Реализована оптимизация bindings: per-heap `TJSNameTable`/`NameId`,
+  `TJSBinding.NameId`, `TJSBindingList` с инкрементальным sorted-index,
+  `TJSEnv.ResolveBindingEx` без повторного `Find`, кэш Reference с версией env,
+  `ParamNameIds` у `TJSFunctionProto`, `TJSArguments` с NameId. По benchmark
+  `tests/bench_bindings.lpr` lookup `N=256` снизился с ~3.4 мкс до ~68 нс для
+  `TJSBindingList` и ~128 нс для `env_get`; построение env — с ~655 мкс до
+  ~72 мкс. JS-level `sum N=256` ускорился с 2437 мс до 384 мс. Test262
+  остаётся зелёным (8087/8087 файлов, 15269/15269 запусков); детали —
+  `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+
+- 2026-12-13 — Продуктовая обвязка: `README.md`, MIT `LICENSE`,
+  `.gitignore`, GitHub Actions CI и `scripts/package_release.sh`
+  (дата-версия, прогон тестов, архив с `src/docs/bench/tests` и SHA-256).
+  Проверены `./compile.sh`, `./tests/run_tests.sh` и release-архив
+  `dist/jscript-2026.12.13-linux-x86_64.tar.gz`. Добавлен кросс-движковый
+  benchmark `bench/bench.js` + `bench/run_compare.py` (loop/call/bindings/
+  property/array/regexp, `ops/sec`, median по запускам); проверен на JScript
+  и Node, внешние движки подхватываются при наличии. Node используется как
+  JIT-верхняя граница, а не как честное сравнение с интерпретаторами.
+- 2026-12-13 — Профилирование: обнаружено загрязнение первых категорийных
+  скриптов общим setup `propertyObject`/`propertyArray`; данные пересняты
+  чистыми `prof2`/`cg2`. Callgrind подтвердил `TJSNameReference` (36.99% в
+  `loop`), `PropertyKey` (29.97% в `array`), `MakeArguments` (27.49% в
+  `call`) и SEH (8.52–11.48%). Принят кандидат 0: direct binding stores без
+  `TJSNameReference` для функций без `with`/direct `eval`; динамическое
+  окружение определяется pre-scan-ом AST. Детали и порядок дальнейших
+  оптимизаций — `docs/PERFORMANCE_PROFILING.md`, §22.2 п. 3.
+- 2026-12-13 — Кандидат 0 внедрён: `TJSFunctionProto.HasDynamicScope`,
+  pre-scan `with`/direct `eval`, direct `opLoadName`/`opStoreName` для
+  identifier-assignment/update. Benchmark median: `loop` 3.34×, `property`
+  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×;
+  повторный callgrind не содержит `TJSNameReference`. Повторный perf:
+  IPC 1.57→1.72, cache-references 285.6M→173.6M, cache-misses 127.1M→55.9M
+  (44.52%→32.22%). `./tests/run_tests.sh` и Test262 8087/8087 + 15269/15269
+  зелёные.
+- 2026-12-13 — Кандидат 1 внедрён: `TJSValue.PropertyKey` форматирует
+  канонический array index (`0…2^32−2`, целое, включая `-0`) через
+  `IntToStr`, остальные числа идут через `JSNumberToString`. Callgrind:
+  `PropertyKey` 47.44%→5.85% (`array`) и 36.58%→5.66% (`property`).
+  Benchmark: `array` +89%, `property` +40%; от baseline `array` 3.80×,
+  `property` 3.11×. `tests/cases/numeric_keys.js`, `run_tests.sh` и Test262
+  зелёные.
+- 2026-12-13 — Кандидат 2 внедрён: `TJSFunctionProto.NeedsArguments`,
+  компилятор отмечает `arguments`/`typeof`/targets/delete/for-in, arrows
+  наследуют owner, direct eval/with форсируют флаг; отладчик создаёт
+  `arguments` в кадре. `MakeArguments` исчез из `call`/`bindings`.
+  Benchmark: `call` 46 023→167 494 (3.64×), `bindings` 14 895→20 480
+  (1.38×); от baseline `call` 5.42×. `tests/cases/lazy_arguments.js`,
+  `run_tests.sh` и Test262 зелёные.
+- 2026-12-13 — Кандидат 3, часть 1: `RunFrame` инлайнит проверку
+  `FDebugger/Enabled/Suppress/Paused` и вызывает `DebugCheckInstruction`
+  только при активном отладчике. Benchmark +7–10% во всех категориях, кроме
+  `regexp` (+3%); от baseline `loop` 3.79×, `call` 5.91×, `array` 4.17×.
+  `run_tests.sh`, `debug_cli`/`debug_test` и Test262 зелёные.
+- 2026-12-13 — Кандидат 3 завершён: один frame-level `try` вместо
+  per-instruction; `InOpcode` не даёт JS-обработчику перехватывать
+  debug/budget-исключения. Callgrind SEH 10–13%→5–8%, benchmark +2…5%.
+- 2026-12-13 — Hot accessors `TList` (`TJSValueList`, line/constant/handler/
+  property/binding списки) читают `List^[i]`; `LineIndexForPC` использует
+  `PPointerList`; `RunFrame` читает опкод/операнд напрямую.
+- 2026-12-13 — `TJSValueStack` кэширует `PPointerList`, line lookup получил
+  hint и `FLineData`, stack-методы inline. Итог от baseline: `loop` 7.19×,
+  `call` 8.97×, `bindings` 3.20×, `property` 6.04×, `array` 7.22×,
+  `regexp` 1.81×. Финальный perf: IPC 1.57→1.74, cache-references
+  285.6M→208.7M, cache-misses 127.1M→26.1M (44.52%→12.50%).
+  `run_tests.sh` и Test262 8087/8087 + 15269/15269 зелёные.
+- 2026-12-13 — Dense elements Array: `FDense`/`FElements`, числовой
+  `GetIndex/PutIndex` в VM, materialize для descriptors/keys/for-in/freeze/
+  seal и fallback на property map; `TJSArguments` остаётся sparse. Benchmark
+  `array` 256 000→327 680, `property` 242 846→284 444; от baseline `array`
+  8.96×, `property` 6.99×. Финальный perf: IPC 1.57→1.76, cache-misses
+  44.52%→10.49%. `dense_array.js`, `run_tests.sh` и Test262 зелёные.
+- 2026-12-13 — Добавлен opt-in опкодный профилировщик `JS_OP_PROFILE`
+  (`-dJS_OP_PROFILE`, per-VM counts) и `bench/op_profile_report.py`;
+  собраны opcode/pair-профили по категориям. Обычная сборка счётчиков не
+  содержит; Test262 остаётся зелёным.
+- 2026-12-13 — Пилот superinstructions: fused update-opcodes и
+  `bit_and/or_const` без смены 5-байтового формата. Benchmark `loop` +18%,
+  `property` +11%, `array` +12%; от baseline `loop` 8.25×, `array` 10.04×.
+  `superinstructions.js`, `run_tests.sh` и Test262 зелёные.
+- 2026-12-13 — Frame slots для locals/params: `UseLocalSlots`/`SlotNames`,
+  `TJSFrame.Slots`, `opLoad/StoreSlot` и fused slot update; простые функции
+  больше не создают локальный env/binding. Benchmark `loop` +29%, `call`
+  +40%, `bindings` +141%; app 18.8→27.0 ticks/s. `local_slots.js`,
+  `run_tests.sh` и Test262 зелёные.
+- 2026-12-13 — Fused slot-опкоды: `load_slot2`, `store_slot_pop`,
+  `store_slot_const_pop`, `store_slot_completion`, `add_slot`, `add_slot2`,
+  `bit_and/or_const_slot`. `bindings` ещё +32%, `call` +5%, `loop` +3%;
+  app 27.0→27.1. Fused compare/jump проверен и откатан: нестабильный,
+  местами худший application-результат. `run_tests.sh` и Test262 зелёные.
+- 2026-12-13 — Добавлен per-engine `MemoryLimit`/`MemoryUsed`/`PeakMemory`
+  и `EJSMemoryLimitExceeded`; учитываются values/strings/env/bindings/
+  свойства/dense-слоты. Allocation-heavy benchmark замедлился на несколько
+  процентов, зато скрипт не может бесконечно съесть JS-heap. `memory_test`.
+
+## 22. Текущее состояние реализации (обновлено 2026-12-13)
+
+Реализовано и покрыто тестами (`tests/run_tests.sh`):
+
+- Template literals: interpolation, raw/cooked, nested, tagged templates с
+  `strings.raw` и замороженными массивами; проверено `template_es6.js`.
+- Cross-thread `PostCall`/`PostMessage`: очередь под критической секцией,
+  значения должны быть предварительно защищены `Protect`; проверено
+  `deferred_test`.
+- `Symbol`/iterator protocol/`for-of`: primitive Symbol, `Symbol.iterator`,
+  Array/String/arguments iterators, custom iterables, закрытие на break/return;
+  проверено `iterators_es6.js`.
+- Debug API различает `dvsValue`/`dvsMissing`/`dvsUninitialized` через
+  `DebugLocalState`/`DebugVariableState`; проверено `debug_test`.
+- Debug-контроль жизни `TJSValue`: `DebugValueLifetime` + карантин и
+  `EJSValueLifetimeError` для обнаружения забытого `Protect`; проверено
+  `protect_test`.
+- Хост-события: `RegisterEventHandler`/`UnregisterEventHandler`/`EmitEvent`/
+  `ClearEventHandlers`, подписчики — GC-корни; проверено `events_test`.
+- Бюджеты исполнения: `StepLimit`/`EvalBudget`, `TimeLimitMs`, `EJSBudgetExceeded`,
+  `RequestCancel`/`ResetCancel`; проверки в safe points VM и `ProcessDeferred`/
+  `DebugEvaluate`; проверено `budget_test`.
+- Лимит памяти: `MemoryLimit`/`MemoryUsed`/`PeakMemory`,
+  `EJSMemoryLimitExceeded`, per-engine приблизительный учёт values/strings/env/
+  bindings/свойств/dense; проверено `memory_test`.
+- ES5.1 Test262: 8087/8087 файлов и 15269/15269 запусков;
+  актуальный отчёт `tests/test262/report-es5-round25.json`. Открытых падений нет;
+  дальнейшие работы — property lookup/global/with, call overhead и поддержание
+  полного прогона Test262.
+
+- Отладчик M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
+  stack/locals/this, get/set, `DebugEvaluate`, exception pause; выключен по
+  умолчанию.
+- M15: mapped/strict `arguments`, `Object.create` со вторым аргументом,
+  `Object.defineProperties` по всем собственным именам, locale-методы
+  Array/Number/Boolean/String; проверено `arguments.js` и `es5_extras.js`.
+- M16: opt-in файловый I/O через `EnableFileSystem`/`DisableFileSystem`,
+  `fs.*` с sandbox-root и правами, UTF-8; проверено `fs_test`.
+- M17: глобальные JS-timers `setTimeout/setInterval/clearTimeout/
+  clearInterval` поверх M13; проверено `deferred_test`.
+- M18: полный `DefineOwnProperty` для JS-дескрипторов; проверено
+  `define_property.js`.
+- M19: дробные radix 2–36 и кратчайшая subnormal-запись в
+  `Number::toString`; проверено `numbers2.js`.
+- M20: отрицательные class escapes, `\B`/octal в классе и валидация
+  `{m,n}`; проверено `regex2.js`.
+- M21: multi-digit backrefs и legacy octal fallback; проверено `regex3.js`.
+- M22: `Array.length` и mapped `arguments` в descriptor-пути; проверено
+  `exotic.js`.
+- M23: async callback-формы `fs.*` поверх deferred-очереди; проверено
+  `fs_test`.
+- M24: Unicode simple case mapping, locale-формы и regex `/i`; проверено
+  `unicode.js`.
+- M25: полный ArraySetLength; проверено `array_length.js`.
+- M26: ES5 WhiteSpace и class ignoreCase; проверено `whitespace.js`.
+- M27: Unicode SpecialCasing; проверено `special_case.js`.
+- M28: CLI-отладчик `--debug`; проверено `debug_cli`.
+- M29: полный RegExp backtracking; проверено `regex4.js` и Node-корпусом.
+- M30: direct/indirect eval; проверено `eval2.js`.
+- M31: generic Array methods и holes; проверено `array_generic.js`.
+- M32: let/const и блочные окружения; проверено `let_const.js`.
+- M33: классы без extends/super; проверено `classes.js`.
+- M34: стрелочные функции; проверено `arrows.js`.
+- M35: class extends/super; проверено `classes2.js`.
+- M36: per-iteration let; проверено `let_loop.js`.
+- M37: `new.target`; проверено `new_target.js`.
+- M38: computed super и receiver getters; проверено `super_computed.js`.
+- M39: strict-наследование direct eval; проверено `eval3.js`.
+- M40: Date component normalization; проверено `dates3.js`.
+- M41: Date.parse offsets/fractions; проверено `dates4.js`.
+- M42: computed class methods; проверено `class_computed.js`.
+- M43: super setters; проверено `super_set.js`.
+- M44: locale-number formatting; проверено `locale_number.js`.
+- M45: `++/-- super.x`; проверено `super_set.js`.
+- M46: class fields; проверено `class_fields.js`.
+- M47: computed class fields; проверено `class_fields_computed.js`.
+- M48: class static blocks; проверено `class_static_block.js`.
+- M49: super/class-name в static blocks; проверено `class_static_block.js`.
+- M50: private fields/methods; проверено `class_private.js`.
+- M51: ES6 object literal enhancements; проверено `object_literal_es6.js`.
+- M52: array/object spread; проверено `spread.js`.
+- M53: call/construct spread; проверено `spread_call.js`.
+- M54: default/rest/pattern параметры; проверено `params_es6.js`.
+- M55: destructuring declarations/assignments/catch/for-in; проверено
+  `destructuring.js`.
+- M56: private brand-checking, private-scope и `#x in`; проверено
+  `class_private_brand.js`.
+- M57: отладочные события, private-aware eval/get/set, CLI-команды;
+  проверено `debug_test`/`debug_cli`.
+- M58: ES5.1 wrappers/ToObject/this boxing/tags/toFixed/ToUint32/Date/sort;
+  проверено `wrappers_es5.js` и `es5_conformance.js`.
+- Лексер ES5: литералы, строки/escape, regex-контекст, ASI, Unicode-пробелы.
+- Парсер ES5.1: операторы, функции, объекты/массивы, get/set, `switch`,
+  `try/catch/finally`, `with`, метки, `for-in`, strict-проверки.
+- Компилятор в байт-код, патчинг переходов, hoisting, инлайн-`finally`
+  (включая `return`/`break`/`continue`), get/set-литералы, computed `++/--`,
+  дизассемблер.
+- Стековая VM: окружения, замыкания, mapped `arguments` в non-strict и
+  poison `callee` в strict, вызовы/конструкторы, обработчики исключений,
+  `with`, `for-in`, `TJSFunctionHost` для вызова script-функций.
+- Встроенные объекты: Object (descriptors, keys, create, getPrototypeOf,
+  freeze/seal/preventExtensions), Function (`call/apply/bind/toString`),
+  Array (основные методы), String (включая regex-методы), Number, Boolean,
+  Math, Error, JSON, Date (UTC/getters), RegExp, URI-кодирование,
+  `escape/unescape`.
+- Глобальные функции: `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `eval`,
+  `print`; `Function` constructor; completion value последнего выражения.
+- `TJSEngine` — единственный публичный класс; изоляция экземпляров проверена
+  многопоточным тестом (`tests/thread_test.lpr`).
+- API Pascal-объектов (M12): `WrapObject/BindProperty/BindMethod/BindPublished/
+  DetachObject`, value factory; проверено `tests/host_test.lpr`.
+- Память: точный mark & sweep GC значений и окружений, `Protect/Unprotect`,
+  `CollectGarbage`, статистика, refcount прототипов, трассируемые bound-функции,
+  явный стек фреймов VM; `tests/gc_test.lpr` проверяет сборку и время жизни.
+- CLI: `JScript file.js`, `JScript -e "code"`, `JScript --debug file.js`,
+  `JScript -h|--help`, REPL без аргументов и line-oriented CLI-отладчик
+  (pipe-тесты `repl`, `debug_cli`).
+- Все модули `src/*.pas` и CLI имеют заголовочные комментарии; M10 завершён:
+  нетривиальные функции и ключевые алгоритмы прокомментированы.
+- String/Number/Boolean wrappers M58; `wrappers_es5.js` и
+  `es5_conformance.js` входят в suite.
+
+Известные ограничения:
+
+- Direct/indirect `eval` различимы по call-site (M30), strict-контекст direct
+  eval передаётся из текущего frame (M39).
+- Strict eval создаёт отдельное декларативное окружение; non-strict eval
+  разделяет окружение вызывающего/глобальное по правилам ES5.
+- `Number.prototype.toLocaleString` использует RTL locale-форматирование;
+  `Boolean.prototype.toLocaleString` эквивалентен `toString`. Числовой формат
+  зависит от системной locale и остаётся implementation-defined по ES5.
+- Unicode case mapping покрывает основные SpecialCasing (ß/ligatures/ŉ/ǰ/final
+  sigma), но не полный набор Unicode и не турецкие locale-правила.
+- Date: `set*`, locale-методы, overflow-нормализация, ISO offsets/дроби,
+  валидация диапазонов и `24:00` реализованы; расширенные/сокращённые
+  non-ES5 ISO-формы `Date.parse` остаются ограниченными.
+- `Object.defineProperty`/`defineProperties`/`create` реализуют полный
+  `DefineOneProperty`, включая `Array.length`, mapped `arguments` и
+  ArraySetLength с остановкой на non-configurable индексе.
+- RegExp: не все редкие углы ES5 (special casing, отдельные legacy-escape,
+  performance на больших backtracking-шаблонах).
+- `Number::toString`/`toFixed`/`toPrecision` точны для decimal binary double;
+  для дробных radix (кроме 10) запись implementation-defined и ограничена
+  32 разрядами.
+- GC реализован как stop-the-world mark & sweep; поколений и инкрементальности
+  нет. Сборка идёт в safe points (обратные переходы, call/construct), внутри
+  нативных вызовов и активного исключения откладывается.
+- `TJSValue`/`TJSEnv` собираются GC; `TJSFunctionProto` учитываются refcount-ом
+  и освобождаются на границах `Evaluate`/GC; bound-функции трассируются.
+- Память примитивов переиспользуется через ограниченный free-list; большие
+  строки освобождаются при попадании в free-list.
+- Производительность bindings оптимизирована: `NameId`, инкрементальный
+  sorted-index, единый lookup и Reference-кэш (см.
+  `docs/BINDING_LOOKUP_PERFORMANCE.md`). Direct binding stores (§15.48),
+  числовой array-index `PropertyKey` (§15.49), lazy `arguments`, frame-level
+  SEH, прямой доступ к `TList`, inline-декодирование, dense Array (§15.51),
+  superinstructions (§15.52), frame slots (§15.53) и MemoryLimit (§15.54)
+  внедрены. Property lookup/global/with и строковые динамические ключи
+  остаются строковыми; главные оставшиеся ограничения — GC/allocator,
+  shape/inline caches и backtracking RegExp.
+
+Ближайшие задачи (в порядке приоритета):
+
+1. Продуктовая обвязка: README, LICENSE, CI, воспроизводимый release-
+   артефакт и публикация (см. §22.2, п. 1).
+2. Кросс-движковые бенчмарки: первый срез на Duktape/QuickJS/MuJS/BESEN/
+   Node выполнен, отчёт — `docs/CROSS_ENGINE_BENCHMARKS.md` (см. §22.2, п. 2).
+3. Performance: direct stores, `PropertyKey`, lazy `arguments`, frame-level
+   SEH, inline-декодирование, dense Array, superinstructions, frame slots,
+   fused slot-опкоды и MemoryLimit внедрены (см. §22.2 п. 3 и
+   `docs/PERFORMANCE_PROFILING.md`). Этап крупных оптимизаций завершён;
+   новые — только по реальному профилю. Bindings-создание для простых
+   функций больше не использует env (`§15.53`), lookup-и оптимизированы
+   (`NameId`, sorted-index, Reference-кэш; см. §15.48 и
+   `docs/BINDING_LOOKUP_PERFORMANCE.md`).
+4. Поддержание ES5.1 Test262 в зелёном состоянии; timeout не подгонять.
+5. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
+6. Дальнейшие ES-фичи (Promise/async/await, modules, generators) — только
+   после реальной потребности; они остаются вне текущего подмножества.
+
+### 22.1. Закрытые пробелы встраивания
+
+- **[x] Бюджеты исполнения.** Добавить `StepLimit`, `TimeLimit`/`EvalBudget` и
+  `EJSBudgetExceeded`; проверять бюджет в safe points VM (обратные переходы,
+  вызовы, циклы) и в `ProcessDeferred`/`DebugEvaluate`. Без этого
+  `while(true){}` в UI-потоке вешает приложение.
+- **[x] Отмена исполнения.** Явный `Cancel`-флаг/токен, проверяемый в тех же
+  safe points; API `RequestCancel`/`ResetCancel`, документировать
+  взаимодействие с бюджетами и повторным запуском.
+- **[x] Контракт `Protect`.** Явно зафиксировать: `TJSValue` нельзя хранить в
+  Pascal-поле между вызовами без `Protect`/достижимости из JS-объекта.
+  Добавить debug-режим/диагностику забытого `Protect` (например, проверка
+  живых значений при GC/детект use-after-free в debug-сборке).
+- **[x] M13.4.** Кросс-поточная постановка `PostCall`/`PostMessage`: очередь
+  per-engine, маршалинг UI↔worker без прямого вызова `TJSEngine` из чужого
+  потока; определить владение `TJSValue` и токены отмены между потоками.
+- **[x] Хост-события.** API `RegisterEventHandler`/`UnregisterEventHandler`/
+  `EmitEvent` (или аналоги) вместо ручной сборки `PostCall`/`PostMessage`.
+- **[x] Отладка TDZ.** `DebugLocalValue`/`DebugGetVariable` должны различать
+  отсутствующую переменную и binding в TDZ/неинициализированном состоянии;
+  ввести отдельный статус/исключение вместо `undefined`.
+- **[x] `DetachObject` и `UserData`.** Определить контракт: кто владеет
+  `UserData`, вызывается ли финализатор, очищается ли поле, что видит
+  wrapper после detach; отразить в API и мануале.
+- **[x] Документация интеграции.** Добавить в `USER_API_MANUAL.md` разделы:
+  «Защита от зависания / бюджеты исполнения», «Интеграция с приложением»
+  (Document/Layer/Selection, lifecycle wrapper-а при удалении объекта,
+  когда `TJSArray`, а когда array-like host-объект, undo/redo, закрытие
+  документа с живыми скриптами, event loop без ошибки со старым `HostNowMs`);
+  добавлен расширенный раздел §8.3 «Интеграция с приложением» с полным
+  каркасом сессии, событиями, бюджетами, Protect/GC, коллекциями, undo/redo,
+  закрытием документа и чек-листом.
+- **Поддержание Test262.** ES5.1-срез полностью зелёный (8087/8087 файлов,
+  15269/15269 запусков, timeout 40с). Новые изменения проверяются полным
+  прогоном; timeout не подгоняется под отдельные тесты.
+
+### 22.2. Рекомендации внешнего аудита
+
+Приоритеты сформированы по влиянию на пригодность движка к реальному
+встраиванию, а не по объёму кода.
+
+- **[x] 1. Продуктовая обвязка.** Добавлены `README.md`, `LICENSE` (MIT),
+  `.gitignore`, GitHub Actions CI (`build` + `run_tests` + smoke benchmark)
+  и `scripts/package_release.sh` с версией по дате сборки, checksum и
+  составом: бинарник, `src/`, `docs/`, `bench/`, `tests/`, `README`,
+  `LICENSE`, скрипты сборки. Проверено локально: `./compile.sh`,
+  `./tests/run_tests.sh`, release-архив
+  `dist/jscript-2026.12.13-linux-x86_64.tar.gz` + SHA-256. Первый
+  запуск GitHub Actions будет после push; локальные команды workflow
+  проверены.
+- **[x] 2. Кросс-движковые бенчмарки.** Добавлены ES5.1-совместимый
+  `bench/bench.js` и `bench/run_compare.py`: loop, call, bindings,
+  property, array, regexp; runner сам находит JScript/QuickJS/Duktape/
+  MuJS/BESEN/JerryScript/Node, печатает Markdown-таблицу median-ов
+  (`ops/sec`) и `--verbose` фиксирует команду и пути движков. Первый срез
+  выполнен на JScript, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
+  BESEN (commit `a9985c9`, локальная сборка FPC `-O2`, JIT) и Node
+  20.20.2; отчёт, методика и ограничения —
+  `docs/CROSS_ENGINE_BENCHMARKS.md`, сырой вывод —
+  `tmp/bench_compare_system.md`. Node помечен как JIT-верхняя граница,
+  а не честное сравнение с интерпретаторами. JScript ожидаемо медленнее
+  всех интерпретаторов на базовых операциях; BESEN быстрее JScript на
+  `loop`/`call`/`bindings`/`property`/`array`/`regexp`, но медленнее
+  Duktape/MuJS на большинстве замеров. Главные кандидаты — property
+  lookup, разреженные массивы и call overhead.
+- **[ ] 3. Плотные массивы, property lookup и call overhead.** Отдельный
+  этап производительности: direct binding stores, dense elements для Array,
+  `NameId`/shape для свойств, inline caches для hot-опкодов, call overhead.
+  Профилирование завершено: методика, baseline, чистые категорийные
+  callgrind-данные и план — `docs/PERFORMANCE_PROFILING.md`. Старые
+  категорийные цифры были искажены общим setup `propertyObject`/
+  `propertyArray` и заменены чистыми `prof2`/`cg2` замерами. Callgrind
+  показал: `TJSNameReference` — 36.99% в `loop`, 22.35% в `property`,
+  20.96% в `array`, 16.87% в `call`; `PropertyKey` — 29.97% в `array` и
+  22.21% в `property`; `MakeArguments` — 27.49% в `call`; SEH — 8.52–11.48%
+  во всех категориях. Кандидат 0 реализован: `TJSFunctionProto.HasDynamicScope`
+  вычисляется pre-scan-ом AST до генерации кода; без `with`/direct `eval`
+  identifier-assignment/update используют `opLoadName`/`opStoreName`, иначе
+  сохраняется `TJSNameReference`. Benchmark median: `loop` 3.34×, `property`
+  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×.
+  Повторный callgrind не находит `TJSNameReference`. Кандидат 1 реализован:
+  канонический array index в `TJSValue.PropertyKey` форматируется через
+  `IntToStr`, минуя общий `JSNumberToString`; `PropertyKey` упал до 5.85%
+  (`array`) и 5.66% (`property`) в callgrind. Кандидат 2 реализован:
+  `TJSFunctionProto.NeedsArguments` выставляется компилятором, arrows
+  наследуют owner, direct eval/with форсируют флаг, отладчик сохраняет
+  `arguments` в кадре; `MakeArguments` исчез из `call`/`bindings`.
+  `RunFrame` инлайнит `DebugActive`, затем использует один frame-level `try`
+  вместо per-instruction SEH. Hot accessors `TList` читают `List^[i]`,
+  line lookup использует `PPointerList`, опкод/операнд читаются напрямую.
+  `TJSValueStack` использует TList как буфер с явным `FUsed` и кэшем
+  `PPointerList`; line lookup кэширует `FLineData` и проверяет соседние
+  записи. Dense elements Array реализованы с materialize/fallback на
+  property map, holes/length и sparse `TJSArguments`. Пилот superinstructions
+  (`post/pre inc/dec name`, `bit_and/or_const`) убрал часть dispatch.
+  Frame slots и fused slot-опкоды убрали локальный env/binding и часть
+  dispatch; добавлен per-engine лимит JS-heap. От исходного baseline:
+  `loop` 10.24×, `call` 13.51×, `bindings` 9.55×, `property` 8.95×,
+  `array` 11.55×, `regexp` 1.65×. Application benchmark 18.8→26.1 ticks/s.
+  Финальный perf: IPC 1.57→1.77, cache-misses 127.1M→27.69M (44.52%→11.50%).
+  Test262 8087/8087 файлов, 15269/15269 запусков.
+- **[ ] 4. Безопасность недоверенного кода.** Лимит памяти JS-heap
+  реализован (§15.54), но остаются прерывание катастрофического RegExp по
+  бюджету, fuzzing и differential-тесты против Node для поддерживаемого
+  подмножества; проверить комбинации MemoryLimit с deferred/worker.
+- **[ ] 5. ES6-конформанс.** Прогнать поддерживаемое ES2015-подмножество
+  через Test262, а не только через собственные тесты; зафиксировать
+  список исключений и не считать его полным ES2015.
+- **[ ] 6. Tooling.** DAP/remote-отладка, source maps, профилировщик,
+  heap snapshot, `console`; без этого движок неудобен для прикладных
+  разработчиков.
+- **[ ] 7. Runtime-минимум.** `Map`/`Set`/`WeakMap`/`WeakSet`,
+  `Promise`/`queueMicrotask`, затем modules/generators — только при
+  подтверждённой потребности. Не пытаться догонять весь ES2020.
+
+Правило для этого раздела: пункт переводится в `[x]` только после
+проверки в чистом окружении и обновления README/руководства.
+
+## 23. Комментарии к функциям и ключевым точкам
+
+- Нетривиальная функция/процедура документируется кратко: назначение, смысл
+  параметров и результата, побочные эффекты, выбрасываемые исключения.
+- Ключевые точки алгоритмов комментируются по существу: патчинг переходов,
+  hoisting, `finally` и размотка завершений, разрешение имён и прототипов,
+  дескрипторы свойств, обработка `EJSThrow`, backtracking RegExp, границы
+  UTF-16/UTF-8, владение объектами в арене, GC-корни и safe points, `Protect`,
+  refcount прототипов, изоляция потоков.
+- Комментарий объясняет **почему** и **что именно происходит**, а не повторяет
+  код построчно. Очевидные геттеры/сеттеры и однострочники не комментируются.
+- При изменении поведения функции или алгоритма комментарий обновляется вместе
+  с кодом (этап M10 и жизненный цикл задачи в `AGENTS.md`).

@@ -1,0 +1,12 @@
+var x = 1;
+x + 2
+function f(a) {
+  return a * 2;
+}
+f(4)
+throw new Error("boom")
+x = 5
+var z = 9;
+.clear
+typeof z
+.exit

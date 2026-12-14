@@ -1,0 +1,13 @@
+print("abc".charAt(1), "abc".charCodeAt(0), "hello".indexOf("ll"));
+print("abcdef".substring(1, 4), "abcdef".substr(1, 3), "abcdef".slice(-3));
+print("  Hi  ".trim().toUpperCase(), "a,b,c".split(",").join("|"));
+print(Number("3.5"), (255).toString(16), (3.14159).toFixed(2));
+print(Math.floor(2.9), Math.ceil(2.1), Math.round(2.5), Math.sqrt(9), Math.pow(2, 10));
+print(parseInt("42"), parseInt("0x1f"), parseInt("101", 2), parseFloat("3.14abc"));
+print(isNaN(NaN), isFinite(10), isFinite(Infinity));
+var a = [3, 1, 2];
+print(a.sort(function(x, y) { return x - y; }).join(","));
+print([1, 2, 3, 4].map(function(v) { return v * 2; }).join(","));
+print([1, 2, 3, 4].filter(function(v) { return v % 2 === 0; }).join(","));
+print([1, 2, 3, 4].reduce(function(acc, v) { return acc + v; }, 0));
+print(JSON.stringify({ x: 1, y: [true, null, "s"] }));

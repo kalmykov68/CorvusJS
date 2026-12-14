@@ -1,0 +1,1504 @@
+unit jsengine;
+{$mode objfpc}{$H+}
+
+{ jsengine — публичный API встраивания.
+  Назначение: единственный публичный класс TJSEngine, подключаемый к
+  пользовательским программам на Lazarus/FPC.
+  Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
+  встроенными библиотеками; Evaluate/ExecuteFile разбирают и компилируют код,
+  исполняют программу и освобождают pending-прототипы на следующей границе;
+  RegisterFunction/GetGlobal/SetGlobal дают хост-доступ. Protect/Unprotect
+  удерживают значения хоста, CollectGarbage запускает сборку вручную,
+  свойства GC* отдают статистику. Отладчик M14/M57 владеет TJSDebugger:
+  breakpoint-ы, шаги, кадры/переменные, call/return/throw/uncaught события,
+  private-aware debug eval и синхронный OnDebugPause; Evaluate/ProcessDeferred/
+  CollectGarbage запрещены во время паузы. Опциональное файловое расширение M16
+  (`jsfs.pas`) включается EnableFileSystem и ставит sandboxed `fs`; по умолчанию
+  выключено. Глобального изменяемого состояния нет, поэтому разные экземпляры
+  изолированы и могут работать в разных потоках.
+  Связи: агрегирует jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
+  jsjson/jsdate/jsregex/jsdebug/jsfs; используется JScript.lpr. }
+
+interface
+
+uses
+  SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
+  jsvm, jsbuiltins, jsstdlib, jsjson, jsdate, jsregex, jshost, jsdefer,
+  jsdebug, jsfs;
+
+type
+  TJSEventHandler = class
+  public
+    Name: UnicodeString;
+    Callback: TJSValue;
+    Token: Int64;
+  end;
+
+  TJSEventHandlerList = class(TList)
+  public
+    function HandlerAt(AIndex: Integer): TJSEventHandler;
+    procedure AddHandler(AHandler: TJSEventHandler);
+  end;
+
+  TJSEngine = class;
+  TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
+  TJSDebugEvent = procedure(AEngine: TJSEngine;
+    AReason: TJSDebugPauseReason) of object;
+  EJSBudgetExceeded = jsvm.EJSBudgetExceeded;
+  EJSValueLifetimeError = jscore.EJSValueLifetimeError;
+  EJSMemoryLimitExceeded = jscore.EJSMemoryLimitExceeded;
+  TJSDebugVariableState = jsvm.TJSDebugVariableState;
+  TJSFileSystemOptions = jsfs.TJSFileSystemOptions;
+
+const
+  dprBreakpoint = jsdebug.dprBreakpoint;
+  dprStep = jsdebug.dprStep;
+  dprPause = jsdebug.dprPause;
+  dprEntry = jsdebug.dprEntry;
+  dprException = jsdebug.dprException;
+  dprCall = jsdebug.dprCall;
+  dprReturn = jsdebug.dprReturn;
+  dprThrow = jsdebug.dprThrow;
+  dvsValue = jsvm.dvsValue;
+  dvsMissing = jsvm.dvsMissing;
+  dvsUninitialized = jsvm.dvsUninitialized;
+  fsoRead = jsfs.fsoRead;
+  fsoWrite = jsfs.fsoWrite;
+  fsoCreate = jsfs.fsoCreate;
+  fsoDelete = jsfs.fsoDelete;
+  fsoList = jsfs.fsoList;
+  fsoMeta = jsfs.fsoMeta;
+
+type
+  TJSEngine = class
+  private
+    FHeap: TJSHeap;
+    FGlobal: TJSObject;
+    FGlobalEnv: TJSEnv;
+    FVM: TJSVM;
+    FBuiltins: TJSBuiltins;
+    FStdlib: TJSStdlib;
+    FJson: TJSJson;
+    FDate: TJSDateSupport;
+    FRegExp: TRegExpSupport;
+    FProtos: TList;
+    FDeferred: TJSDeferredList;
+    FDeferredLock: TCriticalSection;
+    FCurrentDeferred: TJSDeferredEntry;
+    FNextDeferredToken: Int64;
+    FDeferredErrors: Int64;
+    FEventHandlers: TJSEventHandlerList;
+    FNextEventToken: Int64;
+    FEventCallbacks: TJSValueList;
+    FEventArgs: TJSValueList;
+    FLastError: UnicodeString;
+    FDebugger: TJSDebugger;
+    FOnDebugPause: TJSDebugEvent;
+    FFileSystem: TJSFileSystem;
+    procedure SetLastError(const AMessage: UnicodeString);
+    procedure DebugPauseNotify(AReason: TJSDebugPauseReason);
+    function GetDebugEnabled: Boolean;
+    procedure SetDebugEnabled(AValue: Boolean);
+    function GetDebugPaused: Boolean;
+    function GetDebugCurrentSource: UnicodeString;
+    function GetDebugCurrentLine: Integer;
+    function GetDebugCurrentColumn: Integer;
+    function GetDebugBreakOnException: Boolean;
+    procedure SetDebugBreakOnException(AValue: Boolean);
+    function GetDebugBreakOnUncaughtException: Boolean;
+    procedure SetDebugBreakOnUncaughtException(AValue: Boolean);
+    function GetDebugBreakOnCall: Boolean;
+    procedure SetDebugBreakOnCall(AValue: Boolean);
+    function GetDebugBreakOnReturn: Boolean;
+    procedure SetDebugBreakOnReturn(AValue: Boolean);
+    function GetDebugPauseReason: TJSDebugPauseReason;
+    function GetDebugCurrentException: TJSValue;
+    function GetDebugReturnValue: TJSValue;
+    function GetFileSystemEnabled: Boolean;
+    function GetFileSystemRoot: UnicodeString;
+    function FileSystemPostCallback(const ACallback: TJSValue;
+      AArgs: TJSValueList): Boolean;
+    procedure SetupTimerFunctions;
+    function TimerDelay(AArgs: TJSValueList; AIndex: Integer): Integer;
+    function TimerToken(AArgs: TJSValueList): Int64;
+    function JSSetTimeoutCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function JSSetIntervalCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function JSClearTimerCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure MarkExtraRoots(AHeap: TJSHeap);
+    procedure ReleasePendingProtos;
+    procedure MarkDeferredRoots(AHeap: TJSHeap);
+    function GetDeferredCount: Integer;
+    function GetDeferredErrorCount: Int64;
+    function GetGCAutoEnabled: Boolean;
+    procedure SetGCAutoEnabled(AValue: Boolean);
+    function GetGCThreshold: Integer;
+    procedure SetGCThreshold(AValue: Integer);
+    function GetGCCollectionCount: Int64;
+    function GetGCLiveValueCount: Integer;
+    function GetGCLiveEnvCount: Integer;
+    function GetGCProtectedCount: Integer;
+    function GetGCLastCollectedCount: Int64;
+    function GetMemoryLimit: Int64;
+    procedure SetMemoryLimit(AValue: Int64);
+    function GetMemoryUsed: Int64;
+    function GetPeakMemory: Int64;
+    function GetStepLimit: Int64;
+    procedure SetStepLimit(AValue: Int64);
+    function GetEvalBudget: Int64;
+    procedure SetEvalBudget(AValue: Int64);
+    function GetTimeLimitMs: Int64;
+    procedure SetTimeLimitMs(AValue: Int64);
+    function GetExecutionCancelled: Boolean;
+    function GetEventHandlerCount: Integer;
+    function GetDebugValueLifetime: Boolean;
+    procedure SetDebugValueLifetime(AValue: Boolean);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
+    function ExecuteFile(const AFileName: UTF8String): TJSValue;
+    procedure RegisterFunction(const AName: UnicodeString;
+      ACallback: TJSFunctionCallback; AUserData: Pointer = nil);
+    function GetGlobal(const AName: UnicodeString): TJSValue;
+    procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
+
+    function NewNumber(const AValue: Double): TJSValue;
+    function NewString(const AValue: UnicodeString): TJSValue;
+    function NewBoolean(const AValue: Boolean): TJSValue;
+    function NewObject: TJSObject;
+    function NewArray: TJSArray;
+
+    function WrapObject(AObject: TObject): TJSObject;
+    procedure DetachObject(AWrapper: TJSObject);
+    procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; AGetter: TJSHostGetter;
+      ASetter: TJSHostSetter = nil; AEnumerable: Boolean = True;
+      AConfigurable: Boolean = False);
+    procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; ACallback: TJSHostMethod;
+      ALength: Integer = 0);
+    procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
+
+    function Protect(const AValue: TJSValue): Int64;
+    procedure Unprotect(AToken: Int64);
+    function CollectGarbage: Int64;
+
+    property DebugEnabled: Boolean read GetDebugEnabled write SetDebugEnabled;
+    property DebugPaused: Boolean read GetDebugPaused;
+    property DebugCurrentSource: UnicodeString read GetDebugCurrentSource;
+    property DebugCurrentLine: Integer read GetDebugCurrentLine;
+    property DebugCurrentColumn: Integer read GetDebugCurrentColumn;
+    property DebugBreakOnException: Boolean read GetDebugBreakOnException
+      write SetDebugBreakOnException;
+    property DebugBreakOnUncaughtException: Boolean
+      read GetDebugBreakOnUncaughtException
+      write SetDebugBreakOnUncaughtException;
+    property DebugBreakOnCall: Boolean read GetDebugBreakOnCall
+      write SetDebugBreakOnCall;
+    property DebugBreakOnReturn: Boolean read GetDebugBreakOnReturn
+      write SetDebugBreakOnReturn;
+    property DebugPauseReason: TJSDebugPauseReason read GetDebugPauseReason;
+    property DebugCurrentException: TJSValue read GetDebugCurrentException;
+    property DebugReturnValue: TJSValue read GetDebugReturnValue;
+    property OnDebugPause: TJSDebugEvent read FOnDebugPause write FOnDebugPause;
+
+    function SetBreakpoint(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString = ''): Integer;
+    function SetBreakpointEx(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString; AIgnoreCount: Integer;
+      ATemporary: Boolean): Integer;
+    function SetFunctionBreakpoint(const AFunctionName: UnicodeString;
+      const ACondition: UnicodeString = ''): Integer;
+    procedure SetBreakpointEnabled(AId: Integer; AEnabled: Boolean);
+    procedure ClearBreakpoint(AId: Integer);
+    procedure ClearAllBreakpoints;
+    function DebugBreakpointCount: Integer;
+    function DebugBreakpointHitCount(AId: Integer): Int64;
+
+    procedure DebugPause;
+    procedure DebugContinue;
+    procedure DebugStepInto;
+    procedure DebugStepOver;
+    procedure DebugStepOut;
+    procedure DebugRunToLine(ALine: Integer);
+
+    function DebugSourceText(const ASourceName: UnicodeString): UnicodeString;
+    function DebugFrameCount: Integer;
+    function DebugFrameName(AIndex: Integer): UnicodeString;
+    function DebugFrameSource(AIndex: Integer): UnicodeString;
+    function DebugFrameLine(AIndex: Integer): Integer;
+    function DebugFrameColumn(AIndex: Integer): Integer;
+    function DebugFrameThis(AIndex: Integer): TJSValue;
+    function DebugLocalCount(AIndex: Integer): Integer;
+    function DebugLocalName(AIndex, AItem: Integer): UnicodeString;
+    function DebugLocalValue(AIndex, AItem: Integer): TJSValue;
+    function DebugLocalState(AIndex, AItem: Integer): TJSDebugVariableState;
+    function DebugGetVariable(const AName: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+    function DebugVariableState(const AName: UnicodeString;
+      AFrame: Integer = 0): TJSDebugVariableState;
+    procedure DebugSetVariable(const AName: UnicodeString;
+      const AValue: TJSValue; AFrame: Integer = 0);
+    function DebugEvaluate(const ASource: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+
+    procedure EnableFileSystem(const ARootDir: UnicodeString;
+      AOptions: TJSFileSystemOptions);
+    procedure DisableFileSystem;
+    property FileSystemEnabled: Boolean read GetFileSystemEnabled;
+    property FileSystemRoot: UnicodeString read GetFileSystemRoot;
+
+    function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
+      AArgs: TJSValueList): Int64;
+    function PostMessage(const ACallback, AData: TJSValue): Int64;
+    function SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function SetInterval(const ACallback: TJSValue; AIntervalMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function ClearDeferred(AToken: Int64): Boolean;
+    function ProcessDeferred(AMaxCalls: Integer = 0;
+      AStopOnError: Boolean = False; ANowMs: Int64 = -1): Integer;
+    function NextDeferredDueMs: Int64;
+
+    function RegisterEventHandler(const AName: UnicodeString;
+      const ACallback: TJSValue): Int64;
+    function UnregisterEventHandler(AToken: Int64): Boolean;
+    function EmitEvent(const AName: UnicodeString;
+      AArgs: TJSValueList = nil): Integer;
+    procedure ClearEventHandlers;
+    property EventHandlerCount: Integer read GetEventHandlerCount;
+
+    property GCAutoEnabled: Boolean read GetGCAutoEnabled write SetGCAutoEnabled;
+    property DebugValueLifetime: Boolean read GetDebugValueLifetime
+      write SetDebugValueLifetime;
+    property GCThreshold: Integer read GetGCThreshold write SetGCThreshold;
+    property GCCollectionCount: Int64 read GetGCCollectionCount;
+    property GCLiveValueCount: Integer read GetGCLiveValueCount;
+    property GCLiveEnvCount: Integer read GetGCLiveEnvCount;
+    property GCProtectedCount: Integer read GetGCProtectedCount;
+    property GCLastCollectedCount: Int64 read GetGCLastCollectedCount;
+    property MemoryLimit: Int64 read GetMemoryLimit write SetMemoryLimit;
+    property MemoryUsed: Int64 read GetMemoryUsed;
+    property PeakMemory: Int64 read GetPeakMemory;
+    property DeferredCount: Integer read GetDeferredCount;
+    property DeferredErrorCount: Int64 read GetDeferredErrorCount;
+    property StepLimit: Int64 read GetStepLimit write SetStepLimit;
+    property EvalBudget: Int64 read GetEvalBudget write SetEvalBudget;
+    property TimeLimitMs: Int64 read GetTimeLimitMs write SetTimeLimitMs;
+    property ExecutionCancelled: Boolean read GetExecutionCancelled;
+    procedure RequestCancel;
+    procedure ResetCancel;
+
+    property Global: TJSObject read FGlobal;
+    property LastError: UnicodeString read FLastError;
+  end;
+
+implementation
+
+function TJSEventHandlerList.HandlerAt(AIndex: Integer): TJSEventHandler;
+begin
+  Result := TJSEventHandler(Items[AIndex]);
+end;
+
+procedure TJSEventHandlerList.AddHandler(AHandler: TJSEventHandler);
+begin
+  inherited Add(Pointer(AHandler));
+end;
+
+// Верхнеуровневые прототипы отпускаются на следующей границе Evaluate/GC;
+// выжившие замыкания удерживают свои вложенные прототипы сами.
+procedure TJSEngine.ReleasePendingProtos;
+var
+  I: Integer;
+begin
+  for I := 0 to FProtos.Count - 1 do
+    TJSFunctionProto(FProtos[I]).Release;
+  FProtos.Clear;
+end;
+
+function TJSEngine.GetGCAutoEnabled: Boolean;
+begin
+  Result := FHeap.AutoGC;
+end;
+
+procedure TJSEngine.SetGCAutoEnabled(AValue: Boolean);
+begin
+  FHeap.AutoGC := AValue;
+end;
+
+function TJSEngine.GetGCThreshold: Integer;
+begin
+  Result := FHeap.GCThreshold;
+end;
+
+procedure TJSEngine.SetGCThreshold(AValue: Integer);
+begin
+  FHeap.GCThreshold := AValue;
+end;
+
+function TJSEngine.GetGCCollectionCount: Int64;
+begin
+  Result := FHeap.CollectionCount;
+end;
+
+function TJSEngine.GetGCLiveValueCount: Integer;
+begin
+  Result := FHeap.LiveValueCount;
+end;
+
+function TJSEngine.GetGCLiveEnvCount: Integer;
+begin
+  Result := FHeap.LiveEnvCount;
+end;
+
+function TJSEngine.GetGCProtectedCount: Integer;
+begin
+  Result := FHeap.ProtectedCount;
+end;
+
+function TJSEngine.GetMemoryLimit: Int64;
+begin
+  Result := FHeap.MemoryLimit;
+end;
+
+procedure TJSEngine.SetMemoryLimit(AValue: Int64);
+begin
+  FHeap.MemoryLimit := AValue;
+end;
+
+function TJSEngine.GetMemoryUsed: Int64;
+begin
+  Result := FHeap.MemoryUsed;
+end;
+
+function TJSEngine.GetPeakMemory: Int64;
+begin
+  Result := FHeap.PeakMemory;
+end;
+
+function TJSEngine.GetStepLimit: Int64;
+begin
+  Result := FVM.StepLimit;
+end;
+
+procedure TJSEngine.SetStepLimit(AValue: Int64);
+begin
+  FVM.StepLimit := AValue;
+end;
+
+function TJSEngine.GetEvalBudget: Int64;
+begin
+  Result := FVM.StepLimit;
+end;
+
+procedure TJSEngine.SetEvalBudget(AValue: Int64);
+begin
+  FVM.StepLimit := AValue;
+end;
+
+function TJSEngine.GetTimeLimitMs: Int64;
+begin
+  Result := FVM.TimeLimitMs;
+end;
+
+procedure TJSEngine.SetTimeLimitMs(AValue: Int64);
+begin
+  FVM.TimeLimitMs := AValue;
+end;
+
+function TJSEngine.GetExecutionCancelled: Boolean;
+begin
+  Result := FVM.ExecutionCancelled;
+end;
+
+procedure TJSEngine.RequestCancel;
+begin
+  FVM.RequestCancel;
+end;
+
+procedure TJSEngine.ResetCancel;
+begin
+  FVM.ResetCancel;
+end;
+
+function TJSEngine.GetGCLastCollectedCount: Int64;
+begin
+  Result := FHeap.LastCollectedCount;
+end;
+
+function TJSEngine.Protect(const AValue: TJSValue): Int64;
+begin
+  Result := FHeap.Protect(AValue);
+end;
+
+procedure TJSEngine.Unprotect(AToken: Int64);
+begin
+  FHeap.Unprotect(AToken);
+end;
+
+// Ручная сборка разрешена только вне нативного вызова/активного исключения
+// и вне паузы отладчика.
+function TJSEngine.CollectGarbage: Int64;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('CollectGarbage: engine is paused in debugger');
+  if not FVM.CanCollect then
+    Exit(0);
+  ReleasePendingProtos;
+  Result := FHeap.CollectGarbage;
+end;
+
+function TJSEngine.SetBreakpoint(const ASourceName: UnicodeString;
+  ALine: Integer; const ACondition: UnicodeString): Integer;
+begin
+  Result := FDebugger.SetBreakpoint(ASourceName, ALine, ACondition);
+end;
+
+function TJSEngine.SetBreakpointEx(const ASourceName: UnicodeString;
+  ALine: Integer; const ACondition: UnicodeString; AIgnoreCount: Integer;
+  ATemporary: Boolean): Integer;
+begin
+  Result := FDebugger.SetBreakpointEx(ASourceName, ALine, ACondition,
+    AIgnoreCount, ATemporary);
+end;
+
+function TJSEngine.SetFunctionBreakpoint(const AFunctionName: UnicodeString;
+  const ACondition: UnicodeString): Integer;
+begin
+  Result := FDebugger.SetFunctionBreakpoint(AFunctionName, ACondition);
+end;
+
+procedure TJSEngine.SetBreakpointEnabled(AId: Integer; AEnabled: Boolean);
+begin
+  FDebugger.SetBreakpointEnabled(AId, AEnabled);
+end;
+
+procedure TJSEngine.ClearBreakpoint(AId: Integer);
+begin
+  FDebugger.ClearBreakpoint(AId);
+end;
+
+procedure TJSEngine.ClearAllBreakpoints;
+begin
+  FDebugger.ClearAllBreakpoints;
+end;
+
+function TJSEngine.DebugBreakpointCount: Integer;
+begin
+  Result := FDebugger.BreakpointCount;
+end;
+
+function TJSEngine.DebugBreakpointHitCount(AId: Integer): Int64;
+begin
+  Result := FDebugger.BreakpointHitCount(AId);
+end;
+
+procedure TJSEngine.DebugPause;
+begin
+  FVM.DebugPause;
+end;
+
+procedure TJSEngine.DebugContinue;
+begin
+  FVM.DebugContinue;
+end;
+
+procedure TJSEngine.DebugStepInto;
+begin
+  FVM.DebugStepInto;
+end;
+
+procedure TJSEngine.DebugStepOver;
+begin
+  FVM.DebugStepOver;
+end;
+
+procedure TJSEngine.DebugStepOut;
+begin
+  FVM.DebugStepOut;
+end;
+
+procedure TJSEngine.DebugRunToLine(ALine: Integer);
+begin
+  FVM.DebugRunToLine(ALine);
+end;
+
+function TJSEngine.DebugSourceText(
+  const ASourceName: UnicodeString): UnicodeString;
+begin
+  Result := FVM.DebugSourceText(ASourceName);
+end;
+
+function TJSEngine.DebugFrameCount: Integer;
+begin
+  Result := FVM.DebugFrameCount;
+end;
+
+function TJSEngine.DebugFrameName(AIndex: Integer): UnicodeString;
+begin
+  Result := FVM.DebugFrameName(AIndex);
+end;
+
+function TJSEngine.DebugFrameSource(AIndex: Integer): UnicodeString;
+begin
+  Result := FVM.DebugFrameSource(AIndex);
+end;
+
+function TJSEngine.DebugFrameLine(AIndex: Integer): Integer;
+begin
+  Result := FVM.DebugFrameLine(AIndex);
+end;
+
+function TJSEngine.DebugFrameColumn(AIndex: Integer): Integer;
+begin
+  Result := FVM.DebugFrameColumn(AIndex);
+end;
+
+function TJSEngine.DebugFrameThis(AIndex: Integer): TJSValue;
+begin
+  Result := FVM.DebugFrameThis(AIndex);
+end;
+
+function TJSEngine.DebugLocalCount(AIndex: Integer): Integer;
+begin
+  Result := FVM.DebugLocalCount(AIndex);
+end;
+
+function TJSEngine.DebugLocalName(AIndex, AItem: Integer): UnicodeString;
+begin
+  Result := FVM.DebugLocalName(AIndex, AItem);
+end;
+
+function TJSEngine.DebugLocalValue(AIndex, AItem: Integer): TJSValue;
+begin
+  Result := FVM.DebugLocalValue(AIndex, AItem);
+end;
+
+function TJSEngine.DebugLocalState(AIndex, AItem: Integer): TJSDebugVariableState;
+begin
+  Result := FVM.DebugLocalState(AIndex, AItem);
+end;
+
+function TJSEngine.DebugVariableState(const AName: UnicodeString;
+  AFrame: Integer): TJSDebugVariableState;
+begin
+  Result := FVM.DebugVariableState(AName, AFrame);
+end;
+
+function TJSEngine.DebugGetVariable(const AName: UnicodeString;
+  AFrame: Integer): TJSValue;
+begin
+  Result := FVM.DebugGetVariable(AName, AFrame);
+end;
+
+procedure TJSEngine.DebugSetVariable(const AName: UnicodeString;
+  const AValue: TJSValue; AFrame: Integer);
+begin
+  FVM.DebugSetVariable(AName, AValue, AFrame);
+end;
+
+function TJSEngine.DebugEvaluate(const ASource: UnicodeString;
+  AFrame: Integer): TJSValue;
+begin
+  FVM.BeginExecutionBudget;
+  try
+    Result := FVM.DebugEvaluate(ASource, AFrame);
+  finally
+    FVM.EndExecutionBudget;
+  end;
+end;
+
+// Включает/перенастраивает opt-in файловое расширение. При повторном вызове
+// старый fs отцепляется; при ошибке Attach новый экземпляр освобождается.
+procedure TJSEngine.EnableFileSystem(const ARootDir: UnicodeString;
+  AOptions: TJSFileSystemOptions);
+var
+  NewExt: Boolean;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('EnableFileSystem: engine is paused in debugger');
+  NewExt := FFileSystem = nil;
+  try
+    if NewExt then
+      FFileSystem := TJSFileSystem.Create(FHeap, ARootDir, AOptions)
+    else
+    begin
+      if FFileSystem.Enabled then
+        FFileSystem.Detach(FGlobal);
+      FFileSystem.Reconfigure(ARootDir, AOptions);
+    end;
+    FFileSystem.PostCallback := @FileSystemPostCallback;
+    FFileSystem.Attach(FGlobal);
+  except
+    if NewExt and (FFileSystem <> nil) then
+    begin
+      FFileSystem.Free;
+      FFileSystem := nil;
+    end;
+    raise;
+  end;
+end;
+
+procedure TJSEngine.DisableFileSystem;
+begin
+  if FFileSystem <> nil then
+    FFileSystem.Detach(FGlobal);
+end;
+
+// delay по правилам host-timers: NaN/negative → 0, верхняя граница Integer.
+function TJSEngine.TimerDelay(AArgs: TJSValueList; AIndex: Integer): Integer;
+var
+  D: Double;
+begin
+  if (AArgs = nil) or (AIndex >= AArgs.Count) then
+    Exit(0);
+  D := AArgs.ValueAt(AIndex).ToNumber;
+  if IsNaN(D) or (D < 0) then
+    Exit(0);
+  if D > High(Integer) then
+    Exit(High(Integer));
+  Result := Trunc(D);
+end;
+
+// Token — положительное целое из JS Number; 0 означает "нечего отменять".
+function TJSEngine.TimerToken(AArgs: TJSValueList): Int64;
+var
+  D: Double;
+begin
+  Result := 0;
+  if (AArgs = nil) or (AArgs.Count = 0) then
+    Exit;
+  D := AArgs.ValueAt(0).ToNumber;
+  if IsNaN(D) or (D < 1) or (D > 9.0e18) then
+    Exit;
+  Result := Int64(Trunc(D));
+end;
+
+function TJSEngine.JSSetTimeoutCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Args: TJSValueList;
+  I: Integer;
+begin
+  if (AArgs = nil) or (AArgs.Count = 0) or
+    (not (AArgs.ValueAt(0) is TJSFunction)) then
+    raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    for I := 2 to AArgs.Count - 1 do
+      Args.AddValue(AArgs.ValueAt(I));
+    Result := FHeap.NewNumber(SetTimeout(AArgs.ValueAt(0),
+      TimerDelay(AArgs, 1), Args));
+  finally
+    Args.Free;
+  end;
+end;
+
+function TJSEngine.JSSetIntervalCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Args: TJSValueList;
+  I: Integer;
+begin
+  if (AArgs = nil) or (AArgs.Count = 0) or
+    (not (AArgs.ValueAt(0) is TJSFunction)) then
+    raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    for I := 2 to AArgs.Count - 1 do
+      Args.AddValue(AArgs.ValueAt(I));
+    Result := FHeap.NewNumber(SetInterval(AArgs.ValueAt(0),
+      TimerDelay(AArgs, 1), Args));
+  finally
+    Args.Free;
+  end;
+end;
+
+function TJSEngine.JSClearTimerCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Token: Int64;
+begin
+  Token := TimerToken(AArgs);
+  if Token > 0 then
+    ClearDeferred(Token);
+  Result := FHeap.Undefined;
+end;
+
+// Устанавливает глобальные JS-timers; сами callback-и исполняет только
+// ProcessDeferred, поэтому CLI/REPL и host event loop остаются однопоточными.
+procedure TJSEngine.SetupTimerFunctions;
+var
+  Fn: TJSFunction;
+begin
+  Fn := FHeap.NewNativeFunction('setTimeout', 2, @JSSetTimeoutCallback, nil);
+  FGlobal.DefineDataProperty('setTimeout', Fn, True, False, True);
+  Fn := FHeap.NewNativeFunction('setInterval', 2, @JSSetIntervalCallback, nil);
+  FGlobal.DefineDataProperty('setInterval', Fn, True, False, True);
+  Fn := FHeap.NewNativeFunction('clearTimeout', 1, @JSClearTimerCallback, nil);
+  FGlobal.DefineDataProperty('clearTimeout', Fn, True, False, True);
+  Fn := FHeap.NewNativeFunction('clearInterval', 1, @JSClearTimerCallback, nil);
+  FGlobal.DefineDataProperty('clearInterval', Fn, True, False, True);
+end;
+
+constructor TJSEngine.Create;
+begin
+  inherited Create;
+  FProtos := TList.Create;
+  FDeferred := TJSDeferredList.Create;
+  FDeferredLock := TCriticalSection.Create;
+  FCurrentDeferred := nil;
+  FNextDeferredToken := 0;
+  FDeferredErrors := 0;
+  FEventHandlers := TJSEventHandlerList.Create;
+  FNextEventToken := 0;
+  FEventCallbacks := nil;
+  FEventArgs := nil;
+  FDebugger := TJSDebugger.Create;
+  FDebugger.OnPause := @DebugPauseNotify;
+  FOnDebugPause := nil;
+  FFileSystem := nil;
+  FHeap := TJSHeap.Create;
+  FGlobal := FHeap.NewObject(nil);
+  FGlobalEnv := TJSEnv.CreateGlobal(FHeap, FGlobal);
+  FHeap.RegisterEnv(FGlobalEnv);
+  FBuiltins := TJSBuiltins.Create(FHeap, FGlobalEnv, FGlobal);
+  FBuiltins.Setup;
+  FVM := TJSVM.Create(FHeap, FGlobalEnv, FDebugger);
+  FStdlib := TJSStdlib.Create(FHeap, FGlobalEnv, FGlobal, FVM);
+  FStdlib.Setup;
+  FJson := TJSJson.Create(FHeap, FVM, FGlobal);
+  FJson.Setup;
+  FDate := TJSDateSupport.Create(FHeap, FGlobal);
+  FDate.Setup;
+  FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
+  FRegExp.Setup;
+  SetupTimerFunctions;
+  FHeap.OnMarkRoots := @MarkExtraRoots;
+  FLastError := '';
+end;
+
+destructor TJSEngine.Destroy;
+var
+  I: Integer;
+begin
+  FHeap.OnMarkRoots := nil;
+  while FDeferred.Count > 0 do
+  begin
+    FDeferred.EntryAt(FDeferred.Count - 1).Free;
+    FDeferred.Delete(FDeferred.Count - 1);
+  end;
+  FDeferred.Free;
+  FDeferredLock.Free;
+  for I := 0 to FEventHandlers.Count - 1 do
+    TJSEventHandler(FEventHandlers[I]).Free;
+  FEventHandlers.Free;
+  FRegExp.Free;
+  FDate.Free;
+  FJson.Free;
+  FStdlib.Free;
+  FBuiltins.Free;
+  FVM.Free;
+  FDebugger.Free;
+  if FFileSystem <> nil then
+    FFileSystem.Free;
+  for I := 0 to FProtos.Count - 1 do
+    TJSFunctionProto(FProtos[I]).Release;
+  FProtos.Free;
+  FHeap.Free;
+  inherited Destroy;
+end;
+
+procedure TJSEngine.SetLastError(const AMessage: UnicodeString);
+begin
+  FLastError := AMessage;
+end;
+
+// Синхронный callback VM: ошибка условия breakpoint-а попадает в LastError,
+// затем управление передаётся хосту. Пока callback активен, DebugPaused=True.
+procedure TJSEngine.DebugPauseNotify(AReason: TJSDebugPauseReason);
+begin
+  if FDebugger.LastConditionError <> '' then
+    SetLastError(FDebugger.LastConditionError);
+  if Assigned(FOnDebugPause) then
+    FOnDebugPause(Self, AReason);
+end;
+
+function TJSEngine.GetDebugEnabled: Boolean;
+begin
+  Result := FDebugger.Enabled;
+end;
+
+procedure TJSEngine.SetDebugEnabled(AValue: Boolean);
+begin
+  FDebugger.Enabled := AValue;
+  if not AValue then
+    FDebugger.ContinueRun;
+end;
+
+function TJSEngine.GetDebugPaused: Boolean;
+begin
+  Result := FDebugger.Paused;
+end;
+
+function TJSEngine.GetDebugCurrentSource: UnicodeString;
+begin
+  Result := FDebugger.CurrentSource;
+end;
+
+function TJSEngine.GetDebugCurrentLine: Integer;
+begin
+  Result := FDebugger.CurrentLine;
+end;
+
+function TJSEngine.GetDebugCurrentColumn: Integer;
+begin
+  Result := FDebugger.CurrentColumn;
+end;
+
+function TJSEngine.GetDebugBreakOnException: Boolean;
+begin
+  Result := FDebugger.BreakOnException;
+end;
+
+procedure TJSEngine.SetDebugBreakOnException(AValue: Boolean);
+begin
+  FDebugger.BreakOnException := AValue;
+end;
+
+function TJSEngine.GetDebugBreakOnUncaughtException: Boolean;
+begin
+  Result := FDebugger.BreakOnUncaughtException;
+end;
+
+procedure TJSEngine.SetDebugBreakOnUncaughtException(AValue: Boolean);
+begin
+  FDebugger.BreakOnUncaughtException := AValue;
+end;
+
+function TJSEngine.GetDebugBreakOnCall: Boolean;
+begin
+  Result := FDebugger.BreakOnCall;
+end;
+
+procedure TJSEngine.SetDebugBreakOnCall(AValue: Boolean);
+begin
+  FDebugger.BreakOnCall := AValue;
+end;
+
+function TJSEngine.GetDebugBreakOnReturn: Boolean;
+begin
+  Result := FDebugger.BreakOnReturn;
+end;
+
+procedure TJSEngine.SetDebugBreakOnReturn(AValue: Boolean);
+begin
+  FDebugger.BreakOnReturn := AValue;
+end;
+
+function TJSEngine.GetDebugPauseReason: TJSDebugPauseReason;
+begin
+  Result := FDebugger.PauseReason;
+end;
+
+function TJSEngine.GetDebugCurrentException: TJSValue;
+begin
+  Result := FDebugger.CurrentException;
+end;
+
+function TJSEngine.GetDebugReturnValue: TJSValue;
+begin
+  Result := FDebugger.ReturnValue;
+end;
+
+function TJSEngine.GetFileSystemEnabled: Boolean;
+begin
+  Result := (FFileSystem <> nil) and FFileSystem.Enabled;
+end;
+
+function TJSEngine.GetFileSystemRoot: UnicodeString;
+begin
+  if FFileSystem = nil then
+    Result := ''
+  else
+    Result := FFileSystem.Root;
+end;
+
+// Adapter jsfs -> M13: async fs callback становится обычной deferred-записью.
+function TJSEngine.FileSystemPostCallback(const ACallback: TJSValue;
+  AArgs: TJSValueList): Boolean;
+begin
+  try
+    PostCall(ACallback, FHeap.Undefined, AArgs);
+    Result := True;
+  except
+    Result := False;
+  end;
+end;
+
+// Дополнительные корни движка: глобальное окружение, pending-прототипы и
+// активные фреймы VM.
+procedure TJSEngine.MarkExtraRoots(AHeap: TJSHeap);
+var
+  I: Integer;
+begin
+  AHeap.MarkEnv(FGlobalEnv);
+  for I := 0 to FProtos.Count - 1 do
+    TJSFunctionProto(FProtos[I]).Trace(AHeap);
+  if FVM <> nil then
+    FVM.MarkRoots;
+  if FFileSystem <> nil then
+    FFileSystem.Trace(AHeap);
+  MarkDeferredRoots(AHeap);
+  for I := 0 to FEventHandlers.Count - 1 do
+    AHeap.MarkValue(TJSEventHandler(FEventHandlers[I]).Callback);
+  if FEventCallbacks <> nil then
+    for I := 0 to FEventCallbacks.Count - 1 do
+      AHeap.MarkValue(FEventCallbacks.ValueAt(I));
+  if FEventArgs <> nil then
+    for I := 0 to FEventArgs.Count - 1 do
+      AHeap.MarkValue(FEventArgs.ValueAt(I));
+end;
+
+// Полный цикл: освободить pending-прототипы на idle-границе, разобрать,
+// скомпилировать, выполнить в глобальном окружении и сохранить прототип до
+// следующего Evaluate/GC.
+procedure TJSEngine.MarkDeferredRoots(AHeap: TJSHeap);
+var
+  I, J: Integer;
+  E: TJSDeferredEntry;
+begin
+  FDeferredLock.Enter;
+  try
+    for I := 0 to FDeferred.Count - 1 do
+    begin
+      E := FDeferred.EntryAt(I);
+    AHeap.MarkValue(E.Callback);
+    AHeap.MarkValue(E.ThisValue);
+      for J := 0 to E.Args.Count - 1 do
+        AHeap.MarkValue(E.Args.ValueAt(J));
+    end;
+    if FCurrentDeferred <> nil then
+    begin
+      AHeap.MarkValue(FCurrentDeferred.Callback);
+      AHeap.MarkValue(FCurrentDeferred.ThisValue);
+      for J := 0 to FCurrentDeferred.Args.Count - 1 do
+        AHeap.MarkValue(FCurrentDeferred.Args.ValueAt(J));
+    end;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+function TJSEngine.GetDebugValueLifetime: Boolean;
+begin
+  Result := FHeap.DebugValueLifetime;
+end;
+
+procedure TJSEngine.SetDebugValueLifetime(AValue: Boolean);
+begin
+  FHeap.DebugValueLifetime := AValue;
+end;
+
+function TJSEngine.GetEventHandlerCount: Integer;
+begin
+  Result := FEventHandlers.Count;
+end;
+
+// Подписка хоста: callback хранится как GC-корень до Unregister/Clear.
+function TJSEngine.RegisterEventHandler(const AName: UnicodeString;
+  const ACallback: TJSValue): Int64;
+var
+  H: TJSEventHandler;
+begin
+  if not (ACallback is TJSFunction) then
+    raise EArgumentException.Create('RegisterEventHandler: callback is not a function');
+  Inc(FNextEventToken);
+  H := TJSEventHandler.Create;
+  H.Name := AName;
+  H.Callback := ACallback;
+  H.Token := FNextEventToken;
+  FEventHandlers.AddHandler(H);
+  Result := H.Token;
+end;
+
+function TJSEngine.UnregisterEventHandler(AToken: Int64): Boolean;
+var
+  I: Integer;
+  H: TJSEventHandler;
+begin
+  for I := 0 to FEventHandlers.Count - 1 do
+  begin
+    H := TJSEventHandler(FEventHandlers[I]);
+    if H.Token = AToken then
+    begin
+      FEventHandlers.Delete(I);
+      H.Free;
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+procedure TJSEngine.ClearEventHandlers;
+var
+  I: Integer;
+begin
+  for I := 0 to FEventHandlers.Count - 1 do
+    TJSEventHandler(FEventHandlers[I]).Free;
+  FEventHandlers.Clear;
+end;
+
+// Синхронный вызов всех подписчиков события. Набор подписчиков фиксируется
+// на входе; Unregister во время emit влияет на следующие вызовы.
+function TJSEngine.EmitEvent(const AName: UnicodeString;
+  AArgs: TJSValueList): Integer;
+var
+  I, J: Integer;
+  H: TJSEventHandler;
+  Callbacks, Args: TJSValueList;
+begin
+  if FEventCallbacks <> nil then
+    raise EInvalidOp.Create('EmitEvent: reentrant emit is not allowed');
+  if not FVM.CanCollect then
+    raise EInvalidOp.Create('EmitEvent: engine is busy or paused');
+  Callbacks := TJSValueList.Create;
+  Args := TJSValueList.Create;
+  try
+    for I := 0 to FEventHandlers.Count - 1 do
+    begin
+      H := TJSEventHandler(FEventHandlers[I]);
+      if H.Name = AName then
+        Callbacks.AddValue(H.Callback);
+    end;
+    if AArgs <> nil then
+      for I := 0 to AArgs.Count - 1 do
+        Args.AddValue(AArgs.ValueAt(I));
+    FEventCallbacks := Callbacks;
+    FEventArgs := Args;
+    try
+      FVM.BeginExecutionBudget;
+      try
+        for J := 0 to Callbacks.Count - 1 do
+          TJSFunction(Callbacks.ValueAt(J)).Call(FHeap.Undefined, Args);
+      finally
+        FVM.EndExecutionBudget;
+      end;
+    finally
+      FEventCallbacks := nil;
+      FEventArgs := nil;
+    end;
+    Result := Callbacks.Count;
+  finally
+    Args.Free;
+    Callbacks.Free;
+  end;
+end;
+
+function TJSEngine.GetDeferredCount: Integer;
+begin
+  FDeferredLock.Enter;
+  try
+    Result := FDeferred.Count;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+function TJSEngine.GetDeferredErrorCount: Int64;
+begin
+  Result := FDeferredErrors;
+end;
+
+// Немедленный отложенный вызов; запись становится GC-корнем до выполнения.
+function TJSEngine.PostCall(const ACallback: TJSValue; const AThis: TJSValue;
+  AArgs: TJSValueList): Int64;
+var
+  E: TJSDeferredEntry;
+begin
+  if not (ACallback is TJSFunction) then
+    raise EArgumentException.Create('PostCall: callback is not a function');
+  FDeferredLock.Enter;
+  try
+    Inc(FNextDeferredToken);
+    E := TJSDeferredEntry.Create(jdkCall, FNextDeferredToken, ACallback, AThis,
+      AArgs, jsdefer.JSMonotonicMs, 0);
+    FDeferred.AddEntry(E);
+    Result := E.Token;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+function TJSEngine.PostMessage(const ACallback, AData: TJSValue): Int64;
+var
+  Args: TJSValueList;
+begin
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(AData);
+    Result := PostCall(ACallback, FHeap.Undefined, Args);
+  finally
+    Args.Free;
+  end;
+end;
+
+// Однократный timer; DueMs считается от монотонного времени.
+function TJSEngine.SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
+  AArgs: TJSValueList): Int64;
+var
+  E: TJSDeferredEntry;
+begin
+  if not (ACallback is TJSFunction) then
+    raise EArgumentException.Create('SetTimeout: callback is not a function');
+  if ADelayMs < 0 then ADelayMs := 0;
+  FDeferredLock.Enter;
+  try
+    Inc(FNextDeferredToken);
+    E := TJSDeferredEntry.Create(jdkTimeout, FNextDeferredToken, ACallback,
+      FHeap.Undefined, AArgs, jsdefer.JSMonotonicMs + ADelayMs, 0);
+    FDeferred.AddEntry(E);
+    Result := E.Token;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+// Повторяющийся timer; после callback запись переставляется на следующий срок,
+// если не отменена из самого callback-а.
+function TJSEngine.SetInterval(const ACallback: TJSValue;
+  AIntervalMs: Integer; AArgs: TJSValueList): Int64;
+var
+  E: TJSDeferredEntry;
+begin
+  if not (ACallback is TJSFunction) then
+    raise EArgumentException.Create('SetInterval: callback is not a function');
+  if AIntervalMs < 1 then AIntervalMs := 1;
+  FDeferredLock.Enter;
+  try
+    Inc(FNextDeferredToken);
+    E := TJSDeferredEntry.Create(jdkInterval, FNextDeferredToken, ACallback,
+      FHeap.Undefined, AArgs, jsdefer.JSMonotonicMs + AIntervalMs, AIntervalMs);
+    FDeferred.AddEntry(E);
+    Result := E.Token;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+// Снимает queued timer или помечает текущий interval cancelled.
+function TJSEngine.ClearDeferred(AToken: Int64): Boolean;
+var
+  I: Integer;
+  E: TJSDeferredEntry;
+begin
+  FDeferredLock.Enter;
+  try
+    if (FCurrentDeferred <> nil) and (FCurrentDeferred.Token = AToken) then
+    begin
+      FCurrentDeferred.Cancelled := True;
+      Exit(True);
+    end;
+    for I := 0 to FDeferred.Count - 1 do
+    begin
+      E := FDeferred.EntryAt(I);
+      if E.Token = AToken then
+      begin
+        FDeferred.Delete(I);
+        E.Free;
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+function TJSEngine.NextDeferredDueMs: Int64;
+var
+  I: Integer;
+  E: TJSDeferredEntry;
+  Found: Boolean;
+begin
+  Result := -1;
+  Found := False;
+  FDeferredLock.Enter;
+  try
+    for I := 0 to FDeferred.Count - 1 do
+    begin
+      E := FDeferred.EntryAt(I);
+      if E.Cancelled then Continue;
+      if (not Found) or (E.DueMs < Result) then
+      begin
+        Result := E.DueMs;
+        Found := True;
+      end;
+    end;
+  finally
+    FDeferredLock.Leave;
+  end;
+end;
+
+// Выполняет только готовые записи в idle-состоянии. ANowMs позволяет
+// подставить виртуальное время в тестах; ошибки callback-ов не ломают цикл,
+// если AStopOnError=False.
+function TJSEngine.ProcessDeferred(AMaxCalls: Integer;
+  AStopOnError: Boolean; ANowMs: Int64): Integer;
+var
+  I, FoundIndex, Processed, Limit: Integer;
+  E: TJSDeferredEntry;
+  NowMs: Int64;
+  Stop: Boolean;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('ProcessDeferred: engine is paused in debugger');
+  if not FVM.CanCollect then
+    raise EInvalidOp.Create('ProcessDeferred: engine is busy');
+  if ANowMs >= 0 then
+    NowMs := ANowMs
+  else
+    NowMs := jsdefer.JSMonotonicMs;
+  Limit := AMaxCalls;
+  if Limit <= 0 then
+    Limit := 100000;
+  Result := 0;
+  Processed := 0;
+  Stop := False;
+  while (Processed < Limit) and (not Stop) do
+  begin
+    FDeferredLock.Enter;
+    try
+      FoundIndex := -1;
+      for I := 0 to FDeferred.Count - 1 do
+      begin
+        E := FDeferred.EntryAt(I);
+        if (not E.Cancelled) and (E.DueMs <= NowMs) and
+          ((FoundIndex < 0) or (E.DueMs < FDeferred.EntryAt(FoundIndex).DueMs)) then
+          FoundIndex := I;
+      end;
+      if FoundIndex < 0 then
+        Break;
+      E := FDeferred.EntryAt(FoundIndex);
+      FDeferred.Delete(FoundIndex);
+      FCurrentDeferred := E;
+    finally
+      FDeferredLock.Leave;
+    end;
+    try
+      try
+        FVM.BeginExecutionBudget;
+        try
+          TJSFunction(E.Callback).Call(E.ThisValue, E.Args);
+        finally
+          FVM.EndExecutionBudget;
+        end;
+      except
+        on Ex: EJSBudgetExceeded do
+          raise;
+        on Ex: EJSThrow do
+        begin
+          if Ex.Value <> nil then
+            SetLastError(Ex.Value.ToString)
+          else
+            SetLastError(UnicodeString(Ex.Message));
+          Inc(FDeferredErrors);
+          if AStopOnError then
+            Stop := True;
+        end;
+        on Ex: Exception do
+        begin
+          SetLastError(UnicodeString(Ex.Message));
+          Inc(FDeferredErrors);
+          if AStopOnError then
+            Stop := True;
+        end;
+      end;
+    finally
+      FDeferredLock.Enter;
+      try
+        FCurrentDeferred := nil;
+        if (E.Kind = jdkInterval) and (not E.Cancelled) then
+        begin
+          E.DueMs := NowMs + E.IntervalMs;
+          FDeferred.AddEntry(E);
+        end
+        else
+          E.Free;
+      finally
+        FDeferredLock.Leave;
+      end;
+    end;
+    Inc(Processed);
+  end;
+  Result := Processed;
+end;
+
+function TJSEngine.Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
+var
+  Parser: TJSParser;
+  ProgramNode: TJSProgram;
+  Compiler: TJSCompiler;
+  Proto: TJSFunctionProto;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('Evaluate: engine is paused in debugger');
+  FLastError := '';
+  if FVM.CanCollect then
+    ReleasePendingProtos;
+  FDebugger.RegisterSource(ASourceName, ASource);
+  Parser := TJSParser.Create(ASource, ASourceName);
+  ProgramNode := nil;
+  try
+    try
+      ProgramNode := Parser.Parse;
+      Compiler := TJSCompiler.Create(FHeap, ASourceName, not FDebugger.Enabled);
+      try
+        Proto := Compiler.CompileProgram(ProgramNode);
+      finally
+        Compiler.Free;
+      end;
+      FProtos.Add(Pointer(Proto));
+      FVM.BeginExecutionBudget;
+      try
+        Result := FVM.Execute(Proto, FGlobalEnv, FGlobal);
+      finally
+        FVM.EndExecutionBudget;
+      end;
+    except
+      on E: EJSSyntaxError do
+      begin
+        SetLastError(UnicodeString(E.Message));
+        raise;
+      end;
+      on E: EJSCompileError do
+      begin
+        SetLastError(UnicodeString(E.Message));
+        raise;
+      end;
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          SetLastError(E.Value.ToString)
+        else
+          SetLastError(UnicodeString(E.Message));
+        FVM.ExceptionActive := False;
+        raise;
+      end;
+      on E: Exception do
+      begin
+        SetLastError(UnicodeString(E.Message));
+        raise;
+      end;
+    end;
+  finally
+    if ProgramNode <> nil then
+      ProgramNode.Free;
+    Parser.Free;
+  end;
+end;
+
+function TJSEngine.ExecuteFile(const AFileName: UTF8String): TJSValue;
+var
+  Stream: TFileStream;
+  Raw: AnsiString;
+  Size: Int64;
+  Source: UnicodeString;
+begin
+  Stream := TFileStream.Create(AFileName, fmOpenRead or fmShareDenyWrite);
+  try
+    Size := Stream.Size;
+    if Size > 0 then
+    begin
+      SetLength(Raw, Size);
+      Stream.ReadBuffer(Raw[1], Size);
+    end
+    else
+      Raw := '';
+  finally
+    Stream.Free;
+  end;
+  Source := UTF8Decode(Raw);
+  Result := Evaluate(Source, UnicodeString(AFileName));
+end;
+
+// Регистрирует native-функцию как глобальное свойство (writable/enumerable/
+// configurable); UserData не трассируется GC.
+procedure TJSEngine.RegisterFunction(const AName: UnicodeString;
+  ACallback: TJSFunctionCallback; AUserData: Pointer);
+var
+  Fn: TJSFunction;
+begin
+  Fn := FHeap.NewNativeFunction(AName, 0, ACallback, AUserData);
+  FGlobal.DefineDataProperty(AName, Fn, True, True, True);
+end;
+
+function TJSEngine.GetGlobal(const AName: UnicodeString): TJSValue;
+begin
+  Result := FGlobal.Get(AName);
+end;
+
+procedure TJSEngine.SetGlobal(const AName: UnicodeString;
+  const AValue: TJSValue);
+begin
+  FGlobal.Put(AName, AValue, False);
+end;
+
+function TJSEngine.NewNumber(const AValue: Double): TJSValue;
+begin
+  Result := FHeap.NewNumber(AValue);
+end;
+
+function TJSEngine.NewString(const AValue: UnicodeString): TJSValue;
+begin
+  Result := FHeap.NewString(AValue);
+end;
+
+function TJSEngine.NewBoolean(const AValue: Boolean): TJSValue;
+begin
+  Result := FHeap.NewBoolean(AValue);
+end;
+
+function TJSEngine.NewObject: TJSObject;
+begin
+  Result := FHeap.NewObject(FHeap.ObjectPrototype);
+end;
+
+function TJSEngine.NewArray: TJSArray;
+begin
+  Result := FHeap.NewArray(FHeap.ArrayPrototype);
+end;
+
+function TJSEngine.WrapObject(AObject: TObject): TJSObject;
+begin
+  Result := jshost.WrapObject(FHeap, AObject);
+end;
+
+procedure TJSEngine.DetachObject(AWrapper: TJSObject);
+begin
+  jshost.DetachObject(AWrapper);
+end;
+
+procedure TJSEngine.BindProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostGetter;
+  ASetter: TJSHostSetter; AEnumerable: Boolean; AConfigurable: Boolean);
+begin
+  jshost.BindProperty(AWrapper, AObject, AName, AGetter, ASetter, AEnumerable,
+    AConfigurable);
+end;
+
+procedure TJSEngine.BindMethod(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; ACallback: TJSHostMethod; ALength: Integer);
+begin
+  jshost.BindMethod(AWrapper, AObject, AName, ACallback, ALength);
+end;
+
+procedure TJSEngine.BindPublished(AWrapper: TJSObject; AObject: TObject);
+begin
+  jshost.BindPublished(AWrapper, AObject);
+end;
+
+end.

@@ -1,0 +1,26 @@
+Paused at tests/debug_cli.js:1:1
+Breakpoint at tests/debug_cli.js:4:5
+reason Breakpoint
+at tests/debug_cli.js:4:5
+frame 0/1 work
+locals 4, breakpoints 1
+  2:   var n = 0;
+  3:   for (var i = 0; i < limit; i++) {
+> 4:     n += i;
+  5:   }
+  6:   return n;
+frame 1 <global>
+reason Breakpoint
+at tests/debug_cli.js:4:5
+frame 1/1 <global>
+locals 38, breakpoints 1
+frame 0 work
+watch1: i = 0
+watch1: i = 0
+log: 0
+0
+limit = 3
+arguments = [object Arguments]
+n = 0
+i = 0
+3

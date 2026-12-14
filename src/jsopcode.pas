@@ -1,0 +1,786 @@
+unit jsopcode;
+{$mode objfpc}{$H+}
+
+{ jsopcode — байт-код и метаданные функций.
+  Назначение: опкоды, упакованный поток инструкций, пул констант, таблица
+  строк/колонок, обработчики исключений и TJSFunctionProto.
+  Устройство: инструкция = 1 байт опкода + int32-операнд; код пишется в
+  TMemoryStream, переходы патчатся по абсолютным байтовым смещениям; константы
+  (значения, имена с NameId, вложенные прототипы, regexp) лежат в
+  TJSConstantList; TJSFunctionProto наследует refcount-базу TJSFunctionCode из
+  jscore, владеет chunk/handlers, хранит ParamNames/ParamNameIds/HasComplexParams/
+  HasDynamicScope/NeedsArguments и трассирует константы для
+  GC; private storage/brand-ключи передаются как имена констант chunk-а. В ckValue разрешены только
+  примитивы; функции и regexp — отдельные виды констант. Таблица строк хранит
+  самую внутреннюю метку для каждого PC (важно для breakpoint-ов); line lookup
+  кэширует PPointerList и проверяет соседние записи перед бинарным поиском.
+  Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
+  отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
+  SlotNames для frame-slot locals и params.
+  Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm. }
+
+interface
+
+uses
+  SysUtils, Classes, jscore;
+
+type
+  TJSOPCode = (
+    opNop,
+    opLoadUndefined, opLoadNull, opLoadTrue, opLoadFalse,
+    opLoadConst, opLoadName, opStoreName, opLoadSlot, opStoreSlot,
+    opLoadSlot2, opStoreSlotPop, opStoreSlotConstPop, opStoreSlotCompletion,
+    opAddSlot, opAddSlot2, opBitAndConstSlot, opBitOrConstSlot,
+    opResolveRefName, opGetRefValue,
+    opPutRefName, opPutRefKeepOld, opDeclareVar, opDeleteName,
+    opPushLexScope, opRenewLexScope, opDeclareLet, opDeclareConst,
+    opInitializeName,
+    opLoadSuperProp, opLoadSuperPropDyn, opPutSuperProp, opPutSuperPropDyn,
+    opLoadNewTarget, opLoadThis, opLoadArgument, opLoadRest,
+    opPop, opDup, opDup2, opSwap, opSwapUnder, opRot4,
+    opNewObject, opNewArray, opNewClosure, opInitClass, opSetClassFields,
+    opSetHomeObject, opFreezeObject,
+    opPushScope, opPopScope,
+    opGetProp, opGetPropDyn, opPutProp, opPutPropDyn, opInitPropDyn,
+    opPrivateGet, opPrivatePut, opPrivateBrand, opPrivateIn,
+    opDeleteProp, opDeletePropDyn, opPutGetter, opPutSetter,
+    opDefineMethod, opDefineGetter, opDefineSetter,
+    opDefineMethodDyn, opDefineGetterDyn, opDefineSetterDyn,
+    opArrayAppend, opArrayHole, opArraySpread, opSpreadObject,
+    opArrayRest, opObjectRest,
+    opAdd, opSub, opMul, opDiv, opMod,
+    opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr,
+    opNeg, opPos, opBitNot, opNot, opTypeOf, opTypeOfName, opVoid, opInc, opDec,
+    opPreIncName, opPreDecName, opPostIncName, opPostDecName,
+    opPreIncSlot, opPreDecSlot, opPostIncSlot, opPostDecSlot,
+    opBitAndConst, opBitOrConst,
+    opEq, opNe, opStrictEq, opStrictNe, opLt, opGt, opLe, opGe,
+    opIn, opInstanceOf,
+    opForInInit, opForInNext, opForOfInit, opForOfNext, opForOfClose,
+    opJump, opJumpIfFalse, opJumpIfTrue,
+    opCall, opCallEval, opCallSuper, opCallSpread, opConstruct,
+    opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
+    opClearCompletion,
+    opLoadCompletion,
+    opReturn, opThrow
+  );
+
+const
+  JSOpSize = 5;
+
+type
+  TJSFunctionProto = class;
+
+  TJSConstantKind = (ckValue, ckName, ckFunction, ckRegExp);
+
+  TJSConstant = class
+  public
+    Kind: TJSConstantKind;
+    Value: TJSValue;
+    Name: UnicodeString;
+    NameId: Integer;
+    FunctionProto: TJSFunctionProto;
+    RegExpPattern: UnicodeString;
+    RegExpFlags: UnicodeString;
+    destructor Destroy; override;
+  end;
+
+  TJSConstantList = class(TList)
+  public
+    function ConstantAt(AIndex: Integer): TJSConstant;
+    function AddConstant(AConstant: TJSConstant): Integer;
+  end;
+
+  TJSLineEntry = class
+  public
+    PC: Integer;
+    Line: Integer;
+    Column: Integer;
+    constructor Create(APC, ALine, AColumn: Integer);
+  end;
+
+  TJSLineList = class(TList)
+  public
+    function LineAt(AIndex: Integer): TJSLineEntry;
+    procedure AddLine(APC, ALine, AColumn: Integer);
+  end;
+
+  TJSHandlerKind = (hkCatch, hkFinally);
+
+  TJSHandler = class
+  public
+    Kind: TJSHandlerKind;
+    TryStart: Integer;
+    TryEnd: Integer;
+    HandlerPC: Integer;
+    ScopeDepth: Integer;
+    CatchName: UnicodeString;
+    TryId: Integer;
+    constructor Create(AKind: TJSHandlerKind; ATryStart, ATryEnd,
+      AHandlerPC: Integer; const ACatchName: UnicodeString;
+      AScopeDepth, ATryId: Integer);
+  end;
+
+  TJSHandlerList = class(TList)
+  public
+    function HandlerAt(AIndex: Integer): TJSHandler;
+    procedure AddHandler(AHandler: TJSHandler);
+  end;
+
+  TJSChunk = class
+  private
+    FLineData: PPointerList;
+    FLastLineIndex: Integer;
+  public
+    Code: TMemoryStream;
+    Constants: TJSConstantList;
+    Lines: TJSLineList;
+    constructor Create;
+    destructor Destroy; override;
+    function Position: Integer;
+    procedure Emit(AOp: TJSOPCode; AOperand: Integer = 0);
+    procedure Patch(APosition, AValue: Integer);
+    procedure MarkLine(APC, ALine, AColumn: Integer);
+    function AddValue(AValue: TJSValue): Integer;
+    function AddName(const AName: UnicodeString; ANameId: Integer): Integer;
+    function AddFunction(AProto: TJSFunctionProto): Integer;
+    function AddRegExp(const APattern, AFlags: UnicodeString): Integer;
+    function ReadOp(APC: Integer): TJSOPCode;
+    function ReadOperand(APC: Integer): Integer;
+    function LineIndexForPC(APC: Integer): Integer;
+    function LineForPC(APC: Integer; out ALine, AColumn: Integer): Boolean;
+    function LineRangeForPC(APC: Integer; out ALine, AColumn,
+      ASegStart, ASegEnd: Integer): Boolean;
+  end;
+
+  TJSFunctionProto = class(TJSFunctionCode)
+  public
+    Chunk: TJSChunk;
+    SourceName: UnicodeString;
+    MaxStack: Integer;
+    IsArrow: Boolean;
+    IsClassConstructor: Boolean;
+    IsMethod: Boolean;
+    IsDefaultDerived: Boolean;
+    IsDerivedConstructor: Boolean;
+    HasComplexParams: Boolean;
+    // Есть with или direct eval: identifier-LHS обязан сохранять Reference,
+    // иначе RHS/eval может изменить цель записи.
+    HasDynamicScope: Boolean;
+    // Функция или её arrow реально используют arguments (либо direct eval/with
+    // может к нему обратиться); иначе VM не создаёт TJSArguments.
+    NeedsArguments: Boolean;
+    // Locals/params хранятся в TJSFrame.Slots, Env остаётся только внешним.
+    UseLocalSlots: Boolean;
+    BindSelf: Boolean;
+    Handlers: TJSHandlerList;
+    ParamNames: TJSStringList;
+    ParamNameIds: TList;
+    SlotNames: TJSStringList;
+    SlotNameIds: TList;
+    PrivateSources: TJSStringList;
+    PrivateTargets: TJSStringList;
+    constructor Create(const AName: UnicodeString; AParamCount: Integer;
+      AIsStrict: Boolean);
+    destructor Destroy; override;
+    procedure AddParamName(const AName: UnicodeString; ANameId: Integer);
+    function ParamNameIdAt(AIndex: Integer): Integer;
+    procedure AddSlotName(const AName: UnicodeString; ANameId: Integer);
+    function SlotNameIdAt(AIndex: Integer): Integer;
+    procedure Trace(AHeap: TJSHeap); override;
+  end;
+
+function JSOpName(AOp: TJSOPCode): AnsiString;
+
+implementation
+
+function JSOpName(AOp: TJSOPCode): AnsiString;
+begin
+  case AOp of
+    opNop: Result := 'nop';
+    opLoadUndefined: Result := 'load_undefined';
+    opLoadNull: Result := 'load_null';
+    opLoadTrue: Result := 'load_true';
+    opLoadFalse: Result := 'load_false';
+    opLoadConst: Result := 'load_const';
+    opLoadName: Result := 'load_name';
+    opStoreName: Result := 'store_name';
+    opLoadSlot: Result := 'load_slot';
+    opStoreSlot: Result := 'store_slot';
+    opLoadSlot2: Result := 'load_slot2';
+    opStoreSlotPop: Result := 'store_slot_pop';
+    opStoreSlotConstPop: Result := 'store_slot_const_pop';
+    opStoreSlotCompletion: Result := 'store_slot_completion';
+    opAddSlot: Result := 'add_slot';
+    opAddSlot2: Result := 'add_slot2';
+    opResolveRefName: Result := 'resolve_ref_name';
+    opGetRefValue: Result := 'get_ref_value';
+    opPutRefName: Result := 'put_ref_name';
+    opPutRefKeepOld: Result := 'put_ref_keep_old';
+    opDeclareVar: Result := 'declare_var';
+    opDeleteName: Result := 'delete_name';
+    opPushLexScope: Result := 'push_lex_scope';
+    opRenewLexScope: Result := 'renew_lex_scope';
+    opDeclareLet: Result := 'declare_let';
+    opDeclareConst: Result := 'declare_const';
+    opInitializeName: Result := 'initialize_name';
+    opLoadSuperProp: Result := 'load_super_prop';
+    opLoadSuperPropDyn: Result := 'load_super_prop_dyn';
+    opPutSuperProp: Result := 'put_super_prop';
+    opPutSuperPropDyn: Result := 'put_super_prop_dyn';
+    opLoadNewTarget: Result := 'load_new_target';
+    opLoadThis: Result := 'load_this';
+    opLoadArgument: Result := 'load_argument';
+    opLoadRest: Result := 'load_rest';
+    opPop: Result := 'pop';
+    opDup: Result := 'dup';
+    opDup2: Result := 'dup2';
+    opSwap: Result := 'swap';
+    opSwapUnder: Result := 'swap_under';
+    opRot4: Result := 'rot4';
+    opNewObject: Result := 'new_object';
+    opNewArray: Result := 'new_array';
+    opNewClosure: Result := 'new_closure';
+    opInitClass: Result := 'init_class';
+    opSetClassFields: Result := 'set_class_fields';
+    opSetHomeObject: Result := 'set_home_object';
+    opFreezeObject: Result := 'freeze_object';
+    opPushScope: Result := 'push_scope';
+    opPopScope: Result := 'pop_scope';
+    opGetProp: Result := 'get_prop';
+    opGetPropDyn: Result := 'get_prop_dyn';
+    opPutProp: Result := 'put_prop';
+    opPutPropDyn: Result := 'put_prop_dyn';
+    opInitPropDyn: Result := 'init_prop_dyn';
+    opPrivateGet: Result := 'private_get';
+    opPrivatePut: Result := 'private_put';
+    opPrivateBrand: Result := 'private_brand';
+    opPrivateIn: Result := 'private_in';
+    opDeleteProp: Result := 'delete_prop';
+    opDeletePropDyn: Result := 'delete_prop_dyn';
+    opPutGetter: Result := 'put_getter';
+    opPutSetter: Result := 'put_setter';
+    opDefineMethod: Result := 'define_method';
+    opDefineGetter: Result := 'define_getter';
+    opDefineSetter: Result := 'define_setter';
+    opDefineMethodDyn: Result := 'define_method_dyn';
+    opDefineGetterDyn: Result := 'define_getter_dyn';
+    opDefineSetterDyn: Result := 'define_setter_dyn';
+    opArrayAppend: Result := 'array_append';
+    opArrayHole: Result := 'array_hole';
+    opArraySpread: Result := 'array_spread';
+    opSpreadObject: Result := 'spread_object';
+    opArrayRest: Result := 'array_rest';
+    opObjectRest: Result := 'object_rest';
+    opAdd: Result := 'add';
+    opSub: Result := 'sub';
+    opMul: Result := 'mul';
+    opDiv: Result := 'div';
+    opMod: Result := 'mod';
+    opBitAnd: Result := 'bit_and';
+    opBitOr: Result := 'bit_or';
+    opBitXor: Result := 'bit_xor';
+    opShl: Result := 'shl';
+    opShr: Result := 'shr';
+    opUShr: Result := 'ushr';
+    opNeg: Result := 'neg';
+    opPos: Result := 'pos';
+    opBitNot: Result := 'bit_not';
+    opNot: Result := 'not';
+    opTypeOf: Result := 'typeof';
+    opTypeOfName: Result := 'typeof_name';
+    opVoid: Result := 'void';
+    opInc: Result := 'inc';
+    opDec: Result := 'dec';
+    opPreIncName: Result := 'pre_inc_name';
+    opPreDecName: Result := 'pre_dec_name';
+    opPostIncName: Result := 'post_inc_name';
+    opPostDecName: Result := 'post_dec_name';
+    opPreIncSlot: Result := 'pre_inc_slot';
+    opPreDecSlot: Result := 'pre_dec_slot';
+    opPostIncSlot: Result := 'post_inc_slot';
+    opPostDecSlot: Result := 'post_dec_slot';
+    opBitAndConst: Result := 'bit_and_const';
+    opBitOrConst: Result := 'bit_or_const';
+    opBitAndConstSlot: Result := 'bit_and_const_slot';
+    opBitOrConstSlot: Result := 'bit_or_const_slot';
+    opEq: Result := 'eq';
+    opNe: Result := 'ne';
+    opStrictEq: Result := 'strict_eq';
+    opStrictNe: Result := 'strict_ne';
+    opLt: Result := 'lt';
+    opGt: Result := 'gt';
+    opLe: Result := 'le';
+    opGe: Result := 'ge';
+    opIn: Result := 'in';
+    opInstanceOf: Result := 'instanceof';
+    opForInInit: Result := 'for_in_init';
+    opForInNext: Result := 'for_in_next';
+    opForOfInit: Result := 'for_of_init';
+    opForOfNext: Result := 'for_of_next';
+    opForOfClose: Result := 'for_of_close';
+    opJump: Result := 'jump';
+    opJumpIfFalse: Result := 'jump_if_false';
+    opJumpIfTrue: Result := 'jump_if_true';
+    opCall: Result := 'call';
+    opCallEval: Result := 'call_eval';
+    opCallSuper: Result := 'call_super';
+    opCallSpread: Result := 'call_spread';
+    opConstruct: Result := 'construct';
+    opConstructSpread: Result := 'construct_spread';
+    opSaveTryDepth: Result := 'save_try_depth';
+    opSetCompletion: Result := 'set_completion';
+    opResetCompletion: Result := 'reset_completion';
+    opClearCompletion: Result := 'clear_completion';
+    opLoadCompletion: Result := 'load_completion';
+    opReturn: Result := 'return';
+    opThrow: Result := 'throw';
+  else
+    Result := 'unknown';
+  end;
+end;
+
+destructor TJSConstant.Destroy;
+begin
+  if (Kind = ckFunction) and (FunctionProto <> nil) then
+    FunctionProto.Release;
+  inherited Destroy;
+end;
+
+function TJSConstantList.ConstantAt(AIndex: Integer): TJSConstant;
+begin
+  Result := TJSConstant(List^[AIndex]);
+end;
+
+function TJSConstantList.AddConstant(AConstant: TJSConstant): Integer;
+begin
+  Result := inherited Add(Pointer(AConstant));
+end;
+
+constructor TJSLineEntry.Create(APC, ALine, AColumn: Integer);
+begin
+  inherited Create;
+  PC := APC;
+  Line := ALine;
+  Column := AColumn;
+end;
+
+function TJSLineList.LineAt(AIndex: Integer): TJSLineEntry;
+begin
+  Result := TJSLineEntry(List^[AIndex]);
+end;
+
+procedure TJSLineList.AddLine(APC, ALine, AColumn: Integer);
+begin
+  inherited Add(Pointer(TJSLineEntry.Create(APC, ALine, AColumn)));
+end;
+
+constructor TJSHandler.Create(AKind: TJSHandlerKind; ATryStart, ATryEnd,
+  AHandlerPC: Integer; const ACatchName: UnicodeString; AScopeDepth,
+  ATryId: Integer);
+begin
+  inherited Create;
+  Kind := AKind;
+  TryStart := ATryStart;
+  TryEnd := ATryEnd;
+  HandlerPC := AHandlerPC;
+  CatchName := ACatchName;
+  ScopeDepth := AScopeDepth;
+  TryId := ATryId;
+end;
+
+function TJSHandlerList.HandlerAt(AIndex: Integer): TJSHandler;
+begin
+  Result := TJSHandler(List^[AIndex]);
+end;
+
+procedure TJSHandlerList.AddHandler(AHandler: TJSHandler);
+begin
+  inherited Add(Pointer(AHandler));
+end;
+
+constructor TJSChunk.Create;
+begin
+  inherited Create;
+  Code := TMemoryStream.Create;
+  Constants := TJSConstantList.Create;
+  Lines := TJSLineList.Create;
+  FLineData := nil;
+  FLastLineIndex := -1;
+end;
+
+destructor TJSChunk.Destroy;
+var
+  I: Integer;
+begin
+  Code.Free;
+  for I := 0 to Constants.Count - 1 do
+    Constants.ConstantAt(I).Free;
+  Constants.Free;
+  for I := 0 to Lines.Count - 1 do
+    Lines.LineAt(I).Free;
+  Lines.Free;
+  inherited Destroy;
+end;
+
+function TJSChunk.Position: Integer;
+begin
+  Result := Code.Position;
+end;
+
+// Инструкция всегда 5 байт: 1 байт opcode + 32-битный little-endian операнд.
+procedure TJSChunk.Emit(AOp: TJSOPCode; AOperand: Integer);
+var
+  B: Byte;
+  V: LongInt;
+begin
+  B := Byte(AOp);
+  Code.WriteBuffer(B, 1);
+  V := LongInt(AOperand);
+  Code.WriteBuffer(V, 4);
+end;
+
+// Патчинг абсолютного байтового смещения перехода без изменения позиции
+// потока (используется после генерации тела цикла/switch).
+procedure TJSChunk.Patch(APosition, AValue: Integer);
+var
+  Old: Int64;
+  V: LongInt;
+begin
+  Old := Code.Position;
+  Code.Position := APosition + 1;
+  V := LongInt(AValue);
+  Code.WriteBuffer(V, 4);
+  Code.Position := Old;
+end;
+
+// Таблица pc→строка/колонка для ошибок; повторная запись для того же PC
+// игнорируется.
+// Несколько узлов (блок/try и первый оператор внутри) могут находиться на
+// одном PC. Более поздняя, внутренняя метка точнее, поэтому заменяет
+// предыдущую запись для того же PC, а не отбрасывается.
+procedure TJSChunk.MarkLine(APC, ALine, AColumn: Integer);
+var
+  E: TJSLineEntry;
+begin
+  FLineData := nil;
+  FLastLineIndex := -1;
+  if (Lines.Count > 0) and (Lines.LineAt(Lines.Count - 1).PC = APC) then
+  begin
+    E := Lines.LineAt(Lines.Count - 1);
+    E.Line := ALine;
+    E.Column := AColumn;
+    Exit;
+  end;
+  Lines.AddLine(APC, ALine, AColumn);
+end;
+
+// Пул примитивных констант. Объекты и функции сюда не попадают: объектные
+// литералы создаются опкодами, функции — ckFunction, regexp — ckRegExp.
+function TJSChunk.AddValue(AValue: TJSValue): Integer;
+var
+  C: TJSConstant;
+begin
+  if (AValue = nil) or AValue.IsObject then
+    raise EJSInternalError.Create('bytecode constants must be primitives');
+  C := TJSConstant.Create;
+  C.Kind := ckValue;
+  C.Value := AValue;
+  Result := Constants.AddConstant(C);
+end;
+
+// Имена дедуплицируются по NameId; текст сохраняется для debug, with и
+// global-object, но hot lookup идёт по integer.
+function TJSChunk.AddName(const AName: UnicodeString; ANameId: Integer): Integer;
+var
+  I: Integer;
+  C: TJSConstant;
+begin
+  for I := 0 to Constants.Count - 1 do
+  begin
+    C := Constants.ConstantAt(I);
+    if (C.Kind = ckName) and (C.NameId = ANameId) then
+      Exit(I);
+  end;
+  C := TJSConstant.Create;
+  C.Kind := ckName;
+  C.Name := AName;
+  C.NameId := ANameId;
+  Result := Constants.AddConstant(C);
+end;
+
+// Забирает владение вложенным прототипом; освобождение — через Release
+// при уничтожении TJSConstant.
+function TJSChunk.AddFunction(AProto: TJSFunctionProto): Integer;
+var
+  C: TJSConstant;
+begin
+  C := TJSConstant.Create;
+  C.Kind := ckFunction;
+  C.FunctionProto := AProto;
+  Result := Constants.AddConstant(C);
+end;
+
+function TJSChunk.AddRegExp(const APattern, AFlags: UnicodeString): Integer;
+var
+  C: TJSConstant;
+begin
+  C := TJSConstant.Create;
+  C.Kind := ckRegExp;
+  C.RegExpPattern := APattern;
+  C.RegExpFlags := AFlags;
+  Result := Constants.AddConstant(C);
+end;
+
+function TJSChunk.ReadOp(APC: Integer): TJSOPCode;
+var
+  B: Byte;
+begin
+  if (Code.Memory = nil) or (APC < 0) or (APC >= Code.Size) then
+    Exit(opNop);
+  B := PByte(PtrUInt(Code.Memory) + PtrUInt(APC))^;
+  Result := TJSOPCode(B);
+end;
+
+function TJSChunk.ReadOperand(APC: Integer): Integer;
+var
+  P: PLongInt;
+begin
+  if (Code.Memory = nil) or (APC + 4 >= Code.Size) then
+    Exit(0);
+  P := PLongInt(PtrUInt(Code.Memory) + PtrUInt(APC + 1));
+  Result := P^;
+end;
+
+// Индекс последней записи pc/line с PC <= APC. Бинарный поиск: таблица
+// строк может быть большой, а lookup выполняется в горячем цикле VM.
+function TJSChunk.LineIndexForPC(APC: Integer): Integer;
+var
+  Lo, Hi, Mid, I: Integer;
+  P: PPointerList;
+begin
+  if FLineData = nil then
+    FLineData := Lines.List;
+  P := FLineData;
+  Hi := Lines.Count - 1;
+  Result := -1;
+  if Hi < 0 then
+    Exit;
+  // Сначала пробуем соседние записи от прошлого lookup: последовательное
+  // исполнение и переходы по строкам часто попадают в них.
+  I := FLastLineIndex;
+  if (I >= 0) and (I <= Hi) then
+  begin
+    if (TJSLineEntry(P^[I]).PC <= APC) and
+      ((I = Hi) or (TJSLineEntry(P^[I + 1]).PC > APC)) then
+    begin
+      Result := I;
+      Exit;
+    end;
+    if (I < Hi) and (TJSLineEntry(P^[I + 1]).PC <= APC) and
+      ((I + 1 = Hi) or (TJSLineEntry(P^[I + 2]).PC > APC)) then
+    begin
+      Result := I + 1;
+      FLastLineIndex := Result;
+      Exit;
+    end;
+    if (I > 0) and (TJSLineEntry(P^[I - 1]).PC <= APC) and
+      (TJSLineEntry(P^[I]).PC > APC) then
+    begin
+      Result := I - 1;
+      FLastLineIndex := Result;
+      Exit;
+    end;
+  end;
+  Lo := 0;
+  while Lo <= Hi do
+  begin
+    Mid := (Lo + Hi) shr 1;
+    if TJSLineEntry(P^[Mid]).PC <= APC then
+    begin
+      Result := Mid;
+      Lo := Mid + 1;
+    end
+    else
+      Hi := Mid - 1;
+  end;
+  FLastLineIndex := Result;
+end;
+
+function TJSChunk.LineForPC(APC: Integer; out ALine, AColumn: Integer): Boolean;
+var
+  I: Integer;
+  E: TJSLineEntry;
+begin
+  ALine := 0;
+  AColumn := 0;
+  I := LineIndexForPC(APC);
+  Result := I >= 0;
+  if Result then
+  begin
+    E := TJSLineEntry(FLineData^[I]);
+    ALine := E.Line;
+    AColumn := E.Column;
+  end;
+end;
+
+// Возвращает не только строку, но и диапазон PC, где она действует. VM
+// кэширует диапазон, чтобы не обращаться к LineForPC на каждой инструкции.
+function TJSChunk.LineRangeForPC(APC: Integer; out ALine, AColumn,
+  ASegStart, ASegEnd: Integer): Boolean;
+var
+  I: Integer;
+  E: TJSLineEntry;
+  P: PPointerList;
+begin
+  ALine := 0;
+  AColumn := 0;
+  I := LineIndexForPC(APC);
+  P := FLineData;
+  if I < 0 then
+  begin
+    ASegStart := 0;
+    if Lines.Count > 0 then
+      ASegEnd := TJSLineEntry(P^[0]).PC - 1
+    else
+      ASegEnd := MaxInt;
+    Exit(False);
+  end;
+  E := TJSLineEntry(P^[I]);
+  ALine := E.Line;
+  AColumn := E.Column;
+  ASegStart := E.PC;
+  if I + 1 < Lines.Count then
+    ASegEnd := TJSLineEntry(P^[I + 1]).PC - 1
+  else
+    ASegEnd := MaxInt;
+  Result := True;
+end;
+
+constructor TJSFunctionProto.Create(const AName: UnicodeString;
+  AParamCount: Integer; AIsStrict: Boolean);
+begin
+  inherited Create;
+  Name := AName;
+  ParamCount := AParamCount;
+  IsStrict := AIsStrict;
+  Chunk := TJSChunk.Create;
+  SourceName := '';
+  MaxStack := 0;
+  IsArrow := False;
+  IsClassConstructor := False;
+  IsMethod := False;
+  IsDefaultDerived := False;
+  IsDerivedConstructor := False;
+  HasComplexParams := False;
+  HasDynamicScope := False;
+  NeedsArguments := False;
+  UseLocalSlots := False;
+  MaxStack := 0;
+  Handlers := TJSHandlerList.Create;
+  ParamNames := TJSStringList.Create;
+  ParamNameIds := TList.Create;
+  SlotNames := TJSStringList.Create;
+  SlotNameIds := TList.Create;
+  PrivateSources := TJSStringList.Create;
+  PrivateTargets := TJSStringList.Create;
+end;
+
+// Живой прототип удерживает свои ckValue-константы; вложенные прототипы
+// обходятся рекурсивно, пока на них есть ссылки.
+// Живой прототип удерживает ckValue-константы; вложенные прототипы
+// обходятся рекурсивно, пока на них есть ссылки.
+procedure TJSFunctionProto.AddParamName(const AName: UnicodeString;
+  ANameId: Integer);
+var
+  I: Integer;
+begin
+  I := ParamNames.AddName(AName);
+  if I >= ParamNameIds.Count then
+    ParamNameIds.Add(Pointer(PtrInt(ANameId)))
+  else
+    ParamNameIds[I] := Pointer(PtrInt(ANameId));
+end;
+
+function TJSFunctionProto.ParamNameIdAt(AIndex: Integer): Integer;
+begin
+  Result := Integer(PtrInt(ParamNameIds[AIndex]));
+end;
+
+procedure TJSFunctionProto.AddSlotName(const AName: UnicodeString;
+  ANameId: Integer);
+var
+  I: Integer;
+begin
+  I := SlotNames.AddName(AName);
+  if I >= SlotNameIds.Count then
+    SlotNameIds.Add(Pointer(PtrInt(ANameId)))
+  else
+    SlotNameIds[I] := Pointer(PtrInt(ANameId));
+end;
+
+function TJSFunctionProto.SlotNameIdAt(AIndex: Integer): Integer;
+begin
+  Result := Integer(PtrInt(SlotNameIds[AIndex]));
+end;
+
+procedure TJSFunctionProto.Trace(AHeap: TJSHeap);
+var
+  I: Integer;
+  C: TJSConstant;
+begin
+  for I := 0 to Chunk.Constants.Count - 1 do
+  begin
+    C := Chunk.Constants.ConstantAt(I);
+    case C.Kind of
+      ckValue:
+        if C.Value <> nil then
+          AHeap.MarkValue(C.Value);
+      ckFunction:
+        if C.FunctionProto <> nil then
+          C.FunctionProto.Trace(AHeap);
+    end;
+  end;
+end;
+
+destructor TJSFunctionProto.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Handlers.Count - 1 do
+    Handlers.HandlerAt(I).Free;
+  Handlers.Free;
+  Chunk.Free;
+  if ParamNames <> nil then
+  begin
+    while ParamNames.Count > 0 do
+    begin
+      TJSStringEntry(ParamNames.Items[0]).Free;
+      ParamNames.Delete(0);
+    end;
+    ParamNames.Free;
+  end;
+  ParamNameIds.Free;
+  while SlotNames.Count > 0 do
+  begin
+    TJSStringEntry(SlotNames.Items[0]).Free;
+    SlotNames.Delete(0);
+  end;
+  SlotNames.Free;
+  SlotNameIds.Free;
+  while PrivateSources.Count > 0 do
+  begin
+    TJSStringEntry(PrivateSources.Items[0]).Free;
+    PrivateSources.Delete(0);
+  end;
+  PrivateSources.Free;
+  while PrivateTargets.Count > 0 do
+  begin
+    TJSStringEntry(PrivateTargets.Items[0]).Free;
+    PrivateTargets.Delete(0);
+  end;
+  PrivateTargets.Free;
+  inherited Destroy;
+end;
+
+end.

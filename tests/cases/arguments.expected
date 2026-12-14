@@ -1,0 +1,6 @@
+10|20|true|undefined|undefined|2|true|[object Arguments]
+5
+1:undefined:2:7
+1:9:2
+true:1:1
+1:9:get-threw:set-threw:[object Arguments]

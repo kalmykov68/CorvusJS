@@ -1,0 +1,3729 @@
+unit jscompiler;
+{$mode objfpc}{$H+}
+
+{ jscompiler — компилятор AST в байт-код.
+  Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM.
+  Устройство: эмитит инструкции через TJSChunk, интернирует имена в
+  TJSHeap.Names и кладёт NameId в ckName; собирает hoisting var/function,
+  патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
+  try/catch/finally (finally дублируется инлайн на путях return/break/continue);
+  создаёт вложенные прототипы функций, lexical scopes для let/const, lowering
+  классов и arrows, parameter prologue/pattern-binding, уникальные private
+  storage/brand-ключи и lexical private-scope; экспортирует private mapping в
+  прототип для debug eval; проксирует ошибки через EJSCompileError.
+  Identifier-assignment/update в функциях без with/direct eval компилируются
+  через opLoadName/opStoreName или fused update-opcodes; dynamic scope
+  определяется pre-scan-ом AST. Bitwise-литералы справа от &/| используют
+  opBitAndConst/opBitOrConst. Простые функции без замыканий/динамики
+  компилируют locals и params в frame slots (opLoadSlot/opStoreSlot).
+  Флаг NeedsArguments выставляется при компиляции обращений к arguments;
+  arrow-функции наследуют owner внешней non-arrow функции.
+  Владение: CompileProgram/CompileFunctionNode возвращают owned-прототип;
+  TJSChunk.AddFunction забирает владение вложенным прототипом.
+  Связи: использует jsast, jsopcode и jscore; результат исполняет jsvm. }
+
+interface
+
+uses
+  SysUtils, Classes, jsast, jscore, jsopcode;
+
+type
+  EJSCompileError = class(Exception)
+  private
+    FLine: Integer;
+    FColumn: Integer;
+  public
+    constructor Create(const AMessage: AnsiString; ALine, AColumn: Integer);
+    property Line: Integer read FLine;
+    property Column: Integer read FColumn;
+  end;
+
+  TJSNameEntry = class
+  public
+    Name: UnicodeString;
+    IsConst: Boolean;
+  end;
+
+  TJSNameList = class(TList)
+  public
+    function NameAt(AIndex: Integer): UnicodeString;
+    function IsConstAt(AIndex: Integer): Boolean;
+    function HasName(const AName: UnicodeString): Boolean;
+    procedure AddUnique(const AName: UnicodeString);
+    procedure AddLexical(const AName: UnicodeString; AIsConst: Boolean);
+  end;
+
+  TJSBindingMode = (bmInitialize, bmStore);
+
+  TJSCompiler = class
+  private
+    FHeap: TJSHeap;
+    FProto: TJSFunctionProto;
+    // Прототип ближайшей non-arrow функции, которой принадлежит arguments.
+    // Для arrow он наследуется от родителя; для program/обычной функции
+    // совпадает с FProto либо равен nil на верхнем уровне.
+    FArgumentsOwner: TJSFunctionProto;
+    FSlotNames: TJSNameList;
+    FEnableLocalSlots: Boolean;
+    FCompletionStoreSlot: Boolean;
+    FCompletionEmitted: Boolean;
+    FSourceName: UnicodeString;
+    FLoops: TList;
+    FFinallyStack: TList;
+    FLabelStack: TStringList;
+    FTempCounter: Integer;
+    FClassKeyCounter: Integer;
+    FPrivateNames: TList;
+    FPrivateBrand: UnicodeString;
+    FScopeDepth: Integer;
+    function Here: Integer;
+    procedure Emit(AOp: TJSOPCode; AOperand: Integer = 0);
+    function EmitJump(AOp: TJSOPCode): Integer;
+    procedure Patch(APosition, AValue: Integer);
+    procedure AddPatch(AList: TList; APosition: Integer);
+    procedure PatchAll(AList: TList; ATarget: Integer);
+    function AddName(const AName: UnicodeString): Integer;
+    function AddValue(AValue: TJSValue): Integer;
+    procedure CollectHoists(ANode: TJSNode; ANames: TList; AFuncs: TList);
+    procedure CollectPatternNames(ANode: TJSNode; ANames: TJSNameList;
+      AIsConst: Boolean);
+    procedure PushPrivateClass(ANode: TJSClassNode);
+    procedure PopPrivateClass(ACount: Integer;
+      const ASavedBrand: UnicodeString);
+    procedure CopyPrivateState(ACompiler: TJSCompiler);
+    function PrivateTarget(const AName: UnicodeString;
+      ALine, AColumn: Integer): UnicodeString;
+    function ClassHasPrivate(ANode: TJSClassNode; AStatic: Boolean): Boolean;
+    procedure CompilePattern(ANode: TJSNode; AMode: TJSBindingMode);
+    procedure EmitParameterInitializers(AFunction: TJSFunctionNode);
+    function ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
+    function FunctionParamLength(AFunction: TJSFunctionNode): Integer;
+    procedure EmitPrologue(ABody: TJSNodeList);
+    procedure CompileStatements(ABody: TJSNodeList);
+    procedure CompileStatement(ANode: TJSNode);
+    procedure CollectLexicalDecls(ABody: TJSNodeList; ANames: TJSNameList);
+    function BeginLexicalScope(ABody: TJSNodeList): Boolean;
+    procedure EndLexicalScope(AUsed: Boolean);
+    procedure EmitPopScopes(ATargetDepth: Integer);
+    procedure CompileLexicalStatement(ANode: TJSVariableStatement);
+    procedure CompileClassNode(ANode: TJSClassNode; AAsStatement: Boolean);
+    function CompileClassFieldInitializer(ANode: TJSClassNode;
+      AKeyPrefix: Integer): TJSFunctionProto;
+    function CompileStaticBlock(AElement: TJSClassElement): TJSFunctionProto;
+    procedure CompileExpression(ANode: TJSNode);
+    procedure CompileBinary(ANode: TJSBinaryExpression);
+    procedure CompileLogical(ANode: TJSLogicalExpression);
+    procedure CompileAssignment(ANode: TJSAssignmentExpression);
+    procedure CompileUpdate(ANode: TJSUpdateExpression);
+    procedure CompileCall(ANode: TJSCallExpression);
+    procedure CompileNew(ANode: TJSNewExpression);
+    procedure CompileMemberGet(ANode: TJSMemberExpression);
+    procedure CompileDelete(ANode: TJSNode);
+    procedure CompileArguments(AArgs: TJSNodeList);
+    procedure CompileTemplateArray(AParts: TJSStringPartList);
+    function ArgsHaveSpread(AArgs: TJSNodeList): Boolean;
+    function NodeHasDynamicScope(ANode: TJSNode): Boolean;
+    function ListHasDynamicScope(ANodes: TJSNodeList): Boolean;
+    procedure NoteArgumentsUse;
+    function SlotIndex(const AName: UnicodeString): Integer;
+    function NodeAllowsLocalSlots(ANode: TJSNode): Boolean;
+    function ListAllowsLocalSlots(ANodes: TJSNodeList): Boolean;
+    procedure CompileArgArray(AArgs: TJSNodeList);
+    function CompileFunctionNode(AFunction: TJSFunctionNode): TJSFunctionProto;
+    function PushLoop(const ALabelName: UnicodeString): TObject;
+    procedure PopLoop;
+    function FindBreakLoop(const ALabelName: UnicodeString): TObject;
+    function FindContinueLoop(const ALabelName: UnicodeString): TObject;
+    procedure CompileBreak(ANode: TJSBreakStatement);
+    procedure CompileContinue(ANode: TJSContinueStatement);
+    procedure CompileWhile(ANode: TJSWhileStatement);
+    procedure CompileDoWhile(ANode: TJSDoWhileStatement);
+    procedure CompileFor(ANode: TJSForStatement);
+    procedure CompileTry(ANode: TJSTryStatement);
+    procedure CompileSwitch(ANode: TJSSwitchStatement);
+    procedure CompileForIn(ANode: TJSForInStatement);
+    procedure CompileForOf(ANode: TJSForInStatement);
+    procedure CompileWithNode(ANode: TJSWithStatement);
+    procedure CompileLabeled(ANode: TJSLabeledStatement);
+    function IsIterationNode(ANode: TJSNode): Boolean;
+    procedure CompileFinallyRethrow(ABody: TJSNode);
+    procedure EmitActiveFinallys(ATargetDepth: Integer);
+    procedure EmitIteratorExit(ATarget: TObject; AIncludeTarget: Boolean);
+    procedure CompileForInLeft(ALeft: TJSNode);
+    function MapBinaryOp(const AOp: UnicodeString): TJSOPCode;
+    function MapCompoundOp(const AOp: UnicodeString): TJSOPCode;
+  public
+    constructor Create(AHeap: TJSHeap; const ASourceName: UnicodeString;
+      AEnableLocalSlots: Boolean = True);
+    destructor Destroy; override;
+    procedure ImportPrivateMappings(ASources, ATargets: TJSStringList);
+    procedure ExportPrivateState;
+    function CompileProgram(AProgram: TJSProgram): TJSFunctionProto;
+  end;
+
+implementation
+
+type
+  TLoopContext = class
+  public
+    BreakPatches: TList;
+    ContinuePatches: TList;
+    ContinueTarget: Integer;
+    LabelName: UnicodeString;
+    Labels: TStringList;
+    IsLoop: Boolean;
+    IsBreakable: Boolean;
+    FinallyDepth: Integer;
+    ScopeDepth: Integer;
+    ContinueScopeDepth: Integer;
+    PushesIterator: Boolean;
+    IsForOf: Boolean;
+    constructor Create(const ALabelName: UnicodeString; AIsLoop: Boolean);
+    destructor Destroy; override;
+  end;
+
+  TPrivateEntry = class
+  public
+    Source: UnicodeString;
+    Target: UnicodeString;
+  end;
+
+constructor EJSCompileError.Create(const AMessage: AnsiString;
+  ALine, AColumn: Integer);
+begin
+  inherited Create(AMessage);
+  FLine := ALine;
+  FColumn := AColumn;
+end;
+
+function TJSNameList.NameAt(AIndex: Integer): UnicodeString;
+begin
+  Result := TJSNameEntry(Items[AIndex]).Name;
+end;
+
+function TJSNameList.IsConstAt(AIndex: Integer): Boolean;
+begin
+  Result := TJSNameEntry(Items[AIndex]).IsConst;
+end;
+
+function TJSNameList.HasName(const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if NameAt(I) = AName then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TJSNameList.AddUnique(const AName: UnicodeString);
+var
+  E: TJSNameEntry;
+begin
+  if HasName(AName) then
+    Exit;
+  E := TJSNameEntry.Create;
+  E.Name := AName;
+  E.IsConst := False;
+  inherited Add(Pointer(E));
+end;
+
+procedure TJSNameList.AddLexical(const AName: UnicodeString; AIsConst: Boolean);
+var
+  E: TJSNameEntry;
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if NameAt(I) = AName then
+    begin
+      if AIsConst then
+        TJSNameEntry(Items[I]).IsConst := True;
+      Exit;
+    end;
+  E := TJSNameEntry.Create;
+  E.Name := AName;
+  E.IsConst := AIsConst;
+  inherited Add(Pointer(E));
+end;
+
+constructor TLoopContext.Create(const ALabelName: UnicodeString;
+  AIsLoop: Boolean);
+begin
+  inherited Create;
+  BreakPatches := TList.Create;
+  ContinuePatches := TList.Create;
+  Labels := TStringList.Create;
+  ContinueTarget := -1;
+  LabelName := ALabelName;
+  IsLoop := AIsLoop;
+  IsBreakable := AIsLoop;
+  FinallyDepth := 0;
+  ScopeDepth := 0;
+  ContinueScopeDepth := 0;
+  PushesIterator := False;
+  IsForOf := False;
+end;
+
+destructor TLoopContext.Destroy;
+begin
+  BreakPatches.Free;
+  ContinuePatches.Free;
+  Labels.Free;
+  inherited Destroy;
+end;
+
+constructor TJSCompiler.Create(AHeap: TJSHeap; const ASourceName: UnicodeString;
+  AEnableLocalSlots: Boolean);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FProto := nil;
+  FArgumentsOwner := nil;
+  FSlotNames := TJSNameList.Create;
+  FEnableLocalSlots := AEnableLocalSlots;
+  FCompletionStoreSlot := False;
+  FCompletionEmitted := False;
+  FSourceName := ASourceName;
+  FLoops := TList.Create;
+  FFinallyStack := TList.Create;
+  FLabelStack := TStringList.Create;
+  FTempCounter := 0;
+  FClassKeyCounter := 0;
+  FPrivateNames := TList.Create;
+  FPrivateBrand := '';
+  FScopeDepth := 0;
+end;
+
+destructor TJSCompiler.Destroy;
+var
+  I: Integer;
+begin
+  if FProto <> nil then
+    FProto.Release;
+  for I := 0 to FLoops.Count - 1 do
+    TLoopContext(FLoops[I]).Free;
+  FLoops.Free;
+  FFinallyStack.Free;
+  FLabelStack.Free;
+  for I := 0 to FPrivateNames.Count - 1 do
+    TPrivateEntry(FPrivateNames[I]).Free;
+  FPrivateNames.Free;
+  for I := 0 to FSlotNames.Count - 1 do
+    TJSNameEntry(FSlotNames[I]).Free;
+  FSlotNames.Free;
+  inherited Destroy;
+end;
+
+// Восстанавливает private-scope для debug expression из сохранённого
+// прототипа кадра.
+procedure TJSCompiler.ImportPrivateMappings(ASources, ATargets: TJSStringList);
+var
+  I: Integer;
+  E: TPrivateEntry;
+begin
+  for I := 0 to FPrivateNames.Count - 1 do
+    TPrivateEntry(FPrivateNames[I]).Free;
+  FPrivateNames.Clear;
+  FPrivateBrand := '';
+  if (ASources = nil) or (ATargets = nil) then
+    Exit;
+  for I := 0 to ASources.Count - 1 do
+  begin
+    E := TPrivateEntry.Create;
+    E.Source := ASources.NameAt(I);
+    E.Target := ATargets.NameAt(I);
+    FPrivateNames.Add(Pointer(E));
+  end;
+end;
+
+// Сохраняет lexical private mapping в прототип функции для DebugEvaluate
+// после того, как compile-time scope уже раскручен.
+procedure TJSCompiler.ExportPrivateState;
+var
+  I: Integer;
+  E: TPrivateEntry;
+begin
+  if FProto = nil then
+    Exit;
+  for I := 0 to FPrivateNames.Count - 1 do
+  begin
+    E := TPrivateEntry(FPrivateNames[I]);
+    FProto.PrivateSources.AddName(E.Source);
+    FProto.PrivateTargets.AddName(E.Target);
+  end;
+end;
+
+// Текущее байтовое смещение в chunk-е; все переходы патчатся абсолютно.
+function TJSCompiler.Here: Integer;
+begin
+  Result := FProto.Chunk.Position;
+end;
+
+procedure TJSCompiler.Emit(AOp: TJSOPCode; AOperand: Integer);
+begin
+  FProto.Chunk.Emit(AOp, AOperand);
+end;
+
+// Эмитит переход с нулевым операндом и возвращает позицию для Patch/PatchAll.
+function TJSCompiler.EmitJump(AOp: TJSOPCode): Integer;
+begin
+  Result := FProto.Chunk.Position;
+  FProto.Chunk.Emit(AOp, 0);
+end;
+
+procedure TJSCompiler.Patch(APosition, AValue: Integer);
+begin
+  FProto.Chunk.Patch(APosition, AValue);
+end;
+
+// Списки патчей хранят абсолютные позиции как Pointer(PtrInt), чтобы не
+// заводить отдельный класс для каждой ветви break/continue.
+procedure TJSCompiler.AddPatch(AList: TList; APosition: Integer);
+begin
+  AList.Add(Pointer(PtrInt(APosition)));
+end;
+
+// Патчит все накопленные переходы на одну цель (конец цикла/switch).
+procedure TJSCompiler.PatchAll(AList: TList; ATarget: Integer);
+var
+  I: Integer;
+begin
+  for I := 0 to AList.Count - 1 do
+    Patch(PtrInt(AList[I]), ATarget);
+end;
+
+function TJSCompiler.AddName(const AName: UnicodeString): Integer;
+begin
+  Result := FProto.Chunk.AddName(AName, FHeap.Names.InternName(AName));
+end;
+
+function TJSCompiler.AddValue(AValue: TJSValue): Integer;
+begin
+  Result := FProto.Chunk.AddValue(AValue);
+end;
+
+// Собирает var-имена и function declarations по всему телу функции,
+// включая вложенные блоки/циклы/try, но не входя в тела функций.
+procedure TJSCompiler.CollectHoists(ANode: TJSNode; ANames, AFuncs: TList);
+var
+  I: Integer;
+  N: TJSNode;
+  D: TJSVariableDeclarator;
+  Fn: TJSFunctionNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind = dkVar then
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+          if D.Target <> nil then
+            CollectPatternNames(D.Target, TJSNameList(ANames), False)
+          else
+            TJSNameList(ANames).AddUnique(D.Name);
+        end;
+    nkFunction:
+      begin
+        Fn := TJSFunctionNode(ANode);
+        if Fn.IsDeclaration then
+        begin
+          TJSNameList(ANames).AddUnique(Fn.Name);
+          AFuncs.Add(Pointer(Fn));
+        end;
+      end;
+    nkBlock:
+      for I := 0 to TJSBlockStatement(ANode).Body.Count - 1 do
+        Self.CollectHoists(TJSBlockStatement(ANode).Body.NodeAt(I), ANames, AFuncs);
+    nkIf:
+      begin
+        Self.CollectHoists(TJSIfStatement(ANode).Consequent, ANames, AFuncs);
+        Self.CollectHoists(TJSIfStatement(ANode).Alternate, ANames, AFuncs);
+      end;
+    nkDoWhile:
+      Self.CollectHoists(TJSDoWhileStatement(ANode).Body, ANames, AFuncs);
+    nkWhile:
+      Self.CollectHoists(TJSWhileStatement(ANode).Body, ANames, AFuncs);
+    nkFor:
+      begin
+        N := TJSForStatement(ANode).Init;
+        if (N <> nil) and (N.Kind = nkVarStatement) and
+          (TJSVariableStatement(N).DeclarationKind = dkVar) then
+          Self.CollectHoists(N, ANames, AFuncs);
+        Self.CollectHoists(TJSForStatement(ANode).Body, ANames, AFuncs);
+      end;
+    nkForIn:
+      begin
+        N := TJSForInStatement(ANode).Left;
+        if (N <> nil) and (N.Kind = nkVarStatement) and
+          (TJSVariableStatement(N).DeclarationKind = dkVar) then
+          Self.CollectHoists(N, ANames, AFuncs);
+        Self.CollectHoists(TJSForInStatement(ANode).Body, ANames, AFuncs);
+      end;
+    nkWith:
+      Self.CollectHoists(TJSWithStatement(ANode).Body, ANames, AFuncs);
+    nkSwitch:
+      for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+      begin
+        N := TJSSwitchStatement(ANode).Cases.NodeAt(I);
+        Self.CollectHoists(N, ANames, AFuncs);
+      end;
+    nkSwitchCase:
+      for I := 0 to TJSSwitchCase(ANode).Statements.Count - 1 do
+        Self.CollectHoists(TJSSwitchCase(ANode).Statements.NodeAt(I), ANames, AFuncs);
+    nkTry:
+      begin
+        Self.CollectHoists(TJSTryStatement(ANode).Block, ANames, AFuncs);
+        Self.CollectHoists(TJSTryStatement(ANode).CatchBlock, ANames, AFuncs);
+        Self.CollectHoists(TJSTryStatement(ANode).FinallyBlock, ANames, AFuncs);
+      end;
+    nkLabeled:
+      Self.CollectHoists(TJSLabeledStatement(ANode).Body, ANames, AFuncs);
+  end;
+end;
+
+// Ищет with/direct eval в выражениях текущей функции. Тела вложенных
+// функций и class-методов/field initializer-ов пропускаются: у них своё
+// окружение, поэтому их eval не может перенацелить identifier-LHS снаружи.
+function TJSCompiler.ListHasDynamicScope(ANodes: TJSNodeList): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if ANodes = nil then
+    Exit;
+  for I := 0 to ANodes.Count - 1 do
+    if Self.NodeHasDynamicScope(ANodes.NodeAt(I)) then
+      Exit(True);
+end;
+
+function TJSCompiler.NodeHasDynamicScope(ANode: TJSNode): Boolean;
+var
+  I: Integer;
+  Cl: TJSClassNode;
+  El: TJSClassElement;
+  P: TJSPropertyNode;
+begin
+  Result := False;
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkWith:
+      Exit(True);
+    nkCall:
+      begin
+        if (TJSCallExpression(ANode).Callee <> nil) and
+          (TJSCallExpression(ANode).Callee.Kind = nkIdentifier) and
+          (TJSIdentifier(TJSCallExpression(ANode).Callee).Name = 'eval') then
+          Exit(True);
+        if Self.NodeHasDynamicScope(TJSCallExpression(ANode).Callee) or
+          Self.ListHasDynamicScope(TJSCallExpression(ANode).Arguments) then
+          Exit(True);
+      end;
+    nkFunction:
+      // Вложенная функция имеет собственное variable environment.
+      Exit(False);
+    nkProgram:
+      Result := Self.ListHasDynamicScope(TJSProgram(ANode).Body);
+    nkBlock:
+      Result := Self.ListHasDynamicScope(TJSBlockStatement(ANode).Body);
+    nkVarStatement:
+      Result := Self.ListHasDynamicScope(TJSVariableStatement(ANode).Declarations);
+    nkVariableDeclarator:
+      Result := Self.NodeHasDynamicScope(TJSVariableDeclarator(ANode).Target) or
+        Self.NodeHasDynamicScope(TJSVariableDeclarator(ANode).Init);
+    nkExpressionStatement:
+      Result := Self.NodeHasDynamicScope(TJSExpressionStatement(ANode).Expression);
+    nkIf:
+      Result := Self.NodeHasDynamicScope(TJSIfStatement(ANode).Test) or
+        Self.NodeHasDynamicScope(TJSIfStatement(ANode).Consequent) or
+        Self.NodeHasDynamicScope(TJSIfStatement(ANode).Alternate);
+    nkDoWhile:
+      Result := Self.NodeHasDynamicScope(TJSDoWhileStatement(ANode).Body) or
+        Self.NodeHasDynamicScope(TJSDoWhileStatement(ANode).Test);
+    nkWhile:
+      Result := Self.NodeHasDynamicScope(TJSWhileStatement(ANode).Test) or
+        Self.NodeHasDynamicScope(TJSWhileStatement(ANode).Body);
+    nkFor:
+      Result := Self.NodeHasDynamicScope(TJSForStatement(ANode).Init) or
+        Self.NodeHasDynamicScope(TJSForStatement(ANode).Test) or
+        Self.NodeHasDynamicScope(TJSForStatement(ANode).Update) or
+        Self.NodeHasDynamicScope(TJSForStatement(ANode).Body);
+    nkForIn:
+      Result := Self.NodeHasDynamicScope(TJSForInStatement(ANode).Left) or
+        Self.NodeHasDynamicScope(TJSForInStatement(ANode).Right) or
+        Self.NodeHasDynamicScope(TJSForInStatement(ANode).Body);
+    nkReturn:
+      Result := Self.NodeHasDynamicScope(TJSReturnStatement(ANode).Argument);
+    nkThrow:
+      Result := Self.NodeHasDynamicScope(TJSThrowStatement(ANode).Argument);
+    nkSwitch:
+      begin
+        if Self.NodeHasDynamicScope(TJSSwitchStatement(ANode).Discriminant) then
+          Exit(True);
+        Result := Self.ListHasDynamicScope(TJSSwitchStatement(ANode).Cases);
+      end;
+    nkSwitchCase:
+      Result := Self.NodeHasDynamicScope(TJSSwitchCase(ANode).Test) or
+        Self.ListHasDynamicScope(TJSSwitchCase(ANode).Statements);
+    nkTry:
+      Result := Self.NodeHasDynamicScope(TJSTryStatement(ANode).Block) or
+        Self.NodeHasDynamicScope(TJSTryStatement(ANode).CatchTarget) or
+        Self.NodeHasDynamicScope(TJSTryStatement(ANode).CatchBlock) or
+        Self.NodeHasDynamicScope(TJSTryStatement(ANode).FinallyBlock);
+    nkLabeled:
+      Result := Self.NodeHasDynamicScope(TJSLabeledStatement(ANode).Body);
+    nkClass:
+      begin
+        Cl := TJSClassNode(ANode);
+        if Self.NodeHasDynamicScope(Cl.SuperClass) then
+          Exit(True);
+        // Методы, field initializer-ы и static blocks исполняются в своих
+        // прототипах; в текущем окружении вычисляются только ключи.
+        for I := 0 to Cl.Elements.Count - 1 do
+        begin
+          El := TJSClassElement(Cl.Elements.NodeAt(I));
+          if Self.NodeHasDynamicScope(El.KeyExpr) then
+            Exit(True);
+        end;
+      end;
+    nkClassElement:
+      Result := Self.NodeHasDynamicScope(TJSClassElement(ANode).KeyExpr);
+    nkProperty:
+      begin
+        P := TJSPropertyNode(ANode);
+        Result := Self.NodeHasDynamicScope(P.KeyExpr) or
+          Self.NodeHasDynamicScope(P.Value);
+      end;
+    nkArrayLiteral:
+      Result := Self.ListHasDynamicScope(TJSArrayLiteral(ANode).Elements);
+    nkObjectLiteral:
+      Result := Self.ListHasDynamicScope(TJSObjectLiteral(ANode).Properties);
+    nkSequence:
+      Result := Self.ListHasDynamicScope(TJSSequenceExpression(ANode).Expressions);
+    nkUnary:
+      Result := Self.NodeHasDynamicScope(TJSUnaryExpression(ANode).Argument);
+    nkBinary:
+      Result := Self.NodeHasDynamicScope(TJSBinaryExpression(ANode).Left) or
+        Self.NodeHasDynamicScope(TJSBinaryExpression(ANode).Right);
+    nkLogical:
+      Result := Self.NodeHasDynamicScope(TJSLogicalExpression(ANode).Left) or
+        Self.NodeHasDynamicScope(TJSLogicalExpression(ANode).Right);
+    nkAssignment:
+      Result := Self.NodeHasDynamicScope(TJSAssignmentExpression(ANode).Left) or
+        Self.NodeHasDynamicScope(TJSAssignmentExpression(ANode).Right);
+    nkConditional:
+      Result := Self.NodeHasDynamicScope(TJSConditionalExpression(ANode).Test) or
+        Self.NodeHasDynamicScope(TJSConditionalExpression(ANode).Consequent) or
+        Self.NodeHasDynamicScope(TJSConditionalExpression(ANode).Alternate);
+    nkUpdate:
+      Result := Self.NodeHasDynamicScope(TJSUpdateExpression(ANode).Argument);
+    nkNew:
+      Result := Self.NodeHasDynamicScope(TJSNewExpression(ANode).Callee) or
+        Self.ListHasDynamicScope(TJSNewExpression(ANode).Arguments);
+    nkSpread:
+      Result := Self.NodeHasDynamicScope(TJSSpreadExpression(ANode).Argument);
+    nkMember:
+      Result := Self.NodeHasDynamicScope(TJSMemberExpression(ANode).ObjectExpr) or
+        Self.NodeHasDynamicScope(TJSMemberExpression(ANode).PropertyExpr);
+    nkPrivateIn:
+      Result := Self.NodeHasDynamicScope(TJSPrivateInExpression(ANode).ObjectExpr);
+    nkTemplate:
+      Result := Self.ListHasDynamicScope(TJSTemplateLiteral(ANode).Expressions);
+    nkTaggedTemplate:
+      Result := Self.NodeHasDynamicScope(
+        TJSTaggedTemplateExpression(ANode).Tag) or
+        Self.NodeHasDynamicScope(TJSTaggedTemplateExpression(ANode).Template);
+  else
+    // Листовые узлы (identifier/literal/this/super/new.target, break,
+    // continue, debugger) и empty expressions не содержат окружений.
+    Result := False;
+  end;
+end;
+
+// Отмечает использование arguments у ближайшей non-arrow функции. Для arrow
+// FArgumentsOwner указывает на внешнюю функцию; на верхнем уровне он nil.
+procedure TJSCompiler.NoteArgumentsUse;
+begin
+  if FArgumentsOwner <> nil then
+    FArgumentsOwner.NeedsArguments := True;
+end;
+
+function TJSCompiler.SlotIndex(const AName: UnicodeString): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to FSlotNames.Count - 1 do
+    if FSlotNames.NameAt(I) = AName then
+      Exit(I);
+  Result := -1;
+end;
+
+// Ограниченный slot-режим: только функции без замыканий, with/eval,
+// arguments, try/catch, lexical declarations и destructuring. В этих
+// случаях локальное имя однозначно принадлежит текущему кадру.
+function TJSCompiler.NodeAllowsLocalSlots(ANode: TJSNode): Boolean;
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  Result := False;
+  if ANode = nil then
+    Exit(True);
+  case ANode.Kind of
+    nkFunction, nkClass, nkWith, nkTry, nkForIn, nkClassElement:
+      Exit(False);
+    nkIdentifier:
+      Exit(TJSIdentifier(ANode).Name <> 'arguments');
+    nkCall:
+      begin
+        if (TJSCallExpression(ANode).Callee <> nil) and
+          (TJSCallExpression(ANode).Callee.Kind = nkIdentifier) and
+          (TJSIdentifier(TJSCallExpression(ANode).Callee).Name = 'eval') then
+          Exit(False);
+        if not Self.NodeAllowsLocalSlots(TJSCallExpression(ANode).Callee) then
+          Exit(False);
+        Result := Self.ListAllowsLocalSlots(TJSCallExpression(ANode).Arguments);
+      end;
+    nkVarStatement:
+      begin
+        if TJSVariableStatement(ANode).DeclarationKind <> dkVar then
+          Exit(False);
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          P := nil;
+          if not Self.NodeAllowsLocalSlots(
+            TJSVariableStatement(ANode).Declarations.NodeAt(I)) then
+            Exit(False);
+        end;
+        Result := True;
+      end;
+    nkVariableDeclarator:
+      begin
+        if TJSVariableDeclarator(ANode).Target <> nil then
+          Exit(False);
+        Result := Self.NodeAllowsLocalSlots(TJSVariableDeclarator(ANode).Init);
+      end;
+    nkAssignment:
+      begin
+        if TJSAssignmentExpression(ANode).Left.Kind in
+          [nkArrayLiteral, nkObjectLiteral] then
+          Exit(False);
+        Result := Self.NodeAllowsLocalSlots(TJSAssignmentExpression(ANode).Left) and
+          Self.NodeAllowsLocalSlots(TJSAssignmentExpression(ANode).Right);
+      end;
+    nkUnary:
+      begin
+        if (TJSUnaryExpression(ANode).Op = 'delete') and
+          (TJSUnaryExpression(ANode).Argument <> nil) and
+          (TJSUnaryExpression(ANode).Argument.Kind = nkIdentifier) then
+          Exit(False);
+        Result := Self.NodeAllowsLocalSlots(TJSUnaryExpression(ANode).Argument);
+      end;
+    nkProgram:
+      Result := Self.ListAllowsLocalSlots(TJSProgram(ANode).Body);
+    nkBlock:
+      Result := Self.ListAllowsLocalSlots(TJSBlockStatement(ANode).Body);
+    nkExpressionStatement:
+      Result := Self.NodeAllowsLocalSlots(TJSExpressionStatement(ANode).Expression);
+    nkIf:
+      Result := Self.NodeAllowsLocalSlots(TJSIfStatement(ANode).Test) and
+        Self.NodeAllowsLocalSlots(TJSIfStatement(ANode).Consequent) and
+        Self.NodeAllowsLocalSlots(TJSIfStatement(ANode).Alternate);
+    nkDoWhile:
+      Result := Self.NodeAllowsLocalSlots(TJSDoWhileStatement(ANode).Body) and
+        Self.NodeAllowsLocalSlots(TJSDoWhileStatement(ANode).Test);
+    nkWhile:
+      Result := Self.NodeAllowsLocalSlots(TJSWhileStatement(ANode).Test) and
+        Self.NodeAllowsLocalSlots(TJSWhileStatement(ANode).Body);
+    nkFor:
+      Result := Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Init) and
+        Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Test) and
+        Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Update) and
+        Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Body);
+    nkReturn:
+      Result := Self.NodeAllowsLocalSlots(TJSReturnStatement(ANode).Argument);
+    nkThrow:
+      Result := Self.NodeAllowsLocalSlots(TJSThrowStatement(ANode).Argument);
+    nkSwitch:
+      begin
+        if not Self.NodeAllowsLocalSlots(TJSSwitchStatement(ANode).Discriminant) then
+          Exit(False);
+        Result := Self.ListAllowsLocalSlots(TJSSwitchStatement(ANode).Cases);
+      end;
+    nkSwitchCase:
+      Result := Self.NodeAllowsLocalSlots(TJSSwitchCase(ANode).Test) and
+        Self.ListAllowsLocalSlots(TJSSwitchCase(ANode).Statements);
+    nkLabeled:
+      Result := Self.NodeAllowsLocalSlots(TJSLabeledStatement(ANode).Body);
+    nkProperty:
+      begin
+        P := TJSPropertyNode(ANode);
+        Result := Self.NodeAllowsLocalSlots(P.KeyExpr) and
+          Self.NodeAllowsLocalSlots(P.Value);
+      end;
+    nkArrayLiteral:
+      Result := Self.ListAllowsLocalSlots(TJSArrayLiteral(ANode).Elements);
+    nkObjectLiteral:
+      Result := Self.ListAllowsLocalSlots(TJSObjectLiteral(ANode).Properties);
+    nkSequence:
+      Result := Self.ListAllowsLocalSlots(TJSSequenceExpression(ANode).Expressions);
+    nkBinary:
+      Result := Self.NodeAllowsLocalSlots(TJSBinaryExpression(ANode).Left) and
+        Self.NodeAllowsLocalSlots(TJSBinaryExpression(ANode).Right);
+    nkLogical:
+      Result := Self.NodeAllowsLocalSlots(TJSLogicalExpression(ANode).Left) and
+        Self.NodeAllowsLocalSlots(TJSLogicalExpression(ANode).Right);
+    nkConditional:
+      Result := Self.NodeAllowsLocalSlots(TJSConditionalExpression(ANode).Test) and
+        Self.NodeAllowsLocalSlots(TJSConditionalExpression(ANode).Consequent) and
+        Self.NodeAllowsLocalSlots(TJSConditionalExpression(ANode).Alternate);
+    nkUpdate:
+      Result := Self.NodeAllowsLocalSlots(TJSUpdateExpression(ANode).Argument);
+    nkNew:
+      Result := Self.NodeAllowsLocalSlots(TJSNewExpression(ANode).Callee) and
+        Self.ListAllowsLocalSlots(TJSNewExpression(ANode).Arguments);
+    nkSpread:
+      Result := Self.NodeAllowsLocalSlots(TJSSpreadExpression(ANode).Argument);
+    nkMember:
+      Result := Self.NodeAllowsLocalSlots(TJSMemberExpression(ANode).ObjectExpr) and
+        Self.NodeAllowsLocalSlots(TJSMemberExpression(ANode).PropertyExpr);
+    nkPrivateIn:
+      Result := Self.NodeAllowsLocalSlots(
+        TJSPrivateInExpression(ANode).ObjectExpr);
+    nkTemplate:
+      Result := Self.ListAllowsLocalSlots(
+        TJSTemplateLiteral(ANode).Expressions);
+    nkTaggedTemplate:
+      Result := Self.NodeAllowsLocalSlots(
+        TJSTaggedTemplateExpression(ANode).Tag) and
+        Self.NodeAllowsLocalSlots(TJSTaggedTemplateExpression(ANode).Template);
+  else
+    Result := True;
+  end;
+end;
+
+function TJSCompiler.ListAllowsLocalSlots(ANodes: TJSNodeList): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  if ANodes = nil then
+    Exit;
+  for I := 0 to ANodes.Count - 1 do
+    if not Self.NodeAllowsLocalSlots(ANodes.NodeAt(I)) then
+      Exit(False);
+end;
+
+// Открывает private-scope класса: source-имена `#x` получают уникальные
+// storage-ключи, а FPrivateBrand задаёт brand-ключ для instance/static.
+procedure TJSCompiler.PushPrivateClass(ANode: TJSClassNode);
+var
+  I: Integer;
+  E: TJSClassElement;
+  Entry: TPrivateEntry;
+  Prefix: UnicodeString;
+begin
+  Prefix := UnicodeString('$p') + UnicodeString(IntToStr(FHeap.NewPrivateId)) + '$';
+  FPrivateBrand := Prefix + '#brand';
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if (E.KeyExpr <> nil) or (Length(E.KeyName) = 0) or
+      (E.KeyName[1] <> '#') then
+      Continue;
+    Entry := TPrivateEntry.Create;
+    Entry.Source := E.KeyName;
+    Entry.Target := Prefix + E.KeyName;
+    FPrivateNames.Add(Pointer(Entry));
+  end;
+end;
+
+procedure TJSCompiler.PopPrivateClass(ACount: Integer;
+  const ASavedBrand: UnicodeString);
+var
+  I: Integer;
+begin
+  for I := 0 to ACount - 1 do
+  begin
+    TPrivateEntry(FPrivateNames[FPrivateNames.Count - 1]).Free;
+    FPrivateNames.Delete(FPrivateNames.Count - 1);
+  end;
+  FPrivateBrand := ASavedBrand;
+end;
+
+// Дочерний compiler функции внутри класса наследует лексически видимые
+// private-имена и brand; собственный класс добавит свои записи поверх.
+procedure TJSCompiler.CopyPrivateState(ACompiler: TJSCompiler);
+var
+  I: Integer;
+  Src, Dst: TPrivateEntry;
+begin
+  for I := 0 to FPrivateNames.Count - 1 do
+  begin
+    Src := TPrivateEntry(FPrivateNames[I]);
+    Dst := TPrivateEntry.Create;
+    Dst.Source := Src.Source;
+    Dst.Target := Src.Target;
+    ACompiler.FPrivateNames.Add(Pointer(Dst));
+  end;
+  ACompiler.FPrivateBrand := FPrivateBrand;
+end;
+
+// Разрешает `#name` через лексический private-scope; вне класса — ошибка.
+function TJSCompiler.PrivateTarget(const AName: UnicodeString;
+  ALine, AColumn: Integer): UnicodeString;
+var
+  I: Integer;
+  E: TPrivateEntry;
+begin
+  for I := FPrivateNames.Count - 1 downto 0 do
+  begin
+    E := TPrivateEntry(FPrivateNames[I]);
+    if E.Source = AName then
+      Exit(E.Target);
+  end;
+  raise EJSCompileError.Create('private name ' + AnsiString(AName) +
+    ' is not defined', ALine, AColumn);
+end;
+
+// Есть ли у класса private-элементы выбранного вида (instance/static).
+function TJSCompiler.ClassHasPrivate(ANode: TJSClassNode;
+  AStatic: Boolean): Boolean;
+var
+  I: Integer;
+  E: TJSClassElement;
+begin
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if (E.ElementKind = cekConstructor) or (E.IsStatic <> AStatic) then
+      Continue;
+    if (E.ElementKind = cekStaticBlock) then
+      Continue;
+    if (E.KeyExpr = nil) and (Length(E.KeyName) > 0) and
+      (E.KeyName[1] = '#') then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+// Собирает имена binding pattern-а в порядке появления; для lexical
+// declarations все имена получают признак const.
+procedure TJSCompiler.CollectPatternNames(ANode: TJSNode;
+  ANames: TJSNameList; AIsConst: Boolean);
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      ANames.AddLexical(TJSIdentifier(ANode).Name, AIsConst);
+    nkSpread:
+      CollectPatternNames(TJSSpreadExpression(ANode).Argument, ANames,
+        AIsConst);
+    nkAssignment:
+      CollectPatternNames(TJSAssignmentExpression(ANode).Left, ANames,
+        AIsConst);
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        CollectPatternNames(TJSArrayLiteral(ANode).Elements.NodeAt(I), ANames,
+          AIsConst);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        CollectPatternNames(P.Value, ANames, AIsConst);
+      end;
+  end;
+end;
+
+// Связывает значение, лежащее на стеке, с pattern-ом и потребляет его.
+// bmInitialize используется для params/let/const, bmStore — для var и
+// destructuring assignment. Defaults проверяют strict equality с undefined.
+procedure TJSCompiler.CompilePattern(ANode: TJSNode; AMode: TJSBindingMode);
+var
+  I, JF: Integer;
+  P: TJSPropertyNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      begin
+        if TJSIdentifier(ANode).Name = 'arguments' then
+          NoteArgumentsUse;
+        if AMode = bmInitialize then
+          Emit(opInitializeName, AddName(TJSIdentifier(ANode).Name))
+        else
+        begin
+          Emit(opStoreName, AddName(TJSIdentifier(ANode).Name));
+          Emit(opPop);
+        end;
+      end;
+    nkAssignment:
+      begin
+        if TJSAssignmentExpression(ANode).Op <> '=' then
+          raise EJSCompileError.Create('invalid destructuring default',
+            ANode.Line, ANode.Column);
+        Emit(opDup);
+        Emit(opLoadUndefined);
+        Emit(opStrictEq);
+        JF := EmitJump(opJumpIfFalse);
+        Emit(opPop);
+        CompileExpression(TJSAssignmentExpression(ANode).Right);
+        Patch(JF, Here);
+        CompilePattern(TJSAssignmentExpression(ANode).Left, AMode);
+      end;
+    nkArrayLiteral:
+      begin
+        for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        begin
+          if TJSArrayLiteral(ANode).Elements.NodeAt(I) = nil then
+            Continue;
+          Emit(opDup);
+          if TJSArrayLiteral(ANode).Elements.NodeAt(I).Kind = nkSpread then
+          begin
+            Emit(opArrayRest, I);
+            CompilePattern(TJSSpreadExpression(
+              TJSArrayLiteral(ANode).Elements.NodeAt(I)).Argument, AMode);
+          end
+          else
+          begin
+            Emit(opLoadConst, AddValue(FHeap.NewNumber(I)));
+            Emit(opGetPropDyn);
+            CompilePattern(TJSArrayLiteral(ANode).Elements.NodeAt(I), AMode);
+          end;
+        end;
+        Emit(opPop);
+      end;
+    nkObjectLiteral:
+      begin
+        for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+        begin
+          P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+          Emit(opDup);
+          if P.ObjKind = opkSpread then
+          begin
+            Emit(opNewArray);
+            for JF := 0 to I - 1 do
+            begin
+              Emit(opDup);
+              if TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(JF)).KeyExpr = nil then
+                Emit(opLoadConst, AddValue(FHeap.NewString(
+                  TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(JF)).KeyName)))
+              else
+                CompileExpression(TJSPropertyNode(
+                  TJSObjectLiteral(ANode).Properties.NodeAt(JF)).KeyExpr);
+              Emit(opArrayAppend);
+            end;
+            Emit(opObjectRest);
+            CompilePattern(P.Value, AMode);
+          end
+          else
+          begin
+            if P.KeyExpr = nil then
+              Emit(opLoadConst, AddValue(FHeap.NewString(P.KeyName)))
+            else
+              CompileExpression(P.KeyExpr);
+            Emit(opGetPropDyn);
+            CompilePattern(P.Value, AMode);
+          end;
+        end;
+        Emit(opPop);
+      end;
+    nkMember:
+      begin
+        if AMode = bmInitialize then
+          raise EJSCompileError.Create('invalid binding target', ANode.Line,
+            ANode.Column);
+        if (TJSMemberExpression(ANode).ObjectExpr.Kind = nkSuper) then
+          raise EJSCompileError.Create('unsupported destructuring super target',
+            ANode.Line, ANode.Column);
+        CompileExpression(TJSMemberExpression(ANode).ObjectExpr);
+        if TJSMemberExpression(ANode).Computed then
+          CompileExpression(TJSMemberExpression(ANode).PropertyExpr)
+        else
+          Emit(opLoadConst, AddValue(FHeap.NewString(
+            TJSIdentifier(TJSMemberExpression(ANode).PropertyExpr).Name)));
+        // [value, object, key] -> [object, key, value] для opPutPropDyn.
+        Emit(opSwapUnder);
+        Emit(opSwap);
+        Emit(opPutPropDyn);
+        Emit(opPop);
+      end;
+  else
+    raise EJSCompileError.Create('unsupported binding pattern', ANode.Line,
+      ANode.Column);
+  end;
+end;
+
+// Параметры без patterns/defaults/rest VM связывает напрямую. Для complex
+// списка compiler сам загружает аргументы и инициализирует bindings, поэтому
+// порядок и TDZ соответствуют последовательному вычислению defaults.
+procedure TJSCompiler.EmitParameterInitializers(AFunction: TJSFunctionNode);
+var
+  I: Integer;
+  P: TJSNode;
+begin
+  for I := 0 to AFunction.Params.Count - 1 do
+  begin
+    P := AFunction.Params.NodeAt(I);
+    if P.Kind = nkSpread then
+    begin
+      Emit(opLoadRest, I);
+      CompilePattern(TJSSpreadExpression(P).Argument, bmInitialize);
+      Exit;
+    end;
+    Emit(opLoadArgument, I);
+    CompilePattern(P, bmInitialize);
+  end;
+end;
+
+function TJSCompiler.ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to AFunction.Params.Count - 1 do
+    if AFunction.Params.NodeAt(I).Kind <> nkIdentifier then
+      Exit(False);
+  Result := True;
+end;
+
+// ES Function.length: число параметров до первого default/rest.
+function TJSCompiler.FunctionParamLength(AFunction: TJSFunctionNode): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to AFunction.Params.Count - 1 do
+  begin
+    if AFunction.Params.NodeAt(I).Kind in [nkAssignment, nkSpread] then
+      Break;
+    Inc(Result);
+  end;
+end;
+
+// Пролог hoisting: сначала объявляет все var (undefined), затем создаёт и
+// сохраняет function declarations; порядок соответствует ES5.
+procedure TJSCompiler.EmitPrologue(ABody: TJSNodeList);
+var
+  Names: TJSNameList;
+  Funcs: TList;
+  I, Idx: Integer;
+  Fn: TJSFunctionNode;
+  Proto: TJSFunctionProto;
+begin
+  if FProto.UseLocalSlots then
+    Exit;
+  Names := TJSNameList.Create;
+  Funcs := TList.Create;
+  try
+    for I := 0 to ABody.Count - 1 do
+      Self.CollectHoists(ABody.NodeAt(I), Names, Funcs);
+    for I := 0 to Names.Count - 1 do
+      Emit(opDeclareVar, AddName(Names.NameAt(I)));
+    for I := 0 to Funcs.Count - 1 do
+    begin
+      Fn := TJSFunctionNode(Funcs[I]);
+      Proto := Self.CompileFunctionNode(Fn);
+      Idx := FProto.Chunk.AddFunction(Proto);
+      Emit(opNewClosure, Idx);
+      Emit(opStoreName, AddName(Fn.Name));
+      Emit(opPop);
+    end;
+  finally
+    for I := 0 to Names.Count - 1 do
+      TJSNameEntry(Names[I]).Free;
+    Names.Free;
+    Funcs.Free;
+  end;
+end;
+
+// Компилирует программу в верхнеуровневый прототип; completion value —
+// результат последнего expression statement, иначе undefined.
+function TJSCompiler.CompileProgram(AProgram: TJSProgram): TJSFunctionProto;
+var
+  I: Integer;
+  UsedScope: Boolean;
+begin
+  FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
+  FProto.HasDynamicScope := Self.ListHasDynamicScope(AProgram.Body);
+  FHeap.NoteAllocation;
+  FProto.SourceName := FSourceName;
+  FProto.Chunk.MarkLine(0, 1, 1);
+  Self.EmitPrologue(AProgram.Body);
+  UsedScope := Self.BeginLexicalScope(AProgram.Body);
+  if (AProgram.Body.Count > 0) and
+    (AProgram.Body.NodeAt(AProgram.Body.Count - 1).Kind = nkExpressionStatement) then
+  begin
+    if AProgram.Body.Count > 1 then
+      for I := 0 to AProgram.Body.Count - 2 do
+        Self.CompileStatement(AProgram.Body.NodeAt(I));
+    Self.CompileExpression(TJSExpressionStatement(
+      AProgram.Body.NodeAt(AProgram.Body.Count - 1)).Expression);
+    Self.EndLexicalScope(UsedScope);
+    Emit(opReturn);
+  end
+  else
+  begin
+    Self.CompileStatements(AProgram.Body);
+    Emit(opLoadCompletion);
+    Self.EndLexicalScope(UsedScope);
+    Emit(opReturn);
+  end;
+  Result := FProto;
+  FProto := nil;
+end;
+
+// Компилирует тело функции в отдельный TJSFunctionProto. Вложенные
+// прототипы складываются в chunk родителя через AddFunction (владение).
+function TJSCompiler.CompileFunctionNode(
+  AFunction: TJSFunctionNode): TJSFunctionProto;
+var
+  C: TJSCompiler;
+  Body: TJSBlockStatement;
+  I: Integer;
+  UsedScope, Simple, ParamsUnique, UseSlots: Boolean;
+  Names: TJSNameList;
+  Funcs: TList;
+begin
+  C := TJSCompiler.Create(FHeap, FSourceName, FEnableLocalSlots);
+  try
+    CopyPrivateState(C);
+    Simple := ParamsAreSimple(AFunction);
+    C.FProto := TJSFunctionProto.Create(AFunction.Name,
+      FunctionParamLength(AFunction), AFunction.IsStrict);
+    C.FProto.IsArrow := AFunction.IsArrow;
+    C.FProto.HasComplexParams := not Simple;
+    C.FProto.HasDynamicScope :=
+      C.ListHasDynamicScope(AFunction.Params) or
+      C.NodeHasDynamicScope(AFunction.Body);
+    if AFunction.IsArrow then
+      C.FArgumentsOwner := Self.FArgumentsOwner
+    else
+      C.FArgumentsOwner := C.FProto;
+    FHeap.NoteAllocation;
+    C.FProto.SourceName := FSourceName;
+    if Simple then
+      for I := 0 to AFunction.Params.Count - 1 do
+        C.FProto.AddParamName(
+          TJSIdentifier(AFunction.Params.NodeAt(I)).Name,
+          FHeap.Names.InternName(TJSIdentifier(AFunction.Params.NodeAt(I)).Name))
+    else
+    begin
+      Names := TJSNameList.Create;
+      try
+        for I := 0 to AFunction.Params.Count - 1 do
+          CollectPatternNames(AFunction.Params.NodeAt(I), Names, False);
+        for I := 0 to Names.Count - 1 do
+          C.FProto.AddParamName(Names.NameAt(I),
+            FHeap.Names.InternName(Names.NameAt(I)));
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end;
+    C.FProto.Chunk.MarkLine(0, AFunction.Line, AFunction.Column);
+    Body := TJSBlockStatement(AFunction.Body);
+    ParamsUnique := Simple;
+    if ParamsUnique then
+    begin
+      Names := TJSNameList.Create;
+      try
+        for I := 0 to AFunction.Params.Count - 1 do
+        begin
+          if Names.HasName(TJSIdentifier(AFunction.Params.NodeAt(I)).Name) then
+          begin
+            ParamsUnique := False;
+            Break;
+          end;
+          Names.AddUnique(TJSIdentifier(AFunction.Params.NodeAt(I)).Name);
+        end;
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end;
+    UseSlots := C.FEnableLocalSlots and ParamsUnique and
+      C.ListAllowsLocalSlots(AFunction.Params) and
+      C.NodeAllowsLocalSlots(AFunction.Body);
+    if UseSlots then
+    begin
+      Names := TJSNameList.Create;
+      Funcs := TList.Create;
+      try
+        for I := 0 to Body.Body.Count - 1 do
+          C.CollectHoists(Body.Body.NodeAt(I), Names, Funcs);
+        for I := 0 to C.FProto.ParamNames.Count - 1 do
+        begin
+          C.FSlotNames.AddUnique(C.FProto.ParamNames.NameAt(I));
+          C.FProto.AddSlotName(C.FProto.ParamNames.NameAt(I),
+            C.FProto.ParamNameIdAt(I));
+        end;
+        for I := 0 to Names.Count - 1 do
+          if not C.FSlotNames.HasName(Names.NameAt(I)) then
+          begin
+            C.FSlotNames.AddUnique(Names.NameAt(I));
+            C.FProto.AddSlotName(Names.NameAt(I),
+              FHeap.Names.InternName(Names.NameAt(I)));
+          end;
+        C.FProto.UseLocalSlots := True;
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+        Funcs.Free;
+      end;
+    end;
+    if not Simple then
+      C.EmitParameterInitializers(AFunction);
+    C.EmitPrologue(Body.Body);
+    UsedScope := C.BeginLexicalScope(Body.Body);
+    C.CompileStatements(Body.Body);
+    C.Emit(opLoadUndefined);
+    C.EndLexicalScope(UsedScope);
+    C.Emit(opReturn);
+    C.ExportPrivateState;
+    Result := C.FProto;
+    C.FProto := nil;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TJSCompiler.CompileStatements(ABody: TJSNodeList);
+var
+  I: Integer;
+begin
+  for I := 0 to ABody.Count - 1 do
+    Self.CompileStatement(ABody.NodeAt(I));
+end;
+
+// Собирает только direct lexical declarations текущего блока; вложенные
+// блоки имеют собственные env.
+procedure TJSCompiler.CollectLexicalDecls(ABody: TJSNodeList;
+  ANames: TJSNameList);
+var
+  I, J: Integer;
+  N: TJSNode;
+  D: TJSVariableDeclarator;
+begin
+  for I := 0 to ABody.Count - 1 do
+  begin
+    N := ABody.NodeAt(I);
+    if (N.Kind = nkVarStatement) and
+      (TJSVariableStatement(N).DeclarationKind in [dkLet, dkConst]) then
+    begin
+      for J := 0 to TJSVariableStatement(N).Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(TJSVariableStatement(N).Declarations.NodeAt(J));
+        if D.Target <> nil then
+          CollectPatternNames(D.Target, ANames,
+            TJSVariableStatement(N).DeclarationKind = dkConst)
+        else
+          ANames.AddLexical(D.Name,
+            TJSVariableStatement(N).DeclarationKind = dkConst);
+      end;
+    end
+    else if (N.Kind = nkClass) and TJSClassNode(N).IsDeclaration and
+      (TJSClassNode(N).Name <> '') then
+      ANames.AddLexical(TJSClassNode(N).Name, False);
+  end;
+end;
+
+function TJSCompiler.BeginLexicalScope(ABody: TJSNodeList): Boolean;
+var
+  Names: TJSNameList;
+  I: Integer;
+begin
+  Names := TJSNameList.Create;
+  try
+    CollectLexicalDecls(ABody, Names);
+    Result := Names.Count > 0;
+    if not Result then
+      Exit;
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    for I := 0 to Names.Count - 1 do
+      if Names.IsConstAt(I) then
+        Emit(opDeclareConst, AddName(Names.NameAt(I)))
+      else
+        Emit(opDeclareLet, AddName(Names.NameAt(I)));
+  finally
+    for I := 0 to Names.Count - 1 do
+      TJSNameEntry(Names[I]).Free;
+    Names.Free;
+  end;
+end;
+
+procedure TJSCompiler.EndLexicalScope(AUsed: Boolean);
+begin
+  if not AUsed then
+    Exit;
+  Emit(opPopScope);
+  Dec(FScopeDepth);
+end;
+
+procedure TJSCompiler.EmitPopScopes(ATargetDepth: Integer);
+begin
+  while FScopeDepth > ATargetDepth do
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+end;
+
+// В точке объявления lexical binding уже создан в TDZ; остаётся вычислить
+// инициализатор и вызвать opInitializeName.
+procedure TJSCompiler.CompileLexicalStatement(ANode: TJSVariableStatement);
+var
+  I: Integer;
+  Decl: TJSVariableDeclarator;
+begin
+  for I := 0 to ANode.Declarations.Count - 1 do
+  begin
+    Decl := TJSVariableDeclarator(ANode.Declarations.NodeAt(I));
+    if Decl.Target <> nil then
+    begin
+      if Decl.Init = nil then
+        raise EJSCompileError.Create('destructuring declaration requires initializer',
+          Decl.Line, Decl.Column);
+      Self.CompileExpression(Decl.Init);
+      CompilePattern(Decl.Target, bmInitialize);
+    end
+    else
+    begin
+      if Decl.Init <> nil then
+        Self.CompileExpression(Decl.Init)
+      else
+        Emit(opLoadUndefined);
+      Emit(opInitializeName, AddName(Decl.Name));
+    end;
+  end;
+end;
+
+procedure TJSCompiler.CompileStatement(ANode: TJSNode);
+var
+  Decl: TJSVariableDeclarator;
+  I, JF, JEnd, SavedDepth, Slot, ConstIdx: Integer;
+  UsedScope, HasIter: Boolean;
+begin
+  if ANode = nil then
+    Exit;
+  FProto.Chunk.MarkLine(Here, ANode.Line, ANode.Column);
+  case ANode.Kind of
+    nkBlock:
+      begin
+        UsedScope := BeginLexicalScope(TJSBlockStatement(ANode).Body);
+        Self.CompileStatements(TJSBlockStatement(ANode).Body);
+        EndLexicalScope(UsedScope);
+      end;
+    nkClass:
+      Self.CompileClassNode(TJSClassNode(ANode), True);
+    nkVarStatement:
+      begin
+        if TJSVariableStatement(ANode).DeclarationKind in [dkLet, dkConst] then
+          Self.CompileLexicalStatement(TJSVariableStatement(ANode))
+        else
+          for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+          begin
+            Decl := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+            if Decl.Target <> nil then
+            begin
+              if Decl.Init = nil then
+                raise EJSCompileError.Create('destructuring declaration requires initializer',
+                  Decl.Line, Decl.Column);
+              Self.CompileExpression(Decl.Init);
+              CompilePattern(Decl.Target, bmStore);
+            end
+            else if Decl.Init <> nil then
+            begin
+              Slot := SlotIndex(Decl.Name);
+              if Slot >= 0 then
+              begin
+                ConstIdx := -1;
+                if Decl.Init.Kind = nkLiteral then
+                begin
+                  if TJSLiteral(Decl.Init).LiteralKind = lkNumber then
+                    ConstIdx := AddValue(FHeap.NewNumber(
+                      TJSLiteral(Decl.Init).NumberValue))
+                  else if TJSLiteral(Decl.Init).LiteralKind = lkString then
+                    ConstIdx := AddValue(FHeap.NewString(
+                      TJSLiteral(Decl.Init).StringValue));
+                end;
+                if (ConstIdx >= 0) and (ConstIdx <= 65535) then
+                  Emit(opStoreSlotConstPop, Slot or (ConstIdx shl 16))
+                else
+                begin
+                  Self.CompileExpression(Decl.Init);
+                  Emit(opStoreSlotPop, Slot);
+                end;
+              end
+              else
+              begin
+                Self.CompileExpression(Decl.Init);
+                Emit(opStoreName, AddName(Decl.Name));
+                Emit(opPop);
+              end;
+            end;
+          end;
+      end;
+    nkEmptyStatement:
+      ;
+    nkExpressionStatement:
+      begin
+        FCompletionEmitted := False;
+        if (TJSExpressionStatement(ANode).Expression <> nil) and
+          (TJSExpressionStatement(ANode).Expression.Kind = nkAssignment) and
+          (TJSAssignmentExpression(
+            TJSExpressionStatement(ANode).Expression).Left.Kind = nkIdentifier) and
+          (SlotIndex(TJSIdentifier(TJSAssignmentExpression(
+            TJSExpressionStatement(ANode).Expression).Left).Name) >= 0) then
+        begin
+          FCompletionStoreSlot := True;
+          try
+            Self.CompileAssignment(TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression));
+          finally
+            FCompletionStoreSlot := False;
+          end;
+          if not FCompletionEmitted then
+            Emit(opSetCompletion);
+        end
+        else
+        begin
+          Self.CompileExpression(TJSExpressionStatement(ANode).Expression);
+          // Запоминаем completion value для eval/циклов.
+          Emit(opSetCompletion);
+        end;
+      end;
+    nkIf:
+      begin
+        Self.CompileExpression(TJSIfStatement(ANode).Test);
+        JF := EmitJump(opJumpIfFalse);
+        Self.CompileStatement(TJSIfStatement(ANode).Consequent);
+        JEnd := EmitJump(opJump);
+        Patch(JF, Here);
+        Self.CompileStatement(TJSIfStatement(ANode).Alternate);
+        Patch(JEnd, Here);
+      end;
+    nkWhile:
+      Self.CompileWhile(TJSWhileStatement(ANode));
+    nkDoWhile:
+      Self.CompileDoWhile(TJSDoWhileStatement(ANode));
+    nkFor:
+      Self.CompileFor(TJSForStatement(ANode));
+    nkBreak:
+      Self.CompileBreak(TJSBreakStatement(ANode));
+    nkContinue:
+      Self.CompileContinue(TJSContinueStatement(ANode));
+    nkReturn:
+      begin
+        HasIter := False;
+        for I := 0 to FLoops.Count - 1 do
+          if TLoopContext(FLoops[I]).PushesIterator then
+            HasIter := True;
+        if (FFinallyStack.Count = 0) and (not HasIter) then
+        begin
+          if TJSReturnStatement(ANode).Argument <> nil then
+            Self.CompileExpression(TJSReturnStatement(ANode).Argument)
+          else
+            Emit(opLoadUndefined);
+          SavedDepth := FScopeDepth;
+          Self.EmitPopScopes(0);
+          Emit(opReturn);
+          FScopeDepth := SavedDepth;
+        end
+        else
+        begin
+          Inc(FTempCounter);
+          if TJSReturnStatement(ANode).Argument <> nil then
+          begin
+            Self.CompileExpression(TJSReturnStatement(ANode).Argument);
+            Emit(opDeclareVar, AddName('$ret' + UnicodeString(IntToStr(FTempCounter))));
+            Emit(opStoreName, AddName('$ret' + UnicodeString(IntToStr(FTempCounter))));
+            Emit(opPop);
+          end;
+          Self.EmitActiveFinallys(0);
+          Self.EmitIteratorExit(nil, False);
+          if TJSReturnStatement(ANode).Argument <> nil then
+            Emit(opLoadName, AddName('$ret' + UnicodeString(IntToStr(FTempCounter))))
+          else
+            Emit(opLoadUndefined);
+          SavedDepth := FScopeDepth;
+          Self.EmitPopScopes(0);
+          Emit(opReturn);
+          FScopeDepth := SavedDepth;
+        end;
+      end;
+    nkThrow:
+      begin
+        Self.CompileExpression(TJSThrowStatement(ANode).Argument);
+        Emit(opThrow);
+      end;
+    nkFunction:
+      ;
+    nkDebugger:
+      ;
+    nkTry:
+      Self.CompileTry(TJSTryStatement(ANode));
+    nkSwitch:
+      Self.CompileSwitch(TJSSwitchStatement(ANode));
+    nkForIn:
+      Self.CompileForIn(TJSForInStatement(ANode));
+    nkWith:
+      Self.CompileWithNode(TJSWithStatement(ANode));
+    nkLabeled:
+      Self.CompileLabeled(TJSLabeledStatement(ANode));
+  else
+    raise EJSCompileError.Create('unsupported statement',
+      ANode.Line, ANode.Column);
+  end;
+end;
+
+function TJSCompiler.PushLoop(const ALabelName: UnicodeString): TObject;
+var
+  Ctx: TLoopContext;
+begin
+  Ctx := TLoopContext.Create(ALabelName, True);
+  Ctx.Labels.Assign(FLabelStack);
+  // Метки относятся только к этому циклу; вложенные циклы не должны
+  // наследовать внешние метки.
+  FLabelStack.Clear;
+  Ctx.FinallyDepth := FFinallyStack.Count;
+  FLoops.Add(Pointer(Ctx));
+  Result := Ctx;
+end;
+
+procedure TJSCompiler.PopLoop;
+var
+  Ctx: TLoopContext;
+begin
+  Ctx := TLoopContext(FLoops.Last);
+  FLoops.Delete(FLoops.Count - 1);
+  Ctx.Free;
+end;
+
+function TJSCompiler.FindBreakLoop(const ALabelName: UnicodeString): TObject;
+var
+  I: Integer;
+  Ctx: TLoopContext;
+begin
+  for I := FLoops.Count - 1 downto 0 do
+  begin
+    Ctx := TLoopContext(FLoops[I]);
+    if ALabelName <> '' then
+    begin
+      if (Ctx.LabelName = ALabelName) or
+        (Ctx.Labels.IndexOf(ALabelName) >= 0) then
+        Exit(Ctx);
+    end
+    else if Ctx.IsBreakable then
+      Exit(Ctx);
+  end;
+  Result := nil;
+end;
+
+function TJSCompiler.FindContinueLoop(const ALabelName: UnicodeString): TObject;
+var
+  I: Integer;
+  Ctx: TLoopContext;
+begin
+  for I := FLoops.Count - 1 downto 0 do
+  begin
+    Ctx := TLoopContext(FLoops[I]);
+    if Ctx.IsLoop then
+    begin
+      if (ALabelName = '') or (Ctx.LabelName = ALabelName) or
+        (Ctx.Labels.IndexOf(ALabelName) >= 0) then
+        Exit(Ctx);
+    end;
+  end;
+  Result := nil;
+end;
+
+procedure TJSCompiler.CompileBreak(ANode: TJSBreakStatement);
+var
+  Ctx: TLoopContext;
+  P, SavedDepth: Integer;
+begin
+  Ctx := TLoopContext(Self.FindBreakLoop(ANode.LabelName));
+  if Ctx = nil then
+    raise EJSCompileError.Create('break outside of loop', ANode.Line,
+      ANode.Column);
+  Self.EmitActiveFinallys(Ctx.FinallyDepth);
+  Self.EmitIteratorExit(Ctx, True);
+  // Break завершает цикл с empty completion value (важно для eval).
+  if Ctx.IsLoop then
+    Emit(opClearCompletion);
+  SavedDepth := FScopeDepth;
+  Self.EmitPopScopes(Ctx.ScopeDepth);
+  P := Self.EmitJump(opJump);
+  FScopeDepth := SavedDepth;
+  Self.AddPatch(Ctx.BreakPatches, P);
+end;
+
+procedure TJSCompiler.CompileContinue(ANode: TJSContinueStatement);
+var
+  Ctx: TLoopContext;
+  P, SavedDepth: Integer;
+begin
+  Ctx := TLoopContext(Self.FindContinueLoop(ANode.LabelName));
+  if Ctx = nil then
+    raise EJSCompileError.Create('continue outside of loop', ANode.Line,
+      ANode.Column);
+  Self.EmitActiveFinallys(Ctx.FinallyDepth);
+  Self.EmitIteratorExit(Ctx, False);
+  SavedDepth := FScopeDepth;
+  Self.EmitPopScopes(Ctx.ContinueScopeDepth);
+  P := Self.EmitJump(opJump);
+  FScopeDepth := SavedDepth;
+  Self.AddPatch(Ctx.ContinuePatches, P);
+end;
+
+// while: тест в начале, обратный переход в конце; continue патчится на тест.
+procedure TJSCompiler.CompileWhile(ANode: TJSWhileStatement);
+var
+  LoopStart, JF, EndPC: Integer;
+  Ctx: TLoopContext;
+begin
+  LoopStart := Here;
+  Self.CompileExpression(ANode.Test);
+  JF := Self.EmitJump(opJumpIfFalse);
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  Ctx.ContinueTarget := LoopStart;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Emit(opJump, LoopStart);
+  EndPC := Here;
+  Patch(JF, EndPC);
+  Self.PatchAll(Ctx.BreakPatches, EndPC);
+  Self.PatchAll(Ctx.ContinuePatches, LoopStart);
+  Self.PopLoop;
+end;
+
+// do-while: тело выполняется хотя бы раз; continue ведёт на проверку условия.
+procedure TJSCompiler.CompileDoWhile(ANode: TJSDoWhileStatement);
+var
+  LoopStart, EndPC: Integer;
+  Ctx: TLoopContext;
+begin
+  LoopStart := Here;
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Ctx.ContinueTarget := Here;
+  Self.CompileExpression(ANode.Test);
+  Emit(opJumpIfTrue, LoopStart);
+  EndPC := Here;
+  Self.PatchAll(Ctx.BreakPatches, EndPC);
+  Self.PatchAll(Ctx.ContinuePatches, Ctx.ContinueTarget);
+  Self.PopLoop;
+end;
+
+// for: init/test/update/body; continue патчится на update, затем обратный
+// переход на тест.
+procedure TJSCompiler.CompileFor(ANode: TJSForStatement);
+var
+  LoopStart, JF, EndPC, ExitPC, TestStart, I: Integer;
+  Ctx: TLoopContext;
+  HasLexScope: Boolean;
+  D: TJSVariableDeclarator;
+  VS: TJSVariableStatement;
+  Names: TJSNameList;
+  J: Integer;
+begin
+  HasLexScope := False;
+  if ANode.Init <> nil then
+  begin
+    if (ANode.Init.Kind = nkVarStatement) and
+      (TJSVariableStatement(ANode.Init).DeclarationKind in [dkLet, dkConst]) then
+    begin
+      HasLexScope := True;
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+      VS := TJSVariableStatement(ANode.Init);
+      for I := 0 to VS.Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(VS.Declarations.NodeAt(I));
+        if D.Target <> nil then
+        begin
+          Names := TJSNameList.Create;
+          try
+            CollectPatternNames(D.Target, Names, VS.DeclarationKind = dkConst);
+            for J := 0 to Names.Count - 1 do
+              if VS.DeclarationKind = dkConst then
+                Emit(opDeclareConst, AddName(Names.NameAt(J)))
+              else
+                Emit(opDeclareLet, AddName(Names.NameAt(J)));
+          finally
+            for J := 0 to Names.Count - 1 do
+              TJSNameEntry(Names[J]).Free;
+            Names.Free;
+          end;
+        end
+        else if VS.DeclarationKind = dkConst then
+          Emit(opDeclareConst, AddName(D.Name))
+        else
+          Emit(opDeclareLet, AddName(D.Name));
+      end;
+      Self.CompileLexicalStatement(VS);
+    end
+    else if ANode.Init.Kind = nkVarStatement then
+      Self.CompileStatement(ANode.Init)
+    else
+    begin
+      Self.CompileExpression(ANode.Init);
+      Emit(opPop);
+    end;
+  end;
+  LoopStart := Here;
+  JF := -1;
+  if ANode.Test <> nil then
+  begin
+    TestStart := Here;
+    Self.CompileExpression(ANode.Test);
+    JF := Self.EmitJump(opJumpIfFalse);
+  end
+  else
+    TestStart := LoopStart;
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  if HasLexScope then
+    Ctx.ScopeDepth := FScopeDepth - 1
+  else
+    Ctx.ScopeDepth := FScopeDepth;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Ctx.ContinueTarget := Here;
+  if HasLexScope then
+    Emit(opRenewLexScope);
+  if ANode.Update <> nil then
+  begin
+    Self.CompileExpression(ANode.Update);
+    Emit(opPop);
+  end;
+  Emit(opJump, TestStart);
+  EndPC := Here;
+  if JF >= 0 then
+    Patch(JF, EndPC);
+  if HasLexScope then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  ExitPC := Here;
+  Self.PatchAll(Ctx.BreakPatches, ExitPC);
+  Self.PatchAll(Ctx.ContinuePatches, Ctx.ContinueTarget);
+  Self.PopLoop;
+end;
+
+function TJSCompiler.MapBinaryOp(const AOp: UnicodeString): TJSOPCode;
+begin
+  if AOp = '+' then Result := opAdd
+  else if AOp = '-' then Result := opSub
+  else if AOp = '*' then Result := opMul
+  else if AOp = '/' then Result := opDiv
+  else if AOp = '%' then Result := opMod
+  else if AOp = '&' then Result := opBitAnd
+  else if AOp = '|' then Result := opBitOr
+  else if AOp = '^' then Result := opBitXor
+  else if AOp = '<<' then Result := opShl
+  else if AOp = '>>' then Result := opShr
+  else if AOp = '>>>' then Result := opUShr
+  else if AOp = '==' then Result := opEq
+  else if AOp = '!=' then Result := opNe
+  else if AOp = '===' then Result := opStrictEq
+  else if AOp = '!==' then Result := opStrictNe
+  else if AOp = '<' then Result := opLt
+  else if AOp = '>' then Result := opGt
+  else if AOp = '<=' then Result := opLe
+  else if AOp = '>=' then Result := opGe
+  else if AOp = 'in' then Result := opIn
+  else if AOp = 'instanceof' then Result := opInstanceOf
+  else
+    raise EJSCompileError.Create('unsupported binary operator', 0, 0);
+end;
+
+function TJSCompiler.MapCompoundOp(const AOp: UnicodeString): TJSOPCode;
+begin
+  if AOp = '+=' then Result := opAdd
+  else if AOp = '-=' then Result := opSub
+  else if AOp = '*=' then Result := opMul
+  else if AOp = '/=' then Result := opDiv
+  else if AOp = '%=' then Result := opMod
+  else if AOp = '&=' then Result := opBitAnd
+  else if AOp = '|=' then Result := opBitOr
+  else if AOp = '^=' then Result := opBitXor
+  else if AOp = '<<=' then Result := opShl
+  else if AOp = '>>=' then Result := opShr
+  else if AOp = '>>>=' then Result := opUShr
+  else
+    raise EJSCompileError.Create('unsupported assignment operator', 0, 0);
+end;
+
+procedure TJSCompiler.CompileExpression(ANode: TJSNode);
+var
+  Lit: TJSLiteral;
+  I, Idx, Count: Integer;
+  FuncProto: TJSFunctionProto;
+  P: TJSPropertyNode;
+  HasSpread: Boolean;
+  Elem: TJSNode;
+  Tpl: TJSTemplateLiteral;
+  Tag: TJSTaggedTemplateExpression;
+  Name: UnicodeString;
+begin
+  if ANode = nil then
+  begin
+    Emit(opLoadUndefined);
+    Exit;
+  end;
+  FProto.Chunk.MarkLine(Here, ANode.Line, ANode.Column);
+  case ANode.Kind of
+    nkIdentifier:
+      begin
+        if (Length(TJSIdentifier(ANode).Name) > 0) and
+          (TJSIdentifier(ANode).Name[1] = '#') then
+          raise EJSCompileError.Create('unexpected private name', ANode.Line,
+            ANode.Column);
+        if TJSIdentifier(ANode).Name = 'arguments' then
+          NoteArgumentsUse;
+        I := SlotIndex(TJSIdentifier(ANode).Name);
+        if I >= 0 then
+          Emit(opLoadSlot, I)
+        else
+          Emit(opLoadName, AddName(TJSIdentifier(ANode).Name));
+      end;
+    nkPrivateIn:
+      begin
+        Self.CompileExpression(TJSPrivateInExpression(ANode).ObjectExpr);
+        Emit(opPrivateIn, AddName(PrivateTarget(
+          TJSPrivateInExpression(ANode).Name, ANode.Line, ANode.Column)));
+      end;
+    nkThis:
+      Emit(opLoadThis);
+    nkSuper:
+      raise EJSCompileError.Create('invalid super reference',
+        ANode.Line, ANode.Column);
+    nkNewTarget:
+      Emit(opLoadNewTarget);
+    nkLiteral:
+      begin
+        Lit := TJSLiteral(ANode);
+        case Lit.LiteralKind of
+          lkNull: Emit(opLoadNull);
+          lkBoolean:
+            if Lit.BoolValue then Emit(opLoadTrue) else Emit(opLoadFalse);
+          lkNumber:
+            Emit(opLoadConst, AddValue(FHeap.NewNumber(Lit.NumberValue)));
+          lkString:
+            Emit(opLoadConst, AddValue(FHeap.NewString(Lit.StringValue)));
+          lkRegExp:
+            Emit(opLoadConst, FProto.Chunk.AddRegExp(Lit.RegExpPattern,
+              Lit.RegExpFlags));
+        end;
+      end;
+    nkTemplate:
+      begin
+        Tpl := TJSTemplateLiteral(ANode);
+        Emit(opLoadConst, AddValue(FHeap.NewString(Tpl.Quasis.PartAt(0).Text)));
+        for I := 0 to Tpl.Expressions.Count - 1 do
+        begin
+          // (acc + (expr + quasi)) гарантирует ToString для каждого значения.
+          Self.CompileExpression(Tpl.Expressions.NodeAt(I));
+          Emit(opLoadConst, AddValue(FHeap.NewString(
+            Tpl.Quasis.PartAt(I + 1).Text)));
+          Emit(opAdd);
+          Emit(opAdd);
+        end;
+      end;
+    nkTaggedTemplate:
+      begin
+        Tag := TJSTaggedTemplateExpression(ANode);
+        if (Tag.Tag <> nil) and (Tag.Tag.Kind = nkMember) then
+        begin
+          if TJSMemberExpression(Tag.Tag).Computed then
+          begin
+            Self.CompileExpression(TJSMemberExpression(Tag.Tag).ObjectExpr);
+            Emit(opDup);
+            Self.CompileExpression(TJSMemberExpression(Tag.Tag).PropertyExpr);
+            Emit(opGetPropDyn);
+          end
+          else
+          begin
+            Name := TJSIdentifier(TJSMemberExpression(Tag.Tag).PropertyExpr).Name;
+            Self.CompileExpression(TJSMemberExpression(Tag.Tag).ObjectExpr);
+            Emit(opDup);
+            Emit(opGetProp, AddName(Name));
+          end;
+        end
+        else
+        begin
+          Emit(opLoadUndefined);
+          Self.CompileExpression(Tag.Tag);
+        end;
+        Self.CompileTemplateArray(Tag.Template.Quasis);
+        Emit(opDup);
+        Self.CompileTemplateArray(Tag.Template.Raws);
+        Emit(opFreezeObject);
+        Emit(opPutProp, AddName('raw'));
+        Emit(opPop);
+        Emit(opFreezeObject);
+        for I := 0 to Tag.Template.Expressions.Count - 1 do
+          Self.CompileExpression(Tag.Template.Expressions.NodeAt(I));
+        Emit(opCall, 1 + Tag.Template.Expressions.Count);
+      end;
+    nkArrayLiteral:
+      begin
+        Count := TJSArrayLiteral(ANode).Elements.Count;
+        HasSpread := False;
+        for I := 0 to Count - 1 do
+          if (TJSArrayLiteral(ANode).Elements.NodeAt(I) <> nil) and
+            (TJSArrayLiteral(ANode).Elements.NodeAt(I).Kind = nkSpread) then
+            HasSpread := True;
+        Emit(opNewArray);
+        if HasSpread then
+        begin
+          for I := 0 to Count - 1 do
+          begin
+            Elem := TJSArrayLiteral(ANode).Elements.NodeAt(I);
+            if Elem = nil then
+              Emit(opArrayHole)
+            else if Elem.Kind = nkSpread then
+            begin
+              Self.CompileExpression(TJSSpreadExpression(Elem).Argument);
+              Emit(opArraySpread);
+            end
+            else
+            begin
+              Emit(opDup);
+              Self.CompileExpression(Elem);
+              Emit(opArrayAppend);
+            end;
+          end;
+        end
+        else
+        begin
+          for I := 0 to Count - 1 do
+          begin
+            if TJSArrayLiteral(ANode).Elements.NodeAt(I) = nil then
+              Continue;
+            Emit(opDup);
+            Emit(opLoadConst, AddValue(FHeap.NewNumber(I)));
+            Self.CompileExpression(TJSArrayLiteral(ANode).Elements.NodeAt(I));
+            Emit(opInitPropDyn);
+            Emit(opPop);
+          end;
+          Emit(opDup);
+          Emit(opLoadConst, AddValue(FHeap.NewString('length')));
+          Emit(opLoadConst, AddValue(FHeap.NewNumber(Count)));
+          Emit(opPutPropDyn);
+          Emit(opPop);
+        end;
+      end;
+    nkObjectLiteral:
+      begin
+        Emit(opNewObject);
+        for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+        begin
+          P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+          if P.ObjKind = opkSpread then
+          begin
+            Self.CompileExpression(P.Value);
+            Emit(opSpreadObject);
+          end
+          else if P.ObjKind = opkInit then
+          begin
+            Emit(opDup);
+            if P.KeyExpr <> nil then
+              Self.CompileExpression(P.KeyExpr)
+            else
+              Emit(opLoadConst, AddValue(FHeap.NewString(P.KeyName)));
+            if P.IsMethod then
+            begin
+              FuncProto := Self.CompileFunctionNode(TJSFunctionNode(P.Value));
+              FuncProto.IsMethod := True;
+              Idx := FProto.Chunk.AddFunction(FuncProto);
+              Emit(opNewClosure, Idx);
+            end
+            else
+              Self.CompileExpression(P.Value);
+            Emit(opInitPropDyn);
+            Emit(opPop);
+          end
+          else
+          begin
+            if P.KeyExpr <> nil then
+              raise EJSCompileError.Create('computed accessors are not supported',
+                P.Line, P.Column);
+            Emit(opDup);
+            Self.CompileExpression(P.Value);
+            if P.ObjKind = opkGet then
+              Emit(opPutGetter, AddName(P.KeyName))
+            else
+              Emit(opPutSetter, AddName(P.KeyName));
+          end;
+        end;
+      end;
+    nkFunction:
+      begin
+        FuncProto := Self.CompileFunctionNode(TJSFunctionNode(ANode));
+        // Named function expression создаёт binding своего имени в closure.
+        if TJSFunctionNode(ANode).Name <> '' then
+          FuncProto.BindSelf := True;
+        Idx := FProto.Chunk.AddFunction(FuncProto);
+        Emit(opNewClosure, Idx);
+      end;
+    nkClass:
+      Self.CompileClassNode(TJSClassNode(ANode), False);
+    nkSequence:
+      begin
+        Count := TJSSequenceExpression(ANode).Expressions.Count;
+        for I := 0 to Count - 1 do
+        begin
+          Self.CompileExpression(TJSSequenceExpression(ANode).Expressions.NodeAt(I));
+          if I < Count - 1 then
+            Emit(opPop);
+        end;
+      end;
+    nkUnary:
+      begin
+        if TJSUnaryExpression(ANode).Op = 'delete' then
+          Self.CompileDelete(TJSUnaryExpression(ANode).Argument)
+        else if TJSUnaryExpression(ANode).Op = 'typeof' then
+        begin
+          if TJSUnaryExpression(ANode).Argument.Kind = nkIdentifier then
+          begin
+            if TJSIdentifier(TJSUnaryExpression(ANode).Argument).Name =
+              'arguments' then
+              NoteArgumentsUse;
+            I := SlotIndex(TJSIdentifier(TJSUnaryExpression(ANode).Argument).Name);
+            if I >= 0 then
+            begin
+              Emit(opLoadSlot, I);
+              Emit(opTypeOf);
+            end
+            else
+              Emit(opTypeOfName, AddName(TJSIdentifier(
+                TJSUnaryExpression(ANode).Argument).Name));
+          end
+          else
+          begin
+            Self.CompileExpression(TJSUnaryExpression(ANode).Argument);
+            Emit(opTypeOf);
+          end;
+        end
+        else if TJSUnaryExpression(ANode).Op = 'void' then
+        begin
+          Self.CompileExpression(TJSUnaryExpression(ANode).Argument);
+          Emit(opVoid);
+        end
+        else
+        begin
+          Self.CompileExpression(TJSUnaryExpression(ANode).Argument);
+          if TJSUnaryExpression(ANode).Op = '+' then Emit(opPos)
+          else if TJSUnaryExpression(ANode).Op = '-' then Emit(opNeg)
+          else if TJSUnaryExpression(ANode).Op = '~' then Emit(opBitNot)
+          else if TJSUnaryExpression(ANode).Op = '!' then Emit(opNot)
+          else
+            raise EJSCompileError.Create('unsupported unary operator',
+              ANode.Line, ANode.Column);
+        end;
+      end;
+    nkBinary:
+      Self.CompileBinary(TJSBinaryExpression(ANode));
+    nkLogical:
+      Self.CompileLogical(TJSLogicalExpression(ANode));
+    nkAssignment:
+      Self.CompileAssignment(TJSAssignmentExpression(ANode));
+    nkConditional:
+      begin
+        Self.CompileExpression(TJSConditionalExpression(ANode).Test);
+        Idx := Self.EmitJump(opJumpIfFalse);
+        Self.CompileExpression(TJSConditionalExpression(ANode).Consequent);
+        I := Self.EmitJump(opJump);
+        Patch(Idx, Here);
+        Self.CompileExpression(TJSConditionalExpression(ANode).Alternate);
+        Patch(I, Here);
+      end;
+    nkUpdate:
+      Self.CompileUpdate(TJSUpdateExpression(ANode));
+    nkCall:
+      Self.CompileCall(TJSCallExpression(ANode));
+    nkNew:
+      Self.CompileNew(TJSNewExpression(ANode));
+    nkMember:
+      Self.CompileMemberGet(TJSMemberExpression(ANode));
+  else
+    raise EJSCompileError.Create('unsupported expression', ANode.Line,
+      ANode.Column);
+  end;
+end;
+
+procedure TJSCompiler.CompileBinary(ANode: TJSBinaryExpression);
+var
+  N: Double;
+  LSlot, RSlot, PackedSlots, ConstIdx: Integer;
+begin
+  LSlot := -1;
+  RSlot := -1;
+  if (ANode.Left <> nil) and (ANode.Left.Kind = nkIdentifier) then
+    LSlot := SlotIndex(TJSIdentifier(ANode.Left).Name);
+  if (ANode.Right <> nil) and (ANode.Right.Kind = nkIdentifier) then
+    RSlot := SlotIndex(TJSIdentifier(ANode.Right).Name);
+  // Числовой литерал справа от bitwise-оператора не нужно грузить на стек:
+  // const-opcode сам применяет ToInt32 к константе.
+  if (ANode.Right <> nil) and (ANode.Right.Kind = nkLiteral) and
+    (TJSLiteral(ANode.Right).LiteralKind = lkNumber) then
+  begin
+    N := TJSLiteral(ANode.Right).NumberValue;
+    if ANode.Op = '&' then
+    begin
+      ConstIdx := AddValue(FHeap.NewNumber(N));
+      if (LSlot >= 0) and (ConstIdx <= 65535) then
+        Emit(opBitAndConstSlot, (LSlot and $FFFF) or (ConstIdx shl 16))
+      else
+      begin
+        Self.CompileExpression(ANode.Left);
+        Emit(opBitAndConst, ConstIdx);
+      end;
+      Exit;
+    end
+    else if ANode.Op = '|' then
+    begin
+      ConstIdx := AddValue(FHeap.NewNumber(N));
+      if (LSlot >= 0) and (ConstIdx <= 65535) then
+        Emit(opBitOrConstSlot, (LSlot and $FFFF) or (ConstIdx shl 16))
+      else
+      begin
+        Self.CompileExpression(ANode.Left);
+        Emit(opBitOrConst, ConstIdx);
+      end;
+      Exit;
+    end;
+  end;
+  if (LSlot >= 0) and (RSlot >= 0) then
+  begin
+    PackedSlots := (LSlot and $FFFF) or ((RSlot and $FFFF) shl 16);
+    if ANode.Op = '+' then
+      Emit(opAddSlot2, PackedSlots)
+    else
+    begin
+      Emit(opLoadSlot2, PackedSlots);
+      Emit(Self.MapBinaryOp(ANode.Op));
+    end;
+    Exit;
+  end;
+  if (RSlot >= 0) and (ANode.Op = '+') then
+  begin
+    Self.CompileExpression(ANode.Left);
+    Emit(opAddSlot, RSlot);
+    Exit;
+  end;
+  Self.CompileExpression(ANode.Left);
+  Self.CompileExpression(ANode.Right);
+  Emit(Self.MapBinaryOp(ANode.Op));
+end;
+
+procedure TJSCompiler.CompileLogical(ANode: TJSLogicalExpression);
+var
+  JF: Integer;
+begin
+  Self.CompileExpression(ANode.Left);
+  Emit(opDup);
+  if ANode.Op = '&&' then
+    JF := Self.EmitJump(opJumpIfFalse)
+  else
+    JF := Self.EmitJump(opJumpIfTrue);
+  Emit(opPop);
+  Self.CompileExpression(ANode.Right);
+  Patch(JF, Here);
+end;
+
+procedure TJSCompiler.CompileAssignment(ANode: TJSAssignmentExpression);
+var
+  Op: TJSOPCode;
+  Name: UnicodeString;
+  Slot: Integer;
+  SaveCompletion: Boolean;
+begin
+  if ANode.Op = '=' then
+  begin
+    if ANode.Left.Kind in [nkArrayLiteral, nkObjectLiteral] then
+    begin
+      CompileExpression(ANode.Right);
+      Emit(opDup);
+      CompilePattern(ANode.Left, bmStore);
+      Exit;
+    end;
+    if (ANode.Left.Kind = nkMember) and
+      (TJSMemberExpression(ANode.Left).ObjectExpr.Kind = nkSuper) then
+    begin
+      if TJSMemberExpression(ANode.Left).Computed then
+      begin
+        Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+        Self.CompileExpression(ANode.Right);
+        Emit(opPutSuperPropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+        Self.CompileExpression(ANode.Right);
+        Emit(opPutSuperProp, AddName(Name));
+      end;
+      Exit;
+    end;
+    if ANode.Left.Kind = nkIdentifier then
+    begin
+      Name := TJSIdentifier(ANode.Left).Name;
+      if Name = 'arguments' then
+        NoteArgumentsUse;
+      Slot := SlotIndex(Name);
+      if Slot >= 0 then
+      begin
+        SaveCompletion := FCompletionStoreSlot;
+        FCompletionStoreSlot := False;
+        try
+          Self.CompileExpression(ANode.Right);
+        finally
+          FCompletionStoreSlot := SaveCompletion;
+        end;
+        if SaveCompletion then
+        begin
+          Emit(opStoreSlotCompletion, Slot);
+          FCompletionEmitted := True;
+        end
+        else
+          Emit(opStoreSlot, Slot);
+      end
+      else if not FProto.HasDynamicScope then
+      begin
+        // Без with/direct eval окружение между LHS и записью не меняется:
+        // reference-объект не нужен, store сам разрешает имя после RHS.
+        Self.CompileExpression(ANode.Right);
+        Emit(opStoreName, AddName(Name));
+      end
+      else
+      begin
+        // Reference фиксируется до RHS: with/eval не должны перенацелить запись.
+        Emit(opResolveRefName, AddName(Name));
+        Self.CompileExpression(ANode.Right);
+        Emit(opPutRefName);
+      end;
+    end
+    else if ANode.Left.Kind = nkMember then
+    begin
+      if TJSMemberExpression(ANode.Left).Computed then
+      begin
+        Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+        Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+        Self.CompileExpression(ANode.Right);
+        Emit(opPutPropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+        Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+        Self.CompileExpression(ANode.Right);
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Emit(opPrivatePut, AddName(PrivateTarget(Name, ANode.Line,
+            ANode.Column)))
+        else
+          Emit(opPutProp, AddName(Name));
+      end;
+    end
+    else
+      raise EJSCompileError.Create('unsupported assignment target',
+        ANode.Line, ANode.Column);
+    Exit;
+  end;
+  Op := Self.MapCompoundOp(ANode.Op);
+  if (ANode.Left.Kind = nkMember) and
+    (TJSMemberExpression(ANode.Left).ObjectExpr.Kind = nkSuper) then
+  begin
+    if TJSMemberExpression(ANode.Left).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+      Emit(opDup);
+      Emit(opLoadSuperPropDyn);
+      Self.CompileExpression(ANode.Right);
+      Emit(Op);
+      Emit(opPutSuperPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+      Emit(opLoadSuperProp, AddName(Name));
+      Self.CompileExpression(ANode.Right);
+      Emit(Op);
+      Emit(opPutSuperProp, AddName(Name));
+    end;
+    Exit;
+  end;
+  if ANode.Left.Kind = nkIdentifier then
+  begin
+    Name := TJSIdentifier(ANode.Left).Name;
+    if Name = 'arguments' then
+      NoteArgumentsUse;
+    Slot := SlotIndex(Name);
+    if Slot >= 0 then
+    begin
+      Emit(opLoadSlot, Slot);
+      SaveCompletion := FCompletionStoreSlot;
+      FCompletionStoreSlot := False;
+      try
+        Self.CompileExpression(ANode.Right);
+      finally
+        FCompletionStoreSlot := SaveCompletion;
+      end;
+      Emit(Op);
+      if SaveCompletion then
+      begin
+        Emit(opStoreSlotCompletion, Slot);
+        FCompletionEmitted := True;
+      end
+      else
+        Emit(opStoreSlot, Slot);
+    end
+    else if not FProto.HasDynamicScope then
+    begin
+      // GetValue должен произойти до RHS, Put — после; статическое окружение
+      // позволяет сделать это без материализации Reference.
+      Emit(opLoadName, AddName(Name));
+      Self.CompileExpression(ANode.Right);
+      Emit(Op);
+      Emit(opStoreName, AddName(Name));
+    end
+    else
+    begin
+      Emit(opResolveRefName, AddName(Name));
+      Emit(opGetRefValue);
+      Self.CompileExpression(ANode.Right);
+      Emit(Op);
+      Emit(opPutRefName);
+    end;
+  end
+  else if ANode.Left.Kind = nkMember then
+  begin
+    if TJSMemberExpression(ANode.Left).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+      Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+      Emit(opDup2);
+      Emit(opGetPropDyn);
+      Self.CompileExpression(ANode.Right);
+      Emit(Op);
+      Emit(opPutPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+      Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+      Emit(opDup);
+      if (Length(Name) > 0) and (Name[1] = '#') then
+      begin
+        Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)));
+        Self.CompileExpression(ANode.Right);
+        Emit(Op);
+        Emit(opPrivatePut, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)));
+      end
+      else
+      begin
+        Emit(opGetProp, AddName(Name));
+        Self.CompileExpression(ANode.Right);
+        Emit(Op);
+        Emit(opPutProp, AddName(Name));
+      end;
+    end;
+  end
+  else
+    raise EJSCompileError.Create('unsupported assignment target',
+      ANode.Line, ANode.Column);
+end;
+
+// ++/-- для identifier и member. Для postfix значение сохраняется на стеке,
+// для computed-member используется opRot4, чтобы не потерять object/key.
+procedure TJSCompiler.CompileUpdate(ANode: TJSUpdateExpression);
+var
+  IncOp: TJSOPCode;
+  Name: UnicodeString;
+  Slot: Integer;
+begin
+  if ANode.Op = '++' then IncOp := opInc else IncOp := opDec;
+  if ANode.Argument.Kind = nkIdentifier then
+  begin
+    Name := TJSIdentifier(ANode.Argument).Name;
+    if Name = 'arguments' then
+      NoteArgumentsUse;
+    Slot := SlotIndex(Name);
+    if Slot >= 0 then
+    begin
+      if ANode.Prefix then
+      begin
+        if IncOp = opInc then
+          Emit(opPreIncSlot, Slot)
+        else
+          Emit(opPreDecSlot, Slot);
+      end
+      else
+      begin
+        if IncOp = opInc then
+          Emit(opPostIncSlot, Slot)
+        else
+          Emit(opPostDecSlot, Slot);
+      end;
+    end
+    else if not FProto.HasDynamicScope then
+    begin
+      // Fused update: prefix возвращает новое значение, postfix — старое
+      // числовое; binding разрешается внутри одной инструкции.
+      if ANode.Prefix then
+      begin
+        if IncOp = opInc then
+          Emit(opPreIncName, AddName(Name))
+        else
+          Emit(opPreDecName, AddName(Name));
+      end
+      else
+      begin
+        if IncOp = opInc then
+          Emit(opPostIncName, AddName(Name))
+        else
+          Emit(opPostDecName, AddName(Name));
+      end;
+    end
+    else
+    begin
+      Emit(opResolveRefName, AddName(Name));
+      Emit(opGetRefValue);
+      if ANode.Prefix then
+      begin
+        Emit(IncOp);
+        Emit(opPutRefName);
+      end
+      else
+      begin
+        Emit(opPos);
+        Emit(opDup);
+        Emit(IncOp);
+        Emit(opPutRefKeepOld);
+      end;
+    end;
+    Exit;
+  end;
+  if ANode.Argument.Kind = nkMember then
+  begin
+    if TJSMemberExpression(ANode.Argument).ObjectExpr.Kind = nkSuper then
+    begin
+      if TJSMemberExpression(ANode.Argument).Computed then
+      begin
+        Self.CompileExpression(TJSMemberExpression(ANode.Argument).PropertyExpr);
+        Emit(opDup);
+        Emit(opLoadSuperPropDyn);
+        if ANode.Prefix then
+        begin
+          Emit(IncOp);
+          Emit(opPutSuperPropDyn);
+        end
+        else
+        begin
+          Emit(opPos);
+          Emit(opDup);
+          Emit(IncOp);
+          Emit(opSwapUnder);
+          Emit(opPutSuperPropDyn);
+          Emit(opPop);
+        end;
+      end
+      else
+      begin
+        Name := TJSIdentifier(
+          TJSMemberExpression(ANode.Argument).PropertyExpr).Name;
+        Emit(opLoadSuperProp, AddName(Name));
+        if ANode.Prefix then
+        begin
+          Emit(IncOp);
+          Emit(opPutSuperProp, AddName(Name));
+        end
+        else
+        begin
+          Emit(opPos);
+          Emit(opDup);
+          Emit(IncOp);
+          Emit(opPutSuperProp, AddName(Name));
+          Emit(opPop);
+        end;
+      end;
+      Exit;
+    end;
+    if TJSMemberExpression(ANode.Argument).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Argument).ObjectExpr);
+      Self.CompileExpression(TJSMemberExpression(ANode.Argument).PropertyExpr);
+      Emit(opDup2);
+      Emit(opGetPropDyn);
+      if ANode.Prefix then
+      begin
+        Emit(IncOp);
+        Emit(opPutPropDyn);
+      end
+      else
+      begin
+        Emit(opPos);
+        Emit(opDup);
+        Emit(IncOp);
+        Emit(opRot4);
+        Emit(opPutPropDyn);
+        Emit(opPop);
+      end;
+      Exit;
+    end;
+    Name := TJSIdentifier(TJSMemberExpression(ANode.Argument).PropertyExpr).Name;
+    Self.CompileExpression(TJSMemberExpression(ANode.Argument).ObjectExpr);
+    Emit(opDup);
+    if (Length(Name) > 0) and (Name[1] = '#') then
+    begin
+      Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+        ANode.Column)));
+      if ANode.Prefix then
+      begin
+        Emit(IncOp);
+        Emit(opPrivatePut, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)));
+      end
+      else
+      begin
+        // [obj, old] -> [obj, old, old] -> [obj, old, new];
+        // swapUnder даёт [old, obj, new], put оставляет old.
+        Emit(opPos);
+        Emit(opDup);
+        Emit(IncOp);
+        Emit(opSwapUnder);
+        Emit(opPrivatePut, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)));
+        Emit(opPop);
+      end;
+    end
+    else
+    begin
+      Emit(opGetProp, AddName(Name));
+      if ANode.Prefix then
+      begin
+        Emit(IncOp);
+        Emit(opPutProp, AddName(Name));
+      end
+      else
+      begin
+        Emit(opPos);
+        Emit(opDup);
+        Emit(IncOp);
+        Emit(opSwapUnder);
+        Emit(opPutProp, AddName(Name));
+        Emit(opPop);
+      end;
+    end;
+    Exit;
+  end;
+  raise EJSCompileError.Create('unsupported update target', ANode.Line,
+    ANode.Column);
+end;
+
+// Вызов: для member-expression на стек кладётся this, затем функция; для
+// обычного callee this = undefined.
+function TJSCompiler.ArgsHaveSpread(AArgs: TJSNodeList): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if AArgs = nil then
+    Exit;
+  for I := 0 to AArgs.Count - 1 do
+    if (AArgs.NodeAt(I) <> nil) and (AArgs.NodeAt(I).Kind = nkSpread) then
+      Exit(True);
+end;
+
+// Создаёт array аргументов для call/construct spread.
+procedure TJSCompiler.CompileArgArray(AArgs: TJSNodeList);
+var
+  I: Integer;
+  N: TJSNode;
+begin
+  Emit(opNewArray);
+  for I := 0 to AArgs.Count - 1 do
+  begin
+    N := AArgs.NodeAt(I);
+    if N.Kind = nkSpread then
+    begin
+      Self.CompileExpression(TJSSpreadExpression(N).Argument);
+      Emit(opArraySpread);
+    end
+    else
+    begin
+      Emit(opDup);
+      Self.CompileExpression(N);
+      Emit(opArrayAppend);
+    end;
+  end;
+end;
+
+procedure TJSCompiler.CompileCall(ANode: TJSCallExpression);
+var
+  ArgCount: Integer;
+  Name: UnicodeString;
+  CallOp: TJSOPCode;
+begin
+  CallOp := opCall;
+  if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkSuper) then
+  begin
+    if ArgsHaveSpread(ANode.Arguments) then
+      raise EJSCompileError.Create('spread in super call is not supported',
+        ANode.Line, ANode.Column);
+    ArgCount := ANode.Arguments.Count;
+    Self.CompileArguments(ANode.Arguments);
+    Emit(opCallSuper, ArgCount);
+    Exit;
+  end;
+  if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkMember) and
+    (TJSMemberExpression(ANode.Callee).ObjectExpr.Kind = nkSuper) then
+  begin
+    Emit(opLoadThis);
+    if TJSMemberExpression(ANode.Callee).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).PropertyExpr);
+      Emit(opLoadSuperPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode.Callee).PropertyExpr).Name;
+      Emit(opLoadSuperProp, AddName(Name));
+    end;
+    if ArgsHaveSpread(ANode.Arguments) then
+    begin
+      Self.CompileArgArray(ANode.Arguments);
+      Emit(opCallSpread, 0);
+    end
+    else
+    begin
+      ArgCount := ANode.Arguments.Count;
+      Self.CompileArguments(ANode.Arguments);
+      Emit(opCall, ArgCount);
+    end;
+    Exit;
+  end;
+  if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkMember) then
+  begin
+    if TJSMemberExpression(ANode.Callee).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
+      Emit(opDup);
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).PropertyExpr);
+      Emit(opGetPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode.Callee).PropertyExpr).Name;
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
+      Emit(opDup);
+      if (Length(Name) > 0) and (Name[1] = '#') then
+        Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)))
+      else
+        Emit(opGetProp, AddName(Name));
+    end;
+  end
+  else
+  begin
+    if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkIdentifier) and
+      (TJSIdentifier(ANode.Callee).Name = 'eval') then
+    begin
+      CallOp := opCallEval;
+      // Прямой eval может обратиться к arguments без явного identifier.
+      NoteArgumentsUse;
+    end;
+    Emit(opLoadUndefined);
+    Self.CompileExpression(ANode.Callee);
+  end;
+  if ArgsHaveSpread(ANode.Arguments) then
+  begin
+    Self.CompileArgArray(ANode.Arguments);
+    Emit(opCallSpread, 0);
+  end
+  else
+  begin
+    ArgCount := ANode.Arguments.Count;
+    Self.CompileArguments(ANode.Arguments);
+    Emit(CallOp, ArgCount);
+  end;
+end;
+
+procedure TJSCompiler.CompileNew(ANode: TJSNewExpression);
+var
+  ArgCount: Integer;
+begin
+  Self.CompileExpression(ANode.Callee);
+  if ArgsHaveSpread(ANode.Arguments) then
+  begin
+    Self.CompileArgArray(ANode.Arguments);
+    Emit(opConstructSpread, 0);
+  end
+  else
+  begin
+    ArgCount := ANode.Arguments.Count;
+    Self.CompileArguments(ANode.Arguments);
+    Emit(opConstruct, ArgCount);
+  end;
+end;
+
+// Чтение свойства: статическое имя через opGetProp, computed — opGetPropDyn.
+procedure TJSCompiler.CompileMemberGet(ANode: TJSMemberExpression);
+var
+  Name: UnicodeString;
+begin
+  if ANode.ObjectExpr.Kind = nkSuper then
+  begin
+    if ANode.Computed then
+    begin
+      Self.CompileExpression(ANode.PropertyExpr);
+      Emit(opLoadSuperPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(ANode.PropertyExpr).Name;
+      Emit(opLoadSuperProp, AddName(Name));
+    end;
+    Exit;
+  end;
+  Self.CompileExpression(ANode.ObjectExpr);
+  if ANode.Computed then
+  begin
+    Self.CompileExpression(ANode.PropertyExpr);
+    Emit(opGetPropDyn);
+  end
+  else
+  begin
+    Name := TJSIdentifier(ANode.PropertyExpr).Name;
+    if (Length(Name) > 0) and (Name[1] = '#') then
+      Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line, ANode.Column)))
+    else
+      Emit(opGetProp, AddName(Name));
+  end;
+end;
+
+// delete: имя удаляется через binding, member — через DeleteProperty;
+// прочие выражения вычисляются и дают true.
+procedure TJSCompiler.CompileDelete(ANode: TJSNode);
+var
+  Name: UnicodeString;
+begin
+  if ANode.Kind = nkIdentifier then
+  begin
+    if TJSIdentifier(ANode).Name = 'arguments' then
+      NoteArgumentsUse;
+    if SlotIndex(TJSIdentifier(ANode).Name) >= 0 then
+      Emit(opLoadFalse)
+    else
+      Emit(opDeleteName, AddName(TJSIdentifier(ANode).Name));
+  end
+  else if ANode.Kind = nkMember then
+  begin
+    Self.CompileExpression(TJSMemberExpression(ANode).ObjectExpr);
+    if TJSMemberExpression(ANode).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode).PropertyExpr);
+      Emit(opDeletePropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode).PropertyExpr).Name;
+      if (Length(Name) > 0) and (Name[1] = '#') then
+        raise EJSCompileError.Create('private fields cannot be deleted',
+          ANode.Line, ANode.Column);
+      Emit(opDeleteProp, AddName(Name));
+    end;
+  end
+  else
+  begin
+    Self.CompileExpression(ANode);
+    Emit(opPop);
+    Emit(opLoadTrue);
+  end;
+end;
+
+// Создаёт Array строк для template object (cooked или raw).
+procedure TJSCompiler.CompileTemplateArray(AParts: TJSStringPartList);
+var
+  I: Integer;
+begin
+  Emit(opNewArray);
+  for I := 0 to AParts.Count - 1 do
+  begin
+    Emit(opDup);
+    Emit(opLoadConst, AddValue(FHeap.NewString(AParts.PartAt(I).Text)));
+    Emit(opArrayAppend);
+  end;
+end;
+
+// Аргументы вычисляются слева направо и остаются на стеке перед opCall.
+procedure TJSCompiler.CompileArguments(AArgs: TJSNodeList);
+var
+  I: Integer;
+begin
+  for I := 0 to AArgs.Count - 1 do
+    Self.CompileExpression(AArgs.NodeAt(I));
+end;
+
+
+// try/catch/finally: finally дублируется инлайн на нормальном пути, а для
+// исключения создаётся hkFinally-обработчик с CompileFinallyRethrow.
+procedure TJSCompiler.CompileTry(ANode: TJSTryStatement);
+var
+  TryStart, CatchStart, FinallyStart, HandlerStart, AfterPC, JmpNormal, JmpOver: Integer;
+  TryId: Integer;
+  CatchName: UnicodeString;
+  Names: TJSNameList;
+  I: Integer;
+begin
+  TryStart := Here;
+  // Уникальный id попытки: VM сохраняет в кадре глубину стека на входе,
+  // чтобы при исключении снять только временные значения try, не трогая
+  // итераторы/временные внешних конструкций (например, for-in).
+  Inc(FTempCounter);
+  TryId := FTempCounter;
+  Emit(opSaveTryDepth, TryId);
+  if ANode.FinallyBlock <> nil then
+    FFinallyStack.Add(Pointer(ANode.FinallyBlock));
+  Self.CompileStatement(ANode.Block);
+  JmpNormal := -1;
+  CatchStart := 0;
+  if ANode.CatchBlock <> nil then
+  begin
+    JmpNormal := Self.EmitJump(opJump);
+    CatchStart := Here;
+    CatchName := ANode.CatchParam;
+    if ANode.CatchTarget <> nil then
+    begin
+      // Для pattern исключение сначала попадает в скрытую переменную, затем
+      // раскладывается по объявленным именам.
+      Inc(FTempCounter);
+      CatchName := UnicodeString('$catch') + UnicodeString(IntToStr(FTempCounter));
+    end;
+    FProto.Handlers.AddHandler(TJSHandler.Create(hkCatch, TryStart, CatchStart,
+      CatchStart, CatchName, FScopeDepth, TryId));
+    // Catch-параметр живёт в отдельном лексическом окружении: вложенный
+    // catch с тем же именем не должен менять внешнюю привязку.
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    Emit(opDeclareVar, AddName(CatchName));
+    Emit(opStoreName, AddName(CatchName));
+    Emit(opPop);
+    if ANode.CatchTarget <> nil then
+    begin
+      Names := TJSNameList.Create;
+      try
+        CollectPatternNames(ANode.CatchTarget, Names, False);
+        for I := 0 to Names.Count - 1 do
+          Emit(opDeclareVar, AddName(Names.NameAt(I)));
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+      Emit(opLoadName, AddName(CatchName));
+      CompilePattern(ANode.CatchTarget, bmStore);
+    end;
+    Self.CompileStatement(ANode.CatchBlock);
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  if ANode.FinallyBlock <> nil then
+  begin
+    FFinallyStack.Delete(FFinallyStack.Count - 1);
+    FinallyStart := Here;
+    if JmpNormal >= 0 then
+      Patch(JmpNormal, FinallyStart);
+    Self.CompileStatement(ANode.FinallyBlock);
+    JmpOver := Self.EmitJump(opJump);
+    HandlerStart := Here;
+    if ANode.CatchBlock <> nil then
+      FProto.Handlers.AddHandler(TJSHandler.Create(hkFinally, CatchStart,
+        FinallyStart, HandlerStart, '', FScopeDepth, TryId))
+    else
+      FProto.Handlers.AddHandler(TJSHandler.Create(hkFinally, TryStart,
+        FinallyStart, HandlerStart, '', FScopeDepth, TryId));
+    Self.CompileFinallyRethrow(ANode.FinallyBlock);
+    AfterPC := Here;
+    Patch(JmpOver, AfterPC);
+  end
+  else
+  begin
+    AfterPC := Here;
+    if JmpNormal >= 0 then
+      Patch(JmpNormal, AfterPC);
+  end;
+end;
+
+// Выполняет все активные finally от текущего уровня до ATargetDepth
+// (используется на путях return/break/continue).
+// Закрывает/снимает итераторы циклов при break/continue/return.
+procedure TJSCompiler.EmitIteratorExit(ATarget: TObject; AIncludeTarget: Boolean);
+var
+  I: Integer;
+  Ctx: TLoopContext;
+begin
+  for I := FLoops.Count - 1 downto 0 do
+  begin
+    Ctx := TLoopContext(FLoops[I]);
+    if Ctx = ATarget then
+    begin
+      if AIncludeTarget and Ctx.PushesIterator then
+      begin
+        if Ctx.IsForOf then
+          Emit(opForOfClose)
+        else
+          Emit(opPop);
+      end;
+      Break;
+    end;
+    if Ctx.PushesIterator then
+    begin
+      if Ctx.IsForOf then
+        Emit(opForOfClose)
+      else
+        Emit(opPop);
+    end;
+  end;
+end;
+
+procedure TJSCompiler.EmitActiveFinallys(ATargetDepth: Integer);
+var
+  I: Integer;
+  Node: TObject;
+begin
+  // Временно убираем компилируемый finally из стека: return/break/continue
+  // внутри него не должны запускать его повторно (иначе бесконечная
+  // компиляция/повторный вход).
+  for I := FFinallyStack.Count - 1 downto ATargetDepth do
+  begin
+    Node := TObject(FFinallyStack[I]);
+    FFinallyStack.Delete(I);
+    try
+      Self.CompileStatement(TJSNode(Node));
+    finally
+      FFinallyStack.Insert(I, Node);
+    end;
+  end;
+end;
+
+// Обработчик finally для исключения: сохраняет значение в скрытую
+// переменную, выполняет finally и повторно бросает сохранённое значение.
+procedure TJSCompiler.CompileFinallyRethrow(ABody: TJSNode);
+var
+  Hidden: UnicodeString;
+begin
+  Inc(FTempCounter);
+  Hidden := UnicodeString('$exc') + UnicodeString(IntToStr(FTempCounter));
+  Emit(opDeclareVar, AddName(Hidden));
+  Emit(opStoreName, AddName(Hidden));
+  Emit(opPop);
+  Self.CompileStatement(ABody);
+  Emit(opLoadName, AddName(Hidden));
+  Emit(opThrow);
+end;
+
+// switch: последовательные сравнения discriminant со strict equality,
+// затем fallthrough по телам case; break патчится на конец.
+procedure TJSCompiler.CompileSwitch(ANode: TJSSwitchStatement);
+var
+  I, J, JF, MatchJump, NoMatch, BodyStart, BodiesEnd: Integer;
+  CaseNode: TJSSwitchCase;
+  Patches: TList;
+  DefaultIndex: Integer;
+  Ctx: TLoopContext;
+  AllStatements: TJSNodeList;
+  UsedScope: Boolean;
+begin
+  Self.CompileExpression(ANode.Discriminant);
+  AllStatements := TJSNodeList.Create;
+  for I := 0 to ANode.Cases.Count - 1 do
+  begin
+    CaseNode := TJSSwitchCase(ANode.Cases.NodeAt(I));
+    for J := 0 to CaseNode.Statements.Count - 1 do
+      AllStatements.AddNode(CaseNode.Statements.NodeAt(J));
+  end;
+  UsedScope := Self.BeginLexicalScope(AllStatements);
+  AllStatements.Free;
+  Patches := TList.Create;
+  DefaultIndex := -1;
+  try
+    for I := 0 to ANode.Cases.Count - 1 do
+    begin
+      Patches.Add(Pointer(TList.Create));
+      CaseNode := TJSSwitchCase(ANode.Cases.NodeAt(I));
+      if CaseNode.Test <> nil then
+      begin
+        Emit(opDup);
+        Self.CompileExpression(CaseNode.Test);
+        Emit(opStrictEq);
+        JF := Self.EmitJump(opJumpIfFalse);
+        MatchJump := Self.EmitJump(opJump);
+        Patch(JF, Here);
+        TList(Patches[I]).Add(Pointer(PtrInt(MatchJump)));
+      end
+      else
+        DefaultIndex := I;
+    end;
+    NoMatch := Self.EmitJump(opJump);
+    Ctx := TLoopContext(Self.PushLoop(''));
+    Ctx.IsLoop := False;
+    Ctx.IsBreakable := True;
+    Ctx.FinallyDepth := FFinallyStack.Count;
+    Ctx.ScopeDepth := FScopeDepth;
+    Ctx.ContinueScopeDepth := FScopeDepth;
+    for I := 0 to ANode.Cases.Count - 1 do
+    begin
+      BodyStart := Here;
+      for J := 0 to TList(Patches[I]).Count - 1 do
+        Patch(PtrInt(TList(Patches[I])[J]), BodyStart);
+      if I = DefaultIndex then
+        Patch(NoMatch, BodyStart);
+      Self.CompileStatements(TJSSwitchCase(ANode.Cases.NodeAt(I)).Statements);
+    end;
+    BodiesEnd := Here;
+    if DefaultIndex < 0 then
+      Patch(NoMatch, BodiesEnd);
+    Emit(opPop);
+    if UsedScope then
+    begin
+      Emit(opPopScope);
+      Dec(FScopeDepth);
+    end;
+    Self.PatchAll(Ctx.BreakPatches, BodiesEnd);
+    Self.PopLoop;
+  finally
+    for I := 0 to Patches.Count - 1 do
+      TList(Patches[I]).Free;
+    Patches.Free;
+  end;
+end;
+
+procedure TJSCompiler.CompileForInLeft(ALeft: TJSNode);
+var
+  Name: UnicodeString;
+  Decl: TJSVariableDeclarator;
+  Target: TJSNode;
+  Mode: TJSBindingMode;
+begin
+  if ALeft = nil then
+    raise EJSCompileError.Create('invalid for-in target', 0, 0);
+  Target := nil;
+  Mode := bmStore;
+  if ALeft.Kind = nkVarStatement then
+  begin
+    if TJSVariableStatement(ALeft).Declarations.Count <> 1 then
+      raise EJSCompileError.Create('invalid for-in declaration', ALeft.Line,
+        ALeft.Column);
+    Decl := TJSVariableDeclarator(TJSVariableStatement(ALeft).Declarations.NodeAt(0));
+    if Decl.Target <> nil then
+      Target := Decl.Target
+    else
+      Name := Decl.Name;
+    if TJSVariableStatement(ALeft).DeclarationKind in [dkLet, dkConst] then
+      Mode := bmInitialize;
+  end
+  else if ALeft.Kind = nkIdentifier then
+  begin
+    Name := TJSIdentifier(ALeft).Name;
+    if Name = 'arguments' then
+      NoteArgumentsUse;
+  end
+  else if ALeft.Kind in [nkArrayLiteral, nkObjectLiteral, nkMember] then
+    Target := ALeft
+  else
+    raise EJSCompileError.Create('unsupported for-in target', ALeft.Line,
+      ALeft.Column);
+  if Target <> nil then
+    CompilePattern(Target, Mode)
+  else if Mode = bmInitialize then
+    Emit(opInitializeName, AddName(Name))
+  else
+  begin
+    Emit(opStoreName, AddName(Name));
+    Emit(opPop);
+  end;
+end;
+
+// for-in: итератор хранится на стеке; тело получает очередное имя, а
+// завершение итератора патчится на конец цикла.
+procedure TJSCompiler.CompileForIn(ANode: TJSForInStatement);
+var
+  LoopStart, EndJump, Cleanup, AfterLoop: Integer;
+  Ctx: TLoopContext;
+  HasLexScope: Boolean;
+  VS: TJSVariableStatement;
+  D: TJSVariableDeclarator;
+  Names: TJSNameList;
+  I: Integer;
+begin
+  if ANode.IsOf then
+  begin
+    Self.CompileForOf(ANode);
+    Exit;
+  end;
+  HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
+    (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  if HasLexScope then
+  begin
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    VS := TJSVariableStatement(ANode.Left);
+    D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+    begin
+      Names := TJSNameList.Create;
+      try
+        CollectPatternNames(D.Target, Names, VS.DeclarationKind = dkConst);
+        for I := 0 to Names.Count - 1 do
+          if VS.DeclarationKind = dkConst then
+            Emit(opDeclareConst, AddName(Names.NameAt(I)))
+          else
+            Emit(opDeclareLet, AddName(Names.NameAt(I)));
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end
+    else if VS.DeclarationKind = dkConst then
+      Emit(opDeclareConst, AddName(D.Name))
+    else
+      Emit(opDeclareLet, AddName(D.Name));
+  end;
+  Self.CompileExpression(ANode.Right);
+  Emit(opForInInit);
+  LoopStart := Here;
+  EndJump := Self.EmitJump(opForInNext);
+  if HasLexScope then
+    Emit(opRenewLexScope);
+  Self.CompileForInLeft(ANode.Left);
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  Ctx.ContinueTarget := LoopStart;
+  Ctx.PushesIterator := True;
+  Ctx.IsForOf := False;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Emit(opJump, LoopStart);
+  Cleanup := Here;
+  if HasLexScope then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  AfterLoop := Here;
+  Patch(EndJump, AfterLoop);
+  Self.PatchAll(Ctx.BreakPatches, Cleanup);
+  Self.PatchAll(Ctx.ContinuePatches, LoopStart);
+  Self.PopLoop;
+end;
+
+// for-of: итератор хранится на стеке; next() вызывается перед каждой итерацией.
+procedure TJSCompiler.CompileForOf(ANode: TJSForInStatement);
+var
+  LoopStart, EndJump, Cleanup, AfterLoop: Integer;
+  Ctx: TLoopContext;
+  HasLexScope: Boolean;
+  VS: TJSVariableStatement;
+  D: TJSVariableDeclarator;
+  Names: TJSNameList;
+  I: Integer;
+begin
+  HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
+    (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  if HasLexScope then
+  begin
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    VS := TJSVariableStatement(ANode.Left);
+    D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+    begin
+      Names := TJSNameList.Create;
+      try
+        CollectPatternNames(D.Target, Names, VS.DeclarationKind = dkConst);
+        for I := 0 to Names.Count - 1 do
+          if VS.DeclarationKind = dkConst then
+            Emit(opDeclareConst, AddName(Names.NameAt(I)))
+          else
+            Emit(opDeclareLet, AddName(Names.NameAt(I)));
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end
+    else if VS.DeclarationKind = dkConst then
+      Emit(opDeclareConst, AddName(D.Name))
+    else
+      Emit(opDeclareLet, AddName(D.Name));
+  end;
+  Self.CompileExpression(ANode.Right);
+  Emit(opForOfInit);
+  LoopStart := Here;
+  EndJump := Self.EmitJump(opForOfNext);
+  if HasLexScope then
+    Emit(opRenewLexScope);
+  Self.CompileForInLeft(ANode.Left);
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  Ctx.ContinueTarget := LoopStart;
+  Ctx.PushesIterator := True;
+  Ctx.IsForOf := True;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Emit(opJump, LoopStart);
+  Cleanup := Here;
+  if HasLexScope then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  AfterLoop := Here;
+  Patch(EndJump, AfterLoop);
+  Self.PatchAll(Ctx.BreakPatches, Cleanup);
+  Self.PatchAll(Ctx.ContinuePatches, LoopStart);
+  Self.PopLoop;
+end;
+
+// Скрытая функция инициализирует instance-поля на готовом this. Она
+// компилируется в том же окружении класса и вызывается VM до/после super.
+function TJSCompiler.CompileClassFieldInitializer(ANode: TJSClassNode;
+  AKeyPrefix: Integer): TJSFunctionProto;
+var
+  C: TJSCompiler;
+  I: Integer;
+  E: TJSClassElement;
+  HiddenName: UnicodeString;
+begin
+  C := TJSCompiler.Create(FHeap, FSourceName, False);
+  try
+    CopyPrivateState(C);
+    C.FProto := TJSFunctionProto.Create('$fields', 0, True);
+    C.FProto.SourceName := FSourceName;
+    C.FProto.IsMethod := True;
+    C.FArgumentsOwner := C.FProto;
+    if ClassHasPrivate(ANode, False) then
+    begin
+      C.Emit(opLoadThis);
+      C.Emit(opPrivateBrand, C.AddName(C.FPrivateBrand));
+    end;
+    for I := 0 to ANode.Elements.Count - 1 do
+    begin
+      E := TJSClassElement(ANode.Elements.NodeAt(I));
+      if (E.ElementKind <> cekField) or E.IsStatic then
+        Continue;
+      C.FProto.Chunk.MarkLine(C.Here, E.Line, E.Column);
+      C.Emit(opLoadThis);
+      if E.KeyExpr <> nil then
+      begin
+        HiddenName := UnicodeString('$ck') + UnicodeString(IntToStr(AKeyPrefix)) +
+          '_' + UnicodeString(IntToStr(I));
+        C.Emit(opLoadName, C.AddName(HiddenName));
+      end;
+      if E.FieldInit <> nil then
+        C.CompileExpression(E.FieldInit)
+      else
+        C.Emit(opLoadUndefined);
+      if E.KeyExpr <> nil then
+      begin
+        C.Emit(opPutPropDyn);
+        C.Emit(opPop);
+      end
+      else if (Length(E.KeyName) > 0) and (E.KeyName[1] = '#') then
+        C.Emit(opDefineMethod, C.AddName(C.PrivateTarget(E.KeyName, E.Line,
+          E.Column)))
+      else
+      begin
+        C.Emit(opPutProp, C.AddName(E.KeyName));
+        C.Emit(opPop);
+      end;
+    end;
+    C.Emit(opLoadUndefined);
+    C.Emit(opReturn);
+    C.ExportPrivateState;
+    Result := C.FProto;
+    C.FProto := nil;
+  finally
+    C.Free;
+  end;
+end;
+
+// Static block компилируется в скрытую функцию; VM вызывает её с this=class.
+function TJSCompiler.CompileStaticBlock(
+  AElement: TJSClassElement): TJSFunctionProto;
+var
+  C: TJSCompiler;
+  UsedScope: Boolean;
+begin
+  C := TJSCompiler.Create(FHeap, FSourceName, False);
+  try
+    CopyPrivateState(C);
+    C.FProto := TJSFunctionProto.Create('$static', 0, True);
+    C.FProto.SourceName := FSourceName;
+    C.FProto.IsMethod := True;
+    C.FArgumentsOwner := C.FProto;
+    C.EmitPrologue(AElement.BodyBlock.Body);
+    UsedScope := C.BeginLexicalScope(AElement.BodyBlock.Body);
+    C.CompileStatements(AElement.BodyBlock.Body);
+    C.Emit(opLoadUndefined);
+    C.EndLexicalScope(UsedScope);
+    C.Emit(opReturn);
+    C.ExportPrivateState;
+    Result := C.FProto;
+    C.FProto := nil;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TJSCompiler.CompileClassNode(ANode: TJSClassNode;
+  AAsStatement: Boolean);
+var
+  I, Idx: Integer;
+  E, Ctor: TJSClassElement;
+  Proto: TJSFunctionProto;
+  HasClassScope, HasProtoMethods, HasComputedFields, HiddenPushed: Boolean;
+  NameConst, KeyConst, KeyPrefix, PrivateCount: Integer;
+  HiddenName, SavedBrand: UnicodeString;
+  InstPrivate, StaticPrivate: Boolean;
+begin
+  HasClassScope := (not AAsStatement) and (ANode.Name <> '');
+  if HasClassScope then
+  begin
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    NameConst := AddName(ANode.Name);
+    Emit(opDeclareLet, NameConst);
+  end
+  else
+    NameConst := 0;
+
+  HasComputedFields := False;
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if (E.ElementKind = cekField) and (E.KeyExpr <> nil) then
+      HasComputedFields := True;
+  end;
+  HiddenPushed := False;
+  KeyPrefix := 0;
+  if HasComputedFields then
+  begin
+    Inc(FClassKeyCounter);
+    KeyPrefix := FClassKeyCounter;
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    HiddenPushed := True;
+    for I := 0 to ANode.Elements.Count - 1 do
+    begin
+      E := TJSClassElement(ANode.Elements.NodeAt(I));
+      if (E.ElementKind <> cekField) or (E.KeyExpr = nil) then
+        Continue;
+      HiddenName := UnicodeString('$ck') + UnicodeString(IntToStr(KeyPrefix)) +
+        '_' + UnicodeString(IntToStr(I));
+      Emit(opDeclareLet, AddName(HiddenName));
+      Self.CompileExpression(E.KeyExpr);
+      Emit(opInitializeName, AddName(HiddenName));
+    end;
+  end;
+
+  Ctor := nil;
+  HasProtoMethods := False;
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if E.ElementKind = cekConstructor then
+      Ctor := E
+    else if (not E.IsStatic) and
+      (E.ElementKind in [cekMethod, cekGet, cekSet]) then
+      HasProtoMethods := True;
+  end;
+  if Ctor = nil then
+    raise EJSCompileError.Create('class has no constructor', ANode.Line,
+      ANode.Column);
+
+  if ANode.SuperClass <> nil then
+    Self.CompileExpression(ANode.SuperClass);
+  SavedBrand := FPrivateBrand;
+  PrivateCount := FPrivateNames.Count;
+  PushPrivateClass(ANode);
+  InstPrivate := ClassHasPrivate(ANode, False);
+  StaticPrivate := ClassHasPrivate(ANode, True);
+  Proto := Self.CompileFunctionNode(Ctor.Value);
+  Proto.IsClassConstructor := True;
+  Proto.IsDerivedConstructor := ANode.SuperClass <> nil;
+  if (ANode.SuperClass <> nil) and (not ANode.HasExplicitConstructor) then
+    Proto.IsDefaultDerived := True;
+  Idx := FProto.Chunk.AddFunction(Proto);
+  Emit(opNewClosure, Idx);
+  if ANode.SuperClass <> nil then
+    Emit(opInitClass);
+
+  if HasProtoMethods then
+  begin
+    Emit(opDup);
+    Emit(opGetProp, AddName('prototype'));
+    for I := 0 to ANode.Elements.Count - 1 do
+    begin
+      E := TJSClassElement(ANode.Elements.NodeAt(I));
+      if (E.ElementKind in [cekConstructor, cekField, cekStaticBlock]) or
+        E.IsStatic then
+        Continue;
+      Emit(opDup);
+      if E.KeyExpr <> nil then
+        Self.CompileExpression(E.KeyExpr);
+      Proto := Self.CompileFunctionNode(E.Value);
+      Proto.IsMethod := True;
+      Idx := FProto.Chunk.AddFunction(Proto);
+      Emit(opNewClosure, Idx);
+      if E.KeyExpr <> nil then
+      begin
+        if E.ElementKind = cekGet then
+          Emit(opDefineGetterDyn)
+        else if E.ElementKind = cekSet then
+          Emit(opDefineSetterDyn)
+        else
+          Emit(opDefineMethodDyn);
+      end
+      else if (Length(E.KeyName) > 0) and (E.KeyName[1] = '#') then
+      begin
+        KeyConst := AddName(PrivateTarget(E.KeyName, E.Line, E.Column));
+        if E.ElementKind = cekGet then
+          Emit(opDefineGetter, KeyConst)
+        else if E.ElementKind = cekSet then
+          Emit(opDefineSetter, KeyConst)
+        else
+          Emit(opDefineMethod, KeyConst);
+      end
+      else if E.ElementKind = cekGet then
+        Emit(opDefineGetter, AddName(E.KeyName))
+      else if E.ElementKind = cekSet then
+        Emit(opDefineSetter, AddName(E.KeyName))
+      else
+        Emit(opDefineMethod, AddName(E.KeyName));
+    end;
+    Emit(opPop);
+  end;
+
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if (E.ElementKind in [cekConstructor, cekField, cekStaticBlock]) or
+      (not E.IsStatic) then
+      Continue;
+    Emit(opDup);
+    if E.KeyExpr <> nil then
+      Self.CompileExpression(E.KeyExpr);
+    Proto := Self.CompileFunctionNode(E.Value);
+    Proto.IsMethod := True;
+    Idx := FProto.Chunk.AddFunction(Proto);
+    Emit(opNewClosure, Idx);
+    if E.KeyExpr <> nil then
+    begin
+      if E.ElementKind = cekGet then
+        Emit(opDefineGetterDyn)
+      else if E.ElementKind = cekSet then
+        Emit(opDefineSetterDyn)
+      else
+        Emit(opDefineMethodDyn);
+    end
+    else if (Length(E.KeyName) > 0) and (E.KeyName[1] = '#') then
+    begin
+      KeyConst := AddName(PrivateTarget(E.KeyName, E.Line, E.Column));
+      if E.ElementKind = cekGet then
+        Emit(opDefineGetter, KeyConst)
+      else if E.ElementKind = cekSet then
+        Emit(opDefineSetter, KeyConst)
+      else
+        Emit(opDefineMethod, KeyConst);
+    end
+    else if E.ElementKind = cekGet then
+      Emit(opDefineGetter, AddName(E.KeyName))
+    else if E.ElementKind = cekSet then
+      Emit(opDefineSetter, AddName(E.KeyName))
+    else
+      Emit(opDefineMethod, AddName(E.KeyName));
+  end;
+
+  // Class binding нужен static blocks/fields; оставляем C на стеке.
+  if AAsStatement then
+  begin
+    Emit(opDup);
+    Emit(opInitializeName, AddName(ANode.Name));
+  end
+  else if HasClassScope then
+  begin
+    Emit(opDup);
+    Emit(opInitializeName, NameConst);
+  end;
+
+  // Static brand должен существовать до static fields/blocks.
+  if StaticPrivate then
+  begin
+    Emit(opDup);
+    Emit(opPrivateBrand, AddName(FPrivateBrand));
+  end;
+
+  // Static fields/blocks выполняются в порядке объявления.
+  for I := 0 to ANode.Elements.Count - 1 do
+  begin
+    E := TJSClassElement(ANode.Elements.NodeAt(I));
+    if E.ElementKind = cekStaticBlock then
+    begin
+      Emit(opDup);
+      Proto := CompileStaticBlock(E);
+      Idx := FProto.Chunk.AddFunction(Proto);
+      Emit(opNewClosure, Idx);
+      Emit(opSetHomeObject);
+      Emit(opCall, 0);
+      Emit(opPop);
+      Continue;
+    end;
+    if (E.ElementKind <> cekField) or (not E.IsStatic) then
+      Continue;
+    Emit(opDup);
+    if E.KeyExpr <> nil then
+    begin
+      HiddenName := UnicodeString('$ck') + UnicodeString(IntToStr(KeyPrefix)) +
+        '_' + UnicodeString(IntToStr(I));
+      Emit(opLoadName, AddName(HiddenName));
+    end;
+    if E.FieldInit <> nil then
+      Self.CompileExpression(E.FieldInit)
+    else
+      Emit(opLoadUndefined);
+    if E.KeyExpr <> nil then
+    begin
+      Emit(opPutPropDyn);
+      Emit(opPop);
+    end
+    else if (Length(E.KeyName) > 0) and (E.KeyName[1] = '#') then
+      Emit(opDefineMethod, AddName(PrivateTarget(E.KeyName, E.Line,
+        E.Column)))
+    else
+    begin
+      Emit(opPutProp, AddName(E.KeyName));
+      Emit(opPop);
+    end;
+  end;
+
+  // Instance fields: скрытый initializer, который VM вызовет на this.
+  // Brand-only initializer нужен и классу с private methods без полей.
+  if InstPrivate then
+  begin
+    Proto := CompileClassFieldInitializer(ANode, KeyPrefix);
+    Idx := FProto.Chunk.AddFunction(Proto);
+    Emit(opNewClosure, Idx);
+    Emit(opSetClassFields);
+  end
+  else
+    for I := 0 to ANode.Elements.Count - 1 do
+    begin
+      E := TJSClassElement(ANode.Elements.NodeAt(I));
+      if (E.ElementKind = cekField) and (not E.IsStatic) then
+      begin
+        Proto := CompileClassFieldInitializer(ANode, KeyPrefix);
+        Idx := FProto.Chunk.AddFunction(Proto);
+        Emit(opNewClosure, Idx);
+        Emit(opSetClassFields);
+        Break;
+      end;
+    end;
+
+  PopPrivateClass(FPrivateNames.Count - PrivateCount, SavedBrand);
+
+  if HiddenPushed then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  if HasClassScope then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+end;
+
+procedure TJSCompiler.CompileWithNode(ANode: TJSWithStatement);
+begin
+  // Консервативно считаем, что with может скрыть динамическое обращение.
+  NoteArgumentsUse;
+  Self.CompileExpression(ANode.ObjectExpr);
+  Emit(opPushScope);
+  Inc(FScopeDepth);
+  Self.CompileStatement(ANode.Body);
+  Emit(opPopScope);
+  Dec(FScopeDepth);
+end;
+
+// Метка регистрируется как breakable-контекст; continue ищет только циклы.
+function TJSCompiler.IsIterationNode(ANode: TJSNode): Boolean;
+begin
+  if ANode = nil then
+    Exit(False);
+  case ANode.Kind of
+    nkFor, nkForIn, nkWhile, nkDoWhile: Result := True;
+    nkLabeled: Result := Self.IsIterationNode(TJSLabeledStatement(ANode).Body);
+  else
+    Result := False;
+  end;
+end;
+
+// Метка на цикле должна принадлежать самому циклу, иначе continue label не
+// находит цель. Метки на не-циклах остаются breakable-контекстами.
+procedure TJSCompiler.CompileLabeled(ANode: TJSLabeledStatement);
+var
+  Ctx: TLoopContext;
+  EndPC, SavedLabels: Integer;
+begin
+  if Self.IsIterationNode(ANode.Body) then
+  begin
+    SavedLabels := FLabelStack.Count;
+    FLabelStack.Add(ANode.LabelName);
+    try
+      Self.CompileStatement(ANode.Body);
+    finally
+      while FLabelStack.Count > SavedLabels do
+        FLabelStack.Delete(FLabelStack.Count - 1);
+    end;
+    Exit;
+  end;
+  Ctx := TLoopContext.Create(ANode.LabelName, False);
+  Ctx.IsBreakable := True;
+  Ctx.FinallyDepth := FFinallyStack.Count;
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  FLoops.Add(Pointer(Ctx));
+  Self.CompileStatement(ANode.Body);
+  EndPC := Here;
+  Self.PatchAll(Ctx.BreakPatches, EndPC);
+  Self.PatchAll(Ctx.ContinuePatches, EndPC);
+  FLoops.Delete(FLoops.Count - 1);
+  Ctx.Free;
+end;
+
+end.

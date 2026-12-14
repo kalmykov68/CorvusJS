@@ -1,0 +1,16 @@
+{
+  "test262": "/home/andrey/PROJECTS/Test262",
+  "selected_files": 8087,
+  "runs": 15269,
+  "passed_runs": 15269,
+  "failed_runs": 0,
+  "file_total": 8087,
+  "file_passed": 8087,
+  "skipped": {
+    "no-es5id": 42757,
+    "features": 28,
+    "intl": 3421
+  },
+  "failure_buckets": {},
+  "fail_samples": []
+}

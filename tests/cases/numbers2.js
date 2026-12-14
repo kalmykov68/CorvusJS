@@ -1,0 +1,11 @@
+print((10.5).toString(2));
+print((0.5).toString(2));
+print((255.5).toString(16));
+print((10.5).toString(8));
+print((0.1).toString(2));
+print((123.456).toString(16));
+print(Number.MIN_VALUE);
+print(1e-323);
+print(4.9e-323);
+print(1.04e-322);
+print(-5e-324);

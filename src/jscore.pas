@@ -1,0 +1,3901 @@
+unit jscore;
+{$mode objfpc}{$H+}
+
+{ jscore — базовая объектная модель и значения JavaScript.
+  Назначение: TJSValue, TJSObject, свойства, прототипы, окружения, арена и
+  конверсии ToPrimitive/ToString/ToNumber; фундамент для парсера, компилятора
+  и VM. PropertyKey для канонического array index использует IntToStr вместо
+  общего JSNumberToString. TJSArray хранит обычные индексы dense-списком и
+  materialize-ит их в property map при descriptors/keys/for-in/freeze/seal.
+  Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
+  TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
+  TJSEnv разрешают имена динамически, а per-heap TJSNameTable выдаёт стабильные
+  NameId для быстрого сравнения bindings. TJSHeap выполняет точный mark & sweep
+  (значения и окружения), ведёт free-list примитивов и Protect-корни. Прототипы
+  TJSFunctionCode учитываются refcount-ом, который удерживают функции.
+  Горячие accessors TList-наследников читают List^[i] без CheckIndex/Get.
+  Связи: используется всеми модулями движка; не зависит от CLI и VM. }
+
+interface
+
+uses
+  SysUtils, Classes, Math;
+
+const
+  // Выше этого индекса/длины dense-хранилище не создаётся: разреженные
+  // массивы остаются в property map.
+  JSDenseArrayMaxLength = 65536;
+
+type
+  TJSValueKind = (jvkUndefined, jvkNull, jvkBoolean, jvkNumber, jvkString,
+    jvkSymbol, jvkObject);
+  TJSPropertyKind = (jpkData, jpkAccessor);
+  TJSEnvKind = (jekDeclarative, jekObject, jekGlobal);
+  TJSFunctionKind = (jfkScript, jfkNative, jfkBound);
+
+  TJSObject = class;
+  TJSFunction = class;
+  TJSFunctionHost = class;
+  TJSArray = class;
+  TJSEnv = class;
+  TJSHeap = class;
+  TJSValueList = class;
+
+  TJSGCMarkRootsEvent = procedure(AHeap: TJSHeap) of object;
+
+  TJSValue = class
+  private
+    FKind: TJSValueKind;
+    FBoolValue: Boolean;
+    FNumberValue: Double;
+    FStringValue: UnicodeString;
+    FSymbolDesc: UnicodeString;
+    FMark: Boolean;
+    FAlive: Boolean;
+  public
+    constructor Create(AKind: TJSValueKind);
+    procedure TraceChildren(AHeap: TJSHeap); virtual;
+    procedure CheckAlive;
+    function IsUndefined: Boolean; inline;
+    function IsNull: Boolean; inline;
+    function IsBoolean: Boolean; inline;
+    function IsNumber: Boolean; inline;
+    function IsString: Boolean; inline;
+    function IsSymbol: Boolean; inline;
+    function IsObject: Boolean; inline;
+    function AsObject: TJSObject;
+    function ToBoolean: Boolean; virtual;
+    function ToNumber: Double; virtual;
+    function ToString: UnicodeString; reintroduce; virtual;
+    function ToPrimitive(AHint: TJSValueKind): TJSValue; virtual;
+    function TypeOfName: AnsiString;
+    function PropertyKey: UnicodeString;
+    property Kind: TJSValueKind read FKind;
+    property BoolValue: Boolean read FBoolValue;
+    property NumberValue: Double read FNumberValue;
+    property StringValue: UnicodeString read FStringValue;
+  end;
+
+  TJSValueList = class(TList)
+  public
+    function AddValue(AValue: TJSValue): Integer; inline;
+    function ValueAt(AIndex: Integer): TJSValue; inline;
+    procedure SetValueAt(AIndex: Integer; AValue: TJSValue); inline;
+    function LastValue: TJSValue; inline;
+    procedure PushValue(AValue: TJSValue); inline;
+    function PopValue: TJSValue; inline;
+  end;
+
+  EJSThrow = class(Exception)
+  private
+    FValue: TJSValue;
+    FLine: Integer;
+    FColumn: Integer;
+  public
+    constructor Create(const AMessage: AnsiString; AValue: TJSValue;
+      ALine, AColumn: Integer); overload;
+    property Value: TJSValue read FValue write FValue;
+    property Line: Integer read FLine;
+    property Column: Integer read FColumn;
+  end;
+
+  EJSInternalError = class(Exception);
+  EJSValueLifetimeError = class(Exception);
+  EJSMemoryLimitExceeded = class(Exception);
+
+  TJSProperty = class
+  public
+    Name: UnicodeString;
+    Kind: TJSPropertyKind;
+    Value: TJSValue;
+    Getter: TJSValue;
+    Setter: TJSValue;
+    Writable: Boolean;
+    Enumerable: Boolean;
+    Configurable: Boolean;
+    constructor CreateData(const AName: UnicodeString; AValue: TJSValue;
+      AWritable, AEnumerable, AConfigurable: Boolean);
+    constructor CreateAccessor(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean);
+  end;
+
+  TJSPropertyList = class(TList)
+  public
+    function PropAt(AIndex: Integer): TJSProperty;
+    function Find(const AName: UnicodeString): TJSProperty;
+    procedure AddProp(AProperty: TJSProperty);
+    procedure RemoveProp(AProperty: TJSProperty);
+  end;
+
+  TJSPropertyBucket = class(TList)
+  public
+    function Find(const AName: UnicodeString): TJSProperty;
+  end;
+
+  TJSPropertyMap = class
+  private
+    FOrder: TJSPropertyList;
+    FBuckets: TList;
+    FCount: Integer;
+    FHeap: TJSHeap;
+    function BucketFor(const AName: UnicodeString): TJSPropertyBucket;
+    procedure Rehash;
+    function PropertyBytes(AProperty: TJSProperty): Int64;
+  public
+    constructor Create(AHeap: TJSHeap);
+    destructor Destroy; override;
+    function Count: Integer;
+    function Find(const AName: UnicodeString): TJSProperty;
+    function Has(const AName: UnicodeString): Boolean;
+    function PropAt(AIndex: Integer): TJSProperty;
+    procedure Put(AProperty: TJSProperty);
+    procedure Delete(const AName: UnicodeString);
+    procedure Clear;
+  end;
+
+  TJSObject = class(TJSValue)
+  private
+    FHeap: TJSHeap;
+    FPrototype: TJSObject;
+    FClassName: UnicodeString;
+    FProperties: TJSPropertyMap;
+    FExtensible: Boolean;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AClassName: UnicodeString);
+    destructor Destroy; override;
+    function GetOwnProperty(const AName: UnicodeString): TJSProperty; virtual;
+    function VisiblePrototype: TJSObject; virtual;
+    function IsArrayObject: Boolean; virtual;
+    function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
+      AWritable, AEnumerable, AConfigurable: Boolean): Boolean; virtual;
+    function DefineAccessorProperty(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean; virtual;
+    function Get(const AName: UnicodeString): TJSValue; virtual;
+    function GetWithReceiver(const AName: UnicodeString;
+      const AReceiver: TJSValue): TJSValue;
+    procedure Put(const AName: UnicodeString; AValue: TJSValue;
+      AThrow: Boolean); virtual;
+    function SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
+      const AReceiver: TJSValue; AThrow: Boolean): Boolean;
+    function HasProperty(const AName: UnicodeString): Boolean; virtual;
+    function DeleteProperty(const AName: UnicodeString;
+      AThrow: Boolean): Boolean; virtual;
+    function DefaultValue(AHint: TJSValueKind): TJSValue; virtual;
+    procedure PropertyDefined(const AName: UnicodeString;
+      const AValue: TJSValue; AIsAccessor: Boolean); virtual;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+    function GetProperties: TJSPropertyMap; virtual;
+    property Heap: TJSHeap read FHeap;
+    property Prototype: TJSObject read FPrototype write FPrototype;
+    property ClassName: UnicodeString read FClassName;
+    property Properties: TJSPropertyMap read GetProperties;
+    property Extensible: Boolean read FExtensible write FExtensible;
+  end;
+
+  TJSStringObject = class(TJSObject)
+  private
+    FValue: UnicodeString;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AValue: UnicodeString);
+    function DefaultValue(AHint: TJSValueKind): TJSValue; override;
+    property Value: UnicodeString read FValue;
+  end;
+
+  TJSNumberObject = class(TJSObject)
+  private
+    FValue: Double;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject; AValue: Double);
+    function DefaultValue(AHint: TJSValueKind): TJSValue; override;
+    property Value: Double read FValue;
+  end;
+
+  TJSBooleanObject = class(TJSObject)
+  private
+    FValue: Boolean;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject; AValue: Boolean);
+    function ToBoolean: Boolean; override;
+    function DefaultValue(AHint: TJSValueKind): TJSValue; override;
+    property Value: Boolean read FValue;
+  end;
+
+  TJSFunctionCode = class(TObject)
+  private
+    FRefCount: Integer;
+  public
+    Name: UnicodeString;
+    ParamCount: Integer;
+    IsStrict: Boolean;
+    constructor Create;
+    destructor Destroy; override;
+    procedure AddRef;
+    procedure Release;
+    procedure Trace(AHeap: TJSHeap); virtual;
+  end;
+
+  TJSFunctionCallback = function(const AThis: TJSValue;
+    AArgs: TJSValueList; AUserData: Pointer): TJSValue of object;
+
+  TJSHostGetter = function(AObject: TObject): TJSValue of object;
+  TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
+  TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
+    AArgs: TJSValueList): TJSValue of object;
+
+  TJSFunction = class(TJSObject)
+  private
+    FFunctionKind: TJSFunctionKind;
+    FProto: TJSFunctionCode;
+    FEnv: TJSEnv;
+    FStrictMode: Boolean;
+    FNative: TJSFunctionCallback;
+    FUserData: Pointer;
+    FHost: TJSFunctionHost;
+    FIsEval: Boolean;
+    FIsArrow: Boolean;
+    FIsConstructor: Boolean;
+    FIsClassConstructor: Boolean;
+    FIsMethod: Boolean;
+    FIsDefaultDerived: Boolean;
+    FIsDerivedConstructor: Boolean;
+    FFieldInitializer: TJSFunction;
+    FArrowThis: TJSValue;
+    FArrowNewTarget: TJSValue;
+    FHomeObject: TJSObject;
+    FBoundTarget: TJSFunction;
+    FBoundThis: TJSValue;
+    FBoundArgs: TJSValueList;
+  public
+    constructor CreateNative(AHeap: TJSHeap; const AName: UnicodeString;
+      ALength: Integer; ACallback: TJSFunctionCallback;
+      AUserData: Pointer = nil);
+    constructor CreateScript(AHeap: TJSHeap; APrototype: TJSObject;
+      AProto: TJSFunctionCode; AEnv: TJSEnv; AStrict: Boolean;
+      AIsArrow: Boolean = False; AIsMethod: Boolean = False);
+    constructor CreateBound(AHeap: TJSHeap; ATarget: TJSFunction;
+      const AThis: TJSValue; AArgs: TJSValueList);
+    destructor Destroy; override;
+    function Call(const AThis: TJSValue; AArgs: TJSValueList): TJSValue; virtual;
+    function Construct(AArgs: TJSValueList): TJSValue; virtual;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+    property FunctionKind: TJSFunctionKind read FFunctionKind;
+    property Proto: TJSFunctionCode read FProto;
+    property Env: TJSEnv read FEnv write FEnv;
+    property StrictMode: Boolean read FStrictMode;
+    property Host: TJSFunctionHost read FHost write FHost;
+    property IsEval: Boolean read FIsEval write FIsEval;
+    property IsArrow: Boolean read FIsArrow write FIsArrow;
+    property IsConstructor: Boolean read FIsConstructor write FIsConstructor;
+    property IsClassConstructor: Boolean read FIsClassConstructor
+      write FIsClassConstructor;
+    property IsMethod: Boolean read FIsMethod write FIsMethod;
+    property IsDefaultDerived: Boolean read FIsDefaultDerived
+      write FIsDefaultDerived;
+    property IsDerivedConstructor: Boolean read FIsDerivedConstructor
+      write FIsDerivedConstructor;
+    property FieldInitializer: TJSFunction read FFieldInitializer
+      write FFieldInitializer;
+    property ArrowThis: TJSValue read FArrowThis write FArrowThis;
+    property ArrowNewTarget: TJSValue read FArrowNewTarget
+      write FArrowNewTarget;
+    property HomeObject: TJSObject read FHomeObject write FHomeObject;
+  end;
+
+  TJSFunctionHost = class
+  public
+    function CallScriptFunction(AFunction: TJSFunction; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue; virtual; abstract;
+    function ConstructScriptFunction(AFunction: TJSFunction;
+      AArgs: TJSValueList): TJSValue; virtual; abstract;
+  end;
+
+  TJSArray = class(TJSObject)
+  private
+    FLength: Int64;
+    FLengthWritable: Boolean;
+    FDense: Boolean;
+    FElements: TJSValueList;
+    procedure MaterializeElements;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AClassName: UnicodeString = 'Array');
+    destructor Destroy; override;
+    function Get(const AName: UnicodeString): TJSValue; override;
+    function GetIndex(AIndex: Int64): TJSValue; virtual;
+    procedure Put(const AName: UnicodeString; AValue: TJSValue;
+      AThrow: Boolean); override;
+    procedure PutIndex(AIndex: Int64; AValue: TJSValue;
+      AThrow: Boolean); virtual;
+    function HasProperty(const AName: UnicodeString): Boolean; override;
+    function DeleteProperty(const AName: UnicodeString;
+      AThrow: Boolean): Boolean; override;
+    function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
+    function GetProperties: TJSPropertyMap; override;
+    function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
+      AWritable, AEnumerable, AConfigurable: Boolean): Boolean; override;
+    function DefineAccessorProperty(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+      override;
+    procedure DisableDenseStorage;
+    function TryGetDenseIndex(const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+    procedure SetLengthValue(const AValue: TJSValue;
+      AThrow: Boolean = True); virtual;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+    function IsArrayObject: Boolean; override;
+    property LengthValue: Int64 read FLength;
+    property LengthWritable: Boolean read FLengthWritable
+      write FLengthWritable;
+    property DenseStorage: Boolean read FDense;
+  end;
+
+  TJSArrayIterator = class(TJSObject)
+  public
+    Target: TJSValue;
+    Index: Int64;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; const ATarget: TJSValue);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSStringEntry = class
+  public
+    Name: UnicodeString;
+  end;
+
+  TJSStringList = class(TList)
+  public
+    function NameAt(AIndex: Integer): UnicodeString;
+    function AddName(const AName: UnicodeString): Integer;
+    function HasName(const AName: UnicodeString): Boolean;
+  end;
+
+  TJSNameEntry = class
+  public
+    Name: UnicodeString;
+    Id: Integer;
+    constructor Create(const AName: UnicodeString; AId: Integer);
+  end;
+
+  TJSNameBucket = class(TList)
+  public
+    function FindEntry(const AName: UnicodeString): TJSNameEntry;
+  end;
+
+  // Единая таблица имён heap-а: UnicodeString -> стабильный NameId.
+  // Нужна для сравнения bindings по integer и для обратного NameId -> строка.
+  TJSNameTable = class
+  private
+    FEntries: TList;
+    FBuckets: TList;
+    FCount: Integer;
+    function BucketFor(const AName: UnicodeString): TJSNameBucket;
+    procedure Rehash;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function InternName(const AName: UnicodeString): Integer;
+    function NameForId(AId: Integer): UnicodeString;
+    function Count: Integer;
+  end;
+
+  TJSBinding = class
+  public
+    Name: UnicodeString;
+    NameId: Integer;
+    Value: TJSValue;
+    Mutable: Boolean;
+    Initialized: Boolean;
+    Deletable: Boolean;
+    constructor Create(const AName: UnicodeString; ANameId: Integer;
+      AValue: TJSValue; AMutable, AInitialized, ADeletable: Boolean);
+  end;
+
+  TJSBindingList = class(TList)
+  private
+    FIndex: TList;
+    function IndexLowerBound(AId: Integer): Integer;
+    procedure BuildIndex;
+    procedure InsertIndex(ABinding: TJSBinding);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function BindingAt(AIndex: Integer): TJSBinding;
+    function Find(const AName: UnicodeString): TJSBinding;
+    function FindById(AId: Integer): TJSBinding;
+    procedure AddBinding(ABinding: TJSBinding);
+    procedure RemoveBinding(ABinding: TJSBinding);
+  end;
+
+  TJSEnv = class
+  private
+    FHeap: TJSHeap;
+    FOuter: TJSEnv;
+    FKind: TJSEnvKind;
+    FBindings: TJSBindingList;
+    FObject: TJSObject;
+    FMark: Boolean;
+    // Увеличивается при add/delete binding-а; инвалидирует кэш Reference.
+    FVersion: Integer;
+  public
+    constructor CreateDeclarative(AHeap: TJSHeap; AOuter: TJSEnv);
+    constructor CreateObjectEnv(AHeap: TJSHeap; AObject: TJSObject;
+      AOuter: TJSEnv);
+    constructor CreateGlobal(AHeap: TJSHeap; AGlobal: TJSObject);
+    destructor Destroy; override;
+    function HasOwnBinding(const AName: UnicodeString): Boolean;
+    function HasOwnBindingId(AId: Integer): Boolean;
+    function BindingCount: Integer;
+    function BindingAt(AIndex: Integer): TJSBinding;
+    function ResolveBinding(const AName: UnicodeString): TJSEnv;
+    function ResolveBindingId(AId: Integer): TJSEnv;
+    function ResolveBindingEx(AId: Integer; out ABinding: TJSBinding): TJSEnv;
+    function GetBindingValue(const AName: UnicodeString;
+      AStrict: Boolean): TJSValue;
+    function GetBindingValueId(AId: Integer; AStrict: Boolean): TJSValue;
+    function GetResolvedBindingValue(const AName: UnicodeString;
+      AStrict: Boolean): TJSValue;
+    function GetResolvedBindingValueId(AId: Integer;
+      AStrict: Boolean): TJSValue;
+    procedure SetResolvedBinding(const AName: UnicodeString; AValue: TJSValue;
+      AStrict: Boolean);
+    procedure SetResolvedBindingId(AId: Integer; AValue: TJSValue;
+      AStrict: Boolean);
+    procedure SetMutableBinding(const AName: UnicodeString; AValue: TJSValue;
+      AStrict: Boolean);
+    procedure SetMutableBindingId(AId: Integer; AValue: TJSValue;
+      AStrict: Boolean);
+    function DeleteBinding(const AName: UnicodeString): Boolean;
+    function DeleteBindingId(AId: Integer): Boolean;
+    function CreateMutableBinding(const AName: UnicodeString;
+      ADeletable: Boolean): TJSBinding;
+    function CreateMutableBindingId(AId: Integer;
+      ADeletable: Boolean): TJSBinding;
+    procedure InitializeBinding(const AName: UnicodeString;
+      AValue: TJSValue);
+    procedure InitializeBindingId(AId: Integer; AValue: TJSValue);
+    procedure Trace(AHeap: TJSHeap);
+    property Heap: TJSHeap read FHeap;
+    property Outer: TJSEnv read FOuter;
+    property Kind: TJSEnvKind read FKind;
+    property BindingObject: TJSObject read FObject;
+    property Version: Integer read FVersion;
+  end;
+
+  TJSEnvList = class(TList)
+  public
+    function EnvAt(AIndex: Integer): TJSEnv;
+    procedure SetEnvAt(AIndex: Integer; AEnv: TJSEnv);
+    procedure AddEnv(AEnv: TJSEnv);
+  end;
+
+  TJSProtection = class
+  public
+    Token: Int64;
+    Value: TJSValue;
+  end;
+
+  TJSProtectedList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): TJSProtection;
+    procedure AddEntry(AEntry: TJSProtection);
+    function Find(Token: Int64): TJSProtection;
+    procedure RemoveEntry(AEntry: TJSProtection);
+  end;
+
+  TJSHeap = class
+  private
+    FValues: TJSValueList;
+    FEnvs: TJSEnvList;
+    FNames: TJSNameTable;
+    FFreeValues: TJSValueList;
+    FQuarantine: TJSValueList;
+    FDebugLifetime: Boolean;
+    FProtected: TJSProtectedList;
+    FMarkValues: TJSValueList;
+    FMarkEnvs: TJSEnvList;
+    FUndefined: TJSValue;
+    FNull: TJSValue;
+    FTrue: TJSValue;
+    FFalse: TJSValue;
+    FGlobal: TJSObject;
+    FObjectPrototype: TJSObject;
+    FFunctionPrototype: TJSObject;
+    FArrayPrototype: TJSObject;
+    FStringPrototype: TJSObject;
+    FNumberPrototype: TJSObject;
+    FBooleanPrototype: TJSObject;
+    FRegExpPrototype: TJSObject;
+    FNextProtectToken: Int64;
+    FNextPrivateId: Int64;
+    FNextSymbolId: Int64;
+    FSymbolIterator: TJSValue;
+    FNativeConstructing: Boolean;
+    FAllocSinceGC: Int64;
+    FGCThreshold: Integer;
+    FGCMinThreshold: Integer;
+    FCollections: Int64;
+    FLastCollected: Int64;
+    FNativeDepth: Integer;
+    FCollecting: Boolean;
+    FGCRequested: Boolean;
+    FAutoGC: Boolean;
+    FOnMarkRoots: TJSGCMarkRootsEvent;
+    FMemoryLimit: Int64;
+    FUsedMemory: Int64;
+    FPeakMemory: Int64;
+    procedure SetMemoryLimit(AValue: Int64);
+    function EstimateValueMemory(AValue: TJSValue): Int64;
+    function EstimateEnvMemory(AEnv: TJSEnv): Int64;
+    procedure MarkFixedRoots;
+    procedure ProcessMarkWork;
+    function Sweep: Int64;
+    procedure SetGCThreshold(AValue: Integer);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function NewPrivateId: Int64;
+    procedure Register(AValue: TJSValue);
+    procedure RegisterEnv(AEnv: TJSEnv);
+    procedure NoteAllocation;
+    procedure EnterNative;
+    procedure LeaveNative;
+    function NewBoolean(AValue: Boolean): TJSValue;
+    function NewNumber(const AValue: Double): TJSValue;
+    function NewString(const AValue: UnicodeString): TJSValue;
+    function NewSymbol(const ADescription: UnicodeString): TJSValue;
+    function NewObject(APrototype: TJSObject): TJSObject;
+    function NewObjectWithClass(APrototype: TJSObject;
+      const AClassName: UnicodeString): TJSObject;
+    function NewStringObject(const AValue: UnicodeString): TJSStringObject;
+    function NewNumberObject(const AValue: Double): TJSNumberObject;
+    function NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
+    function NewArray(APrototype: TJSObject): TJSArray;
+    function NewArrayIterator(const ATarget: TJSValue): TJSObject;
+    function ArrayIteratorMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ArrayIteratorNext(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ArrayIteratorSelf(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function NewNativeFunction(const AName: UnicodeString; ALength: Integer;
+      ACallback: TJSFunctionCallback; AUserData: Pointer = nil): TJSFunction;
+    function RestrictedFunctionThrower(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+
+    procedure MarkValue(AValue: TJSValue);
+    procedure MarkEnv(AEnv: TJSEnv);
+    function Protect(AValue: TJSValue): Int64;
+    procedure Unprotect(AToken: Int64);
+    function ProtectedCount: Integer;
+    procedure NoteMemory(ADelta: Int64);
+    property MemoryLimit: Int64 read FMemoryLimit write SetMemoryLimit;
+    property MemoryUsed: Int64 read FUsedMemory;
+    property PeakMemory: Int64 read FPeakMemory;
+    function CollectGarbage: Int64;
+    function LiveValueCount: Integer;
+    function LiveEnvCount: Integer;
+    function CollectionCount: Int64;
+    function LastCollectedCount: Int64;
+    property AutoGC: Boolean read FAutoGC write FAutoGC;
+    property DebugValueLifetime: Boolean read FDebugLifetime
+      write FDebugLifetime;
+    property NativeDepth: Integer read FNativeDepth;
+    property NativeConstructing: Boolean read FNativeConstructing
+      write FNativeConstructing;
+    property GCThreshold: Integer read FGCThreshold write SetGCThreshold;
+    property GCRequested: Boolean read FGCRequested;
+    property Collecting: Boolean read FCollecting;
+    property OnMarkRoots: TJSGCMarkRootsEvent read FOnMarkRoots write FOnMarkRoots;
+
+    property Names: TJSNameTable read FNames;
+    property SymbolIterator: TJSValue read FSymbolIterator;
+    property Undefined: TJSValue read FUndefined;
+    property Null: TJSValue read FNull;
+    property TrueValue: TJSValue read FTrue;
+    property FalseValue: TJSValue read FFalse;
+    property Global: TJSObject read FGlobal write FGlobal;
+    property ObjectPrototype: TJSObject read FObjectPrototype write FObjectPrototype;
+    property FunctionPrototype: TJSObject read FFunctionPrototype write FFunctionPrototype;
+    property ArrayPrototype: TJSObject read FArrayPrototype write FArrayPrototype;
+    property StringPrototype: TJSObject read FStringPrototype write FStringPrototype;
+    property NumberPrototype: TJSObject read FNumberPrototype write FNumberPrototype;
+    property BooleanPrototype: TJSObject read FBooleanPrototype write FBooleanPrototype;
+    property RegExpPrototype: TJSObject read FRegExpPrototype write FRegExpPrototype;
+  end;
+
+function JSIsWhitespaceChar(C: WideChar): Boolean;
+function JSTrim(const S: UnicodeString): UnicodeString;
+function JSNumberToString(const N: Double): UnicodeString;
+function JSStringToNumber(const S: UnicodeString): Double;
+function JSArrayIndex(const AName: UnicodeString; out AIndex: Int64): Boolean;
+function JSIsSymbolKey(const AName: UnicodeString): Boolean;
+function JSHasOwnFunction(const AObject: TJSObject;
+  const AName: UnicodeString): Boolean;
+
+implementation
+
+// ES5 WhiteSpace + LineTerminator; используется trim и ToNumber.
+function JSIsWhitespaceChar(C: WideChar): Boolean;
+begin
+  Result := (C = #9) or (C = #10) or (C = #11) or (C = #12) or (C = #13) or
+    (C = ' ') or (C = #$00A0) or (C = #$1680) or
+    ((C >= #$2000) and (C <= #$200A)) or (C = #$2028) or (C = #$2029) or
+    (C = #$202F) or (C = #$205F) or (C = #$3000) or (C = #$FEFF);
+end;
+
+function JSTrim(const S: UnicodeString): UnicodeString;
+var
+  L, R: Integer;
+begin
+  L := 1;
+  R := Length(S);
+  while (L <= R) and JSIsWhitespaceChar(S[L]) do
+    Inc(L);
+  while (R >= L) and JSIsWhitespaceChar(S[R]) do
+    Dec(R);
+  Result := Copy(S, L, R - L + 1);
+end;
+
+// ES5 требует фиксированную запись для диапазона 1e-6..1e21; RTL может вернуть
+// экспоненциальную форму, поэтому разворачиваем её вручную.
+function ExpandExponential(const AText: AnsiString): UnicodeString;
+var
+  P, EPos, DotPos, ExpVal, I: Integer;
+  Mant, Digits, Sign: AnsiString;
+  Neg: Boolean;
+begin
+  EPos := Pos('E', AText);
+  if EPos = 0 then
+    EPos := Pos('e', AText);
+  if EPos = 0 then
+    Exit(UnicodeString(AText));
+  Mant := Copy(AText, 1, EPos - 1);
+  ExpVal := StrToIntDef(Copy(AText, EPos + 1, MaxInt), 0);
+  Neg := False;
+  if (Mant <> '') and (Mant[1] = '-') then
+  begin
+    Neg := True;
+    Delete(Mant, 1, 1);
+  end;
+  DotPos := Pos('.', Mant);
+  if DotPos > 0 then
+    Delete(Mant, DotPos, 1);
+  Digits := Mant;
+  if Neg then
+    Result := '-'
+  else
+    Result := '';
+  if ExpVal >= 0 then
+  begin
+    if ExpVal + 1 >= Length(Digits) then
+    begin
+      Result := Result + UnicodeString(Digits);
+      for I := 1 to ExpVal + 1 - Length(Digits) do
+        Result := Result + '0';
+    end
+    else
+      Result := Result + UnicodeString(Copy(Digits, 1, ExpVal + 1)) + '.' +
+        UnicodeString(Copy(Digits, ExpVal + 2, MaxInt));
+  end
+  else
+  begin
+    Result := Result + '0.';
+    for I := 1 to -ExpVal - 1 do
+      Result := Result + '0';
+    Result := Result + UnicodeString(Digits);
+  end;
+end;
+
+// Приводим экспоненту к виду ES5: строчная 'e', обязательный знак и без
+// ведущих нулей в показателе.
+function JSFormatExponent(const AText: AnsiString): UnicodeString;
+var
+  EPos, I: Integer;
+  S: AnsiString;
+begin
+  S := AText;
+  EPos := Pos('E', S);
+  if EPos = 0 then
+    EPos := Pos('e', S);
+  if EPos = 0 then
+    Exit(UnicodeString(S));
+  S[EPos] := 'e';
+  if (EPos < Length(S)) and (S[EPos + 1] <> '+') and (S[EPos + 1] <> '-') then
+  begin
+    Insert('+', S, EPos + 1);
+    Inc(EPos);
+  end;
+  for I := EPos + 2 to Length(S) do
+    if S[I] = '0' then
+      Continue
+    else
+      Break;
+  Result := UnicodeString(S);
+end;
+
+// Округление decimal-digits до ADigitsCount значащих цифр; AExp — экспонента
+// первой цифры. При переносе 99..9 → 1 и AExp увеличивается.
+procedure RoundDecimalDigits(var ADigits: AnsiString; ADigitsCount: Integer;
+  var AExp: Integer);
+var
+  I: Integer;
+begin
+  if ADigitsCount >= Length(ADigits) then
+    Exit;
+  if ADigits[ADigitsCount + 1] >= '5' then
+  begin
+    I := ADigitsCount;
+    while (I > 0) and (ADigits[I] = '9') do
+    begin
+      ADigits[I] := '0';
+      Dec(I);
+    end;
+    if I = 0 then
+    begin
+      ADigits := '1';
+      Inc(AExp);
+      Exit;
+    end;
+    Inc(ADigits[I]);
+  end;
+  SetLength(ADigits, ADigitsCount);
+end;
+
+procedure StripTrailingZeroDigits(var ADigits: AnsiString);
+begin
+  while (Length(ADigits) > 1) and (ADigits[Length(ADigits)] = '0') do
+    SetLength(ADigits, Length(ADigits) - 1);
+end;
+
+function DigitsToExponential(const ADigits: AnsiString;
+  AExp: Integer): AnsiString;
+begin
+  if Length(ADigits) = 1 then
+    Result := ADigits
+  else
+    Result := Copy(ADigits, 1, 1) + '.' +
+      Copy(ADigits, 2, Length(ADigits) - 1);
+  if AExp >= 0 then
+    Result := Result + 'e+' + IntToStr(AExp)
+  else
+    Result := Result + 'e' + IntToStr(AExp);
+end;
+
+// RTL печатает subnormal с минимум двумя значащими цифрами. Пробуем более
+// короткие округления и берём первую запись, которая round-trip-ится в тот же
+// Double (например, 4.9e-324 → 5e-324).
+function ShortenSubnormal(const AValue: Double; const AText: AnsiString;
+  const AFS: TFormatSettings): AnsiString;
+var
+  EPos, DotPos, K, ExpVal, CurExp: Integer;
+  Digits, Work, Candidate: AnsiString;
+  V: Double;
+begin
+  Result := AText;
+  EPos := Pos('E', AText);
+  if EPos = 0 then
+    EPos := Pos('e', AText);
+  if EPos = 0 then
+    Exit;
+  Digits := Copy(AText, 1, EPos - 1);
+  ExpVal := StrToIntDef(Copy(AText, EPos + 1, MaxInt), 0);
+  DotPos := Pos('.', Digits);
+  if DotPos > 0 then
+    Delete(Digits, DotPos, 1);
+  if Digits = '' then
+    Exit;
+  for K := 1 to Length(Digits) do
+  begin
+    Work := Digits;
+    CurExp := ExpVal;
+    RoundDecimalDigits(Work, K, CurExp);
+    StripTrailingZeroDigits(Work);
+    Candidate := DigitsToExponential(Work, CurExp);
+    if TryStrToFloat(Candidate, V, AFS) and (V = AValue) then
+      Exit(Candidate);
+  end;
+end;
+
+// Подбираем минимальное число значащих цифр, которое перечитывается в тот же
+// Double (round-trip), затем выбираем фиксированную или экспоненциальную форму
+// по порогам ES5.
+function JSNumberToString(const N: Double): UnicodeString;
+var
+  FS: TFormatSettings;
+  S: AnsiString;
+  P, I, ExpVal: Integer;
+  V: Double;
+  UseExp: Boolean;
+begin
+  if IsNaN(N) then
+    Exit('NaN');
+  if IsInfinite(N) then
+  begin
+    if N > 0 then
+      Exit('Infinity')
+    else
+      Exit('-Infinity');
+  end;
+  if N = 0 then
+    Exit('0');
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  S := '';
+  for P := 1 to 17 do
+  begin
+    S := FloatToStrF(N, ffGeneral, P, 0, FS);
+    if TryStrToFloat(S, V, FS) and (V = N) then
+      Break;
+  end;
+  // subnormal: RTL-строка длиннее кратчайшей round-trip записи.
+  if Abs(N) < 2.2250738585072014e-308 then
+  begin
+    if N < 0 then
+    begin
+      S := Copy(S, 2, Length(S));
+      S := ShortenSubnormal(Abs(N), S, FS);
+      S := '-' + S;
+    end
+    else
+      S := ShortenSubnormal(N, S, FS);
+  end;
+  I := Pos('E', S);
+  if I = 0 then
+    I := Pos('e', S);
+  if I > 0 then
+  begin
+    ExpVal := StrToIntDef(Copy(S, I + 1, MaxInt), 0);
+    UseExp := (ExpVal >= 21) or (ExpVal <= -7);
+  end
+  else
+    UseExp := (Abs(N) >= 1.0e21) or (Abs(N) < 1.0e-6);
+  if UseExp then
+  begin
+    if (Pos('E', S) = 0) and (Pos('e', S) = 0) then
+      S := FloatToStrF(N, ffExponent, 15, 0, FS);
+    Result := JSFormatExponent(S);
+  end
+  else
+  begin
+    if (Pos('E', S) > 0) or (Pos('e', S) > 0) then
+      Result := ExpandExponential(S)
+    else
+      Result := UnicodeString(S);
+  end;
+end;
+
+// ToNumber для строк: trim, Infinity, hex-литерал и десятичная запись с точкой.
+// Пустая строка даёт 0, некорректный текст — NaN.
+function JSStringToNumber(const S: UnicodeString): Double;
+var
+  T: UnicodeString;
+  FS: TFormatSettings;
+  I, Code: Integer;
+  Hex: QWord;
+begin
+  T := JSTrim(S);
+  if T = '' then
+    Exit(0);
+  if (T = 'Infinity') or (T = '+Infinity') then
+    Exit(Infinity);
+  if T = '-Infinity' then
+    Exit(-Infinity);
+  if (Length(T) > 2) and (T[1] = '0') and ((T[2] = 'x') or (T[2] = 'X')) then
+  begin
+    Hex := 0;
+    for I := 3 to Length(T) do
+    begin
+      case T[I] of
+        '0'..'9': Code := Ord(T[I]) - Ord('0');
+        'a'..'f': Code := Ord(T[I]) - Ord('a') + 10;
+        'A'..'F': Code := Ord(T[I]) - Ord('A') + 10;
+      else
+        Exit(NaN);
+      end;
+      Hex := Hex * 16 + QWord(Code);
+    end;
+    Exit(Double(Hex));
+  end;
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  if not TryStrToFloat(UTF8Encode(T), Result, FS) then
+    Result := NaN;
+end;
+
+// Канонический индекс массива: только десятичные цифры без ведущих нулей,
+// в диапазоне 0..2^32-2 (ES5 Array index).
+function JSIsSymbolKey(const AName: UnicodeString): Boolean;
+begin
+  Result := (Length(AName) >= 9) and (Copy(AName, 1, 9) = '@@symbol:');
+end;
+
+function JSArrayIndex(const AName: UnicodeString; out AIndex: Int64): Boolean;
+var
+  I: Integer;
+  C: WideChar;
+  V: Int64;
+begin
+  AIndex := 0;
+  Result := False;
+  if AName = '' then
+    Exit;
+  if (Length(AName) > 1) and (AName[1] = '0') then
+    Exit;
+  V := 0;
+  for I := 1 to Length(AName) do
+  begin
+    C := AName[I];
+    if (C < '0') or (C > '9') then
+      Exit;
+    V := V * 10 + Int64(Ord(C) - Ord('0'));
+    if V > Int64(4294967294) then
+      Exit;
+  end;
+  AIndex := V;
+  Result := True;
+end;
+
+// Проверка «собственное data-свойство является функцией» без обхода прототипов.
+function JSHasOwnFunction(const AObject: TJSObject;
+  const AName: UnicodeString): Boolean;
+var
+  P: TJSProperty;
+begin
+  P := AObject.GetOwnProperty(AName);
+  Result := (P <> nil) and (P.Kind = jpkData) and (P.Value is TJSFunction);
+end;
+
+// Вызов функции из объектной модели (getter/setter/ToPrimitive) с одним
+// необязательным аргументом; ошибки JS пробрасываются как EJSThrow.
+function CallJSFunction(AFunction: TJSValue; const AThis: TJSValue;
+  AArg: TJSValue; AHasArg: Boolean): TJSValue;
+var
+  Args: TJSValueList;
+begin
+  if not (AFunction is TJSFunction) then
+    raise EJSThrow.Create('TypeError: value is not a function', nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    if AHasArg then
+      Args.AddValue(AArg);
+    Result := TJSFunction(AFunction).Call(AThis, Args);
+  finally
+    Args.Free;
+  end;
+end;
+
+// FNV-1a по кодовым единицам UTF-16; используется только для выбора bucket-а.
+function JSHashString(const S: UnicodeString): Cardinal;
+var
+  I: Integer;
+begin
+  Result := Cardinal(2166136261);
+  for I := 1 to Length(S) do
+  begin
+    Result := Result xor Cardinal(Ord(S[I]));
+    Result := Result * Cardinal(16777619);
+  end;
+end;
+
+constructor TJSNameEntry.Create(const AName: UnicodeString; AId: Integer);
+begin
+  inherited Create;
+  Name := AName;
+  Id := AId;
+end;
+
+function TJSNameBucket.FindEntry(const AName: UnicodeString): TJSNameEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := TJSNameEntry(Items[I]);
+    if Result.Name = AName then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+constructor TJSNameTable.Create;
+var
+  I: Integer;
+begin
+  inherited Create;
+  FEntries := TList.Create;
+  FBuckets := TList.Create;
+  for I := 0 to 15 do
+    FBuckets.Add(TJSNameBucket.Create);
+  FCount := 0;
+end;
+
+destructor TJSNameTable.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FEntries.Count - 1 do
+    TJSNameEntry(FEntries[I]).Free;
+  FEntries.Free;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSNameBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  inherited Destroy;
+end;
+
+function TJSNameTable.BucketFor(const AName: UnicodeString): TJSNameBucket;
+begin
+  Result := TJSNameBucket(FBuckets[Integer(JSHashString(AName) mod
+    Cardinal(FBuckets.Count))]);
+end;
+
+// Удваиваем buckets при load factor 2.0. Идентификаторы уже выданных имён
+// не меняются: entries остаются в исходном порядке.
+procedure TJSNameTable.Rehash;
+var
+  NewBuckets: TList;
+  I, J: Integer;
+  E: TJSNameEntry;
+begin
+  NewBuckets := TList.Create;
+  for I := 0 to FBuckets.Count * 2 - 1 do
+    NewBuckets.Add(TJSNameBucket.Create);
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := TJSNameEntry(FEntries[I]);
+    J := Integer(JSHashString(E.Name) mod Cardinal(NewBuckets.Count));
+    TJSNameBucket(NewBuckets[J]).Add(Pointer(E));
+  end;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSNameBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  FBuckets := NewBuckets;
+end;
+
+// Id начинается с 1; 0 зарезервирован как «нет имени».
+function TJSNameTable.InternName(const AName: UnicodeString): Integer;
+var
+  E: TJSNameEntry;
+begin
+  E := BucketFor(AName).FindEntry(AName);
+  if E <> nil then
+    Exit(E.Id);
+  E := TJSNameEntry.Create(AName, FEntries.Count + 1);
+  FEntries.Add(Pointer(E));
+  BucketFor(AName).Add(Pointer(E));
+  Inc(FCount);
+  if FCount > FBuckets.Count * 2 then
+    Rehash;
+  Result := E.Id;
+end;
+
+function TJSNameTable.NameForId(AId: Integer): UnicodeString;
+begin
+  if (AId < 1) or (AId > FEntries.Count) then
+    raise EJSInternalError.Create('invalid NameId');
+  Result := TJSNameEntry(FEntries[AId - 1]).Name;
+end;
+
+function TJSNameTable.Count: Integer;
+begin
+  Result := FCount;
+end;
+
+constructor TJSValue.Create(AKind: TJSValueKind);
+begin
+  inherited Create;
+  FKind := AKind;
+  FBoolValue := False;
+  FNumberValue := 0;
+  FStringValue := '';
+  FSymbolDesc := '';
+  FMark := False;
+  FAlive := True;
+end;
+
+procedure TJSValue.TraceChildren(AHeap: TJSHeap);
+begin
+end;
+
+procedure TJSValue.CheckAlive;
+begin
+  if not FAlive then
+    raise EJSValueLifetimeError.Create('use of unprotected TJSValue after GC');
+end;
+
+function TJSValue.IsUndefined: Boolean;
+begin
+  Result := FKind = jvkUndefined;
+end;
+
+function TJSValue.IsNull: Boolean;
+begin
+  Result := FKind = jvkNull;
+end;
+
+function TJSValue.IsBoolean: Boolean;
+begin
+  Result := FKind = jvkBoolean;
+end;
+
+function TJSValue.IsNumber: Boolean;
+begin
+  Result := FKind = jvkNumber;
+end;
+
+function TJSValue.IsString: Boolean;
+begin
+  Result := FKind = jvkString;
+end;
+
+function TJSValue.IsSymbol: Boolean;
+begin
+  Result := FKind = jvkSymbol;
+end;
+
+function TJSValue.IsObject: Boolean;
+begin
+  Result := FKind = jvkObject;
+end;
+
+function TJSValue.AsObject: TJSObject;
+begin
+  CheckAlive;
+  if FKind <> jvkObject then
+    raise EJSInternalError.Create('Value is not an object');
+  Result := TJSObject(Self);
+end;
+
+// ToBoolean по таблице ES5: false для undefined/null/±0/NaN/пустой строки.
+function TJSValue.ToBoolean: Boolean;
+begin
+  CheckAlive;
+  case FKind of
+    jvkUndefined, jvkNull: Result := False;
+    jvkBoolean: Result := FBoolValue;
+    jvkNumber: Result := not ((FNumberValue = 0) or IsNaN(FNumberValue));
+    jvkString: Result := FStringValue <> '';
+    jvkSymbol: Result := True;
+    jvkObject: Result := True;
+  else
+    Result := False;
+  end;
+end;
+
+function TJSValue.ToNumber: Double;
+var
+  Prim: TJSValue;
+begin
+  CheckAlive;
+  case FKind of
+    jvkUndefined: Result := NaN;
+    jvkNull: Result := 0;
+    jvkBoolean:
+      if FBoolValue then
+        Result := 1
+      else
+        Result := 0;
+    jvkNumber: Result := FNumberValue;
+    jvkString: Result := JSStringToNumber(FStringValue);
+    jvkSymbol:
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to number', nil, 0, 0);
+    jvkObject:
+      begin
+        Prim := ToPrimitive(jvkNumber);
+        if Prim = Self then
+          raise EJSThrow.Create('TypeError: cannot convert object to number', nil, 0, 0);
+        Result := Prim.ToNumber;
+      end;
+  else
+    Result := NaN;
+  end;
+end;
+
+function TJSValue.ToString: UnicodeString;
+var
+  Prim: TJSValue;
+begin
+  CheckAlive;
+  case FKind of
+    jvkUndefined: Result := 'undefined';
+    jvkNull: Result := 'null';
+    jvkBoolean:
+      if FBoolValue then
+        Result := 'true'
+      else
+        Result := 'false';
+    jvkNumber: Result := JSNumberToString(FNumberValue);
+    jvkString: Result := FStringValue;
+    jvkSymbol:
+      Result := 'Symbol(' + FSymbolDesc + ')';
+    jvkObject:
+      begin
+        Prim := ToPrimitive(jvkString);
+        if Prim = Self then
+          raise EJSThrow.Create('TypeError: cannot convert object to string', nil, 0, 0);
+        Result := Prim.ToString;
+      end;
+  else
+    Result := 'undefined';
+  end;
+end;
+
+// Для объектов единственный нетривиальный случай — DefaultValue; примитивы
+// возвращаются как есть.
+function TJSValue.ToPrimitive(AHint: TJSValueKind): TJSValue;
+begin
+  CheckAlive;
+  if FKind <> jvkObject then
+    Result := Self
+  else
+    Result := TJSObject(Self).DefaultValue(AHint);
+end;
+
+function TJSValue.TypeOfName: AnsiString;
+begin
+  case FKind of
+    jvkUndefined: Result := 'undefined';
+    jvkNull: Result := 'object';
+    jvkBoolean: Result := 'boolean';
+    jvkNumber: Result := 'number';
+    jvkString: Result := 'string';
+    jvkSymbol: Result := 'symbol';
+    jvkObject:
+      if Self is TJSFunction then
+        Result := 'function'
+      else
+        Result := 'object';
+  else
+    Result := 'undefined';
+  end;
+end;
+
+// Внутренний ключ свойства: у Symbol уникальный строковый ключ.
+// Канонический array index (целое 0..2^32-2) форматируется напрямую:
+// общий JSNumberToString делает до 17 FloatToStrF round-trip-ов на число.
+function TJSValue.PropertyKey: UnicodeString;
+var
+  Index: Int64;
+begin
+  if FKind = jvkSymbol then
+    Exit(FStringValue);
+  if (FKind = jvkNumber) and (FNumberValue >= 0) and
+    (FNumberValue <= 4294967294.0) then
+  begin
+    Index := Trunc(FNumberValue);
+    if FNumberValue = Index then
+      Exit(UnicodeString(IntToStr(Index)));
+  end;
+  Result := ToString;
+end;
+
+function TJSValueList.AddValue(AValue: TJSValue): Integer; inline;
+begin
+  Result := inherited Add(Pointer(AValue));
+end;
+
+// VM-stack: индексы уже проверены вызывающим кодом, поэтому List^ избегает
+// CheckIndex/Get на каждой инструкции.
+function TJSValueList.ValueAt(AIndex: Integer): TJSValue; inline;
+begin
+  Result := TJSValue(List^[AIndex]);
+end;
+
+procedure TJSValueList.SetValueAt(AIndex: Integer; AValue: TJSValue); inline;
+begin
+  List^[AIndex] := Pointer(AValue);
+end;
+
+function TJSValueList.LastValue: TJSValue; inline;
+begin
+  if Count = 0 then
+    Result := nil
+  else
+    Result := TJSValue(List^[Count - 1]);
+end;
+
+procedure TJSValueList.PushValue(AValue: TJSValue); inline;
+begin
+  AddValue(AValue);
+end;
+
+function TJSValueList.PopValue: TJSValue; inline;
+begin
+  if Count = 0 then
+    Exit(nil);
+  Result := TJSValue(List^[Count - 1]);
+  Delete(Count - 1);
+end;
+
+constructor EJSThrow.Create(const AMessage: AnsiString; AValue: TJSValue;
+  ALine, AColumn: Integer);
+begin
+  inherited Create(AMessage);
+  FValue := AValue;
+  FLine := ALine;
+  FColumn := AColumn;
+end;
+
+constructor TJSProperty.CreateData(const AName: UnicodeString; AValue: TJSValue;
+  AWritable, AEnumerable, AConfigurable: Boolean);
+begin
+  inherited Create;
+  Name := AName;
+  Kind := jpkData;
+  Value := AValue;
+  Getter := nil;
+  Setter := nil;
+  Writable := AWritable;
+  Enumerable := AEnumerable;
+  Configurable := AConfigurable;
+end;
+
+constructor TJSProperty.CreateAccessor(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean);
+begin
+  inherited Create;
+  Name := AName;
+  Kind := jpkAccessor;
+  Value := nil;
+  Getter := AGetter;
+  Setter := ASetter;
+  Writable := False;
+  Enumerable := AEnumerable;
+  Configurable := AConfigurable;
+end;
+
+function TJSPropertyList.PropAt(AIndex: Integer): TJSProperty;
+begin
+  Result := TJSProperty(List^[AIndex]);
+end;
+
+function TJSPropertyList.Find(const AName: UnicodeString): TJSProperty;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := PropAt(I);
+    if Result.Name = AName then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+procedure TJSPropertyList.AddProp(AProperty: TJSProperty);
+begin
+  inherited Add(Pointer(AProperty));
+end;
+
+procedure TJSPropertyList.RemoveProp(AProperty: TJSProperty);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(AProperty));
+  if I >= 0 then
+    Delete(I);
+end;
+
+function TJSPropertyBucket.Find(const AName: UnicodeString): TJSProperty;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := TJSProperty(Items[I]);
+    if Result.Name = AName then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+constructor TJSPropertyMap.Create(AHeap: TJSHeap);
+var
+  I: Integer;
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FOrder := TJSPropertyList.Create;
+  FBuckets := TList.Create;
+  for I := 0 to 15 do
+    FBuckets.Add(Pointer(TJSPropertyBucket.Create));
+  FCount := 0;
+end;
+
+function TJSPropertyMap.PropertyBytes(AProperty: TJSProperty): Int64;
+begin
+  Result := AProperty.InstanceSize + Length(AProperty.Name) * SizeOf(WideChar) + 32;
+end;
+
+destructor TJSPropertyMap.Destroy;
+var
+  I: Integer;
+begin
+  if FHeap <> nil then
+    for I := 0 to FOrder.Count - 1 do
+      FHeap.NoteMemory(-PropertyBytes(FOrder.PropAt(I)));
+  for I := 0 to FOrder.Count - 1 do
+    FOrder.PropAt(I).Free;
+  FOrder.Free;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSPropertyBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  inherited Destroy;
+end;
+
+function TJSPropertyMap.Count: Integer;
+begin
+  Result := FCount;
+end;
+
+function TJSPropertyMap.BucketFor(const AName: UnicodeString): TJSPropertyBucket;
+var
+  Index: Cardinal;
+begin
+  Index := JSHashString(AName) mod Cardinal(FBuckets.Count);
+  Result := TJSPropertyBucket(FBuckets[Index]);
+end;
+
+function TJSPropertyMap.Find(const AName: UnicodeString): TJSProperty;
+begin
+  if FCount = 0 then
+    Exit(nil);
+  Result := BucketFor(AName).Find(AName);
+end;
+
+function TJSPropertyMap.Has(const AName: UnicodeString): Boolean;
+begin
+  Result := Find(AName) <> nil;
+end;
+
+function TJSPropertyMap.PropAt(AIndex: Integer): TJSProperty;
+begin
+  Result := FOrder.PropAt(AIndex);
+end;
+
+// Удваиваем число buckets при превышении load factor 2.0. Порядок свойств
+// хранится отдельно в FOrder и при rehash не меняется.
+procedure TJSPropertyMap.Rehash;
+var
+  NewBuckets: TList;
+  I, J: Integer;
+  B: TJSPropertyBucket;
+  P: TJSProperty;
+begin
+  NewBuckets := TList.Create;
+  for I := 0 to FBuckets.Count * 2 - 1 do
+    NewBuckets.Add(Pointer(TJSPropertyBucket.Create));
+  for I := 0 to FOrder.Count - 1 do
+  begin
+    P := FOrder.PropAt(I);
+    J := Integer(JSHashString(P.Name) mod Cardinal(NewBuckets.Count));
+    TJSPropertyBucket(NewBuckets[J]).Add(Pointer(P));
+  end;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSPropertyBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  FBuckets := NewBuckets;
+end;
+
+// Вставка/замена свойства. При замене старый TJSProperty освобождается;
+// TJSPropertyMap владеет объектами свойств.
+procedure TJSPropertyMap.Put(AProperty: TJSProperty);
+var
+  Existing: TJSProperty;
+begin
+  Existing := Find(AProperty.Name);
+  if Existing <> nil then
+  begin
+    BucketFor(AProperty.Name).Remove(Pointer(Existing));
+    FOrder.RemoveProp(Existing);
+    Existing.Free;
+    Dec(FCount);
+  end
+  else if FHeap <> nil then
+  begin
+    try
+      FHeap.NoteMemory(PropertyBytes(AProperty));
+    except
+      AProperty.Free;
+      raise;
+    end;
+  end;
+  BucketFor(AProperty.Name).Add(Pointer(AProperty));
+  FOrder.AddProp(AProperty);
+  Inc(FCount);
+  if FCount > FBuckets.Count * 2 then
+    Rehash;
+end;
+
+// Удаляем свойство из bucket-а и упорядоченного списка; значение свойства
+// (TJSValue) не освобождается — им владеет GC.
+procedure TJSPropertyMap.Delete(const AName: UnicodeString);
+var
+  Existing: TJSProperty;
+begin
+  Existing := Find(AName);
+  if Existing = nil then
+    Exit;
+  BucketFor(AName).Remove(Pointer(Existing));
+  FOrder.RemoveProp(Existing);
+  if FHeap <> nil then
+    FHeap.NoteMemory(-PropertyBytes(Existing));
+  Existing.Free;
+  Dec(FCount);
+end;
+
+procedure TJSPropertyMap.Clear;
+var
+  I: Integer;
+begin
+  if FHeap <> nil then
+    for I := 0 to FOrder.Count - 1 do
+      FHeap.NoteMemory(-PropertyBytes(FOrder.PropAt(I)));
+  for I := 0 to FOrder.Count - 1 do
+    FOrder.PropAt(I).Free;
+  FOrder.Clear;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSPropertyBucket(FBuckets[I]).Clear;
+  FCount := 0;
+end;
+
+constructor TJSObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AClassName: UnicodeString);
+begin
+  inherited Create(jvkObject);
+  FHeap := AHeap;
+  FPrototype := APrototype;
+  FClassName := AClassName;
+  FProperties := TJSPropertyMap.Create(FHeap);
+  FExtensible := True;
+end;
+
+destructor TJSObject.Destroy;
+begin
+  FProperties.Free;
+  inherited Destroy;
+end;
+
+// GC обходит прототип и все значения/аксессоры свойств.
+procedure TJSObject.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  P: TJSProperty;
+begin
+  if FPrototype <> nil then
+    AHeap.MarkValue(FPrototype);
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if P.Value <> nil then
+      AHeap.MarkValue(P.Value);
+    if P.Getter <> nil then
+      AHeap.MarkValue(P.Getter);
+    if P.Setter <> nil then
+      AHeap.MarkValue(P.Setter);
+  end;
+end;
+
+function TJSObject.GetOwnProperty(const AName: UnicodeString): TJSProperty;
+begin
+  Result := FProperties.Find(AName);
+end;
+
+// Базовый объект не имеет отдельного dense-хранилища. TJSArray
+// materialize-ит элементы перед выдачей property map для инспекции.
+function TJSObject.GetProperties: TJSPropertyMap;
+begin
+  Result := FProperties;
+end;
+
+// [[Prototype]], видимый для Object.getPrototypeOf; exotic-объекты могут
+// скрывать внутренний prototype (arguments).
+function TJSObject.VisiblePrototype: TJSObject;
+begin
+  Result := FPrototype;
+end;
+
+function TJSObject.IsArrayObject: Boolean;
+begin
+  Result := False;
+end;
+
+// Упрощённый [[DefineOwnProperty]] для data-дескриптора: учитывает
+// non-configurable/non-writable и запрет расширения, но не реализует все
+// тонкости ES5-переходов (см. §22).
+function TJSObject.DefineDataProperty(const AName: UnicodeString;
+  AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
+var
+  P: TJSProperty;
+begin
+  P := FProperties.Find(AName);
+  if (P = nil) and (not FExtensible) then
+    Exit(False);
+  if P <> nil then
+  begin
+    if not P.Configurable then
+    begin
+      if not P.Writable then
+        Exit(False);
+      P.Value := AValue;
+      P.Enumerable := P.Enumerable and AEnumerable;
+      Exit(True);
+    end;
+    P.Kind := jpkData;
+    P.Value := AValue;
+    P.Getter := nil;
+    P.Setter := nil;
+    P.Writable := AWritable;
+    P.Enumerable := AEnumerable;
+    P.Configurable := AConfigurable;
+    Exit(True);
+  end;
+  FProperties.Put(TJSProperty.CreateData(AName, AValue, AWritable,
+    AEnumerable, AConfigurable));
+  Result := True;
+end;
+
+// Accessor-дескриптор: getter/setter должны быть функциями или nil;
+// non-configurable свойство переопределить нельзя.
+function TJSObject.DefineAccessorProperty(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+var
+  P: TJSProperty;
+begin
+  P := FProperties.Find(AName);
+  if (P = nil) and (not FExtensible) then
+    Exit(False);
+  if P <> nil then
+  begin
+    if not P.Configurable then
+      Exit(False);
+    P.Kind := jpkAccessor;
+    P.Value := nil;
+    P.Getter := AGetter;
+    P.Setter := ASetter;
+    P.Writable := False;
+    P.Enumerable := AEnumerable;
+    P.Configurable := AConfigurable;
+    Exit(True);
+  end;
+  FProperties.Put(TJSProperty.CreateAccessor(AName, AGetter, ASetter,
+    AEnumerable, AConfigurable));
+  Result := True;
+end;
+
+// Поиск свойства по цепочке прототипов. Data-свойство возвращается напрямую,
+// accessor-свойство вызывает getter с исходным объектом в качестве this.
+function TJSObject.Get(const AName: UnicodeString): TJSValue;
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  C := Self;
+  while C <> nil do
+  begin
+    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+      Exit(V);
+    P := C.FProperties.Find(AName);
+    if P <> nil then
+    begin
+      if P.Kind = jpkData then
+        Exit(P.Value);
+      if P.Getter is TJSFunction then
+        Exit(CallJSFunction(P.Getter, Self, nil, False));
+      Exit(FHeap.Undefined);
+    end;
+    C := C.FPrototype;
+  end;
+  Result := FHeap.Undefined;
+end;
+
+// Присваивание по правилам ES5: writable data-свойство, setter в прототипе,
+// либо создание нового свойства у extensible-объекта.
+procedure TJSObject.Put(const AName: UnicodeString; AValue: TJSValue;
+  AThrow: Boolean);
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  P := FProperties.Find(AName);
+  if P <> nil then
+  begin
+    if P.Kind = jpkData then
+    begin
+      if P.Writable then
+        P.Value := AValue
+      else if AThrow then
+        raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+    end
+    else
+    begin
+      if P.Setter is TJSFunction then
+        CallJSFunction(P.Setter, Self, AValue, True)
+      else if AThrow then
+        raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+    end;
+    Exit;
+  end;
+  C := FPrototype;
+  while C <> nil do
+  begin
+    // Dense data-свойство прототипа ведёт себя как обычное writable data:
+    // создаём собственное свойство у extensible-получателя.
+    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+      Break;
+    P := C.FProperties.Find(AName);
+    if P <> nil then
+    begin
+      if P.Kind = jpkAccessor then
+      begin
+        if P.Setter is TJSFunction then
+          CallJSFunction(P.Setter, Self, AValue, True)
+        else if AThrow then
+          raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+        Exit;
+      end;
+      // Унаследованное non-writable data-свойство блокирует создание
+      // собственного свойства при присваивании.
+      if not P.Writable then
+      begin
+        if AThrow then
+          raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+        Exit;
+      end;
+      Break;
+    end;
+    C := C.FPrototype;
+  end;
+  if not FExtensible then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: object is not extensible', nil, 0, 0);
+    Exit;
+  end;
+  DefineDataProperty(AName, AValue, True, True, True);
+end;
+
+// Как Get, но accessor получает явный receiver (нужно для super: getter
+// должен видеть this производного объекта, а не home prototype).
+function TJSObject.GetWithReceiver(const AName: UnicodeString;
+  const AReceiver: TJSValue): TJSValue;
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  C := Self;
+  while C <> nil do
+  begin
+    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+      Exit(V);
+    P := C.FProperties.Find(AName);
+    if P <> nil then
+    begin
+      if P.Kind = jpkData then
+        Exit(P.Value);
+      if P.Getter is TJSFunction then
+        Exit(CallJSFunction(P.Getter, AReceiver, nil, False));
+      Exit(FHeap.Undefined);
+    end;
+    C := C.FPrototype;
+  end;
+  Result := FHeap.Undefined;
+end;
+
+// [[Set]] с явным receiver (super): accessor вызывается с receiver, writable
+// data создаёт/меняет собственное свойство receiver.
+function TJSObject.SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
+  const AReceiver: TJSValue; AThrow: Boolean): Boolean;
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  C := Self;
+  while C <> nil do
+  begin
+    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+      Break;
+    P := C.FProperties.Find(AName);
+    if P <> nil then
+    begin
+      if P.Kind = jpkAccessor then
+      begin
+        if P.Setter is TJSFunction then
+        begin
+          CallJSFunction(P.Setter, AReceiver, AValue, True);
+          Exit(True);
+        end;
+        if AThrow then
+          raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+        Exit(False);
+      end;
+      if not P.Writable then
+      begin
+        if AThrow then
+          raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+        Exit(False);
+      end;
+      Break;
+    end;
+    C := C.FPrototype;
+  end;
+  if not AReceiver.IsObject then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: invalid assignment receiver', nil, 0, 0);
+    Exit(False);
+  end;
+  TJSObject(AReceiver).Put(AName, AValue, AThrow);
+  Result := True;
+end;
+
+function TJSObject.HasProperty(const AName: UnicodeString): Boolean;
+var
+  C: TJSObject;
+  V: TJSValue;
+begin
+  C := Self;
+  while C <> nil do
+  begin
+    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+      Exit(True);
+    if C.FProperties.Has(AName) then
+      Exit(True);
+    C := C.FPrototype;
+  end;
+  Result := False;
+end;
+
+// delete удаляет только собственное configurable-свойство; non-configurable
+// свойство остаётся, а в strict-режиме даёт TypeError.
+function TJSObject.DeleteProperty(const AName: UnicodeString;
+  AThrow: Boolean): Boolean;
+var
+  P: TJSProperty;
+begin
+  P := FProperties.Find(AName);
+  if P = nil then
+    Exit(True);
+  if not P.Configurable then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: property is not configurable', nil, 0, 0);
+    Exit(False);
+  end;
+  FProperties.Delete(AName);
+  Result := True;
+end;
+
+// ToPrimitive для объекта: valueOf/toString в порядке, зависящем от hint;
+// если оба вернули объект — TypeError.
+function TJSObject.DefaultValue(AHint: TJSValueKind): TJSValue;
+var
+  Method: TJSValue;
+  Order: Integer;
+begin
+  for Order := 0 to 1 do
+  begin
+    if AHint = jvkString then
+    begin
+      if Order = 0 then
+        Method := Get('toString')
+      else
+        Method := Get('valueOf');
+    end
+    else
+    begin
+      if Order = 0 then
+        Method := Get('valueOf')
+      else
+        Method := Get('toString');
+    end;
+    if Method is TJSFunction then
+    begin
+      Result := CallJSFunction(Method, Self, nil, False);
+      if not Result.IsObject then
+        Exit;
+    end;
+  end;
+  raise EJSThrow.Create('TypeError: cannot convert object to primitive value',
+    nil, 0, 0);
+end;
+
+// ES5 String/Number/Boolean wrappers хранят primitive value внутри объекта и
+// переопределяют ToPrimitive, иначе valueOf/toString рекурсивно вызывают себя.
+constructor TJSStringObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AValue: UnicodeString);
+begin
+  inherited Create(AHeap, APrototype, 'String');
+  FValue := AValue;
+end;
+
+function TJSStringObject.DefaultValue(AHint: TJSValueKind): TJSValue;
+begin
+  // Обычный ToPrimitive: пользовательские valueOf/toString должны иметь
+  // приоритет над внутренним [[StringData]].
+  Result := inherited DefaultValue(AHint);
+end;
+
+constructor TJSNumberObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  AValue: Double);
+begin
+  inherited Create(AHeap, APrototype, 'Number');
+  FValue := AValue;
+end;
+
+function TJSNumberObject.DefaultValue(AHint: TJSValueKind): TJSValue;
+begin
+  Result := inherited DefaultValue(AHint);
+end;
+
+constructor TJSBooleanObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  AValue: Boolean);
+begin
+  inherited Create(AHeap, APrototype, 'Boolean');
+  FValue := AValue;
+end;
+
+// Объект всегда truthy, даже new Boolean(false); внутреннее значение читают
+// Boolean.prototype.toString/valueOf через свойство Value.
+function TJSBooleanObject.ToBoolean: Boolean;
+begin
+  Result := True;
+end;
+
+function TJSBooleanObject.DefaultValue(AHint: TJSValueKind): TJSValue;
+begin
+  Result := inherited DefaultValue(AHint);
+end;
+
+// Hook для exotic-объектов после изменения собственного свойства. Базовый
+// объект ничего не делает; arguments разрывает/обновляет parameter map.
+procedure TJSObject.PropertyDefined(const AName: UnicodeString;
+  const AValue: TJSValue; AIsAccessor: Boolean);
+begin
+end;
+
+constructor TJSFunctionCode.Create;
+begin
+  inherited Create;
+  FRefCount := 1;
+end;
+
+destructor TJSFunctionCode.Destroy;
+begin
+  inherited Destroy;
+end;
+
+// Прототипы разделяются функциями и константами; Release освобождает объект
+// только когда исчезла последняя ссылка.
+procedure TJSFunctionCode.AddRef;
+begin
+  Inc(FRefCount);
+end;
+
+procedure TJSFunctionCode.Release;
+begin
+  Dec(FRefCount);
+  if FRefCount < 0 then
+    raise EJSInternalError.Create('TJSFunctionCode refcount underflow');
+  if FRefCount = 0 then
+    Free;
+end;
+
+procedure TJSFunctionCode.Trace(AHeap: TJSHeap);
+begin
+end;
+
+constructor TJSFunction.CreateNative(AHeap: TJSHeap; const AName: UnicodeString;
+  ALength: Integer; ACallback: TJSFunctionCallback; AUserData: Pointer);
+begin
+  inherited Create(AHeap, AHeap.FunctionPrototype, 'Function');
+  FFunctionKind := jfkNative;
+  FProto := nil;
+  FEnv := nil;
+  FStrictMode := False;
+  FNative := ACallback;
+  FUserData := AUserData;
+  FHost := nil;
+  FIsEval := False;
+  FIsArrow := False;
+  FIsConstructor := False;
+  FIsClassConstructor := False;
+  FIsMethod := False;
+  FIsDefaultDerived := False;
+  FIsDerivedConstructor := False;
+  FFieldInitializer := nil;
+  FArrowThis := nil;
+  FArrowNewTarget := nil;
+  FHomeObject := nil;
+  FBoundTarget := nil;
+  FBoundThis := nil;
+  FBoundArgs := nil;
+  DefineDataProperty('length', AHeap.NewNumber(ALength), False, False, True);
+  if AName <> '' then
+    DefineDataProperty('name', AHeap.NewString(AName), False, False, True);
+end;
+
+// Script-функция удерживает прототип refcount-ом и получает собственный
+// prototype-объект; FEnv — замыкание на момент создания.
+constructor TJSFunction.CreateScript(AHeap: TJSHeap; APrototype: TJSObject;
+  AProto: TJSFunctionCode; AEnv: TJSEnv; AStrict: Boolean;
+  AIsArrow: Boolean; AIsMethod: Boolean);
+var
+  ProtoObj: TJSObject;
+begin
+  inherited Create(AHeap, APrototype, 'Function');
+  FFunctionKind := jfkScript;
+  FProto := AProto;
+  if FProto <> nil then
+    FProto.AddRef;
+  FEnv := AEnv;
+  FStrictMode := AStrict;
+  FNative := nil;
+  FUserData := nil;
+  FHost := nil;
+  FIsEval := False;
+  FIsArrow := AIsArrow;
+  FIsConstructor := (not AIsArrow) and (not AIsMethod);
+  FIsClassConstructor := False;
+  FIsMethod := AIsMethod;
+  FIsDefaultDerived := False;
+  FIsDerivedConstructor := False;
+  FFieldInitializer := nil;
+  FArrowThis := nil;
+  FArrowNewTarget := nil;
+  FHomeObject := nil;
+  FBoundTarget := nil;
+  FBoundThis := nil;
+  FBoundArgs := nil;
+  if AProto <> nil then
+  begin
+    DefineDataProperty('length', AHeap.NewNumber(AProto.ParamCount), False,
+      False, True);
+    if AProto.Name <> '' then
+      DefineDataProperty('name', AHeap.NewString(AProto.Name), False, False,
+        True);
+  end;
+  if (not AIsArrow) and (not AIsMethod) then
+  begin
+    ProtoObj := AHeap.NewObject(AHeap.ObjectPrototype);
+    ProtoObj.DefineDataProperty('constructor', Self, True, False, True);
+    DefineDataProperty('prototype', ProtoObj, True, False, False);
+  end;
+  if FStrictMode then
+  begin
+    DefineAccessorProperty('caller',
+      AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
+      AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
+      False, False);
+    DefineAccessorProperty('arguments',
+      AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
+      AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
+      False, False);
+  end;
+end;
+
+// Bound-функция хранит цель и связанные аргументы в трассируемых полях;
+// отдельного нативного TBoundFunction больше нет.
+constructor TJSFunction.CreateBound(AHeap: TJSHeap; ATarget: TJSFunction;
+  const AThis: TJSValue; AArgs: TJSValueList);
+var
+  I, ALength: Integer;
+begin
+  inherited Create(AHeap, AHeap.FunctionPrototype, 'Function');
+  FFunctionKind := jfkBound;
+  FProto := nil;
+  FEnv := nil;
+  FStrictMode := False;
+  FNative := nil;
+  FUserData := nil;
+  FHost := nil;
+  FIsEval := False;
+  FIsArrow := False;
+  FIsConstructor := False;
+  FIsClassConstructor := False;
+  FIsMethod := False;
+  FIsDefaultDerived := False;
+  FIsDerivedConstructor := False;
+  FFieldInitializer := nil;
+  FArrowThis := nil;
+  FArrowNewTarget := nil;
+  FHomeObject := nil;
+  FBoundTarget := ATarget;
+  FBoundThis := AThis;
+  FIsConstructor := (ATarget <> nil) and ATarget.IsConstructor;
+  FBoundArgs := TJSValueList.Create;
+  if AArgs <> nil then
+    for I := 0 to AArgs.Count - 1 do
+      FBoundArgs.AddValue(AArgs.ValueAt(I));
+  ALength := 0;
+  if ATarget <> nil then
+  begin
+    ALength := Trunc(ATarget.Get('length').ToNumber);
+    Dec(ALength, FBoundArgs.Count);
+    if ALength < 0 then
+      ALength := 0;
+  end;
+  DefineDataProperty('length', AHeap.NewNumber(ALength), False, False, True);
+  DefineDataProperty('name', AHeap.NewString('bound'), False, False, True);
+end;
+
+destructor TJSFunction.Destroy;
+begin
+  if FBoundArgs <> nil then
+    FBoundArgs.Free;
+  if FProto <> nil then
+    FProto.Release;
+  inherited Destroy;
+end;
+
+// Корни функции: окружение замыкания, константы прототипа и bound-поля.
+procedure TJSFunction.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+begin
+  inherited TraceChildren(AHeap);
+  if FEnv <> nil then
+    AHeap.MarkEnv(FEnv);
+  if FProto <> nil then
+    FProto.Trace(AHeap);
+  if FArrowThis <> nil then
+    AHeap.MarkValue(FArrowThis);
+  if FArrowNewTarget <> nil then
+    AHeap.MarkValue(FArrowNewTarget);
+  if FHomeObject <> nil then
+    AHeap.MarkValue(FHomeObject);
+  if FFieldInitializer <> nil then
+    AHeap.MarkValue(FFieldInitializer);
+  if FBoundTarget <> nil then
+    AHeap.MarkValue(FBoundTarget);
+  if FBoundThis <> nil then
+    AHeap.MarkValue(FBoundThis);
+  if FBoundArgs <> nil then
+    for I := 0 to FBoundArgs.Count - 1 do
+      AHeap.MarkValue(FBoundArgs.ValueAt(I));
+end;
+
+// Native/bound вызовы выполняются под native-depth, поэтому GC не может
+// прервать callback; script-вызов уходит в TJSFunctionHost.
+function TJSFunction.Call(const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  I: Integer;
+  Args: TJSValueList;
+begin
+  case FFunctionKind of
+    jfkNative:
+      begin
+        FHeap.EnterNative;
+        try
+          Result := FNative(AThis, AArgs, FUserData);
+          if Result = nil then
+            Result := FHeap.Undefined;
+        finally
+          FHeap.LeaveNative;
+        end;
+      end;
+    jfkBound:
+      begin
+        if FHost = nil then
+          raise EJSInternalError.Create('Bound function requires the VM');
+        FHeap.EnterNative;
+        try
+          Args := TJSValueList.Create;
+          try
+            for I := 0 to FBoundArgs.Count - 1 do
+              Args.AddValue(FBoundArgs.ValueAt(I));
+            if AArgs <> nil then
+              for I := 0 to AArgs.Count - 1 do
+                Args.AddValue(AArgs.ValueAt(I));
+            Result := FHost.CallScriptFunction(FBoundTarget, FBoundThis, Args);
+          finally
+            Args.Free;
+          end;
+        finally
+          FHeap.LeaveNative;
+        end;
+      end;
+  else
+  begin
+    if FHost = nil then
+      raise EJSInternalError.Create('Script function requires the VM');
+    Result := FHost.CallScriptFunction(Self, AThis, AArgs);
+  end;
+  end;
+end;
+
+// Конструктор создаёт объект с prototype функции и вызывает Call; bound
+// делегирует конструктору цели.
+function TJSFunction.Construct(AArgs: TJSValueList): TJSValue;
+var
+  ProtoVal: TJSValue;
+  Obj: TJSObject;
+  I: Integer;
+  Args: TJSValueList;
+  OldConstructing: Boolean;
+begin
+  if not FIsConstructor then
+    raise EJSThrow.Create('TypeError: value is not a constructor', nil, 0, 0);
+  if FFunctionKind = jfkBound then
+  begin
+    if FHost = nil then
+      raise EJSInternalError.Create('Bound function requires the VM');
+    Args := TJSValueList.Create;
+    try
+      for I := 0 to FBoundArgs.Count - 1 do
+        Args.AddValue(FBoundArgs.ValueAt(I));
+      if AArgs <> nil then
+        for I := 0 to AArgs.Count - 1 do
+          Args.AddValue(AArgs.ValueAt(I));
+      Exit(FHost.ConstructScriptFunction(FBoundTarget, Args));
+    finally
+      Args.Free;
+    end;
+  end;
+  ProtoVal := Get('prototype');
+  if ProtoVal is TJSObject then
+    Obj := FHeap.NewObject(TJSObject(ProtoVal))
+  else
+    Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  if FFunctionKind = jfkNative then
+  begin
+    OldConstructing := FHeap.NativeConstructing;
+    FHeap.NativeConstructing := True;
+    try
+      Result := Call(Obj, AArgs);
+    finally
+      FHeap.NativeConstructing := OldConstructing;
+    end;
+  end
+  else
+    Result := Call(Obj, AArgs);
+  if not Result.IsObject then
+    Result := Obj;
+end;
+
+constructor TJSArray.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AClassName: UnicodeString);
+begin
+  inherited Create(AHeap, APrototype, AClassName);
+  FLength := 0;
+  FLengthWritable := True;
+  FDense := True;
+  FElements := nil;
+end;
+
+destructor TJSArray.Destroy;
+begin
+  if FElements <> nil then
+    Heap.NoteMemory(-Int64(FElements.Count) * SizeOf(Pointer));
+  FElements.Free;
+  inherited Destroy;
+end;
+
+// Dense -> sparse: переносим существующие элементы в property map. Holes
+// остаются отсутствующими свойствами, length не меняется.
+procedure TJSArray.MaterializeElements;
+var
+  I: Integer;
+  V: TJSValue;
+begin
+  if not FDense then
+    Exit;
+  if FElements = nil then
+  begin
+    FDense := False;
+    Exit;
+  end;
+  for I := 0 to FElements.Count - 1 do
+  begin
+    if I >= FLength then
+      Break;
+    V := FElements.ValueAt(I);
+    if V <> nil then
+      FProperties.Put(TJSProperty.CreateData(
+        UnicodeString(IntToStr(I)), V, True, True, True));
+  end;
+  Heap.NoteMemory(-Int64(FElements.Count) * SizeOf(Pointer));
+  FElements.Free;
+  FElements := nil;
+  FDense := False;
+end;
+
+// Используется TJSArguments: arguments имеет собственные mapped-индексы и
+// не должен попадать в dense-путь TJSArray.
+procedure TJSArray.DisableDenseStorage;
+begin
+  MaterializeElements;
+  FDense := False;
+end;
+
+constructor TJSArrayIterator.Create(AHeap: TJSHeap; const ATarget: TJSValue);
+begin
+  inherited Create(AHeap, AHeap.ObjectPrototype, 'Array Iterator');
+  Target := ATarget;
+  Index := 0;
+  Done := False;
+end;
+
+procedure TJSArrayIterator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Target <> nil then
+    AHeap.MarkValue(Target);
+end;
+
+// Возвращает iterator для Array/String/array-like по внутреннему Symbol.iterator.
+function TJSHeap.NewArrayIterator(const ATarget: TJSValue): TJSObject;
+var
+  Iter: TJSArrayIterator;
+  Fn: TJSFunction;
+begin
+  Iter := TJSArrayIterator.Create(Self, ATarget);
+  Register(Iter);
+  Fn := NewNativeFunction('next', 0, @ArrayIteratorNext, Iter);
+  Iter.DefineDataProperty('next', Fn, True, False, True);
+  if FSymbolIterator <> nil then
+    Iter.DefineDataProperty(FSymbolIterator.StringValue,
+      NewNativeFunction('', 0, @ArrayIteratorSelf, Iter), True, False, True);
+  Result := Iter;
+end;
+
+function TJSHeap.ArrayIteratorMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if AThis.IsUndefined or AThis.IsNull then
+    raise EJSThrow.Create('TypeError: cannot iterate null/undefined', nil, 0, 0);
+  Result := NewArrayIterator(AThis);
+end;
+
+function TJSHeap.ArrayIteratorSelf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
+function TJSHeap.ArrayIteratorNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Iter: TJSArrayIterator;
+  V: TJSValue;
+  N: Double;
+  Len: Int64;
+  Res: TJSObject;
+begin
+  Iter := TJSArrayIterator(AUserData);
+  V := Undefined;
+  if not Iter.Done then
+  begin
+    Len := 0;
+    if Iter.Target.IsString then
+      Len := Length(Iter.Target.StringValue)
+    else if Iter.Target.IsObject then
+    begin
+      N := TJSObject(Iter.Target).Get('length').ToNumber;
+      if (not IsNaN(N)) and (not IsInfinite(N)) and (N > 0) then
+        Len := Trunc(N);
+    end;
+    if Iter.Index >= Len then
+      Iter.Done := True
+    else
+    begin
+      if Iter.Target.IsString then
+      begin
+        // String iterator выдаёт code points, а не отдельные UTF-16 units.
+        if (Iter.Index + 1 < Len) and
+          (Ord(Iter.Target.StringValue[Iter.Index + 1]) >= $D800) and
+          (Ord(Iter.Target.StringValue[Iter.Index + 1]) <= $DBFF) and
+          (Ord(Iter.Target.StringValue[Iter.Index + 2]) >= $DC00) and
+          (Ord(Iter.Target.StringValue[Iter.Index + 2]) <= $DFFF) then
+        begin
+          V := NewString(Copy(Iter.Target.StringValue, Iter.Index + 1, 2));
+          Inc(Iter.Index, 2);
+        end
+        else
+        begin
+          V := NewString(Copy(Iter.Target.StringValue, Iter.Index + 1, 1));
+          Inc(Iter.Index);
+        end;
+      end
+      else
+      begin
+        if TJSObject(Iter.Target).HasProperty(IntToStr(Iter.Index)) then
+          V := TJSObject(Iter.Target).Get(IntToStr(Iter.Index));
+        Inc(Iter.Index);
+      end;
+    end;
+  end;
+  Res := NewObject(ObjectPrototype);
+  Res.DefineDataProperty('value', V, True, True, True);
+  Res.DefineDataProperty('done', NewBoolean(Iter.Done), True, True, True);
+  Result := Res;
+end;
+
+function TJSArray.Get(const AName: UnicodeString): TJSValue;
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+    Exit(FHeap.NewNumber(FLength));
+  if FDense and JSArrayIndex(AName, Index) and (FElements <> nil) and
+    (Index >= 0) and (Index < FElements.Count) then
+  begin
+    Result := FElements.ValueAt(Index);
+    if Result <> nil then
+      Exit;
+  end;
+  Result := inherited Get(AName);
+end;
+
+function TJSArray.GetIndex(AIndex: Int64): TJSValue;
+begin
+  if FDense and (AIndex >= 0) and (AIndex < JSDenseArrayMaxLength) and
+    (FElements <> nil) and (AIndex < FElements.Count) then
+  begin
+    Result := FElements.ValueAt(AIndex);
+    if Result <> nil then
+      Exit;
+  end;
+  Result := inherited Get(UnicodeString(IntToStr(AIndex)));
+end;
+
+procedure TJSArray.Put(const AName: UnicodeString; AValue: TJSValue;
+  AThrow: Boolean);
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+  begin
+    if not FLengthWritable then
+    begin
+      if AThrow then
+        raise EJSThrow.Create('TypeError: array length is read-only', nil, 0, 0);
+      Exit;
+    end;
+    SetLengthValue(AValue, AThrow);
+    Exit;
+  end;
+  if JSArrayIndex(AName, Index) then
+  begin
+    if FDense then
+      PutIndex(Index, AValue, AThrow)
+    else
+    begin
+      // Существующий индекс может быть accessor-свойством (defineProperty):
+      // обычный Put соблюдает дескриптор и вызывает setter.
+      if GetOwnProperty(AName) <> nil then
+      begin
+        inherited Put(AName, AValue, AThrow);
+        Exit;
+      end;
+      inherited Put(AName, AValue, AThrow);
+      if (GetOwnProperty(AName) <> nil) and (Index >= FLength) then
+        FLength := Index + 1;
+    end;
+    Exit;
+  end;
+  // Неиндексное свойство после dense-элементов materialize-им, чтобы
+  // сохранить порядок индексов перед строковыми свойствами.
+  if FDense and (FElements <> nil) and (FElements.Count > 0) then
+    MaterializeElements;
+  inherited Put(AName, AValue, AThrow);
+end;
+
+procedure TJSArray.PutIndex(AIndex: Int64; AValue: TJSValue;
+  AThrow: Boolean);
+var
+  Name: UnicodeString;
+  Fallback: Boolean;
+  OldCount: Integer;
+begin
+  Fallback := (not FDense) or (AIndex < 0) or
+    (AIndex >= JSDenseArrayMaxLength);
+  if not Fallback then
+  begin
+    if FElements = nil then
+      FElements := TJSValueList.Create;
+    if not FExtensible then
+    begin
+      if AIndex >= FElements.Count then
+        Fallback := True
+      else if FElements.ValueAt(AIndex) = nil then
+        Fallback := True;
+    end;
+  end;
+  if Fallback then
+  begin
+    MaterializeElements;
+    Name := UnicodeString(IntToStr(AIndex));
+    inherited Put(Name, AValue, AThrow);
+    if (GetOwnProperty(Name) <> nil) and (AIndex >= FLength) then
+      FLength := AIndex + 1;
+    Exit;
+  end;
+  if AIndex >= FElements.Count then
+  begin
+    OldCount := FElements.Count;
+    Heap.NoteMemory(Int64(AIndex + 1 - OldCount) * SizeOf(Pointer));
+    FElements.Count := AIndex + 1;
+  end;
+  FElements.SetValueAt(AIndex, AValue);
+  if AIndex >= FLength then
+    FLength := AIndex + 1;
+end;
+
+// Проверка собственного dense-индекса для поиска по цепочке прототипов.
+function TJSArray.TryGetDenseIndex(const AName: UnicodeString;
+  out AValue: TJSValue): Boolean;
+var
+  Index: Int64;
+begin
+  AValue := nil;
+  if not FDense then
+    Exit(False);
+  if not JSArrayIndex(AName, Index) then
+    Exit(False);
+  if (FElements = nil) or (Index < 0) or (Index >= FElements.Count) then
+    Exit(False);
+  AValue := FElements.ValueAt(Index);
+  Result := AValue <> nil;
+end;
+
+function TJSArray.GetOwnProperty(const AName: UnicodeString): TJSProperty;
+var
+  Index: Int64;
+begin
+  if FDense and JSArrayIndex(AName, Index) then
+    MaterializeElements;
+  Result := inherited GetOwnProperty(AName);
+end;
+
+function TJSArray.GetProperties: TJSPropertyMap;
+begin
+  MaterializeElements;
+  Result := FProperties;
+end;
+
+function TJSArray.DefineDataProperty(const AName: UnicodeString;
+  AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
+var
+  Index: Int64;
+begin
+  if FDense and (JSArrayIndex(AName, Index) or
+    ((FElements <> nil) and (FElements.Count > 0))) then
+    MaterializeElements;
+  Result := inherited DefineDataProperty(AName, AValue, AWritable,
+    AEnumerable, AConfigurable);
+end;
+
+function TJSArray.DefineAccessorProperty(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+var
+  Index: Int64;
+begin
+  if FDense and (JSArrayIndex(AName, Index) or
+    ((FElements <> nil) and (FElements.Count > 0))) then
+    MaterializeElements;
+  Result := inherited DefineAccessorProperty(AName, AGetter, ASetter,
+    AEnumerable, AConfigurable);
+end;
+
+procedure TJSArray.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  V: TJSValue;
+begin
+  if FDense and (FElements <> nil) then
+    for I := 0 to FElements.Count - 1 do
+    begin
+      V := FElements.ValueAt(I);
+      if V <> nil then
+        AHeap.MarkValue(V);
+    end;
+  inherited TraceChildren(AHeap);
+end;
+
+function TJSArray.IsArrayObject: Boolean;
+begin
+  Result := True;
+end;
+
+function TJSArray.HasProperty(const AName: UnicodeString): Boolean;
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+    Exit(True);
+  if FDense and JSArrayIndex(AName, Index) and (FElements <> nil) and
+    (Index >= 0) and (Index < FElements.Count) and
+    (FElements.ValueAt(Index) <> nil) then
+    Exit(True);
+  Result := inherited HasProperty(AName);
+end;
+
+function TJSArray.DeleteProperty(const AName: UnicodeString;
+  AThrow: Boolean): Boolean;
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: cannot delete array length', nil, 0, 0);
+    Exit(False);
+  end;
+  if FDense and JSArrayIndex(AName, Index) then
+  begin
+    if (FElements <> nil) and (Index >= 0) and
+      (Index < FElements.Count) then
+      FElements.SetValueAt(Index, nil);
+    Exit(True);
+  end;
+  Result := inherited DeleteProperty(AName, AThrow);
+end;
+
+// ES5 ArraySetLength: при уменьшении идём от старших индексов вниз. Если
+// встречается non-configurable индекс, удаляются только элементы выше него,
+// length фиксируется на badIndex+1, затем AThrow решает — бросить TypeError.
+procedure TJSArray.SetLengthValue(const AValue: TJSValue; AThrow: Boolean);
+var
+  N: Double;
+  U: Cardinal;
+  NewLen, BadIndex, Index: Int64;
+  I: Integer;
+  P: TJSProperty;
+begin
+  N := AValue.ToNumber;
+  if IsNaN(N) or IsInfinite(N) then
+    raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
+  U := Cardinal(Trunc(N));
+  // Верхняя граница 2^32-1 проверяется явно: приведение к Cardinal не должно
+  // проскочить при переполнении.
+  if (N < 0) or (N > 4294967295.0) or (Double(U) <> N) then
+    raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
+  NewLen := Int64(U);
+  if FDense then
+  begin
+    if (NewLen < FLength) and (FElements <> nil) and
+      (FElements.Count > NewLen) then
+    begin
+      Heap.NoteMemory(-Int64(FElements.Count - NewLen) * SizeOf(Pointer));
+      FElements.Count := NewLen;
+    end;
+    FLength := NewLen;
+    Exit;
+  end;
+  if NewLen >= FLength then
+  begin
+    FLength := NewLen;
+    Exit;
+  end;
+
+  BadIndex := -1;
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if JSArrayIndex(P.Name, Index) and (Index >= NewLen) and
+      (not P.Configurable) and (Index > BadIndex) then
+      BadIndex := Index;
+  end;
+
+  if BadIndex >= 0 then
+  begin
+    for I := FProperties.Count - 1 downto 0 do
+    begin
+      P := FProperties.PropAt(I);
+      if JSArrayIndex(P.Name, Index) and (Index > BadIndex) then
+        FProperties.Delete(P.Name);
+    end;
+    FLength := BadIndex + 1;
+    if AThrow then
+      raise EJSThrow.Create(
+        'TypeError: cannot delete non-configurable array element', nil, 0, 0);
+    Exit;
+  end;
+
+  for I := FProperties.Count - 1 downto 0 do
+  begin
+    P := FProperties.PropAt(I);
+    if JSArrayIndex(P.Name, Index) and (Index >= NewLen) then
+      FProperties.Delete(P.Name);
+  end;
+  FLength := NewLen;
+end;
+
+function TJSStringList.NameAt(AIndex: Integer): UnicodeString;
+begin
+  Result := TJSStringEntry(List^[AIndex]).Name;
+end;
+
+function TJSStringList.AddName(const AName: UnicodeString): Integer;
+var
+  E: TJSStringEntry;
+begin
+  E := TJSStringEntry.Create;
+  E.Name := AName;
+  Result := inherited Add(Pointer(E));
+end;
+
+function TJSStringList.HasName(const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if NameAt(I) = AName then
+      Exit(True);
+  Result := False;
+end;
+
+const
+  JSBindingIndexThreshold = 8;
+
+function CompareBindingNameId(Item1, Item2: Pointer): Integer;
+var
+  A, B: TJSBinding;
+begin
+  A := TJSBinding(Item1);
+  B := TJSBinding(Item2);
+  if A.NameId < B.NameId then
+    Result := -1
+  else if A.NameId > B.NameId then
+    Result := 1
+  else
+    Result := 0;
+end;
+
+constructor TJSBinding.Create(const AName: UnicodeString; ANameId: Integer;
+  AValue: TJSValue; AMutable, AInitialized, ADeletable: Boolean);
+begin
+  inherited Create;
+  Name := AName;
+  NameId := ANameId;
+  Value := AValue;
+  Mutable := AMutable;
+  Initialized := AInitialized;
+  Deletable := ADeletable;
+end;
+
+constructor TJSBindingList.Create;
+begin
+  inherited Create;
+  FIndex := nil;
+end;
+
+destructor TJSBindingList.Destroy;
+begin
+  FIndex.Free;
+  inherited Destroy;
+end;
+
+function TJSBindingList.BindingAt(AIndex: Integer): TJSBinding;
+begin
+  Result := TJSBinding(List^[AIndex]);
+end;
+
+function TJSBindingList.IndexLowerBound(AId: Integer): Integer;
+var
+  Lo, Hi, Mid: Integer;
+  P: PPointerList;
+begin
+  Lo := 0;
+  Hi := FIndex.Count;
+  P := FIndex.List;
+  while Lo < Hi do
+  begin
+    Mid := (Lo + Hi) shr 1;
+    if TJSBinding(P^[Mid]).NameId < AId then
+      Lo := Mid + 1
+    else
+      Hi := Mid;
+  end;
+  Result := Lo;
+end;
+
+// Индекс сортируется по NameId только при переходе через порог, дальше
+// поддержание идёт вставкой. Это важно для CreateMutableBinding: он вызывает
+// Find перед каждым Add, и ленивая перестройка была бы O(n^2 log n).
+procedure TJSBindingList.BuildIndex;
+var
+  I: Integer;
+begin
+  if FIndex = nil then
+    FIndex := TList.Create;
+  FIndex.Clear;
+  for I := 0 to Count - 1 do
+    FIndex.Add(Pointer(BindingAt(I)));
+  FIndex.Sort(@CompareBindingNameId);
+end;
+
+procedure TJSBindingList.InsertIndex(ABinding: TJSBinding);
+var
+  Pos: Integer;
+begin
+  Pos := IndexLowerBound(ABinding.NameId);
+  FIndex.Insert(Pos, Pointer(ABinding));
+end;
+
+function TJSBindingList.FindById(AId: Integer): TJSBinding;
+var
+  I, Lo: Integer;
+  B: TJSBinding;
+  P: PPointerList;
+begin
+  if FIndex = nil then
+  begin
+    for I := 0 to Count - 1 do
+    begin
+      Result := BindingAt(I);
+      if Result.NameId = AId then
+        Exit;
+    end;
+    Exit(nil);
+  end;
+
+  Lo := IndexLowerBound(AId);
+  if Lo >= FIndex.Count then
+    Exit(nil);
+  P := FIndex.List;
+  B := TJSBinding(P^[Lo]);
+  if B.NameId = AId then
+    Result := B
+  else
+    Result := nil;
+end;
+
+function TJSBindingList.Find(const AName: UnicodeString): TJSBinding;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := BindingAt(I);
+    if Result.Name = AName then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+procedure TJSBindingList.AddBinding(ABinding: TJSBinding);
+begin
+  inherited Add(Pointer(ABinding));
+  if FIndex <> nil then
+    InsertIndex(ABinding)
+  else if Count >= JSBindingIndexThreshold then
+    BuildIndex;
+end;
+
+procedure TJSBindingList.RemoveBinding(ABinding: TJSBinding);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(ABinding));
+  if I >= 0 then
+    Delete(I);
+  if FIndex <> nil then
+    FIndex.Remove(Pointer(ABinding));
+  if (FIndex <> nil) and (Count < JSBindingIndexThreshold) then
+  begin
+    FIndex.Free;
+    FIndex := nil;
+  end;
+end;
+
+constructor TJSEnv.CreateDeclarative(AHeap: TJSHeap; AOuter: TJSEnv);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FOuter := AOuter;
+  FKind := jekDeclarative;
+  FBindings := TJSBindingList.Create;
+  FObject := nil;
+  FMark := False;
+  FVersion := 0;
+end;
+
+constructor TJSEnv.CreateObjectEnv(AHeap: TJSHeap; AObject: TJSObject;
+  AOuter: TJSEnv);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FOuter := AOuter;
+  FKind := jekObject;
+  FBindings := TJSBindingList.Create;
+  FObject := AObject;
+  FMark := False;
+  FVersion := 0;
+end;
+
+constructor TJSEnv.CreateGlobal(AHeap: TJSHeap; AGlobal: TJSObject);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FOuter := nil;
+  FKind := jekGlobal;
+  FBindings := TJSBindingList.Create;
+  FObject := AGlobal;
+  FMark := False;
+  FVersion := 0;
+end;
+
+destructor TJSEnv.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FBindings.Count - 1 do
+  begin
+    if FHeap <> nil then
+      FHeap.NoteMemory(-(FBindings.BindingAt(I).InstanceSize +
+        Length(FBindings.BindingAt(I).Name) * SizeOf(WideChar) + 32));
+    FBindings.BindingAt(I).Free;
+  end;
+  FBindings.Free;
+  inherited Destroy;
+end;
+
+// Окружение удерживает внешнюю цепочку, объект with/global и значения binding-ов.
+procedure TJSEnv.Trace(AHeap: TJSHeap);
+var
+  I: Integer;
+  B: TJSBinding;
+begin
+  if FOuter <> nil then
+    AHeap.MarkEnv(FOuter);
+  if FObject <> nil then
+    AHeap.MarkValue(FObject);
+  for I := 0 to FBindings.Count - 1 do
+  begin
+    B := FBindings.BindingAt(I);
+    if B.Value <> nil then
+      AHeap.MarkValue(B.Value);
+  end;
+end;
+
+function TJSEnv.HasOwnBindingId(AId: Integer): Boolean;
+var
+  Name: UnicodeString;
+begin
+  if FObject <> nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    if FObject.HasProperty(Name) then
+      Exit(True);
+  end;
+  Result := FBindings.FindById(AId) <> nil;
+end;
+
+function TJSEnv.HasOwnBinding(const AName: UnicodeString): Boolean;
+begin
+  Result := HasOwnBindingId(FHeap.Names.InternName(AName));
+end;
+
+function TJSEnv.BindingCount: Integer;
+begin
+  Result := FBindings.Count;
+end;
+
+function TJSEnv.BindingAt(AIndex: Integer): TJSBinding;
+begin
+  Result := FBindings.BindingAt(AIndex);
+end;
+
+// Разрешение по цепочке Outer с возвратом найденного declarative binding-а.
+// Для object-env (global/with) ABinding = nil: вызывающий работает через
+// BindingObject. Это убирает повторный Find после ResolveBinding.
+function TJSEnv.ResolveBindingEx(AId: Integer;
+  out ABinding: TJSBinding): TJSEnv;
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  ABinding := nil;
+  E := Self;
+  while E <> nil do
+  begin
+    if E.FObject <> nil then
+    begin
+      Name := E.FHeap.Names.NameForId(AId);
+      if E.FObject.HasProperty(Name) then
+        Exit(E);
+    end;
+    B := E.FBindings.FindById(AId);
+    if B <> nil then
+    begin
+      ABinding := B;
+      Exit(E);
+    end;
+    E := E.FOuter;
+  end;
+  Result := nil;
+end;
+
+function TJSEnv.ResolveBindingId(AId: Integer): TJSEnv;
+var
+  B: TJSBinding;
+begin
+  Result := ResolveBindingEx(AId, B);
+end;
+
+function TJSEnv.ResolveBinding(const AName: UnicodeString): TJSEnv;
+begin
+  Result := ResolveBindingId(FHeap.Names.InternName(AName));
+end;
+
+// Чтение binding-а с учётом object-env (глобальный объект/with) и
+// неинициализированных переменных (TDZ/hoisting).
+function TJSEnv.GetBindingValueId(AId: Integer; AStrict: Boolean): TJSValue;
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  E := ResolveBindingEx(AId, B);
+  if E = nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) +
+      ' is not defined', nil, 0, 0);
+  end;
+  if B <> nil then
+  begin
+    if not B.Initialized then
+    begin
+      Name := FHeap.Names.NameForId(AId);
+      raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) +
+        ' is not defined', nil, 0, 0);
+    end;
+    Exit(B.Value);
+  end;
+  if E.FObject <> nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    Exit(E.FObject.Get(Name));
+  end;
+  raise EJSInternalError.Create('GetBindingValue: missing binding');
+end;
+
+function TJSEnv.GetBindingValue(const AName: UnicodeString;
+  AStrict: Boolean): TJSValue;
+begin
+  Result := GetBindingValueId(FHeap.Names.InternName(AName), AStrict);
+end;
+
+// Чтение/запись именно в этом environment record (Reference уже сохранён).
+// Нужно для with/eval: повторный ResolveBinding мог бы выбрать другой binding.
+function TJSEnv.GetResolvedBindingValueId(AId: Integer;
+  AStrict: Boolean): TJSValue;
+var
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  if FObject <> nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    if FObject.HasProperty(Name) then
+      Exit(FObject.Get(Name));
+  end;
+  B := FBindings.FindById(AId);
+  if (B = nil) or (not B.Initialized) then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) +
+      ' is not defined', nil, 0, 0);
+  end;
+  Result := B.Value;
+end;
+
+function TJSEnv.GetResolvedBindingValue(const AName: UnicodeString;
+  AStrict: Boolean): TJSValue;
+begin
+  Result := GetResolvedBindingValueId(FHeap.Names.InternName(AName), AStrict);
+end;
+
+procedure TJSEnv.SetResolvedBindingId(AId: Integer; AValue: TJSValue;
+  AStrict: Boolean);
+var
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  if FObject <> nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    FObject.Put(Name, AValue, AStrict);
+    Exit;
+  end;
+  B := FBindings.FindById(AId);
+  if B = nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) +
+      ' is not defined', nil, 0, 0);
+  end;
+  if not B.Initialized then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    raise EJSThrow.Create('ReferenceError: cannot access ' + AnsiString(Name) +
+      ' before initialization', nil, 0, 0);
+  end;
+  if not B.Mutable then
+    raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
+  B.Value := AValue;
+end;
+
+procedure TJSEnv.SetResolvedBinding(const AName: UnicodeString;
+  AValue: TJSValue; AStrict: Boolean);
+begin
+  SetResolvedBindingId(FHeap.Names.InternName(AName), AValue, AStrict);
+end;
+
+// Присваивание в найденный binding; для object-env используется Put, для
+// отсутствующего имени — глобальный объект (non-strict) или ReferenceError.
+procedure TJSEnv.SetMutableBindingId(AId: Integer; AValue: TJSValue;
+  AStrict: Boolean);
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  E := ResolveBindingEx(AId, B);
+  if E = nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    if AStrict then
+      raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) + ' is not defined',
+        nil, 0, 0);
+    if (FHeap <> nil) and (FHeap.Global <> nil) then
+    begin
+      FHeap.Global.Put(Name, AValue, False);
+      Exit;
+    end;
+    raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) + ' is not defined',
+      nil, 0, 0);
+  end;
+  if B <> nil then
+  begin
+    if not B.Initialized then
+    begin
+      Name := FHeap.Names.NameForId(AId);
+      raise EJSThrow.Create('ReferenceError: cannot access ' + AnsiString(Name) +
+        ' before initialization', nil, 0, 0);
+    end;
+    if B.Mutable then
+      B.Value := AValue
+    else
+      raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
+    Exit;
+  end;
+  if E.FObject <> nil then
+  begin
+    Name := FHeap.Names.NameForId(AId);
+    E.FObject.Put(Name, AValue, AStrict);
+    Exit;
+  end;
+  raise EJSInternalError.Create('SetMutableBinding: missing binding');
+end;
+
+procedure TJSEnv.SetMutableBinding(const AName: UnicodeString; AValue: TJSValue;
+  AStrict: Boolean);
+begin
+  SetMutableBindingId(FHeap.Names.InternName(AName), AValue, AStrict);
+end;
+
+function TJSEnv.DeleteBindingId(AId: Integer): Boolean;
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Name: UnicodeString;
+begin
+  E := ResolveBindingEx(AId, B);
+  if E = nil then
+    Exit(True);
+  if B = nil then
+  begin
+    if E.FObject <> nil then
+    begin
+      Name := FHeap.Names.NameForId(AId);
+      Exit(E.FObject.DeleteProperty(Name, False));
+    end;
+    Exit(True);
+  end;
+  if not B.Deletable then
+    Exit(False);
+  E.FBindings.RemoveBinding(B);
+  Inc(E.FVersion);
+  E.FHeap.NoteMemory(-(B.InstanceSize + Length(B.Name) * SizeOf(WideChar) + 32));
+  B.Free;
+  Result := True;
+end;
+
+function TJSEnv.DeleteBinding(const AName: UnicodeString): Boolean;
+begin
+  Result := DeleteBindingId(FHeap.Names.InternName(AName));
+end;
+
+// Возвращает существующий binding или создаёт неинициализированный; значение
+// появляется позже (hoisting/параметры/var).
+function TJSEnv.CreateMutableBindingId(AId: Integer;
+  ADeletable: Boolean): TJSBinding;
+var
+  Name: UnicodeString;
+begin
+  Result := FBindings.FindById(AId);
+  if Result <> nil then
+    Exit;
+  Name := FHeap.Names.NameForId(AId);
+  Result := TJSBinding.Create(Name, AId, FHeap.Undefined, True, False, ADeletable);
+  try
+    FHeap.NoteMemory(Result.InstanceSize + Length(Name) * SizeOf(WideChar) + 32);
+  except
+    Result.Free;
+    raise;
+  end;
+  FBindings.AddBinding(Result);
+  Inc(FVersion);
+end;
+
+function TJSEnv.CreateMutableBinding(const AName: UnicodeString;
+  ADeletable: Boolean): TJSBinding;
+begin
+  Result := CreateMutableBindingId(FHeap.Names.InternName(AName), ADeletable);
+end;
+
+// Инициализация lexical binding в точке let/const объявления.
+procedure TJSEnv.InitializeBindingId(AId: Integer; AValue: TJSValue);
+var
+  B: TJSBinding;
+  E: TJSEnv;
+begin
+  E := ResolveBindingEx(AId, B);
+  if E = nil then
+    raise EJSInternalError.Create('InitializeBinding: binding not found');
+  if B = nil then
+    raise EJSInternalError.Create('InitializeBinding: not a lexical binding');
+  B.Value := AValue;
+  B.Initialized := True;
+end;
+
+procedure TJSEnv.InitializeBinding(const AName: UnicodeString;
+  AValue: TJSValue);
+begin
+  InitializeBindingId(FHeap.Names.InternName(AName), AValue);
+end;
+
+function TJSEnvList.EnvAt(AIndex: Integer): TJSEnv;
+begin
+  Result := TJSEnv(Items[AIndex]);
+end;
+
+procedure TJSEnvList.SetEnvAt(AIndex: Integer; AEnv: TJSEnv);
+begin
+  Items[AIndex] := Pointer(AEnv);
+end;
+
+procedure TJSEnvList.AddEnv(AEnv: TJSEnv);
+begin
+  inherited Add(Pointer(AEnv));
+end;
+
+function TJSProtectedList.EntryAt(AIndex: Integer): TJSProtection;
+begin
+  Result := TJSProtection(Items[AIndex]);
+end;
+
+procedure TJSProtectedList.AddEntry(AEntry: TJSProtection);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
+function TJSProtectedList.Find(Token: Int64): TJSProtection;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := EntryAt(I);
+    if Result.Token = Token then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+procedure TJSProtectedList.RemoveEntry(AEntry: TJSProtection);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(AEntry));
+  if I >= 0 then
+    Delete(I);
+end;
+
+constructor TJSHeap.Create;
+begin
+  inherited Create;
+  FValues := TJSValueList.Create;
+  FEnvs := TJSEnvList.Create;
+  FNames := TJSNameTable.Create;
+  FFreeValues := TJSValueList.Create;
+  FQuarantine := TJSValueList.Create;
+  FDebugLifetime := False;
+  FProtected := TJSProtectedList.Create;
+  FMarkValues := TJSValueList.Create;
+  FMarkEnvs := TJSEnvList.Create;
+  FUndefined := TJSValue.Create(jvkUndefined);
+  FValues.AddValue(FUndefined);
+  FNull := TJSValue.Create(jvkNull);
+  FValues.AddValue(FNull);
+  FTrue := TJSValue.Create(jvkBoolean);
+  FTrue.FBoolValue := True;
+  FValues.AddValue(FTrue);
+  FFalse := TJSValue.Create(jvkBoolean);
+  FFalse.FBoolValue := False;
+  FValues.AddValue(FFalse);
+  FGlobal := nil;
+  FObjectPrototype := nil;
+  FFunctionPrototype := nil;
+  FArrayPrototype := nil;
+  FStringPrototype := nil;
+  FNumberPrototype := nil;
+  FBooleanPrototype := nil;
+  FRegExpPrototype := nil;
+  FNextProtectToken := 0;
+  FNextPrivateId := 0;
+  FNextSymbolId := 0;
+  FSymbolIterator := nil;
+  FNativeConstructing := False;
+  FAllocSinceGC := 0;
+  FGCThreshold := 100000;
+  FGCMinThreshold := 10000;
+  FCollections := 0;
+  FLastCollected := 0;
+  FNativeDepth := 0;
+  FCollecting := False;
+  FGCRequested := False;
+  FAutoGC := True;
+  FOnMarkRoots := nil;
+  FMemoryLimit := 0;
+  FUsedMemory := 0;
+  FPeakMemory := 0;
+  FSymbolIterator := NewSymbol('Symbol.iterator');
+end;
+
+// Уникальный идентификатор private-класса в пределах heap: нужен для
+// непересекающихся storage/brand-ключей разных классов и компиляций.
+function TJSHeap.NewPrivateId: Int64;
+begin
+  Inc(FNextPrivateId);
+  Result := FNextPrivateId;
+end;
+
+destructor TJSHeap.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FProtected.Count - 1 do
+    FProtected.EntryAt(I).Free;
+  FProtected.Free;
+  FMarkValues.Free;
+  FMarkEnvs.Free;
+  for I := 0 to FEnvs.Count - 1 do
+    FEnvs.EnvAt(I).Free;
+  FEnvs.Free;
+  for I := 0 to FValues.Count - 1 do
+    FValues.ValueAt(I).Free;
+  FValues.Free;
+  for I := 0 to FFreeValues.Count - 1 do
+    FFreeValues.ValueAt(I).Free;
+  FFreeValues.Free;
+  for I := 0 to FQuarantine.Count - 1 do
+    FQuarantine.ValueAt(I).Free;
+  FQuarantine.Free;
+  FNames.Free;
+  inherited Destroy;
+end;
+
+// Счётчик аллокаций задаёт адаптивный порог; сама сборка выполняется только
+// в безопасной точке VM или вручную.
+// Пока выполняется нативный callback (включая геттеры/сеттеры и builtins),
+// сборка запрещена: его временные TJSValue не перечислены в корнях VM.
+procedure TJSHeap.EnterNative;
+begin
+  Inc(FNativeDepth);
+end;
+
+procedure TJSHeap.LeaveNative;
+begin
+  Dec(FNativeDepth);
+  {$IFDEF DEBUG_GC}
+  if FNativeDepth < 0 then
+    raise EJSInternalError.Create('GC: native depth underflow');
+  {$ENDIF}
+  if FNativeDepth < 0 then
+    FNativeDepth := 0;
+end;
+
+procedure TJSHeap.NoteAllocation;
+begin
+  if not FAutoGC then
+    Exit;
+  Inc(FAllocSinceGC);
+  if (FGCThreshold > 0) and (FAllocSinceGC >= FGCThreshold) then
+    FGCRequested := True;
+end;
+
+// Приблизительный учёт JS-heap: значения/строки, env, свойства, bindings и
+// dense-слоты. Байт-код и host-память сюда не входят.
+function TJSHeap.EstimateValueMemory(AValue: TJSValue): Int64;
+begin
+  Result := AValue.InstanceSize + 64;
+  if AValue.Kind = jvkString then
+    Inc(Result, Length(AValue.StringValue) * SizeOf(WideChar));
+end;
+
+function TJSHeap.EstimateEnvMemory(AEnv: TJSEnv): Int64;
+begin
+  Result := AEnv.InstanceSize + 64;
+end;
+
+procedure TJSHeap.SetMemoryLimit(AValue: Int64);
+begin
+  if AValue < 0 then
+    raise EArgumentException.Create('MemoryLimit must be >= 0');
+  FMemoryLimit := AValue;
+end;
+
+procedure TJSHeap.NoteMemory(ADelta: Int64);
+begin
+  if ADelta = 0 then
+    Exit;
+  if ADelta > 0 then
+  begin
+    if (FMemoryLimit > 0) and
+      ((FUsedMemory > FMemoryLimit) or
+       (ADelta > FMemoryLimit - FUsedMemory)) then
+      raise EJSMemoryLimitExceeded.CreateFmt(
+        'memory limit exceeded (%d bytes)', [FMemoryLimit]);
+    Inc(FUsedMemory, ADelta);
+    if FUsedMemory > FPeakMemory then
+      FPeakMemory := FUsedMemory;
+  end
+  else
+  begin
+    Dec(FUsedMemory, -ADelta);
+    if FUsedMemory < 0 then
+      FUsedMemory := 0;
+  end;
+end;
+
+procedure TJSHeap.Register(AValue: TJSValue);
+var
+  Mem: Int64;
+begin
+  {$IFDEF DEBUG_GC}
+  if FCollecting then
+    raise EJSInternalError.Create('GC: value allocation during collection');
+  {$ENDIF}
+  Mem := EstimateValueMemory(AValue);
+  try
+    NoteMemory(Mem);
+  except
+    AValue.Free;
+    raise;
+  end;
+  FValues.AddValue(AValue);
+  NoteAllocation;
+end;
+
+procedure TJSHeap.RegisterEnv(AEnv: TJSEnv);
+var
+  Mem: Int64;
+begin
+  {$IFDEF DEBUG_GC}
+  if FCollecting then
+    raise EJSInternalError.Create('GC: environment allocation during collection');
+  {$ENDIF}
+  Mem := EstimateEnvMemory(AEnv);
+  try
+    NoteMemory(Mem);
+  except
+    AEnv.Free;
+    raise;
+  end;
+  FEnvs.AddEnv(AEnv);
+  NoteAllocation;
+end;
+
+function TJSHeap.NewBoolean(AValue: Boolean): TJSValue;
+begin
+  if AValue then
+    Result := FTrue
+  else
+    Result := FFalse;
+end;
+
+// Примитивы переиспользуются из free-list: это снижает churn аллокатора,
+// но kind и строковое поле обязательно сбрасываются.
+function TJSHeap.NewNumber(const AValue: Double): TJSValue;
+begin
+  Result := FFreeValues.PopValue;
+  if Result = nil then
+    Result := TJSValue.Create(jvkNumber)
+  else
+  begin
+    Result.FKind := jvkNumber;
+    Result.FBoolValue := False;
+    Result.FStringValue := '';
+    Result.FMark := False;
+  end;
+  Result.FAlive := True;
+  Result.FNumberValue := AValue;
+  Register(Result);
+end;
+
+function TJSHeap.NewString(const AValue: UnicodeString): TJSValue;
+begin
+  Result := FFreeValues.PopValue;
+  if Result = nil then
+    Result := TJSValue.Create(jvkString)
+  else
+  begin
+    Result.FKind := jvkString;
+    Result.FBoolValue := False;
+    Result.FNumberValue := 0;
+    Result.FMark := False;
+  end;
+  Result.FAlive := True;
+  Result.FStringValue := AValue;
+  Register(Result);
+end;
+
+function TJSHeap.NewSymbol(const ADescription: UnicodeString): TJSValue;
+begin
+  Inc(FNextSymbolId);
+  Result := TJSValue.Create(jvkSymbol);
+  Result.FStringValue := '@@symbol:' + IntToStr(FNextSymbolId);
+  Result.FNumberValue := FNextSymbolId;
+  Result.FSymbolDesc := ADescription;
+  Register(Result);
+end;
+
+function TJSHeap.NewObject(APrototype: TJSObject): TJSObject;
+begin
+  Result := TJSObject.Create(Self, APrototype, 'Object');
+  Register(Result);
+end;
+
+function TJSHeap.NewObjectWithClass(APrototype: TJSObject;
+  const AClassName: UnicodeString): TJSObject;
+begin
+  Result := TJSObject.Create(Self, APrototype, AClassName);
+  Register(Result);
+end;
+
+function TJSHeap.NewArray(APrototype: TJSObject): TJSArray;
+begin
+  Result := TJSArray.Create(Self, APrototype);
+  Register(Result);
+end;
+
+function TJSHeap.NewStringObject(const AValue: UnicodeString): TJSStringObject;
+var
+  I: Integer;
+begin
+  Result := TJSStringObject.Create(Self, FStringPrototype, AValue);
+  Register(Result);
+  Result.DefineDataProperty('length', NewNumber(Length(AValue)), False, False,
+    False);
+  for I := 1 to Length(AValue) do
+    Result.DefineDataProperty(IntToStr(I - 1), NewString(Copy(AValue, I, 1)),
+      False, True, False);
+end;
+
+function TJSHeap.NewNumberObject(const AValue: Double): TJSNumberObject;
+begin
+  Result := TJSNumberObject.Create(Self, FNumberPrototype, AValue);
+  Register(Result);
+end;
+
+function TJSHeap.NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
+begin
+  Result := TJSBooleanObject.Create(Self, FBooleanPrototype, AValue);
+  Register(Result);
+end;
+
+function TJSHeap.NewNativeFunction(const AName: UnicodeString;
+  ALength: Integer; ACallback: TJSFunctionCallback;
+  AUserData: Pointer): TJSFunction;
+begin
+  Result := TJSFunction.CreateNative(Self, AName, ALength, ACallback, AUserData);
+  Register(Result);
+end;
+
+function TJSHeap.RestrictedFunctionThrower(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  raise EJSThrow.Create('TypeError: restricted function property', nil, 0, 0);
+end;
+
+// Примитив только помечается, объект дополнительно ставится в worklist для
+// обхода его детей.
+procedure TJSHeap.MarkValue(AValue: TJSValue);
+begin
+  if (AValue = nil) or AValue.FMark then
+    Exit;
+  AValue.FMark := True;
+  if AValue.IsObject then
+    FMarkValues.AddValue(AValue);
+end;
+
+// Окружения обходятся отдельным worklist-ом: у них нет Kind-а TJSValue.
+procedure TJSHeap.MarkEnv(AEnv: TJSEnv);
+begin
+  if (AEnv = nil) or AEnv.FMark then
+    Exit;
+  AEnv.FMark := True;
+  FMarkEnvs.AddEnv(AEnv);
+end;
+
+// Фиксированные корни heap и значения, защищённые хостом через Protect.
+procedure TJSHeap.MarkFixedRoots;
+var
+  I: Integer;
+begin
+  MarkValue(FUndefined);
+  MarkValue(FNull);
+  MarkValue(FTrue);
+  MarkValue(FFalse);
+  MarkValue(FGlobal);
+  MarkValue(FObjectPrototype);
+  MarkValue(FFunctionPrototype);
+  MarkValue(FArrayPrototype);
+  MarkValue(FStringPrototype);
+  MarkValue(FNumberPrototype);
+  MarkValue(FBooleanPrototype);
+  MarkValue(FRegExpPrototype);
+  MarkValue(FSymbolIterator);
+  for I := 0 to FProtected.Count - 1 do
+    MarkValue(FProtected.EntryAt(I).Value);
+  if FDebugLifetime then
+    for I := 0 to FQuarantine.Count - 1 do
+      MarkValue(FQuarantine.ValueAt(I));
+end;
+
+// Обход продолжается, пока оба worklist-а не опустеют: TraceChildren и
+// TJSEnv.Trace могут добавлять новые значения и окружения.
+procedure TJSHeap.ProcessMarkWork;
+var
+  V: TJSValue;
+  E: TJSEnv;
+begin
+  repeat
+    while FMarkValues.Count > 0 do
+    begin
+      V := FMarkValues.PopValue;
+      V.TraceChildren(Self);
+    end;
+    while FMarkEnvs.Count > 0 do
+    begin
+      E := FMarkEnvs.EnvAt(FMarkEnvs.Count - 1);
+      FMarkEnvs.Delete(FMarkEnvs.Count - 1);
+      E.Trace(Self);
+    end;
+  until (FMarkValues.Count = 0) and (FMarkEnvs.Count = 0);
+end;
+
+// Уплотняет арену. Неживые примитивы уходят в ограниченный free-list,
+// объекты и окружения освобождаются деструкторами.
+function TJSHeap.Sweep: Int64;
+var
+  I, WritePos: Integer;
+  V: TJSValue;
+  E: TJSEnv;
+begin
+  Result := 0;
+  WritePos := 0;
+  for I := 0 to FValues.Count - 1 do
+  begin
+    V := FValues.ValueAt(I);
+    if V.FMark then
+    begin
+      V.FMark := False;
+      if WritePos <> I then
+        FValues.SetValueAt(WritePos, V);
+      Inc(WritePos);
+    end
+    else
+    begin
+      Inc(Result);
+      if FDebugLifetime then
+      begin
+        V.FMark := False;
+        V.FAlive := False;
+        FQuarantine.AddValue(V);
+      end
+      else
+      begin
+        NoteMemory(-EstimateValueMemory(V));
+        V.FAlive := False;
+        if V.IsObject then
+          V.Free
+        else
+        begin
+          V.FMark := False;
+          if FFreeValues.Count < 10000 then
+          begin
+            V.FKind := jvkUndefined;
+            V.FBoolValue := False;
+            V.FNumberValue := 0;
+            V.FStringValue := '';
+            FFreeValues.AddValue(V);
+          end
+          else
+            V.Free;
+        end;
+      end;
+    end;
+  end;
+  while FValues.Count > WritePos do
+    FValues.Delete(FValues.Count - 1);
+
+  WritePos := 0;
+  for I := 0 to FEnvs.Count - 1 do
+  begin
+    E := FEnvs.EnvAt(I);
+    if E.FMark then
+    begin
+      E.FMark := False;
+      if WritePos <> I then
+        FEnvs.SetEnvAt(WritePos, E);
+      Inc(WritePos);
+    end
+    else
+    begin
+      Inc(Result);
+      NoteMemory(-EstimateEnvMemory(E));
+      E.Free;
+    end;
+  end;
+  while FEnvs.Count > WritePos do
+    FEnvs.Delete(FEnvs.Count - 1);
+
+  if FValues.Capacity > FValues.Count + 1024 then
+    FValues.Capacity := FValues.Count + 16;
+  if FEnvs.Capacity > FEnvs.Count + 1024 then
+    FEnvs.Capacity := FEnvs.Count + 16;
+  if FMarkValues.Count = 0 then
+    FMarkValues.Capacity := 16;
+  if FMarkEnvs.Count = 0 then
+    FMarkEnvs.Capacity := 16;
+end;
+
+// Защита — обычный GC-корень; токен уникален и снимается только своим
+// Unprotect, поэтому вложенные защиты независимы.
+function TJSHeap.Protect(AValue: TJSValue): Int64;
+var
+  Entry: TJSProtection;
+begin
+  if AValue = nil then
+    raise EArgumentException.Create('Protect: value is nil');
+  AValue.CheckAlive;
+  Inc(FNextProtectToken);
+  Entry := TJSProtection.Create;
+  Entry.Token := FNextProtectToken;
+  Entry.Value := AValue;
+  FProtected.AddEntry(Entry);
+  Result := Entry.Token;
+end;
+
+procedure TJSHeap.Unprotect(AToken: Int64);
+var
+  Entry: TJSProtection;
+begin
+  Entry := FProtected.Find(AToken);
+  if Entry = nil then
+    raise EArgumentException.CreateFmt('Unprotect: unknown token %d', [AToken]);
+  FProtected.RemoveEntry(Entry);
+  Entry.Free;
+end;
+
+function TJSHeap.ProtectedCount: Integer;
+begin
+  Result := FProtected.Count;
+end;
+
+// Полная stop-the-world сборка. После sweep порог пересчитывается от числа
+// выживших, чтобы не сканировать слишком часто при большом живом графе.
+function TJSHeap.CollectGarbage: Int64;
+var
+  Live, I: Integer;
+begin
+  if FCollecting or (FNativeDepth > 0) then
+    Exit(0);
+  FCollecting := True;
+  try
+    FMarkValues.Clear;
+    FMarkEnvs.Clear;
+    // Сбрасываем возможные метки от прерванной/предыдущей сборки, чтобы
+    // достижимость считалась с нуля.
+    for I := 0 to FValues.Count - 1 do
+      FValues.ValueAt(I).FMark := False;
+    for I := 0 to FEnvs.Count - 1 do
+      FEnvs.EnvAt(I).FMark := False;
+    for I := 0 to FQuarantine.Count - 1 do
+      FQuarantine.ValueAt(I).FMark := False;
+    MarkFixedRoots;
+    if Assigned(FOnMarkRoots) then
+      FOnMarkRoots(Self);
+    ProcessMarkWork;
+    Result := Sweep;
+    FAllocSinceGC := 0;
+    FGCRequested := False;
+    Inc(FCollections);
+    FLastCollected := Result;
+    Live := FValues.Count + FEnvs.Count;
+    if Live > (MaxInt div 2) then
+      FGCThreshold := MaxInt
+    else
+      FGCThreshold := Live * 2;
+    if FGCThreshold < FGCMinThreshold then
+      FGCThreshold := FGCMinThreshold;
+  finally
+    FCollecting := False;
+  end;
+end;
+
+function TJSHeap.LiveValueCount: Integer;
+begin
+  Result := FValues.Count;
+end;
+
+function TJSHeap.LiveEnvCount: Integer;
+begin
+  Result := FEnvs.Count;
+end;
+
+function TJSHeap.CollectionCount: Int64;
+begin
+  Result := FCollections;
+end;
+
+function TJSHeap.LastCollectedCount: Int64;
+begin
+  Result := FLastCollected;
+end;
+
+procedure TJSHeap.SetGCThreshold(AValue: Integer);
+begin
+  if AValue < 1 then
+    AValue := 1;
+  FGCThreshold := AValue;
+  if FAutoGC and (FAllocSinceGC >= FGCThreshold) then
+    FGCRequested := True;
+end;
+end.

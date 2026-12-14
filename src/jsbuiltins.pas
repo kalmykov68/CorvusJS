@@ -1,0 +1,486 @@
+unit jsbuiltins;
+{$mode objfpc}{$H+}
+
+{ jsbuiltins — базовые встроенные объекты и прототипы.
+  Назначение: создаёт Object.prototype, Function.prototype, Array.prototype,
+  конструкторы Object/Array/Function/Error и минимальные методы (toString,
+  valueOf, hasOwnProperty, generic push/pop/join, isArray, print).
+  Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
+  замыкания; порядок важен: Function.prototype создаётся до методов Object,
+  чтобы все функции наследовали call/apply/toString.
+  Связи: вызывается jsengine до jsstdlib/jsjson/jsdate/jsregex. }
+
+interface
+
+uses
+  SysUtils, Math, jscore;
+
+type
+  TJSBuiltins = class
+  private
+    FHeap: TJSHeap;
+    FGlobal: TJSObject;
+    FGlobalEnv: TJSEnv;
+    function EmptyFunction(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function PrintFunction(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ToObjectValue(const AValue: TJSValue): TJSObject;
+    function ObjectConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectToString(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectValueOf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function HasOwnProperty(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function IsPrototypeOf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function PropertyIsEnumerable(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayPush(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayPop(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayJoin(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayToString(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ArrayIsArray(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ErrorConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ErrorToString(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
+      ACallback: TJSFunctionCallback; ALength: Integer);
+    procedure DefineGlobal(const AName: AnsiString; AValue: TJSValue;
+      AWritable: Boolean; AConfigurable: Boolean = True);
+    function NewConstructor(const AName: AnsiString;
+      ACallback: TJSFunctionCallback; APrototype: TJSObject;
+      ALength: Integer): TJSFunction;
+    procedure SetupErrorType(const AName: AnsiString; APrototype,
+      AParentCtor: TJSObject);
+  public
+    constructor Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv; AGlobal: TJSObject);
+    procedure Setup;
+  end;
+
+implementation
+
+function BuiltinArrayLength(AObject: TJSObject): Int64;
+var
+  N, D: Double;
+begin
+  N := AObject.Get('length').ToNumber;
+  if (N <> N) or IsInfinite(N) or (N = 0) then
+    Exit(0);
+  D := Int(N);
+  D := D - Floor(D / 4294967296.0) * 4294967296.0;
+  if D < 0 then
+    D := D + 4294967296.0;
+  Result := Int64(Trunc(D));
+end;
+
+constructor TJSBuiltins.Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv;
+  AGlobal: TJSObject);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FGlobalEnv := AGlobalEnv;
+  FGlobal := AGlobal;
+end;
+
+// Методы прототипов: writable, non-enumerable, configurable.
+procedure TJSBuiltins.DefineMethod(AObject: TJSObject; const AName: AnsiString;
+  ACallback: TJSFunctionCallback; ALength: Integer);
+var
+  Fn: TJSFunction;
+begin
+  Fn := FHeap.NewNativeFunction(UnicodeString(AName), ALength, ACallback, nil);
+  AObject.DefineDataProperty(UnicodeString(AName), Fn, True, False, True);
+end;
+
+procedure TJSBuiltins.DefineGlobal(const AName: AnsiString; AValue: TJSValue;
+  AWritable: Boolean; AConfigurable: Boolean);
+begin
+  FGlobal.DefineDataProperty(UnicodeString(AName), AValue, AWritable, False,
+    AConfigurable);
+end;
+
+// Создаёт native-конструктор, связывает его с prototype и ставит обратный
+// constructor на прототип.
+function TJSBuiltins.NewConstructor(const AName: AnsiString;
+  ACallback: TJSFunctionCallback; APrototype: TJSObject;
+  ALength: Integer): TJSFunction;
+begin
+  Result := FHeap.NewNativeFunction(UnicodeString(AName), ALength, ACallback,
+    Pointer(APrototype));
+  Result.IsConstructor := True;
+  Result.DefineDataProperty('prototype', APrototype, False, False, False);
+  APrototype.DefineDataProperty('constructor', Result, True, False, True);
+end;
+
+procedure TJSBuiltins.SetupErrorType(const AName: AnsiString;
+  APrototype, AParentCtor: TJSObject);
+var
+  Proto: TJSObject;
+  Fn: TJSFunction;
+begin
+  Proto := FHeap.NewObject(APrototype);
+  Proto.DefineDataProperty('name', FHeap.NewString(UnicodeString(AName)),
+    True, False, True);
+  Proto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
+  DefineMethod(Proto, 'toString', @ErrorToString, 0);
+  Fn := NewConstructor(AName, @ErrorConstructor, Proto, 1);
+  // Конструкторы подтипов наследуют от Error (ES5 15.11.3).
+  Fn.Prototype := AParentCtor;
+  DefineGlobal(AName, Fn, True);
+end;
+
+// Порядок критичен: сначала Object.prototype и Function.prototype, затем
+// методы Object и только потом конструкторы остальных встроенных объектов.
+procedure TJSBuiltins.Setup;
+var
+  ObjProto, ArrProto, ErrProto: TJSObject;
+  FnProto: TJSFunction;
+  ObjCtor, ArrCtor, FnCtor: TJSFunction;
+  ErrCtor: TJSFunction;
+begin
+  ObjProto := FHeap.NewObject(nil);
+  FHeap.ObjectPrototype := ObjProto;
+
+  FnProto := FHeap.NewNativeFunction('', 0, @EmptyFunction, nil);
+  FnProto.Prototype := ObjProto;
+  FHeap.FunctionPrototype := FnProto;
+
+  DefineMethod(ObjProto, 'toString', @ObjectToString, 0);
+  DefineMethod(ObjProto, 'toLocaleString', @ObjectToString, 0);
+  DefineMethod(ObjProto, 'valueOf', @ObjectValueOf, 0);
+  DefineMethod(ObjProto, 'hasOwnProperty', @HasOwnProperty, 1);
+  DefineMethod(ObjProto, 'isPrototypeOf', @IsPrototypeOf, 1);
+  DefineMethod(ObjProto, 'propertyIsEnumerable', @PropertyIsEnumerable, 1);
+
+  ArrProto := FHeap.NewArray(ObjProto);
+  FHeap.ArrayPrototype := ArrProto;
+  DefineMethod(ArrProto, 'push', @ArrayPush, 1);
+  DefineMethod(ArrProto, 'pop', @ArrayPop, 0);
+  DefineMethod(ArrProto, 'join', @ArrayJoin, 1);
+  DefineMethod(ArrProto, 'toString', @ArrayToString, 0);
+
+  FGlobal.Prototype := ObjProto;
+  FHeap.Global := FGlobal;
+
+  DefineGlobal('undefined', FHeap.Undefined, False, False);
+  DefineGlobal('NaN', FHeap.NewNumber(NaN), False, False);
+  DefineGlobal('Infinity', FHeap.NewNumber(Infinity), False, False);
+  DefineGlobal('print', FHeap.NewNativeFunction('print', 1, @PrintFunction, nil),
+    True);
+
+  ObjCtor := NewConstructor('Object', @ObjectConstructor, ObjProto, 1);
+  DefineGlobal('Object', ObjCtor, True);
+
+  ArrCtor := NewConstructor('Array', @ArrayConstructor, ArrProto, 1);
+  ArrCtor.DefineDataProperty('isArray',
+    FHeap.NewNativeFunction('isArray', 1, @ArrayIsArray, nil), True, False, True);
+  DefineGlobal('Array', ArrCtor, True);
+
+  FnCtor := NewConstructor('Function', @EmptyFunction, FnProto, 1);
+  DefineGlobal('Function', FnCtor, True);
+
+  ErrProto := FHeap.NewObject(ObjProto);
+  ErrProto.DefineDataProperty('name', FHeap.NewString('Error'), True, False, True);
+  ErrProto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
+  DefineMethod(ErrProto, 'toString', @ErrorToString, 0);
+  ErrCtor := NewConstructor('Error', @ErrorConstructor, ErrProto, 1);
+  DefineGlobal('Error', ErrCtor, True);
+
+  SetupErrorType('EvalError', ErrProto, ErrCtor);
+  SetupErrorType('RangeError', ErrProto, ErrCtor);
+  SetupErrorType('ReferenceError', ErrProto, ErrCtor);
+  SetupErrorType('SyntaxError', ErrProto, ErrCtor);
+  SetupErrorType('TypeError', ErrProto, ErrCtor);
+  SetupErrorType('URIError', ErrProto, ErrCtor);
+end;
+
+function TJSBuiltins.EmptyFunction(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := FHeap.Undefined;
+end;
+
+function TJSBuiltins.PrintFunction(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  I: Integer;
+  S: UnicodeString;
+begin
+  S := '';
+  for I := 0 to AArgs.Count - 1 do
+  begin
+    if I > 0 then
+      S := S + ' ';
+    S := S + AArgs.ValueAt(I).ToString;
+  end;
+  WriteLn(UTF8Encode(S));
+  Result := FHeap.Undefined;
+end;
+
+// ES5 ToObject для Object.prototype методов; null/undefined дают TypeError.
+function TJSBuiltins.ToObjectValue(const AValue: TJSValue): TJSObject;
+begin
+  if AValue.IsObject then
+    Exit(TJSObject(AValue));
+  if AValue.IsString then
+    Exit(FHeap.NewStringObject(AValue.StringValue));
+  if AValue.IsNumber then
+    Exit(FHeap.NewNumberObject(AValue.NumberValue));
+  if AValue.IsBoolean then
+    Exit(FHeap.NewBooleanObject(AValue.BoolValue));
+  raise EJSThrow.Create('TypeError: cannot convert null or undefined to object',
+    nil, 0, 0);
+end;
+
+function TJSBuiltins.ObjectConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  V: TJSValue;
+begin
+  if AArgs.Count = 0 then
+    Exit(FHeap.NewObject(FHeap.ObjectPrototype));
+  V := AArgs.ValueAt(0);
+  if V.IsObject then
+    Exit(V);
+  if V.IsString then
+    Exit(FHeap.NewStringObject(V.StringValue));
+  if V.IsNumber then
+    Exit(FHeap.NewNumberObject(V.NumberValue));
+  if V.IsBoolean then
+    Exit(FHeap.NewBooleanObject(V.BoolValue));
+  Result := FHeap.NewObject(FHeap.ObjectPrototype);
+end;
+
+function TJSBuiltins.ObjectToString(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if AThis.IsObject then
+    Result := FHeap.NewString('[object ' + TJSObject(AThis).ClassName + ']')
+  else if AThis.IsNull then
+    Result := FHeap.NewString('[object Null]')
+  else if AThis.IsUndefined then
+    Result := FHeap.NewString('[object Undefined]')
+  else if AThis.IsNumber then
+    Result := FHeap.NewString('[object Number]')
+  else if AThis.IsString then
+    Result := FHeap.NewString('[object String]')
+  else if AThis.IsBoolean then
+    Result := FHeap.NewString('[object Boolean]')
+  else
+    Result := FHeap.NewString('[object Object]');
+end;
+
+function TJSBuiltins.ObjectValueOf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+begin
+  Obj := ToObjectValue(AThis);
+  Result := Obj;
+end;
+
+function TJSBuiltins.HasOwnProperty(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+begin
+  Obj := ToObjectValue(AThis);
+  if AArgs.Count > 0 then
+  begin
+    // length массива — собственное экзотическое свойство, не хранится в карте.
+    if (Obj is TJSArray) and Obj.IsArrayObject and
+      (AArgs.ValueAt(0).ToString = 'length') then
+      Result := FHeap.TrueValue
+    else
+      Result := FHeap.NewBoolean(Obj.GetOwnProperty(
+        AArgs.ValueAt(0).ToString) <> nil);
+  end
+  else
+    Result := FHeap.FalseValue;
+end;
+
+function TJSBuiltins.IsPrototypeOf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj, ThisObj: TJSObject;
+begin
+  Result := FHeap.FalseValue;
+  if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
+    Exit;
+  ThisObj := ToObjectValue(AThis);
+  Obj := TJSObject(AArgs.ValueAt(0)).Prototype;
+  while Obj <> nil do
+  begin
+    if Obj = ThisObj then
+      Exit(FHeap.TrueValue);
+    Obj := Obj.Prototype;
+  end;
+end;
+
+function TJSBuiltins.PropertyIsEnumerable(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  P: TJSProperty;
+  Obj: TJSObject;
+begin
+  Obj := ToObjectValue(AThis);
+  if AArgs.Count > 0 then
+  begin
+    P := Obj.GetOwnProperty(AArgs.ValueAt(0).ToString);
+    Result := FHeap.NewBoolean((P <> nil) and P.Enumerable);
+  end
+  else
+    Result := FHeap.FalseValue;
+end;
+
+function TJSBuiltins.ArrayConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Arr: TJSArray;
+  I: Integer;
+begin
+  Arr := FHeap.NewArray(FHeap.ArrayPrototype);
+  if (AArgs.Count = 1) and AArgs.ValueAt(0).IsNumber then
+    Arr.SetLengthValue(AArgs.ValueAt(0))
+  else
+    for I := 0 to AArgs.Count - 1 do
+      Arr.Put(IntToStr(I), AArgs.ValueAt(I), False);
+  Result := Arr;
+end;
+
+function TJSBuiltins.ArrayPush(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  I: Integer;
+  Len: Int64;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: Array.prototype.push on non-object', nil, 0, 0);
+  Obj := TJSObject(AThis);
+  Len := BuiltinArrayLength(Obj);
+  for I := 0 to AArgs.Count - 1 do
+  begin
+    Obj.Put(IntToStr(Len), AArgs.ValueAt(I), False);
+    Inc(Len);
+  end;
+  Obj.Put('length', FHeap.NewNumber(Len), False);
+  Result := FHeap.NewNumber(Len);
+end;
+
+function TJSBuiltins.ArrayPop(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  Len: Int64;
+  Key: UnicodeString;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: Array.prototype.pop on non-object', nil, 0, 0);
+  Obj := TJSObject(AThis);
+  Len := BuiltinArrayLength(Obj);
+  if Len = 0 then
+  begin
+    Obj.Put('length', FHeap.NewNumber(0), False);
+    Exit(FHeap.Undefined);
+  end;
+  Key := IntToStr(Len - 1);
+  if Obj.HasProperty(Key) then
+    Result := Obj.Get(Key)
+  else
+    Result := FHeap.Undefined;
+  Obj.DeleteProperty(Key, False);
+  Obj.Put('length', FHeap.NewNumber(Len - 1), False);
+end;
+
+function TJSBuiltins.ArrayJoin(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  Sep, S: UnicodeString;
+  I, Len: Int64;
+  V: TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: Array.prototype.join on non-object', nil, 0, 0);
+  Obj := TJSObject(AThis);
+  Len := BuiltinArrayLength(Obj);
+  if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
+    Sep := AArgs.ValueAt(0).ToString
+  else
+    Sep := ',';
+  S := '';
+  for I := 0 to Len - 1 do
+  begin
+    if I > 0 then
+      S := S + Sep;
+    V := Obj.Get(IntToStr(I));
+    if not (V.IsUndefined or V.IsNull) then
+      S := S + V.ToString;
+  end;
+  Result := FHeap.NewString(S);
+end;
+
+function TJSBuiltins.ArrayToString(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := ArrayJoin(AThis, AArgs, AUserData);
+end;
+
+function TJSBuiltins.ArrayIsArray(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := FHeap.NewBoolean((AArgs.Count > 0) and AArgs.ValueAt(0).IsObject and
+    TJSObject(AArgs.ValueAt(0)).IsArrayObject);
+end;
+
+function TJSBuiltins.ErrorConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  Proto: TJSObject;
+  ErrName: UnicodeString;
+begin
+  Proto := TJSObject(AUserData);
+  ErrName := Proto.Get('name').ToString;
+  if ErrName = '' then
+    ErrName := 'Error';
+  Obj := FHeap.NewObjectWithClass(Proto, ErrName);
+  if AArgs.Count > 0 then
+    Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(0).ToString),
+      True, False, True);
+  Result := Obj;
+end;
+
+function TJSBuiltins.ErrorToString(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Name, Message: TJSValue;
+  S: UnicodeString;
+begin
+  if not AThis.IsObject then
+    Exit(FHeap.NewString('Error'));
+  Name := TJSObject(AThis).Get('name');
+  Message := TJSObject(AThis).Get('message');
+  S := Name.ToString;
+  if Message.ToString <> '' then
+  begin
+    if S <> '' then
+      S := S + ': ';
+    S := S + Message.ToString;
+  end;
+  Result := FHeap.NewString(S);
+end;
+
+end.

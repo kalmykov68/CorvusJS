@@ -1,0 +1,18 @@
+var o = {a:1};
+print(Object.isExtensible(o), Object.isSealed(o), Object.isFrozen(o));
+Object.preventExtensions(o);
+print(Object.isExtensible(o));
+o.b = 2;
+print(o.b);
+var p = {x:1,y:2};
+Object.seal(p);
+print(Object.isSealed(p), Object.isFrozen(p));
+p.x = 5;
+print(p.x);
+delete p.y;
+print(p.y);
+var q = {z:3};
+Object.freeze(q);
+print(Object.isFrozen(q), Object.isSealed(q));
+q.z = 9;
+print(q.z);
