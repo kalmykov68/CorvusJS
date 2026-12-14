@@ -23,3 +23,5 @@
 *.compiled
 __pycache__/
 *.pyc
+.key
+AGENTS.md
