@@ -25,3 +25,10 @@ __pycache__/
 *.pyc
 .key
 AGENTS.md
+/internal/
+export_session.sh
+import_session.sh
+start_session.sh
+start.sh
+my-session.json
+opencode.json
