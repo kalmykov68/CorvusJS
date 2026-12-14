@@ -1,37 +1,39 @@
+> English version. Russian original: [README.ru.md](README.ru.md).
+
 # JScript
 
-Движок JavaScript на Free Pascal: база **ECMA-262 5.1** плюс реализованное
-ES6-подмножество. Используется как CLI-интерпретатор и как встраиваемый движок
-в приложениях на Lazarus/FPC через публичный класс `TJSEngine`.
+A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
+ES6 subset. Used as a CLI interpreter and as an embeddable engine
+in Lazarus/FPC applications through the public class `TJSEngine`.
 
-## Состояние
+## Status
 
-- ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Сборка и `tests/run_tests.sh` зелёные.
-- ES6-подмножество: `let/const`, классы (`extends/super`, поля, private
-  `#names`, static blocks), стрелочные функции, spread, destructuring,
-  default/rest-параметры, `Symbol`/iterators/`for...of`, template literals.
-- Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
-  `MemoryLimit` (приблизительный лимит JS-heap).
-- Пока нет `Map`/`Set`, `Promise`/`async/await`, генераторов, modules,
-  typed arrays, `Proxy`/`Reflect`, `BigInt` и worker-потоков.
+- ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
+- Build and `tests/run_tests.sh` are green.
+- ES6 subset: `let/const`, classes (`extends/super`, fields, private
+  `#names`, static blocks), arrow functions, spread, destructuring,
+  default/rest parameters, `Symbol`/iterators/`for...of`, template literals.
+- Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
+  `MemoryLimit` (approximate JS-heap limit).
+- Not yet available: `Map`/`Set`, `Promise`/`async/await`, generators, modules,
+  typed arrays, `Proxy`/`Reflect`, `BigInt` and worker threads.
 
-Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
-`docs/USER_API_MANUAL.md`.
+Details and current limitations — in `docs/ARCHITECTURE.en.md` and
+`docs/USER_API_MANUAL.en.md`.
 
-## Требования
+## Requirements
 
-- Free Pascal 3.2.2+ в режиме ObjFPC.
-- Linux для текущей конфигурации сборки; движок использует RTL/FCL без LCL.
-- Внешние библиотеки не требуются.
+- Free Pascal 3.2.2+ in ObjFPC mode.
+- Linux for the current build configuration; the engine uses RTL/FCL without LCL.
+- No external libraries required.
 
-## Сборка
+## Build
 
 ```sh
 ./compile.sh
 ```
 
-Результат — исполняемый файл `./JScript`.
+The result is the executable file `./JScript`.
 
 ## CLI
 
@@ -42,10 +44,10 @@ ES6-подмножество. Используется как CLI-интерпр
 ./JScript
 ```
 
-Без аргументов запускается REPL. Таймеры/deferred-очередь в CLI и REPL
-автоматически не прокручиваются — это обязанность встраивающего приложения.
+Without arguments, the REPL starts. Timers/deferred queue in the CLI and REPL
+are not pumped automatically — this is the responsibility of the embedding application.
 
-## Встраивание
+## Embedding
 
 ```pascal
 uses
@@ -66,16 +68,16 @@ begin
 end;
 ```
 
-Один экземпляр `TJSEngine` используется одним потоком. Разные экземпляры
-полностью изолированы и могут работать параллельно. Кросс-поточная постановка
-`PostCall`/`PostMessage` требует предварительного `Protect`.
+A single instance of `TJSEngine` is used by one thread. Different instances
+are fully isolated and can run in parallel. Cross-thread posting of
+`PostCall`/`PostMessage` requires a prior `Protect`.
 
-Для недоверенных скриптов задайте лимиты до `Evaluate`:
+For untrusted scripts, set limits before `Evaluate`:
 
 ```pascal
 E.StepLimit := 5_000_000;
 E.TimeLimitMs := 500;
-E.MemoryLimit := 64 * 1024 * 1024; // 0 = без лимита
+E.MemoryLimit := 64 * 1024 * 1024; // 0 = no limit
 try
   E.Evaluate(Source, 'user.js');
 except
@@ -84,35 +86,35 @@ except
 end;
 ```
 
-## Проверка
+## Verification
 
 ```sh
 ./tests/run_tests.sh
 ```
 
-ES5.1 Test262 запускается отдельно (нужен внешний checkout Test262):
+ES5.1 Test262 runs separately (requires an external Test262 checkout):
 
 ```sh
 python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000
 ```
 
-## Бенчмарки
+## Benchmarks
 
-Кросс-движковый ES5.1-набор:
+Cross-engine ES5.1 suite:
 
 ```sh
 python3 bench/run_compare.py --runs 5
 ```
 
-Runner автоматически ищет `./JScript`, `qjs`/`quickjs`, `duk`/`duktape`,
-`mujs`, `besen`, `jerry`/`jerryscript` и `node`. На Ubuntu/Mint стабильные
-версии можно поставить так:
+The runner automatically looks for `./JScript`, `qjs`/`quickjs`, `duk`/`duktape`,
+`mujs`, `besen`, `jerry`/`jerryscript` and `node`. On Ubuntu/Mint, stable
+versions can be installed like this:
 
 ```sh
 sudo apt-get install -y duktape quickjs mujs
 ```
 
-BESEN (LGPL) собирается из GitHub-зеркала в `tmp/engines/besen`:
+BESEN (LGPL) is built from the GitHub mirror into `tmp/engines/besen`:
 
 ```sh
 mkdir -p tmp/engines
@@ -124,27 +126,27 @@ fpc tmp/engines/besen/src/BESENShell.lpr -Mdelphi -O2 \
   -o./tmp/engines/besen/build/BESENShell
 ```
 
-Runner подхватит `tmp/engines/besen/build/BESENShell`. Можно указать
-движки явно:
+The runner will pick up `tmp/engines/besen/build/BESENShell`. Engines can be specified
+explicitly:
 
 ```sh
 python3 bench/run_compare.py --runs 5 --engine ./JScript --engine qjs
 ```
 
-Node.js — это V8 с JIT; он полезен как верхняя граница, но не является
-честным сравнением с интерпретаторами. Benchmark измеряет `ops/sec` на
-интервалах ~250 мс, чтобы не получать нули на быстрых JIT-движках.
-Есть также application-level сценарий с формулами, циклами и вызовами
-функций:
+Node.js is V8 with JIT; it is useful as an upper bound but is not a
+fair comparison with interpreters. The benchmark measures `ops/sec` over
+intervals of ~250 ms to avoid getting zeros on fast JIT engines.
+There is also an application-level scenario with formulas, loops and
+function calls:
 
 ```sh
 python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3
 ```
 
-Актуальный срез и методика — в `docs/CROSS_ENGINE_BENCHMARKS.md`; подробности
-runner-а — в `bench/run_compare.py --help`. Для практической оценки важнее
-application-level сценарий и отставание от BESEN, чем точные абсолютные
-значения микробенчмарков.
+The current slice and methodology — in `docs/CROSS_ENGINE_BENCHMARKS.en.md`; details
+about the runner — in `bench/run_compare.py --help`. For practical evaluation, the
+application-level scenario and the gap to BESEN matter more than exact absolute
+values of microbenchmarks.
 
 ## Release
 
@@ -152,25 +154,25 @@ application-level сценарий и отставание от BESEN, чем т
 ./scripts/package_release.sh
 ```
 
-Скрипт собирает движок, прогоняет `tests/run_tests.sh`, создаёт архив в
-`dist/` с бинарником, исходниками, документацией, тестами, benchmark-набором
-и скриптами сборки/релиза.
-Версия по умолчанию — дата сборки `YYYY.MM.DD`; можно переопределить:
+The script builds the engine, runs `tests/run_tests.sh`, creates an archive in
+`dist/` with the binary, sources, documentation, tests, benchmark suite
+and build/release scripts.
+The default version is the build date `YYYY.MM.DD`; it can be overridden:
 
 ```sh
 VERSION=2026.12.13 ./scripts/package_release.sh
 SKIP_TESTS=1 ./scripts/package_release.sh
 ```
 
-## Документация
+## Documentation
 
-- `docs/USER_API_MANUAL.md` — публичный API и интеграция.
-- `docs/ARCHITECTURE.md` — архитектура, решения, текущее состояние и план.
-- `docs/BINDING_LOOKUP_PERFORMANCE.md` — исследование производительности
-  bindings и актуальные ограничения lookup/env.
-- `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.
-- `docs/PERFORMANCE_PROFILING.md` — журнал профилирования и найденные hotspots.
+- `docs/USER_API_MANUAL.en.md` — public API and integration.
+- `docs/ARCHITECTURE.en.md` — architecture, decisions, current state and plan.
+- `docs/BINDING_LOOKUP_PERFORMANCE.en.md` — performance study of
+  bindings and current limits of lookup/env.
+- `docs/CROSS_ENGINE_BENCHMARKS.en.md` — comparison with Duktape/QuickJS/MuJS/BESEN/Node.
+- `docs/PERFORMANCE_PROFILING.en.md` — profiling log and identified hotspots.
 
-## Лицензия
+## License
 
-MIT. См. `LICENSE`.
+MIT. See `LICENSE`.

@@ -91,6 +91,9 @@ begin
     Check(E.NewBoolean(True).ToBoolean, 'NewBoolean');
     Check(E.NewObject <> nil, 'NewObject');
     Check(E.NewArray <> nil, 'NewArray');
+    Check(E.UndefinedValue.IsUndefined, 'UndefinedValue');
+    Check(E.Evaluate('void 0;', 'undefined-value') = E.UndefinedValue,
+      'UndefinedValue must be the canonical undefined');
 
     Wrapper := E.WrapObject(HostObj);
     E.BindProperty(Wrapper, HostObj, 'name', @Adapter.GetName, @Adapter.SetName);

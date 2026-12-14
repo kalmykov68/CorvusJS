@@ -1,0 +1,2976 @@
+> English translation of the Russian original: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+# JScript — architecture and plan
+
+## 0. Quick orientation for a new chat
+
+**State:** a working ES5.1 engine plus an ES6 subset (let/const, classes,
+arrows, spread, default/rest/pattern parameters and destructuring) with bytecode,
+a stack VM and mark & sweep GC; build and tests are green. The public API is a single
+class `TJSEngine` (`src/jsengine.pas`).
+
+**Verification:**
+```
+./compile.sh
+./tests/run_tests.sh
+```
+`run_tests.sh` builds the CLI, runs `tests/cases/*.js` against `.expected`,
+REPL/debug_cli pipe sessions, and launches `thread_test`, `gc_test`, `host_test`,
+`deferred_test`, `debug_test`, `budget_test`, `events_test`, `protect_test`,
+`fs_test`, `memory_test`. The ES5.1 slice of Test262 is run separately:
+`python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000`.
+Release: `./scripts/package_release.sh`. Microbenchmarks:
+`python3 bench/run_compare.py --runs 3`; application-level:
+`python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
+The practical perf reference is the application-level scenario and the gap to BESEN;
+exact absolute microbenchmark numbers are not a goal of the project.
+
+**Where to start reading the code:**
+1. `AGENTS.md` — hard limitations and rules.
+2. `src/jsengine.pas` — entry point and ownership of subsystems.
+3. `src/jscore.pas` — values, objects, properties, environments, arena.
+4. `src/jslexer.pas` → `jsparser.pas` → `jscompiler.pas` → `jsvm.pas` — the pipeline.
+5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jsjson.pas` / `jsdate.pas` /
+   `jsregex.pas` — built-in objects.
+
+**Immediate tasks:** the major optimization milestone is complete; consolidation,
+final documentation and maintenance are underway. A per-engine `MemoryLimit` has been added
+(§15.54). Bindings/Array/VM-hot-path are optimized, ES5.1 Test262 is fully
+green (8087/8087 files, 15269/15269 runs). M10–M58 and the REPL are complete;
+remote/DAP/profiler and modules/async/generators remain outside the current
+subset. New major optimizations — only based on a real profile
+of an FPC application. For details — §15.48–§15.54 and §22.
+
+**Order of work on a task:** update the decision/plan in this document → implement
+in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
+`./tests/run_tests.sh` → update module headers, comments and the checklist.
+
+## 1. Goal
+
+Implement a JavaScript engine in Free Pascal compatible with **ECMA-262 5.1**
+(in early drafts — ES3.1), suitable for:
+
+- running scripts from the command line (`JScript file.js`, `JScript -e`);
+  REPL — planned;
+- embedding into Lazarus/FPC applications via the public API `jsengine.pas`.
+
+The engine does not depend on LCL. External dependencies — only RTL/FCL from the FPC distribution.
+
+## 2. Design decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| Target specification | ECMA-262 5.1 in full | Customer requirement |
+| Value model | `TJSValue` — a class; objects — descendants | TList stores pointers; no dynamic arrays and no generics |
+| Collections | mutable — only descendants of `TList`; static arrays — for fixed tables | Hard project limitation; no dynamic arrays and no generics |
+| Streams/buffers | `TMemoryStream` (bytecode), `TFileStream` (I/O) | RTL streams are not collections of objects |
+| Memory | arena `TJSHeap` + exact mark & sweep GC; `Protect/Unprotect` for the host | A long-lived engine must not grow linearly; GC manages values, environments and prototypes |
+| Strings | `UnicodeString` (UTF-16) inside, UTF-8 at the boundaries | ES semantics: length/indices/RegExp in UTF-16 code units |
+| Execution | AST → bytecode → stack VM | Customer requirement; there is no AST interpreter |
+| Bytecode | packed stream: 1 byte opcode + int32 operands, `TMemoryStream` | Compactness and speed; TMemoryStream is an RTL buffer |
+| Name resolution | dynamically over `TJSEnv`; simple functions — frame slots | Needed for `with`, direct `eval`, hoisting, `arguments`; slots eliminate env for ordinary locals |
+| RegExp | own backtracking engine (`jsregex.pas`) | Exact ECMAScript semantics |
+| Control flow | jumps for `return/break/continue`; exceptions only for `throw` | Stack VM; `finally` is compiled inline |
+| Arrays | dense `FElements` for ordinary indices + sparse `TJSPropertyMap` fallback; `Length` field | Speed of ordinary arrays with correct holes/descriptors/length |
+| Sources | `src/`, CLI — root `JScript.lpr` | Clean separation of engine and CLI |
+| Module comments | mandatory header with purpose and principle of operation | Quick location of causes of errors and extension points |
+| Code comments | mandatory for non-trivial functions and key points | Understanding algorithms and safe extension |
+| Public API | a single class `TJSEngine` | The engine is embedded as a single class |
+| Concurrency | multiple instances in different threads | No global mutable state; heap/env/VM isolation |
+
+## 3. Project layout
+
+```
+README.md                  quick start, build, CLI, API, release (EN)
+README.ru.md               Russian version of the README
+LICENSE                    MIT
+.gitignore                 build artifacts and temporary directories
+.github/workflows/ci.yml   GitHub Actions: build + run_tests + smoke benchmark
+compile.sh.orig            original build script (do not modify)
+compile.sh                 build JScript
+JScript.lpi / JScript.lpr  Lazarus project + CLI
+scripts/package_release.sh release archive with date, checksum and contents
+AGENTS.md                  project rules
+docs/ARCHITECTURE.md       this document
+src/
+  jscore.pas               values, objects, properties, environment, arena, GC,
+                           Protect/free-list, conversions and numbers
+  jslexer.pas              ES5 lexer (contextual regex literals, ASI)
+  jsast.pas                AST nodes
+  jsparser.pas             ES5.1 parser
+  jsopcode.pas             opcodes, TJSChunk, writer/reader, pc/line table
+  jscompiler.pas           AST → bytecode, jump patching, hoisting
+  jsvm.pas                 stack VM: calls, closures, exceptions, eval
+  jsdefer.pas              deferred call/timer queue (M13)
+  jsdebug.pas              debugger state, breakpoints, source registry
+  jsfs.pas                 opt-in file I/O, sandbox-root and fs.* (M16)
+  jsdisasm.pas             disassembler (compiler tests, debugging)
+  jsregex.pas              RegExp: pattern, backtracking matcher, exec/test
+  jsbuiltins.pas           base Object/Function/Array/String/Error
+  jsstdlib.pas             String/Number/Boolean/Math/Function/Object statics,
+                           Array extras, global functions
+  jsjson.pas               JSON.parse / JSON.stringify
+  jsdate.pas               Date
+  jsengine.pas             public embedding API (TJSEngine)
+tests/
+  cases/*.js, *.expected    functional tests
+  run_tests.sh              build, JS/REPL tests and all auxiliary tests
+  thread_test.lpr           isolation of several engines in threads (with auto-GC)
+  gc_test.lpr               GC, Protect/Unprotect, prototypes, bound functions
+  host_test.lpr             Pascal object API (M12)
+  deferred_test.lpr         queue/timers/M13.4/M17
+  debug_test.lpr            breakpoints/stepping/stack/variables/M14/M57
+  budget_test.lpr           StepLimit/TimeLimit/Cancel/deferred budget
+  events_test.lpr           host-events EmitEvent/subscribers
+  protect_test.lpr          DebugValueLifetime/quarantine
+  fs_test.lpr               opt-in I/O/sandbox/M16/M23
+  memory_test.lpr           MemoryLimit/EJSMemoryLimitExceeded
+  bench_bindings.lpr        dev measurement of the cost of binding lookup
+  lexer_dump.lpr            dev utility: token dump
+  parser_test.lpr           dev utility: parsing and AST checking
+  compile_test.lpr          dev utility: compilation and disassembler
+  test262/run_es5.py        ES5.1 Test262 runner
+bench/
+  bench.js                  ES5.1 set: loop/call/bindings/property/array/regexp
+  app_bench.js              application-level scenario (formulas/loops/calls)
+  run_compare.py            run on JScript/QuickJS/Duktape/MuJS/BESEN/Node
+  op_profile_report.py      analysis of JS_OP_PROFILE
+docs/
+  ARCHITECTURE.md           architecture and plan
+  USER_API_MANUAL.md        guide to the public API for the host
+  BINDING_LOOKUP_PERFORMANCE.md  study of binding lookup and NameId
+  CROSS_ENGINE_BENCHMARKS.md     comparison with external engines
+  PERFORMANCE_PROFILING.md       profiling log and hotspots
+  *.en.md                        English documentation copies
+```
+
+There is no separate `jsnum.pas`: `JSNumberToString`/`JSStringToNumber` are located in
+`jscore.pas`, while `parseInt`/`parseFloat`/`toFixed` etc. — in `jsstdlib.pas`.
+
+## 4. Value model
+
+`TJSValue = class` — the base value class. The `Kind` field:
+
+- `jvkUndefined`, `jvkNull`, `jvkBoolean`, `jvkNumber`, `jvkString`, `jvkObject`.
+
+Primitive values are immutable; reusing a reference is safe.
+`TJSObject = class(TJSValue)` — an object; descendants: `TJSFunction`, `TJSArray`,
+`TJSRegExp`, `TJSDate`. Inside the VM there is an internal `TJSForInIterator`.
+Primitive wrappers — `TJSStringObject`, `TJSNumberObject`, `TJSBooleanObject`
+(M58) with an internal primitive value and ES5 String indices/`length`.
+
+All values are created through `TJSHeap` and registered in the arena (`TJSValueList`).
+Release is performed only by GC (mark & sweep) or `TJSHeap.Destroy`.
+Individual release of values is forbidden.
+
+### Conversions
+
+- `ToBoolean` — according to the ES5 table.
+- `ToNumber` — numbers, strings (whitespace, 0x radix, Infinity), objects via `ToPrimitive(Number)`.
+- `ToString` — according to the ES5 table; numbers — via `JSNumberToString` from `jscore`.
+- `ToPrimitive(hint)` — `valueOf`/`toString` in the order of the hint.
+- `ToInt32`, `ToUint32` — local VM helpers.
+- `StrictEquals`/`AbstractEquals` are implemented in the VM and reused in stdlib;
+  `SameValue` is not allocated separately.
+- Primitive properties (`length`, string indices, methods) are resolved through
+  `String.prototype`/`Number.prototype`/`Boolean.prototype` in the VM.
+
+## 5. Objects and properties
+
+`TJSProperty = class`:
+
+- `Name: UnicodeString`;
+- `Kind: (jpkData, jpkAccessor)`;
+- for data: `Value: TJSValue`, `Writable: Boolean`;
+- for accessor: `Getter`, `Setter: TJSValue`;
+- `Enumerable`, `Configurable: Boolean`.
+
+`TJSPropertyList = class(TList)` — an ordered list of properties with access by name.
+`TJSPropertyMap` — a hash table on `TList` of buckets; encapsulates lookup/insertion/removal.
+Traversal order — insertion order (for `for-in` and `Object.keys`).
+
+Internal methods of an object (simplified model):
+
+- `GetOwnProperty(Name)`, `DefineDataProperty(...)`, `DefineAccessorProperty(...)`,
+  `DeleteProperty(Name, Throw)`;
+- `Get(Name)`, `Put(Name, Value, Throw)`, `HasProperty(Name)`, `DefaultValue(Hint)`;
+- `Extensible` — the extensibility flag (`preventExtensions/freeze/seal`);
+- `Call`, `Construct` — for functions; `DefaultValue` calls `valueOf`/`toString`.
+
+The JS path of `Object.defineProperty` uses the full `DefineOneProperty` (M18)
+for ordinary objects; exotic `Array.length`/mapped `arguments` remain
+limitations (see §15.8, §22).
+
+Prototypes:
+
+- `Object.prototype` — the root; `Function.prototype` — a callable function without a body;
+- script functions have `prototype` and `length`; `name` is created for native functions;
+- `TJSFunction` stores `TJSFunctionCode` (usually `TJSFunctionProto`), the closure
+  environment, the strict flag, the native callback and a reference to `TJSFunctionHost` (VM);
+- through `TJSFunctionHost` the object model can call script functions
+  (`valueOf/toString`, getters/setters).
+
+## 6. Functions, environments, calls
+
+- `TJSEnv` — a chain of environments: declarative (`TJSBindingList`), object (`with`),
+  functional, global.
+- `TJSHeap.Names` — `TJSNameTable`: `UnicodeString -> NameId`; names
+  are interned at compile time and at dynamic boundaries (`eval`/`with`/debug).
+- `TJSBinding = class`: name, `NameId`, value, mutability,
+  initializedness.
+- `TJSBindingList` stores the order of bindings (`FOrder`) and an incremental
+  sorted index by `NameId`; after a threshold of 8 lookup switches to binary search, and
+  `AddBinding` inserts into the index. This matters for `CreateMutableBinding`,
+  which checks for a duplicate before adding.
+- `TJSEnv.ResolveBindingEx` returns the found `TJSBinding` together with the env;
+  hot opcodes use `NameId` and do not perform a repeated `Find`. A Reference for an
+  identifier caches the binding and the env version (`TJSEnv.Version`); after
+  a binding is added/removed the cache is invalidated.
+- Hoisting: the compiler builds a function prologue that creates bindings for `var`s and functions.
+- `arguments` — an array-like `Arguments`: indices, `length`, `callee`;
+  non-strict indices are mapped to parameters, strict — without mapping and with a poison
+  `callee` (M15).
+- Call: creating an environment, binding parameters and `arguments`, normalizing `this`
+  (strict: as passed; non-strict: null/undefined → the global object,
+  primitives are wrapped in a wrapper per M58), recursive launch of `RunFrame`.
+- `new`: creating an object with the prototype `F.prototype`, calling, returning the object or `this`.
+- Direct `eval(...)` uses the current environment (`FCurrentEnv`); alias/comma/
+  `eval.call`/`eval.apply` — the global environment (M30).
+
+### 6.1. Bytecode
+
+- Instruction format: 1 byte opcode + fixed operands `int32` (little-endian).
+- `TJSChunk`: code buffer (`TMemoryStream`), constant pool (`TJSConstantList` on `TList`:
+  values, names, function prototypes), table `pc → line/column`.
+- Jumps — absolute byte offsets; forward/backward jumps are patched
+  through saved positions of the writer.
+- `TJSFunctionProto`: chunk, name, parameter count, strict flag, `max stack`,
+  list of exception handlers.
+- `jsopcode.pas` contains opcodes, the writer/reader and the chunk/prototype structures.
+- `jsdisasm.pas` prints instructions, constants, the line table and nested
+  prototypes; exception handlers are not yet output in the dump.
+- Basic opcode groups: loading constants/names/`this`, arithmetic and comparisons,
+  properties and calls, jumps, `RETURN`/`THROW`, `FORIN_*`, `PUSH_SCOPE`/`POP_SCOPE`,
+  stack operations `DUP`/`SWAP`/`POP`.
+
+### 6.2. Stack VM
+
+- The operand stack — `TJSValueList` (a descendant of `TList`). Frames — explicit `TJSFrame`
+  in `TJSFrameList` (proto, env, this, stack base, pc); calls of script functions
+  are recursive.
+- Variables are resolved along the `TJSEnv` chain; the operand stack stores only temporary
+  values. The current environment for direct eval is stored in `FCurrentEnv`.
+- Call: stack `[this][callee][args...]` → `CALL argc`; a method call is compiled as
+  `push obj; dup; getprop`, so `this` is already on the stack.
+- `new`: stack `[callee][args...]` → `CONSTRUCT argc`.
+- `RETURN` completes the frame; `break/continue` — ordinary jumps.
+- `with` — an object environment (`PUSH_SCOPE`/`POP_SCOPE`) with a local stack
+  of environments; `for-in` — an internal `TJSForInIterator` on the operand stack
+  (`FORIN_INIT`/`FORIN_NEXT`).
+- VM errors and JS exceptions — through `EJSThrow` with a position; script functions
+  are called through `TJSFunctionHost`.
+
+## 7. Control flow
+
+- `return`, `break`, `continue` are compiled into jumps (`RETURN` + `JMP`),
+  and not into Pascal exceptions.
+- A Pascal exception is used only for JS `throw` — `EJSThrow`.
+- `try/catch`: a handler table of the prototype; the VM finds the handler by `pc`,
+  resets the operand stack to the frame base, pushes the exception value and jumps.
+- `finally`: the body is compiled **inline** on all exit paths (normal,
+  `return`, `break`, `continue`); for `throw` the compiler synthesizes a handler
+  "execute finally → rethrow".
+- `finally` with its own completion overrides the previous one.
+
+Supported: `if`, `do-while`, `while`, `for`, `for-in`, `switch`, `break`,
+`continue`, `return`, `throw`, `try`, `with`, `debugger`, labels, empty statement,
+block, expression statement.
+
+## 8. Strict mode
+
+- The directive `"use strict"` at the start of a program/function.
+- Forbidding `with`, octal literals and octal escapes in strict.
+- Forbidding `delete` of an unqualified identifier (a parse error).
+- Forbidding duplicate parameter names and `eval`/`arguments` as parameter/variable names.
+- Forbidding assignment to `eval`/`arguments`.
+- `this` in a strict call is not replaced by the global object.
+- `arguments` in strict is not bound to parameters; `arguments.callee` in strict —
+  a poison accessor with `TypeError`.
+- Assignment to an undeclared variable — `ReferenceError`.
+
+## 9. Numbers
+
+Numbers are handled in two places:
+
+- `jscore.pas`: `JSNumberToString` (selection of the shortest round-trip representation
+  and ES5 exponential thresholds), `JSStringToNumber` (whitespace, `Infinity`, hex,
+  decimal numbers), `JSArrayIndex`.
+- `jsstdlib.pas`: `parseInt` (radix 2–36, 0x prefix), `parseFloat`, `isNaN`,
+  `isFinite`, `Number.prototype.toString/toFixed/toExponential/toPrecision`,
+  `NumberToRadix`.
+
+`Number::toString` covers the ES5 thresholds, the shortest round-trip notation of normal/
+subnormal numbers and fractional radix 2–36; for radix ≠ 10 the fractional notation is
+implementation-defined (powers of two are exact, other radixes — up to 32
+digits). Remaining edge cases — §22.
+
+## 10. Strings
+
+- Internal representation — `UnicodeString` (UTF-16, code units).
+- All indices, lengths, slices, `charAt/charCodeAt/fromCharCode` — in code units.
+- UTF-8 only in the CLI, files and host API (`UTF8Encode`/`UTF8Decode`).
+- Methods: `charAt`, `charCodeAt`, `indexOf`, `lastIndexOf`, `substring`, `substr`, `slice`,
+  `toLowerCase`, `toUpperCase`, `toLocaleLowerCase`, `toLocaleUpperCase`,
+  `localeCompare`, `concat`, `split`, `replace`, `match`, `search`, `trim`,
+  `toString`, `valueOf`.
+- Case — RTL Unicode simple mapping + SpecialCasing for `ß`/ligatures/
+  `ŉ`/`ǰ`/final sigma (M27).
+
+## 11. RegExp
+
+`jsregex.pas`:
+
+- ES5 pattern parsing: literals, character classes, escapes (including
+  negative `\D/\W/\S`, octal inside a class and legacy fallback outside it),
+  groups and captures, single/multi-digit backreferences, `^`, `$`, `\b`, `\B`,
+  quantifiers (greedy/lazy), alternation, lookahead `(?=...)` / `(?!...)`;
+- flags `g`, `i`, `m`;
+- backtracking matcher over UTF-16 code units;
+- `exec`/`test`, `lastIndex`, capture arrays, `index`, `input`;
+- `\s/\S` cover the full ES5 WhiteSpace, class ignoreCase compares
+  Unicode lower/upper without mutating the character (M26);
+- backtracking continuation-passing: alternatives/groups/quantifiers
+  enumerate variants, not just the first successful branch (M29).
+
+Integration: `String.prototype.match/search/replace/split` with replacement patterns
+`$$`, `$&`, `` $` ``, `$'`, `$1…$99` and a replacement function.
+
+## 12. Date
+
+`jsdate.pas`:
+
+- `TJSDate` stores the time value as `Double` (ms since 1970-01-01 UTC);
+- constructor: no arguments, time value, ISO string, components (local);
+- UTC/local getters: `getFullYear/Month/Date/Day/Hours/...` and `getUTC*`;
+- `Date.now`, `Date.parse` (basic ISO format), `Date.UTC`;
+- `toString`, `toUTCString`, `toISOString`, `toJSON`, `getTimezoneOffset`;
+- `setTime`, local/UTC `set*`, `setYear`; `toLocaleString`,
+  `toLocaleDateString`, `toLocaleTimeString`;
+- local timezone and formatting — via `DateUtils`/`FormatDateTime`
+  (the result depends on the RTL locale).
+
+## 13. Built-in objects
+
+Mandatory for ES5.1:
+
+- `Object`, `Function`, `Array`, `String`, `Number`, `Boolean`;
+- `Math`, `JSON`, `Date`, `RegExp`, `Error` and descendants;
+- global: `NaN`, `Infinity`, `undefined`, `parseInt`, `parseFloat`, `isNaN`,
+  `isFinite`, `eval`, `encodeURI`, `encodeURIComponent`, `decodeURI`,
+  `decodeURIComponent`, `escape`, `unescape`.
+
+Object: `defineProperty`, `defineProperties`, `create`, `getPrototypeOf`,
+`getOwnPropertyDescriptor`, `getOwnPropertyNames`, `keys`, `seal`, `freeze`,
+`preventExtensions`, `isSealed`, `isFrozen`, `isExtensible`.
+Object.prototype: `toString`, `toLocaleString`, `valueOf`, `hasOwnProperty`,
+`isPrototypeOf`, `propertyIsEnumerable`.
+
+Array: `isArray`; prototype: `toString`, `concat`, `join`, `pop`, `push`,
+`reverse`, `shift`, `slice`, `sort`, `splice`, `unshift`, `indexOf`,
+`lastIndexOf`, `every`, `some`, `forEach`, `map`, `filter`, `reduce`, `reduceRight`.
+
+Function.prototype: `toString`, `apply`, `call`, `bind`.
+String: `fromCharCode`; prototype — see §10.
+Number: constants; prototype: `toString`, `valueOf`, `toFixed`,
+`toExponential`, `toPrecision`.
+Boolean.prototype: `toString`, `valueOf`.
+Math: ES5 constants and functions.
+JSON: `parse`, `stringify` (reviver/replacer, `toJSON`).
+
+`Object.create` applies the second argument through a common path with
+`Object.defineProperties`; with M18 the preservation of attributes, validation and transitions
+of descriptors are implemented. `Number/Boolean.prototype.toLocaleString` and
+Array/Date locale forms are implemented; exotic Array/arguments remain
+limitations (see §22).
+
+## 14. Memory and GC
+
+Managed entities: `TJSValue` (primitives and objects), `TJSEnv` and
+`TJSFunctionProto`. GC is an exact **stop-the-world mark & sweep** per engine
+instance; there is no global state.
+
+### 14.1. Arena and ownership
+
+- `TJSHeap` maintains `FValues` (`TJSValueList`) and `FEnvs` (`TJSEnvList`).
+- All values are created through `TJSHeap.New...`; individual release of
+  values is forbidden.
+- `TJSObject` owns `TJSPropertyMap`; `TJSProperty`/buckets are released
+  by the object's destructor during sweep.
+- `TJSEnv` owns `TJSBinding`; values in bindings do not belong to the environment.
+- `TJSHeap` owns `TJSNameTable`; `NameId` is unique within the heap and is not
+  reused.
+- `TJSFunctionProto` — a separate refcount object (`TJSFunctionCode`), not a `TJSValue`.
+- Native objects (`TJSForInIterator`, `TJSRegExp`, `TJSDate`, bound functions)
+  release their internal buffers with destructors; there are no user
+  finalizers in ES5.
+
+### 14.2. Roots
+
+GC marks what is reachable from:
+
+- the global object and the global environment;
+- the fixed prototypes of `TJSHeap` and the static `undefined/null/true/false`;
+- values protected by the host (`Protect`);
+- the VM stack and `with` environments;
+- all active frames: `This`, environment, `arguments`, prototype;
+- function environments (`TJSFunction.Env`) and bound fields;
+- constants of live prototypes and nested prototypes;
+- pending prototypes of `TJSEngine` (top-level `Evaluate`);
+- `EJSThrow.Value` is not collected while the exception is active.
+
+The roots of active frames are registered through an explicit `TJSFrame` stack; this
+excludes the situation where a value lives only in a Pascal local variable
+`RunFrame`.
+
+### 14.3. Trigger and safe points
+
+- Auto-GC is enabled by default.
+- The counter `FAllocSinceGC` is incremented for values, environments and prototypes.
+- The threshold is adaptive: `max(base, 2 × survivors)`; the base threshold by default is
+  100,000, minimum 10,000, configurable by the host (`GCThreshold`).
+- When the threshold is exceeded, `FGCRequested` is set.
+- Collection is allowed only at VM safe points:
+  - backward jumps of loops (`opJump`/conditional jumps with target <= PC);
+  - entry into `opCall`/`opConstruct` before removing arguments from the stack;
+  - entry into a script frame (`RunFrame`) after the frame is registered.
+- Collection does not start while `FNativeDepth > 0` (native callbacks,
+  getters/setters, JSON, etc.).
+- Collection does not start while an exception is active (`FExceptionActive`).
+  After entering the handler the value is already on the stack, and the flag is cleared.
+- A manual `CollectGarbage` from a native callback is deferred and returns 0.
+
+### 14.4. Sweep and free-list
+
+- Sweep compacts `FValues` and `FEnvs`; unmarked objects/environments
+  are released.
+- Unmarked primitives are not destroyed but go into `FFreeValues` (at most
+  10,000 objects); `NewNumber/NewString` reuse them. Static values
+  do not enter the free-list.
+- List capacities are reduced after sweep when necessary.
+- `TJSHeap.Destroy` releases the arena, environments, free-list and protected entries.
+
+### 14.5. Protect/Unprotect and the host contract
+
+- `TJSEngine.Protect(Value): Int64` returns a unique token; tokens are not
+  reused.
+- A repeated `Protect` creates an independent protection; `Unprotect` removes exactly
+  one token. An unknown token — `EArgumentException`.
+- A protected value and its entire reachable graph are not collected.
+- Without `Protect`, a value obtained from `Evaluate`/`GetGlobal`/callback
+  is guaranteed to live only until the next `Evaluate`/GC. The host must
+  protect everything it stores longer.
+- `UserData` is not traced; if the host stores a `TJSValue` there, it must
+  use `Protect`.
+- One `TJSEngine` instance — one thread; `Protect`/`CollectGarbage` from another
+  thread are forbidden.
+
+### 14.6. Prototypes, constants and bound functions
+
+- `TJSFunctionCode` contains a refcount (`AddRef/Release`).
+- `TJSFunction` of a script function does `AddRef` on the prototype; nested prototypes
+  are retained by the parent chunk and by surviving functions.
+- The top-level prototype of `Evaluate` is released on the next `Evaluate`/GC.
+  The prototypes of `eval`/`Function` are released after execution: closures retain
+  nested prototypes through the refcount.
+- `TJSConstant.Value` — primitives only. Functions and regexps are stored as separate
+  kinds of constants; object literals are created by opcodes. This excludes
+  sharing of objects and refcount cycles.
+- Bound functions — ordinary `TJSFunction` with `Target/BoundThis/BoundArgs`;
+  there is no separate external list of `TBoundFunction`, so GC can collect them.
+
+### 14.7. Statistics and debugging
+
+- Public counters: live values/environments, number of collections, last
+  collected volume, number of protections.
+- Under `{$IFDEF DEBUG_GC}`, poisoning of free primitives, checks of
+  refcount/native depth underflow and the prohibition of allocations during sweep are enabled. In release
+  these checks are absent.
+- Limitations of the first version: STW pauses, no generations and no incrementality;
+  a forgotten `Unprotect` retains a value until `Destroy`.
+
+## 15. Public API (`jsengine.pas`)
+
+The engine is represented by a **single public class `TJSEngine`**. Internal
+classes (`TJSHeap`, `TJSObject`, `TJSVM`, ...) are not part of the public API.
+A practical guide for user programs is in `docs/USER_API_MANUAL.en.md`.
+
+```pascal
+type
+  TJSFunctionCallback = function(const This: TJSValue;
+    const Args: TJSValueList; UserData: Pointer): TJSValue of object;
+
+  TJSEngine = class
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
+    function ExecuteFile(const FileName: UTF8String): TJSValue;
+    procedure RegisterFunction(const Name: UnicodeString;
+      Callback: TJSFunctionCallback; UserData: Pointer = nil);
+    function GetGlobal(const Name: UnicodeString): TJSValue;
+    procedure SetGlobal(const Name: UnicodeString; const Value: TJSValue);
+
+    function Protect(const AValue: TJSValue): Int64;
+    procedure Unprotect(AToken: Int64);
+    function CollectGarbage: Int64;
+
+    property GCAutoEnabled: Boolean read GetGCAutoEnabled write SetGCAutoEnabled;
+    property GCThreshold: Integer read GetGCThreshold write SetGCThreshold;
+    property GCCollectionCount: Int64 read GetGCCollectionCount;
+    property GCLiveValueCount: Integer read GetGCLiveValueCount;
+    property GCLiveEnvCount: Integer read GetGCLiveEnvCount;
+    property GCProtectedCount: Integer read GetGCProtectedCount;
+    property GCLastCollectedCount: Int64 read GetGCLastCollectedCount;
+
+    property Global: TJSObject read FGlobal;
+    property LastError: UnicodeString read FLastError;
+  end;
+```
+
+Values at the API boundary are passed as `TJSValue`. `Evaluate`/`ExecuteFile`
+return the completion value of the program's last expression (or `undefined`);
+on error, `LastError` is filled in and the exception is propagated further
+(`EJSSyntaxError`, `EJSCompileError`, `EJSThrow`). `GetGlobal`/`SetGlobal`
+operate on properties of the global object. The engine does not depend on the
+CLI or LCL.
+
+`Protect` returns a protection token. A value obtained by the host lives only
+until the next `Evaluate`/GC unless protected; to store it between calls,
+`Protect` followed by `Unprotect` is mandatory. `CollectGarbage` performs
+collection manually, returns the number of collected values/environments, and
+is deferred if the engine is inside a native call or an active exception.
+
+### 15.1. Isolation and Threads
+
+- Each `TJSEngine` owns its own heap, global object, environments,
+  compiler, and VM; instances do not share mutable state.
+- A single instance is not thread-safe for concurrent use from different
+  threads; different threads must use different instances.
+- Global mutable tables, caches, and singletons are forbidden (including the
+  lexer keyword table). Keywords are an immutable constant table or
+  instance data.
+- RTL resources must be used in a thread-safe manner; no shared
+  `TStringList`/`TList` between engines.
+
+### 15.2. Pascal Objects API (M12, implemented)
+
+Implemented in `src/jshost.pas`; the user guide is in
+`docs/USER_API_MANUAL.en.md` §6. FPC RTTI does not provide a portable list of
+class methods or invocation of an arbitrary method. Therefore the API is built
+as follows:
+
+- **methods are registered manually** through typed adapters;
+- **published properties** can be wired automatically via `TypInfo`;
+- the engine does not own the Pascal object: the host manages its lifetime;
+- JS sees an ordinary `TJSObject`, not a raw Pascal pointer.
+
+#### Public API
+
+```pascal
+type
+  TJSHostGetter = function(AObject: TObject): TJSValue of object;
+  TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
+  TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
+    AArgs: TJSValueList): TJSValue of object;
+
+  TJSEngine = class
+  public
+    function NewNumber(const AValue: Double): TJSValue;
+    function NewString(const AValue: UnicodeString): TJSValue;
+    function NewBoolean(const AValue: Boolean): TJSValue;
+    function NewObject: TJSObject;
+    function NewArray: TJSArray;
+    function UndefinedValue: TJSValue; inline;
+
+    function WrapObject(AObject: TObject): TJSObject;
+    procedure DetachObject(AWrapper: TJSObject);
+
+    procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; AGetter: TJSHostGetter;
+      ASetter: TJSHostSetter = nil;
+      AEnumerable: Boolean = True; AConfigurable: Boolean = False);
+
+    procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; ACallback: TJSHostMethod;
+      ALength: Integer = 0);
+
+    procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
+  end;
+```
+
+`WrapObject` creates a wrapper; `BindProperty`/`BindMethod` add properties and
+methods; `DetachObject` nulls the link to the Pascal object, after which
+accesses from JS yield `TypeError`. `BindPublished` is optional automation for
+published properties only; methods are still registered through `BindMethod`.
+
+#### Contracts
+
+- **Ownership.** The Pascal object belongs to the host. GC frees only the
+  wrapper; the host must not free the object while the wrapper or an extracted
+  method is alive. Before freeing, call `DetachObject` or ensure that JS
+  no longer holds references.
+- **GC.** The wrapper is an ordinary `TJSObject`; if the host stores it between
+  calls, `Protect` or a global reference is needed. If the Pascal object stores
+  a `TJSValue`, the host is obliged to protect it via `Protect`.
+- **Methods.** `BindMethod` creates a native function; `AObject` is fixed in the
+  binding record, `AThis` is the JS wrapper. An extracted method (`var f = obj.m`)
+  must keep the wrapper alive; this is ensured by tracing the owner.
+- **Errors.** Getter/setter/method raise `EJSThrow` so that JS can catch the
+  exception; ordinary Pascal exceptions do not become JS exceptions.
+- **Descriptors.** Properties are by default `configurable = false`; methods are
+  not writable/configurable, so that a script cannot replace the binding.
+- **Threads.** A binding belongs to a specific `TJSEngine`; accesses to the
+  Pascal object are performed on that engine's thread.
+- **Types.** Explicit adapters perform their own checking and conversion. The
+  automatic `BindPublished` supports only simple published properties: Boolean,
+  integers, Float/Double, string/UnicodeString, enum. `TDateTime`, records,
+  collections, `TObject` properties, and `var/out` go through explicit bindings.
+
+#### Internal Implementation
+
+A new internal unit, `src/jshost.pas`; the public engine class remains single.
+
+- `TJSHostObject = class(TJSObject)` stores `FHost: TObject`, a list of
+  binding records, and a detached flag.
+- `TJSHostFunction = class(TJSFunction)` stores the owner wrapper and the binding
+  record; `TraceChildren` marks the owner, so an extracted method does not leave
+  a dangling pointer to the record.
+- Getter/setter/method are native functions sharing a binding record; the wrapper
+  owns the records, and the functions keep the wrapper alive via GC tracing.
+- `NewNumber/NewString/NewBoolean/NewObject/NewArray` give the host values without
+  access to `TJSHeap`; `UndefinedValue` returns the canonical `undefined` of
+  this instance. Returned values are subject to the common `Protect`
+  contract.
+- `BindPublished` uses `TypInfo.GetPropList`/`GetPropValue`/
+  `SetPropValue`; methods are not enumerated because FPC does not provide
+  portable method-RTTI.
+
+#### M12 Milestones
+
+1. **M12.1.** Public callback types and value factory; documentation §15.2.
+2. **M12.2.** `jshost.pas`: wrapper, entries, `WrapObject`, `DetachObject`,
+   `BindProperty`, `BindMethod`; GC tracing of the owner.
+3. **M12.3.** `BindPublished`: published properties and conversions of simple
+   types; unsupported types are skipped with diagnostics/an exception.
+4. **M12.4.** `tests/host_test.lpr` + integration into `tests/run_tests.sh`:
+   properties, read-only, methods, extracted method, GC, `DetachObject`, `nil`,
+   type errors, RTTI, multithreading.
+5. **M12.5.** Update `docs/ARCHITECTURE.md`, `AGENTS.md`, headers, and
+   comments; check `./compile.sh`, `./tests/run_tests.sh`, `-dDEBUG_GC`.
+
+#### M12 Definition of Done
+
+- JS reads/writes bound properties and calls bound methods.
+- An extracted method keeps working after the JS reference to the wrapper is lost.
+- `DetachObject` turns subsequent accesses into `TypeError`.
+- Read-only properties and the prohibition of `delete` are upheld.
+- The wrapper and the Pascal object are not freed prematurely; there are no record leaks.
+- `BindPublished` works for simple published properties; methods remain
+  manual.
+- All tests, including `host_test`, `gc_test`, `thread_test`, are green.
+
+### 15.3. Deferred Call Queue (M13/M13.4/M17, implemented)
+
+The engine must not run timers or background threads on its own. Instead, a
+**per-engine deferred call queue** is added: JS functions are enqueued, and the
+host invokes them when the engine is free.
+
+This provides a basis for:
+
+- `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`;
+- messages and events between the host and JS (`postMessage`, event bus);
+- completion callbacks for asynchronous I/O, network, DB, file operations;
+- marshaling calls from worker threads onto the engine thread;
+- `requestAnimationFrame`, debounce/throttle, and UI queues;
+- future `queueMicrotask`/Promise jobs;
+- deterministic tests with virtual time.
+
+#### Public API
+
+```pascal
+type
+  TJSEngine = class
+  public
+    function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
+      AArgs: TJSValueList): Int64;
+    function PostMessage(const ACallback, AData: TJSValue): Int64;
+
+    function SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function SetInterval(const ACallback: TJSValue; AIntervalMs: Integer;
+      AArgs: TJSValueList = nil): Int64;
+    function ClearDeferred(AToken: Int64): Boolean;
+
+    function ProcessDeferred(AMaxCalls: Integer = 0;
+      AStopOnError: Boolean = False; ANowMs: Int64 = -1): Integer;
+    function NextDeferredDueMs: Int64;
+    property DeferredCount: Integer read ...;
+    property DeferredErrorCount: Int64 read ...;
+  end;
+```
+
+Semantics:
+
+- `PostCall` enqueues a single call immediately; `PostMessage` is a special
+  case with one argument.
+- `SetTimeout`/`SetInterval` use monotonic time (`GetTickCount64`).
+  `ADelayMs < 0` is treated as 0; an interval less than 1 ms is treated as 1 ms.
+- `ProcessDeferred` executes only ready calls. `AMaxCalls = 0` means
+  "all that are ready at the current moment", but does not wait for future timers.
+  `ANowMs >= 0` allows substituting virtual time for tests.
+- `NextDeferredDueMs` returns the absolute monotonic time of the nearest
+  timer or -1 if the queue is empty; the host can use this for `select`/
+  `sleep` in its event loop.
+- `ProcessDeferred` may be called only when the engine is free: no active
+  frames, native calls, or active exception. Otherwise — `EInvalidOp`.
+- A callback error must not break the whole event loop: by default it is
+  recorded in `LastError`, increments `DeferredErrorCount`, and the queue
+  continues. `AStopOnError = True` stops the pass after the first
+  error.
+- `ClearDeferred` returns `False` for an unknown/already executed token.
+- The queue does not start threads and does not sleep; the host itself calls
+  `ProcessDeferred` from its event loop.
+
+#### Ownership and GC
+
+- Queue records contain `Callback`, `This`, and arguments. While a record is
+  alive, `TJSEngine.MarkExtraRoots` marks these values as GC roots.
+- The `TJSValueList` of arguments is copied into the record; the caller may free
+  its list immediately after `PostCall`.
+- Once a record is removed from the queue, it is no longer a root; values
+  are protected from GC for the duration of the call via the normal native-depth
+  mechanism.
+- Tokens are unique (`Int64`) and are not reused.
+- The queue belongs to a specific `TJSEngine`; there is no global state.
+  Cross-thread `PostCall`/`PostMessage` enqueueing is implemented in M13.4:
+  the queue is protected by a critical section. Callback/this/args must be
+  created and protected with `Protect` on the engine thread; `Evaluate`,
+  `ProcessDeferred`, the debugger, and events are still invoked only by the
+  owning thread.
+
+#### Internal Implementation
+
+A new internal unit, `src/jsdefer.pas`:
+
+- `TJSDeferredEntry` — kind (`call/timeout/interval`), callback, `this`, args,
+  `DueMs`, `IntervalMs`, `Token`, `Cancelled`;
+- `TJSDeferredList = class(TList)` — the queue; for timers it is stored in
+  ascending `DueMs` order (insertion with linear search, no dynamic arrays);
+- `TJSDeferredQueue` — per-engine: `Post`, `Clear`, `NextDue`, `PopDue`,
+  `Reschedule`, `Count`;
+- `TJSEngine` owns the queue, allocates tokens, marks records in
+  `MarkExtraRoots`, and frees the queue in `Destroy`;
+- `ProcessDeferred` removes a record, invokes the callback via
+  `TJSFunction.Call`, then reschedules the interval if necessary;
+- with `setInterval`, the callback may cancel its own token: after the call,
+  `Cancelled` is checked; if the token was cancelled, the record is not
+  returned to the queue;
+- on callback error, the interval by default keeps living unless it was
+  cancelled.
+
+#### Global JS Timer Functions (M17)
+
+`TJSEngine` installs the globals:
+
+- `setTimeout(callback, delay, ...args)`;
+- `clearTimeout(id)`;
+- `setInterval(callback, interval, ...args)`;
+- `clearInterval(id)`.
+
+This is a host extension, not part of ES5. Only function callbacks are
+supported; string code (`setTimeout("...")`) is not supported in the first
+version. In the base implementation, the host API `SetTimeout`/`SetInterval`
+uses `this = undefined`. Without calling `ProcessDeferred`, timers do not fire:
+the CLI remains synchronous by default, and an embedded application manages the
+event loop itself. The global JS functions `setTimeout`/`setInterval`/`clearTimeout`/
+`clearInterval` were installed in M17 and work only through `ProcessDeferred`.
+
+#### What Else This Technique Provides
+
+- `postMessage`/UI event queue;
+- `requestAnimationFrame`/`setImmediate` as host extensions;
+- deferred commands "execute after the current Evaluate";
+- event buses and subscriptions (host → JS and JS → host);
+- asynchronous completion callbacks without changing the VM to coroutines;
+- task limiting/prioritization (multiple queues or a priority in the record);
+- a test event loop with virtual time.
+
+Not included in M13: Promise/async/await, coroutines, preemptive multitasking,
+and an automatic background timer thread.
+
+#### M13 Milestones
+
+1. **M13.1 (done).** Public types/methods, `jsdefer.pas`, immediate
+   `PostCall`/`PostMessage`, GC roots, `ClearDeferred`, `ProcessDeferred` in
+   the idle state.
+2. **M13.2 (done, JS wrappers added in M17).** `SetTimeout`/`SetInterval`,
+   `NextDeferredDueMs`, virtual time, interval rescheduling.
+3. **M13.3 (done).** Error policy, `AMaxCalls` limits, protection against
+   infinite self-rescheduling, `deferred_test` tests.
+4. **M13.4 (done).** Cross-thread `PostCall`/`PostMessage` enqueueing
+   via a per-engine lock/queue; values are protected in advance with
+   `Protect`, the remaining methods stay on the owning thread.
+5. **M13.5 (done).** Documentation, headers/comments, final run.
+   Global timers were installed in M17.
+
+#### M13 Definition of Done
+
+- Deferred calls are executed only through `ProcessDeferred`, in
+  readiness/enqueue order.
+- The callback, `this`, and arguments are not collected by GC while the record is in the queue.
+- Timers work with monotonic time and virtual `ANowMs` in tests.
+- `clearTimeout`/`clearInterval` and cancellation from a callback work.
+- An error in one callback does not break the queue (or stops it with
+  `AStopOnError`).
+- There is no infinite hang with `ProcessDeferred(0)`: the rescheduling limit/policy
+  is documented and covered by tests.
+- The queue is isolated per-engine; `thread_test` and `deferred_test` are green.
+
+### 15.4. Debugger and Stepping (M14)
+
+The debugger is built into the VM and the public `TJSEngine` API; there is no
+separate public class. Debug mode is off by default and does not affect normal
+execution.
+
+#### Capabilities
+
+- breakpoints by `sourceName:line`, by function entry, and conditional
+  (`condition`);
+- `ignore count`, temporary breakpoint, enable/disable;
+- pause on exception (`throw`/uncaught), manual pause, pause on entry;
+- stepping: step into, step over, step out, run to line;
+- call stack: function name, source/line/column, `this`, frame selection;
+- variable inspection: locals, closure, global, `arguments`, `with`;
+- modifying variables in the selected frame;
+- evaluating an expression in the selected frame (debug eval);
+- watch expressions — on the host side via `DebugEvaluate`;
+- debug events via a host callback.
+
+#### Public API (implemented)
+
+```pascal
+type
+  TJSDebugPauseReason = (dprBreakpoint, dprStep, dprPause, dprEntry,
+    dprException, dprCall, dprReturn, dprThrow);
+  TJSDebugEvent = procedure(AEngine: TJSEngine;
+    AReason: TJSDebugPauseReason) of object;
+
+  TJSEngine = class
+  public
+    property DebugEnabled: Boolean;
+    property DebugPaused: Boolean;
+    property DebugCurrentSource: UnicodeString;
+    property DebugCurrentLine: Integer;
+    property DebugCurrentColumn: Integer;
+    property DebugBreakOnException: Boolean;
+    property DebugBreakOnUncaughtException: Boolean;
+    property DebugBreakOnCall: Boolean;
+    property DebugBreakOnReturn: Boolean;
+    property DebugPauseReason: TJSDebugPauseReason;
+    property DebugCurrentException: TJSValue;
+    property DebugReturnValue: TJSValue;
+    property OnDebugPause: TJSDebugEvent;
+
+    function SetBreakpoint(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString = ''): Integer;
+    function SetBreakpointEx(const ASourceName: UnicodeString; ALine: Integer;
+      const ACondition: UnicodeString; AIgnoreCount: Integer;
+      ATemporary: Boolean): Integer;
+    function SetFunctionBreakpoint(const AFunctionName: UnicodeString;
+      const ACondition: UnicodeString = ''): Integer;
+    procedure SetBreakpointEnabled(AId: Integer; AEnabled: Boolean);
+    procedure ClearBreakpoint(AId: Integer);
+    procedure ClearAllBreakpoints;
+    function DebugBreakpointCount: Integer;
+    function DebugBreakpointHitCount(AId: Integer): Int64;
+
+    procedure DebugPause;
+    procedure DebugContinue;
+    procedure DebugStepInto;
+    procedure DebugStepOver;
+    procedure DebugStepOut;
+    procedure DebugRunToLine(ALine: Integer);
+
+    function DebugSourceText(const ASourceName: UnicodeString): UnicodeString;
+    function DebugFrameCount: Integer;
+    function DebugFrameName(AIndex: Integer): UnicodeString;
+    function DebugFrameSource(AIndex: Integer): UnicodeString;
+    function DebugFrameLine(AIndex: Integer): Integer;
+    function DebugFrameColumn(AIndex: Integer): Integer;
+    function DebugFrameThis(AIndex: Integer): TJSValue;
+
+    function DebugLocalCount(AIndex: Integer): Integer;
+    function DebugLocalName(AIndex, AItem: Integer): UnicodeString;
+    function DebugLocalValue(AIndex, AItem: Integer): TJSValue;
+    function DebugGetVariable(const AName: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+    procedure DebugSetVariable(const AName: UnicodeString;
+      const AValue: TJSValue; AFrame: Integer = 0);
+    function DebugEvaluate(const ASource: UnicodeString;
+      AFrame: Integer = 0): TJSValue;
+  end;
+```
+
+The public engine remains a single class; the pause reason types and the callback
+are available through `jsengine`.
+
+#### Semantics
+
+- `OnDebugPause` is called on the engine thread at a safe point; the host calls
+  `DebugContinue`/`DebugStep*` from the callback. Call/return pauses
+  are enabled by `DebugBreakOnCall`/`DebugBreakOnReturn`, throw — 
+  `DebugBreakOnException`, uncaught — `DebugBreakOnUncaughtException`.
+- While the engine is paused, `Evaluate`, `ProcessDeferred`, and `CollectGarbage`
+  are forbidden; inspecting/modifying values is allowed.
+- Breakpoints are checked only when `DebugEnabled`; outside debugging the VM does
+  not pay for the checks.
+- Step over uses frame depth: do not stop in nested
+  calls; step out — until returning to the caller's frame; run-to-line — until
+  the specified line of the current source.
+- Conditional breakpoints are evaluated in the stop frame; an error in the condition
+  causes a pause and `LastError`.
+- Values obtained by the host while paused live as long as the frame/engine lives; to
+  store them after `Continue`, they must be `Protect`ed.
+- The debugger is single-threaded; a remote protocol/UI is a separate layer.
+
+#### Internal Implementation
+
+- `TJSFunctionProto` has `SourceName` and a PC→line/column table; the
+  `sourceName → text` registry is stored in `TJSDebugger`.
+- In `TJSVM.RunFrame`, debug hooks are placed before the instruction (line breakpoint/step/
+  pause), on frame entry (function breakpoint/call event), and on `opReturn`
+  (return event); `opThrow`/`ThrowError` produce a throw/uncaught pause.
+- Line breakpoints are checked on entry to a line, not on every instruction;
+  a backward jump (`PC <= previous`) reopens the line.
+- Debugger state is fields of `TJSEngine`/`TJSVM`/`TJSDebugger`: breakpoints,
+  step-frame depth, pause reason, selected frame; no global state.
+- Variable inspection goes through `TJSFrame.Env` and the `TJSEnv` chain; modification
+  is performed via `SetMutableBinding`/`TJSObject.Put`.
+- `DebugEvaluate` compiles the expression and executes it in the environment and `this`
+  of the selected frame, importing the private source→target mapping from the frame's
+  prototype; therefore `this.#x` is accessible inside the class. During evaluation,
+  debug hooks and GC are suppressed.
+- Breakpoints are stored in a per-engine list; source/line are compared after
+  `LineForPC`; conditional expressions are cached as prototypes.
+
+#### M14 Implementation Refinements (adopted before coding)
+
+- Debugger state is moved into an internal unit, `src/jsdebug.pas`
+  (`TJSDebugger`, `TJSDebugBreakpoint`, source registry); the public class
+  is still single — `TJSEngine`.
+- Frame indexing: `0` is the current/top frame, then outward. For each
+  frame, the `PC` of the last instruction is stored; line/column are taken from
+  `TJSFunctionProto.Chunk.LineForPC`.
+- `OnDebugPause` is synchronous: called in the VM hook. The host can call
+  `DebugContinue`/`DebugStep*` directly from the callback; if it does not,
+  execution continues as after `DebugContinue`.
+- `DebugPaused = True` only for the duration of the callback. While it is active,
+  `Evaluate`, `ProcessDeferred`, and `CollectGarbage` yield `EInvalidOp`; GC is not
+  run. Values obtained while paused are valid until `Continue`; to
+  store them after it — `Protect`.
+- Breakpoint conditions are compiled lazily once into
+  `TJSFunctionProto` and cached in the breakpoint; an error in the condition is treated
+  as a hit, and the text is written to `LastError` via the debug callback.
+- `Temporary` is implemented as one-shot: after firing, the breakpoint
+  is disabled; `IgnoreCount` is decremented on each match, `HitCount`
+  is incremented on all matches.
+- `DebugRunToLine` remembers the source/line of the current frame and first waits for the line
+  to change, then for a match with the target (protection against an immediate repeated pause).
+- Pause on exception fires for `opThrow` and VM errors created
+  via `ThrowError`; native exceptions outside the VM are not intercepted.
+
+#### M14 Milestones
+
+1. **M14.1 (done).** Enable/disable, source registry, pause/resume,
+   step into/over/out, run-to-line; debug hook in the VM.
+2. **M14.2 (done).** Breakpoints (line/function/conditional/temporary/ignore),
+   pause on exceptions, hit count.
+3. **M14.3 (done).** Call stack, locals/closures/global/arguments, get/set,
+   `DebugEvaluate`, value protection on `Continue`.
+4. **M14.4 (done).** Public API, event callback, `tests/debug_test.lpr`,
+   documentation `docs/USER_API_MANUAL.en.md`.
+5. **M14.5 (partially).** The CLI debugger is implemented in M28; the remote
+   JSON/DAP protocol and profiler remain separate tasks.
+
+#### M14 Definition of Done
+
+- A breakpoint stops execution at the required line/function.
+- Step into/over/out and run-to-line behave according to frame depth.
+- Exceptions can be stopped before/during unwinding.
+- The stack, variables, and `this` are correct for the selected frame.
+- A variable modification is visible to subsequent code; `DebugEvaluate` works in
+  the frame.
+- With `DebugEnabled` off, behavior and performance do not change.
+- `debug_test`, `gc_test`, `thread_test`, `host_test`, `deferred_test` are green.
+
+### 15.5. ES5 gaps: arguments, Object.create, locale (M15, implemented)
+
+The next milestone after M14 closes three practical gaps in ES5.1.
+
+#### arguments
+
+- Non-strict `arguments` is an exotic `Arguments` object:
+  indexed properties, `length`, `callee` (writable, non-enumerable).
+- For `index < min(argc, paramCount)` the index maps to the parameter binding:
+  reading/writing `arguments[index]` and the parameter see the same value.
+- `delete arguments[index]` removes the property and breaks the mapping.
+- `arguments.length` is an ordinary writable/configurable data property; changing
+  it does not perform ArraySetLength and does not delete indices.
+- Strict `arguments` is not mapped to parameters; `callee` is an accessor that
+  throws `TypeError`.
+- `Object.prototype.toString.call(arguments)` yields `[object Arguments]`.
+- Implementation: `TJSArguments` (a descendant of `TJSArray`) in `jsvm`, with
+  environment tracing and a refcount of the function prototype.
+- Lazy creation: `TJSFunctionProto.NeedsArguments` is set by the compiler on
+  references to `arguments` (including `typeof`, assignment, destructuring,
+  delete, for-in); arrow functions inherit the owner of the outer non-arrow
+  function, direct `eval`/`with` force the flag. The VM creates the object only
+  when the flag is set; with an active debugger it always does so that the frame
+  sees `arguments`. A parameter named `arguments` still suppresses the object.
+
+#### Object.create / defineProperties
+
+- `Object.create(proto, properties)` with a second argument applies descriptors
+  in the same way as `Object.defineProperties`.
+- All own property names of the descriptors object are enumerated, not only the
+  enumerable ones; each descriptor must be an object, otherwise `TypeError`.
+- A shared helper is used by `Object.create` and `Object.defineProperties`.
+- Full `[[DefineOwnProperty]]` remains a separate task.
+
+#### Locale methods
+
+- `Array.prototype.toLocaleString`: elements go through their `toLocaleString`,
+  `null/undefined` give an empty string, the separator is a comma.
+- `Number.prototype.toLocaleString` and `Boolean.prototype.toLocaleString` are
+  still equivalent to `toString` (without RTL formatting).
+- `String.prototype.toLocaleLowerCase/toLocaleUpperCase` use RTL Unicode simple
+  case mapping (M24).
+- `Date.prototype.toLocale*` are already implemented via RTL `FormatDateTime`.
+- Special casing and locale-specific numeric formatting remain a limitation.
+
+#### M15 readiness criteria
+
+- Mapped/strict arguments are covered by JS tests, including delete/length/callee.
+- `Object.create` with a second argument creates properties with the given
+  descriptors; `defineProperties` validates descriptors.
+- Locale methods are present and give a deterministic result for the current
+  implementation.
+- `run_tests.sh` is green, including `debug_test`.
+
+### 15.6. File I/O as an opt-in extension (M16, implemented)
+
+File operations are not part of ECMA-262 5.1 and must not be part of the base
+engine. This milestone is designed as an extension that the host enables only
+when needed; without enabling it, the globals `fs`/`readFile`/`writeFile` are
+absent.
+
+#### Principles
+
+- The public class remains a single one — `TJSEngine`; enabling the extension is
+  done by its explicit methods, the implementation is in the internal unit
+  `src/jsfs.pas`.
+- The extension is per-engine: root directory, permissions and state are fields
+  of the instance; there is no global state and no shared file caches.
+- It is disabled by default. When enabled, an explicit sandbox-root is required;
+  paths are interpreted relative to it.
+- Absolute paths outside the root, `..` escapes, and (in the first version)
+  symlink escapes are rejected. The canonical path is checked before the
+  operation.
+- Strings are UTF-8 at the file-system boundary and `UnicodeString` inside the
+  engine.
+- Errors are typed JS exceptions (`EJSThrow`), without `Halt` and without leaks
+  of Pascal exceptions outward.
+- File values never become implicit GC roots; the returned strings/arrays belong
+  to the engine heap.
+
+#### Public API
+
+```pascal
+type
+  TJSFileSystemOptions = set of (fsoRead, fsoWrite, fsoCreate, fsoDelete,
+    fsoList, fsoMeta);
+
+  TJSEngine = class
+  public
+    procedure EnableFileSystem(const ARootDir: UnicodeString;
+      AOptions: TJSFileSystemOptions);
+    procedure DisableFileSystem;
+    property FileSystemEnabled: Boolean;
+    property FileSystemRoot: UnicodeString;
+  end;
+```
+
+After enabling, `fs` is installed on the global object (if it is not already
+occupied). The implemented set of synchronous functions:
+
+- `fs.readFile(path[, encoding])` — text (UTF-8 by default);
+- `fs.writeFile(path, data[, encoding])`, `fs.appendFile(...)`;
+- `fs.exists(path)`, `fs.stat(path)` (size/mtime/isFile/isDirectory);
+- `fs.remove(path)`, `fs.rename(old, new)`;
+- `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
+
+The options filter access: for example, `fsoRead` without `fsoWrite` makes a
+write a `TypeError`/`Error`; `fsoList` controls `readDir`. `stat` may return an
+ordinary ES5 object.
+
+#### Asynchrony
+
+The synchronous M16 core does not create hidden threads. The async callback forms
+(M23) perform the operation immediately and place `(err, result?)` into the
+per-engine deferred queue; the callback is invoked only from `ProcessDeferred`.
+Success gives `err = null`, an error gives the JS exception value or a string.
+True parallel/worker I/O and a cross-thread design remain a separate task.
+
+#### M16 milestones
+
+1. **M16.1 (done).** `jsfs.pas`, per-engine options/root, normalization and
+   sandbox path checking, `Enable/DisableFileSystem`.
+2. **M16.2 (done).** Synchronous read/write/append, UTF-8, errors and tests.
+3. **M16.3 (done).** `stat`, `exists`, `remove`, `rename`, directories/`readDir`.
+4. **M16.4 (done as M23).** Async callback API on top of the deferred queue.
+5. **M16.5 (done).** `USER_API_MANUAL` documentation, `fs_test` with a temporary
+   directory inside the project, final verification.
+
+#### M16 readiness criteria
+
+- Without `EnableFileSystem` there are no file globals.
+- Operations do not escape the sandbox-root; absolute/`..`/symlink escapes are
+  rejected.
+- A read-only configuration does not allow write/create/delete.
+- File errors arrive as JS exceptions and do not break the engine.
+- Two `TJSEngine` instances with different roots do not affect each other.
+- `fs_test` uses only a directory inside the project and passes in
+  `run_tests.sh`.
+
+### 15.7. Global JS timers (M17, implemented)
+
+On top of the M13 queue, the familiar JS functions `setTimeout`,
+`setInterval`, `clearTimeout`, `clearInterval` are added. There are no background
+threads: the callback is invoked only through `ProcessDeferred`, when the host
+calls it in its event loop.
+
+- `setTimeout(callback, delay[, ...args])` and
+  `setInterval(callback, delay[, ...args])` return a numeric token.
+- `delay` is converted to a number: NaN/negative → 0, the upper bound is
+  `Integer`.
+- Additional arguments are copied into the queue record (GC roots).
+- `clearTimeout`/`clearInterval` accept a token; an unknown/invalid token is a
+  no-op.
+- A non-function callback gives `TypeError`.
+- `this` for the callback remains `undefined`/global for non-strict, as in the
+  current `SetTimeout`.
+- CLI/REPL do not run timers themselves: for them to fire, the host must call
+  `ProcessDeferred`; this preserves the single-threaded M13 model.
+- Timer state is per-engine; there is no global mutable state.
+
+Implemented in `TJSEngine`: `SetupTimerFunctions` installs four global functions,
+tokens correspond to M13. The criteria are covered by `deferred_test`:
+arguments, interval clearing, TypeError for a non-function, and GC roots.
+
+### 15.8. Full DefineOwnProperty (M18, implemented)
+
+`Object.defineProperty`/`defineProperties`/`create` use the full
+`DefineOneProperty` for JS descriptors. The internal calls
+`DefineDataProperty`/`DefineAccessorProperty` for built-in objects are
+unchanged.
+
+- Validation: `value/writable` cannot be mixed with `get/set`; `get/set` must
+  be functions or undefined; otherwise `TypeError`.
+- For a new property, missing attributes are false/undefined; for an existing
+  one, they are preserved if the field is not specified.
+- Non-configurable: changing enumerable/configurable, changing the
+  data/accessor type, enabling writable, and changing the value when
+  writable=false are forbidden; the same value/function is allowed.
+- Configurable: data↔accessor transitions and changing the present fields with
+  ES5 defaults are allowed.
+- SameValue for values/functions (NaN equals NaN).
+- Errors are `TypeError`; a failed definition must not partially modify the
+  property.
+- Limitations of the first version: exotic `Array.length` and mapped `arguments`
+  are handled only at the level of ordinary properties; their special algorithms
+  remain a separate task.
+
+Implemented and covered by `define_property.js`: attribute preservation,
+non-configurable transitions, data/accessor, invalid descriptors, and a
+nonextensible object; `freeze/getset/objects` remain green.
+
+### 15.9. Number formatting accuracy (M19, implemented)
+
+Two practical gaps in `Number::toString`:
+
+1. `Number.prototype.toString(radix)` currently prints only the integer part and
+   loses the fraction.
+2. For subnormal numbers, RTL `FloatToStrF` gives a non-shortest representation
+   (`4.9e-324` instead of `5e-324`, `9.9e-324` instead of `1e-323`).
+
+M19 fixes both cases without changing the general algorithm for normal numbers.
+
+- Radix 2–36: the integer part is converted by long division of the decimal
+  string (works for large doubles too), the fractional part by multiply-by-radix.
+  For 2/4/8/16/32 the representation is exact, including subnormal; for other
+  radices, up to 32 digits.
+- Subnormal: digits/decimal exponent are extracted from the RTL string, then
+  shorter roundings are enumerated; the first representation that reads back
+  into the same `Double` (round-trip) is chosen.
+- Negative sign, NaN/Infinity, and radix=10 preserve the behavior.
+- Residual limitation: the "ideal" shortest representation for non-powers of
+  two remains approximate.
+
+Implemented and covered by `numbers2.js`: fractional radix 2/8/16, a long
+binary fraction, `Number.MIN_VALUE`, adjacent subnormals, and a negative
+subnormal.
+
+### 15.10. RegExp: class escapes and validation (M20, implemented)
+
+In `ParseClass`, escape classes were simplified: `\D/\W/\S` inside `[...]` lost
+their complement, `\B` and `\1..\9` inside a class produced NUL, and `{m,n}`
+with `m>n` was not validated.
+
+M20 fixes:
+
+- `\d/\w/\s` and their negated variants inside a character class produce the
+  correct union of ranges; `[^\D]` works as an intersection with the complement.
+- `\b` in a class is backspace; `\B` is the literal `B`; `\8/\9` are literals.
+- `\0` and `\1..\7` in a class read up to three octal digits (legacy behavior).
+- `{m,n}` with `n < m` gives `SyntaxError`.
+- Outside a class, the current backreference semantics are preserved; multi-digit
+  backreferences and the full legacy fallback for `\12` are a separate task.
+
+Implemented and covered by `regex2.js`: negated classes, `[^\D]`, `\B`,
+octal in a class, and `{2,1}`; `regex.js` remains green.
+
+### 15.11. RegExp: multi-digit backrefs and legacy octal (M21, implemented)
+
+Outside a character class, `\1..\9` is read as a single digit, so `\12` does not
+work as a backreference to group 12 and does not fall back to legacy octal.
+
+M21 adds a preliminary count of capturing groups and resolves decimal escapes
+after the template is fully parsed:
+
+- First the number is read as decimal (up to 3 digits). If `1 <= N <= groupCount`,
+  it is backreference N.
+- Otherwise the legacy fallback is enabled: `\1..\7` read up to three octal
+  digits, `\8/\9` are identity; the remaining digits become ordinary literals.
+- `\0` and octal inside a class are limited to three digits.
+- The counting pass ignores `(?:`, lookahead, escaped parentheses, and
+  parentheses inside classes.
+
+Implemented and covered by `regex3.js`: `\12` with 12 groups, `(a)\12` as octal,
+`\1234`, `\8`, `\18`, octal in a class, and the `\2` fallback;
+`regex.js`/`regex2.js` remain green.
+
+### 15.12. Exotic DefineOwnProperty: Array.length and arguments (M22, implemented)
+
+M18 implemented the full descriptor path for ordinary objects. Two exotic cases
+remained:
+
+- `Array.length` is a non-enumerable/non-configurable data property with special
+  writable and truncation behavior; it is currently absent from
+  `GetOwnProperty`, and `defineProperty` creates an ordinary property without
+  changing the actual length.
+- mapped `arguments[index]` — after `Object.defineProperty` with a data value,
+  the parameter binding must be updated; an accessor descriptor must break the
+  mapping.
+
+M22 adds:
+
+- `TJSArray.LengthWritable`; `Put('length')` respects the flag; defineProperty
+  validates value/configurable/enumerable and forbids writable=false→true.
+- `Object.getOwnPropertyDescriptor(array, 'length')` and `getOwnPropertyNames`
+  include length; `freeze/seal` make length non-writable.
+- A virtual hook `TJSObject.PropertyDefined`; `TJSArguments` overrides it for
+  mapped-index data/accessor.
+- The full ArraySetLength with stopping at a non-configurable index is implemented
+  in M25; a separate boolean result is still not returned outward.
+
+Implemented and covered by `exotic.js`: defineProperty length, writable
+transitions, getOwnPropertyDescriptor/getOwnPropertyNames, freeze, and
+defineProperty on mapped arguments; `arguments/define_property/freeze` remain
+green.
+
+### 15.13. Async fs API on top of the deferred queue (M23, implemented)
+
+The synchronous M16 core is ready. M23 adds callback forms without background
+threads: the operation is performed immediately, the result/error is placed in
+the per-engine M13 queue, and the JS callback is invoked only from
+`ProcessDeferred`.
+
+- `fs.readFile(path, callback)` / `fs.readFile(path, encoding, callback)`.
+- `fs.writeFile`/`appendFile` with the callback as the last argument.
+- `fs.stat/readDir/remove/rename/mkdir/rmdir` with the callback last.
+- The callback receives `(err, result?)`; success gives `err = null`, an error
+  gives the JS value from `EJSThrow.Value` or a message string.
+- If the operation/error occurred before enqueueing, the callback still receives
+  err.
+- `exists` remains sync (the deprecated style in Node).
+- `jsfs` receives `PostCallback` from `TJSEngine`; jsfs does not know the
+  deferred class directly and stores no global state.
+- Limitation: the operation blocks the thread until the callback is enqueued;
+  it is an async API by contract, but not parallel I/O. True worker I/O is a
+  separate milestone.
+
+Implemented and covered by `fs_test`: read/write/stat/error callback, no
+invocation before `ProcessDeferred`, arguments, and operation after
+Disable/re-enable.
+
+### 15.14. Unicode case mapping and locale methods (M24, implemented)
+
+`StrUpper/StrLower` are currently ASCII-only, so `String.prototype.toUpperCase/
+toLowerCase` and regex `ignoreCase` do not work with Cyrillic/Latin with
+diacritics.
+
+M24:
+
+- On Unix the RTL manager `cwstring` is connected; `StrUpper/StrLower` use
+  `UnicodeUpperCase/UnicodeLowerCase`.
+- `toLocaleLowerCase/toLocaleUpperCase` follow the same path.
+- `regex ignoreCase` for single characters uses a Unicode lower-case comparison
+  (the ASCII branch remains the fast path).
+- `localeCompare` can use `UnicodeCompareText` (the result is normalized to
+  -1/0/1).
+- Limitation: RTL simple case mapping does not do special casing (`ß` does not
+  expand to `SS`), and locale-specific numeric formatting of Number/Boolean
+  remains a separate task.
+
+Implemented and covered by `unicode.js`: Latin-1/Cyrillic in upper/lower,
+locale forms, `/i`, and `localeCompare`; `stdlib2`/`regex` remain green.
+
+### 15.15. Full ArraySetLength (M25, implemented)
+
+The current array truncation removes all indices `>= newLen` without regard for
+non-configurable elements. ES5 ArraySetLength must go from the highest index
+downward, delete configurable elements, and on the first failure stop, set
+`length = failedIndex + 1`, and return failure.
+
+M25:
+
+- `SetLengthValue(AValue, AThrow=True)` receives a throw flag.
+- First the maximum non-configurable index `>= newLen` is found; only indices
+  above it are deleted, and length remains `badIndex + 1`.
+- If there are none, all `>= newLen` are deleted and length is updated.
+- Non-strict assignment `arr.length = n` does not throw on failure; strict/
+  defineProperty throw `TypeError`.
+- `TJSArguments.SetLengthValue` breaks the mapping even on a partial/failed
+  truncate via `finally`.
+- Known limitation: ArraySetLength still does not return a separate boolean
+  outward; the JS path passes the exception through `AThrow`.
+
+Implemented and covered by `array_length.js`: non-configurable tail,
+strict/non-strict assignment, defineProperty length, and a successful truncate;
+`exotic/freeze` remain green.
+
+### 15.16. ES5 WhiteSpace and class ignoreCase (M26, implemented)
+
+`JSTrim` and regex `\s` cover only ASCII spaces, NBSP, and line separators.
+ES5 WhiteSpace includes U+1680, U+2000–U+200A, U+202F, U+205F, U+3000, U+FEFF.
+
+M26:
+
+- Adds `JSIsWhitespaceOrLineTerm` in jscore and uses it in `JSTrim`
+  (`trim`, ToNumber/parseInt/parseFloat).
+- Extends regex `\s` and complement `\S` (including inside a class) with the full
+  ES5 WhiteSpace + LineTerminator.
+- Fixes `CharInClass` ignoreCase: instead of mutating `CC` on each range, the
+  original character and its Unicode lower/upper variants are checked.
+- Residual limitation: special casing (`ß`→`SS`) is not included.
+
+Implemented and covered by `whitespace.js`: trim/parseInt, regex `\s`/`\S` on
+U+1680/U+2000/U+3000/U+FEFF, and class ignoreCase; the remaining tests are
+green.
+
+### 15.17. Unicode special casing (M27, implemented)
+
+RTL `UnicodeUpperCase/UnicodeLowerCase` performs simple mapping, therefore:
+- `ß` remains `ß` rather than `SS`;
+- ligatures `ﬀﬁﬂﬃﬄﬅﬆ` are not expanded;
+- Greek `Σ` in lower case is always `σ`, without final sigma.
+
+M27 adds, on top of the RTL mapping, minimal ES5/Unicode SpecialCasing:
+
+- upper: `ß→SS`, `ŉ→ʼN`, `ǰ→J̌`, ligatures `FB00–FB06`;
+- lower: final sigma `Σ→ς` when there is a preceding cased letter and no
+  following cased letter;
+- other characters use simple mapping;
+- regex `/i` continues to use simple case folding (as in ES5 non-unicode).
+
+Implemented and covered by `special_case.js`: ß, ligatures, ŉ, ǰ, and three
+variants of Σ; `unicode.js` and the remaining tests are green.
+
+### 15.18. CLI debugger (M28, implemented)
+
+M14 provided a programmatic debug API. M28 adds a minimal CLI on top of it:
+
+- `JScript --debug file.js` (`-d`) runs the file with `DebugEnabled`, a pause on
+  entry, and `DebugBreakOnException`.
+- While paused, commands are read from stdin: `b line [condition]`, `d id`,
+  `c/continue/run`, `s/step`, `n/next`, `o/out`, `r line`, `bt`, `l`,
+  `p expr`, `q/quit`, `h/help`.
+- `b` uses `DebugCurrentSource`; on a stop, the reason and source:line:column are
+  printed.
+- Prompts `(dbg) ` only on a TTY; pipe mode produces deterministic output.
+- `q`/EOF throw an internal `EDebugQuit` and unwind execution.
+- Limitation: this is a line-oriented CLI without history/remote protocol/UI.
+
+Implemented and covered by the pipe test `debug_cli`: initial pause, breakpoint,
+`p i`, breakpoint removal, and continuation; `debug_test` and the remaining
+tests are green.
+
+### 15.19. Full RegExp backtracking (M29, implemented)
+
+The current backtracking does not continue an alternative after a successful
+branch choice: `/(a|ab)c/` on `abc` first takes `a`, then cannot return to `ab`
+and yields `null`. Likewise, a quantifier does not reopen alternatives inside an
+atom.
+
+M29 replaces the first-success matcher with continuation-passing:
+
+- `TRegCont.Run(pos)` — continuation of the rest of the pattern;
+- `MatchSeqCont/MatchAltCont/MatchAtomCont/MatchQuantCont` pass the continuation
+  through and enumerate variants until success;
+- groups/lookahead/backrefs restore captures on failure;
+- the quantifier enumerates repetitions and alternatives of the atom, with
+  zero-length protected against infinite loops;
+- top-level `ExecAt` uses a final continuation to fix the end pos.
+
+Implemented and covered by `regex4.js`: `(a|ab)c`, nested alternatives,
+greedy/lazy quantifiers, captures/lookahead, and resetting captures between
+iterations. The comparison corpus with Node shows no discrepancies in the
+supported set.
+
+### 15.20. Direct/indirect eval (M30, implemented)
+
+Currently `eval` always executes code in the current environment, so an alias and
+an indirect call erroneously gain access to the caller's local variables.
+
+M30:
+
+- The compiler marks the `eval(...)` call site with a special opcode `opCallEval`;
+  member/alias/comma calls remain ordinary `opCall`.
+- `opCallEval` performs direct eval only if the callee is the original built-in
+  eval function (`TJSFunction.IsEval`); otherwise it is an ordinary call.
+- Direct eval uses `FCurrentEnv`; indirect eval/alias/eval.call use the global
+  environment.
+- A non-string argument and the absence of an argument preserve the current
+  semantics.
+- Residual limitation: strict inheritance of direct eval and the full specifics
+  of eval code are a separate task.
+
+Implemented and covered by `eval2.js`: direct/alias/comma/`eval.call`/`apply`/
+shadow/global var; `eval.js` and the remaining tests are green.
+
+### 15.21. Generic Array methods and holes (M31, implemented)
+
+Array methods were tied to `TJSArray`. M31 moves them to the ES5 array-like
+contract:
+
+- `ToObject(this)` + `length` for `join/push/pop/forEach/map/filter/every/
+  some/reduce/reduceRight/indexOf/lastIndexOf/slice/concat/reverse/shift/
+  unshift/splice/sort/toLocaleString`;
+- callback methods skip holes via `HasProperty`;
+- `map/slice/concat` preserve the result's length/holes, `filter` compacts;
+- `push/pop/shift/unshift/splice/sort` work through `Put/DeleteProperty` and
+  writing `length`, so they apply to `arguments` and array-like objects;
+- `Array.prototype.join/toString/push/pop` in `jsbuiltins` are also generic.
+
+M58 converts length to ES5 ToUint32 (Int64 0..2^32-1) and refines `sort`: the
+comparator is validated, `undefined` and holes go to the end in ES5 order.
+
+Criteria: `array_generic.js` covers array-like/arguments/holes and mutating
+methods; `stdlib2/exotic/arguments` are green.
+
+### 15.22. let/const and block environments (M32, implemented)
+
+ES6 lexical declarations are added on top of the current dynamic `TJSEnv` chain.
+
+- AST/parser: `let`/`const` in statements and `for` init, `const` requires an
+  initializer; `let`/`const` are lexical declarations.
+- Compiler: for program/function body and explicit blocks a declarative lexical
+  env is created; direct lexical declarations are declared in the TDZ at the
+  start of the block and initialized at the declaration point.
+- New opcodes: `opPushLexScope`, `opDeclareLexical`, `opInitializeName`.
+- `TJSEnv` gains InitializeBinding; assignment before initialization and reading
+  the TDZ yield ReferenceError; const assignment gives TypeError.
+- Scope depth is tracked in `TLoopContext`/`TJSHandler`; break/continue/return/
+  handler restore perform `opPopScope`.
+- `for (let ...)` gets a lexical env around the loop; per-iteration copy is
+  implemented in M36 (see §15.26).
+- `var` hoisting remains function/global, lexical declarations are block.
+
+Implemented and covered by `let_const.js`: shadowing, TDZ, const, block, for-let,
+switch-let, return/break/throw cleanup. Per-iteration copy for `for (let ...)`
+is implemented in M36 and covered by `let_loop.js`.
+
+### 15.23. Classes (M33/M35, implemented)
+
+Basic classes: declarations/expressions, constructor, prototype/static methods,
+get/set, strict-by-default. `extends`/`super`/`new.target` were added in
+M35/M37, class fields/private/static blocks in M46–M50/M56.
+
+- AST: `nkClass`, `nkClassElement`; the parser supports non-computed names,
+  optional `static`, `constructor`, methods/get/set.
+- A class declaration is a lexical binding (TDZ like let); a named class
+  expression gets an inner class scope.
+- Compiler lowering into existing functions/prototypes: constructor closure,
+  non-enumerable prototype/static methods via `opDefineMethod`/getter/setter;
+  the class constructor is marked `IsClassConstructor` and can only be called
+  with `new`.
+- Methods are strict, the constructor is strict; `constructor` is not created as
+  a prototype method.
+- Instance/static fields, computed fields, static blocks, and private
+  fields/methods were added in M46–M50/M56; see §15.36–15.39.
+
+Implemented and covered by `classes.js`: declaration/expression, methods/static/
+get/set, non-enumerable prototype methods, methods without `prototype`,
+prohibition of `new method`, constructor-only-new, class TDZ. `extends/super`
+are implemented in M35, `new.target` in M37, computed super/receiver getters in
+M38. Current limitations: `extends null` and certain rare forms.
+
+### 15.24. Arrow functions (M34, implemented)
+
+- Parser: `x => expr`, `(a,b) => expr`, `() => expr`, block body; `=>` was added
+  to the lexer, a newline before `=>` is forbidden.
+- An arrow is `TJSFunctionNode.IsArrow`/`TJSFunctionProto.IsArrow`; the VM saves
+  `ArrowThis` when creating the closure, does not create its own `arguments`,
+  and uses the outer `arguments` and lexical `this`.
+- An arrow has no `prototype`; `new arrow()` gives TypeError.
+- Limitations: async arrows and generators are not implemented; default/rest/
+  pattern parameters were implemented in M54.
+
+Criteria: `arrows.js` (expression/block body, lexical this/arguments, no new,
+no prototype); the remaining tests are green.
+
+### 15.25. class extends/super (M35, implemented)
+
+- Parser: `extends` expression, primary `super`, `super(...)`, `super.name`.
+- `TJSFunction.HomeObject` (traced): constructor → class function, method →
+  prototype/static home, arrow inherits HomeObject.
+- `opInitClass` binds `C.[[Prototype]]=B` and `C.prototype.[[Prototype]]=B.prototype`.
+- `opCallSuper` calls `HomeObject.[[Prototype]]` as a constructor with the current
+  `this`; `opLoadSuperProp` reads a property from the super-prototype.
+- Derived class supports a default derived constructor; `new.target`
+  was added in M37, computed super/receiver getters in M38. `extends null`
+  remains a limitation.
+- Class methods remain non-constructors, static inheritance goes through
+  `C.[[Prototype]]`.
+
+Implemented and covered by `classes2.js`: extends, super constructor/method/static,
+default derived constructor, prototype chain, instanceof and super through an arrow.
+Limitations: computed super property and super-getters with receiver.
+
+### 15.26. Per-iteration let bindings (M36, implemented)
+
+Before M36 `for (let ...)` used one binding per loop, so closures
+saw the last value. M36 introduces copying of the loop environment on each
+iteration.
+
+- New `opRenewLexScope`: creates a new declarative env with the same outer and
+  copies all bindings (value/mutable/initialized/deletable); the top of
+  `Frame.EnvStack` is replaced, the old env stays alive through closures.
+- In `for (let ...)`: `opRenewLexScope` is emitted before update, so the body
+  closure sees the pre-update value; update executes in the new copy.
+- In `for-in` with let/const: renew before assigning the next key.
+- Break/continue/pop use the existing scope-depth mechanism.
+- Supported: `Symbol`/iterator protocol and `for-of` for Array, String,
+  arguments and user iterables; blocks/classes are not affected.
+
+Implemented and covered by `let_loop.js`: closures in a regular for, continue,
+for-in and mutation inside the body; `let_const.js` and the other tests are green.
+
+### 15.27. new.target (M37, implemented)
+
+- AST/parser: `new.target` as a primary expression.
+- `TJSFrame.NewTarget`; `CallFunction` receives `ANewTarget`, `ConstructFunction`
+  passes the constructor itself, `opCallSuper` preserves the original target.
+- Arrow captures `new.target` when creating the closure (like `this`).
+- `opLoadNewTarget` outside a function/call without new yields undefined.
+- Derived/default constructor and super(...) preserve the target of the outer `new`.
+
+Implemented and covered by `new_target.js`: base/derived/default derived, arrow
+capture and global undefined; `classes*` green.
+
+### 15.28. Computed super and receiver getters (M38, implemented)
+
+- `super[name]` and `super[name]()` compile through `opLoadSuperPropDyn`.
+- `TJSObject.GetWithReceiver` looks up the property along the prototype chain and calls
+  the getter with the current `this` (receiver), not with the home/base object.
+- `opLoadSuperProp`/Dyn use `GetWithReceiver`; data properties and methods
+  are returned as before.
+- Computed class method names implemented in M42; `super.x = v`/setter and
+  `super[expr] = v` in M43.
+
+Implemented and covered by `super_computed.js`: `super[expr]` method call and getter
+with the correct receiver; setter/computed class names — `super_set.js`/
+`class_computed.js`; `classes*` green.
+
+### 15.29. Strict inheritance of direct eval (M39, implemented)
+
+- `TJSParser.Create` accepts a strict-context; `Parse` does not reset it to
+  false, so eval code inherits the caller's strict.
+- `EvalInEnvEx` accepts `AStrict`; direct eval passes the strict flag of the current
+  frame, indirect eval/Function constructor — false (own
+  directives only).
+- Direct eval receives the `this` of the current frame, including strict `undefined`.
+- Test `eval3.js`: sloppy assignment, strict ReferenceError, strict `this`,
+  indirect global var.
+
+### 15.30. Date component normalization (M40, implemented)
+
+- `ComponentsToMs` no longer uses `TryEncodeDate/TryEncodeTime`, which
+  rejected overflow.
+- Month/day/hours are normalized per ES5 MakeDay/MakeTime; `DaysFromCivil`
+  is implemented for the proleptic Gregorian calendar.
+- Works for `Date.UTC`, the `new Date(y,m,...)` constructor and all
+  local/UTC `set*`.
+- M58 validates component ranges, timezone offset and `24:00`; the basic
+  ES5 Date Time String Format is covered, localized/extended strings are
+  a separate task.
+
+Criteria: `dates3.js` (month -1/12, day 0, hours 24, setUTC*, local ctor);
+`dates/dates2` green.
+
+### 15.31. Date.parse offsets/fractions (M41, implemented)
+
+- ISO parsing accepts `Z`, `+HH:MM` and `-HH:MM`; the offset is subtracted from the
+  UTC components.
+- Fractional seconds longer than 3 digits no longer break parsing: extra digits
+  are discarded.
+- A date-only string is still interpreted as UTC; date-time without an
+  offset — as local, as ES5-compatible practice requires.
+- An invalid/unsupported format yields NaN.
+
+Implemented and covered by `dates4.js`: Z, ±HH:MM, long fraction, date-only and
+NaN; `dates*` green.
+
+### 15.32. Computed class method names (M42, implemented)
+
+- `TJSClassElement.KeyExpr` for `[expr]`; constructor remains
+  non-computed only.
+- Parser accepts computed methods/get/set/static.
+- New opcodes `opDefineMethodDyn/GetterDyn/SetterDyn`: the key is evaluated at
+  runtime and coerced to a string.
+- Getter/setter for a single key preserve the other half of the accessor pair.
+- `++/-- super.x` implemented in M45, class fields in M46.
+
+Implemented and covered by `class_computed.js`: method/static/get/set with a runtime key
+and computed `constructor` as a regular method; `classes*` green.
+
+### 15.33. Super setters (M43, implemented)
+
+- `TJSObject.SetWithReceiver` looks up the property along the super-prototype, for an accessor
+  it calls the setter with receiver, for writable data it creates/changes the receiver's own
+  property.
+- `opPutSuperProp`/`opPutSuperPropDyn` use the current `this` as receiver.
+- Compiler supports `super.x = v`, `super[k] = v`, as well as compound
+  `super.x += v`/`super[k] += v`.
+- `super.x++/--` implemented in M45.
+- Setter errors/non-writable property go through the usual strict mechanism.
+
+Implemented and covered by `super_set.js`: setter, computed setter, compound and
+data-property on receiver; `classes*`/`super_computed` green.
+
+### 15.34. Locale-number formatting (M44, implemented)
+
+- `Number.prototype.toLocaleString` uses `FormatFloat` with
+  `DefaultFormatSettings`: decimal and thousands separators are taken from the RTL
+  locale; grouping and a fractional part up to 15 digits.
+- NaN/Infinity remain `NaN`/`Infinity`.
+- Boolean/Array locale forms already exist; Date uses the RTL `FormatDateTime`.
+- The result depends on the system locale — this is the expected behavior of the host-REPL;
+  the test checks the type/digits, not a specific separator.
+
+Implemented and covered by `locale_number.js`; the other tests are green.
+
+### 15.35. `++/-- super.x` (M45, implemented)
+
+- Prefix/postfix updates for `super.x` and `super[expr]`.
+- Postfix preserves the old value through `opDup`/`opSwapUnder`.
+- Get/set go through `GetWithReceiver`/`SetWithReceiver`.
+- `super_set.js` extended with prefix/postfix and computed variants.
+
+### 15.36. Class fields (M46, implemented)
+
+- Parser: `field = expr;`, `field;`, `static field = expr;`; a field without an
+  initializer gets undefined.
+- Instance fields are compiled into a hidden `$fields` initializer; for a base class
+  the VM calls it before the constructor body, for a derived one — after `super(...)` once.
+- Static fields are defined on the class through the usual `opPutProp` (enumerable).
+- `constructor` cannot be a field; computed fields return CompileError.
+- `class_fields.js` checks base/derived static fields, the
+  field-before-constructor-body order and default derived.
+
+### 15.37. Computed fields and static blocks (M47/M48, implemented)
+
+- Computed instance/static field names are evaluated once when the class is defined
+  in a hidden lexical scope (`$ckN_I`); the initializer/static code reads the
+  ready key.
+- The initializer of instance fields is launched by the VM: base — before the constructor body,
+  derived — after `super(...)`; for superclass fields — in its CallFunction.
+- `static { ... }` is compiled into a hidden function called with `this=class`;
+  static fields/blocks execute in declaration order.
+- `var` inside a static block is local and does not leak outside.
+- `super`/class-name in static blocks implemented in M49, private
+  fields/methods — in M50/M56. Limitation: `new.target` in a field initializer
+  still yields `undefined`.
+
+Criteria: `class_fields_computed.js`, `class_static_block.js`; `class_fields`
+and `classes*` green.
+
+### 15.38. super/class-name in static blocks (M49, implemented)
+
+- Class binding is initialized before static fields/blocks, so `C` is available
+  inside a static block and a static field initializer (given a preceding
+  class binding).
+- `opSetHomeObject` sets the HomeObject of the static-block function to the class itself;
+  `super.x`/`super[x]` from a static block reads the superclass through the prototype chain
+  with `this=class`.
+- The static block remains a hidden function called immediately at definition.
+- Private fields inside a static block are supported (M50/M56). `super()` in a static block is not supported.
+
+Implemented and covered by `class_static_block.js`: super static method, super
+getter and class name inside a static block; the other `class*` green.
+
+### 15.39. Private fields/methods (M50/M56, implemented)
+
+- M50 introduced `#name` fields/methods as non-enumerable properties; M56 added
+  unique per-class keys, lexical private-scope, brand markers,
+  `opPrivateGet/Put/In` and prohibition of external access/`delete`.
+- Private methods/get/set are stored on the prototype or constructor with an internal
+  key; the instance/static brand is set before the respective initializers.
+- Details and limitations — §15.45.
+
+Implemented and covered by `class_private.js` and `class_private_brand.js`.
+
+### 15.40. ES6 object literal enhancements (M51, implemented)
+
+- Shorthand property `{x}`.
+- Method shorthand `{m(){...}}` (function without prototype/new).
+- Computed keys `{[expr]: value}` and `{[expr](){...}}`.
+- Regular `get/set` and spread/destructuring remain as before/separate
+  tasks; computed accessors are still rejected.
+Implemented and covered by `object_literal_es6.js`: shorthand, method shorthand,
+computed keys, method without prototype/new.
+
+### 15.41. Array/object spread (M52, implemented)
+
+- Lexer `...`, AST `nkSpread`, object property kind `opkSpread`.
+- Array literal with spread compiles through `opArrayAppend/Hole/Spread`:
+  arrays, arguments, strings and array-like objects are expanded element by element.
+- Object spread `{...src}` copies own enumerable properties through `Get`
+  (getters are called) in the source order.
+- Call spread implemented in M53; rest parameters and destructuring — in M54/M55.
+
+Implemented and covered by `spread.js`: array/arguments/string/array-like/object;
+the other tests are green.
+
+### 15.42. Call/construct spread (M53, implemented)
+
+- `ParseArguments` accepts `...expr` (nkSpread).
+- When spread is present, the compiler builds a temporary array through
+  `opNewArray`/`opArrayAppend`/`opArraySpread`, then calls
+  `opCallSpread`/`opConstructSpread`.
+- Regular calls without spread stay on the static argc.
+- `eval(...args)`/`super(...args)` with spread do not yet have special
+  semantics; rest parameters and destructuring are separate tasks.
+
+Implemented and covered by `spread_call.js`: call, method, construct and mixed args;
+the other tests are green.
+
+### 15.43. ES6 parameters: default/rest/patterns (M54)
+
+Function parameters are extended without changing the AST shape: pattern/default/rest
+are expressed by the existing `nkArrayLiteral`, `nkObjectLiteral`, `nkSpread` and
+`nkAssignment`.
+
+- Parser: `ParseBindingPattern`/`ParseBindingElement` accept an identifier,
+  array/object pattern, `...rest` and `param = default`; rest must be
+  last, default after rest is forbidden.
+- Functions with a non-simple parameter list are marked `HasComplexParams`; the VM creates
+  all parameter names (including those nested in patterns) uninitialized,
+  `arguments` in this case is not mapped, `length` is counted up to the first
+  default/rest.
+- The compiler emits a parameter prologue with `opLoadArgument`/`opLoadRest` and
+  initialization of patterns through `opInitializeName`; defaults are evaluated
+  sequentially and see only already initialized parameters.
+- Array pattern uses length/index (array, string, array-like), array rest
+  is collected by `opArrayRest`; object pattern uses own/inherited `Get`,
+  object rest — `opObjectRest` with an array of excluded keys.
+- For arrows, pattern parameters are extracted from the expression form and
+  normalized by the same `ParseBindingPattern`-like transformation.
+- A parameter initialized later remains uninitialized when read from a default
+  and yields ReferenceError; externally this exception
+  is thrown without a JS Error-value (like the engine's other TDZ errors).
+- `eval(...args)`/`super(...args)` remain without special spread semantics.
+
+Implemented and covered by `params_es6.js`: defaults, rest, array/object/nested
+patterns, function length, arguments, arrows, methods and class constructors.
+
+### 15.44. Destructuring declarations/assignments (M55)
+
+- `TJSVariableDeclarator.Target` stores the binding pattern; `TJSVariableStatement`
+  and hoisting collect all names of the pattern.
+- The compiler applies a single `CompileBindingPattern`: identifiers through
+  store/initialize, arrays/objects recursively, defaults through an `undefined` check,
+  rest through `opArrayRest`/`opObjectRest`.
+- `var/let/const [..] = ...` and `({a} = ...)` use the same mechanism;
+  destructuring assignment preserves the RHS as the expression result.
+- `catch` supports a binding pattern through a hidden exception name and
+  subsequent initialization of the pattern; `for-in` — through the common pattern-store.
+- Assignment patterns support identifiers and member targets (object/key
+  are evaluated after the RHS, the write goes through `opPutPropDyn`).
+- Limitation: a computed key in an object pattern with object rest is evaluated twice
+  (for reading and for the excluded-keys list); `super.x` as an assignment target
+  inside a pattern is not supported.
+
+Implemented and covered by `destructuring.js`: var/let/const, assignment, defaults,
+rest, nested, member targets, catch and for-in; the other tests are green.
+
+### 15.45. Private brand-checking (M56)
+
+- Private names get a unique per-class key `$p<id>$#name`; the compiler
+  tracks a lexical stack of private names, so `obj.#x` outside the class —
+  CompileError, while nested functions/arrows inside the class see the name.
+- For each class with private elements a hidden brand key
+  `$p<id>$#brand` is created; the instance brand is set in the hidden field initializer before the
+  private fields, the static brand — on the constructor before the static fields/blocks.
+- Reading/writing `.#x` and compound/update operations go through
+  `opPrivateGet/opPrivatePut`: the own brand is checked, then the property.
+- `#x in obj` is parsed as a separate `nkPrivateIn` and checks the own brand and
+  the presence of the private slot; private `delete` is rejected.
+- Limitations: the brand property is visible through `Object.getOwnPropertyNames` under
+  an internal name (source code cannot name it); a private field,
+  read before its field-initializer, yields `undefined`, not a separate
+  TDZ error; private computed names are not part of the grammar.
+
+Implemented and covered by `class_private_brand.js`: foreign object, inheritance,
+static private, `#x in`, private methods/accessors, compound/update, external
+access through `'#x'`/`hasOwnProperty`, `delete` (CompileError) and a nested class;
+`class_private.js` and the other tests are green.
+
+### 15.46. Debugger extension (M57, implemented)
+
+M14 remains the base API, M57 extended events, private-aware inspection and the CLI.
+
+#### M57.1. Events and private-aware debug eval
+
+- Added `dprCall`, `dprReturn`, `dprThrow`; `dprException` means
+  uncaught. `DebugPauseReason` contains the reason for the current pause.
+- `DebugBreakOnCall` stops on entry to a script function (after parameter
+  binding), `DebugBreakOnReturn` — before return; available
+  are `DebugReturnValue`, `DebugCurrentException`, as well as locals/this on both
+  events.
+- `DebugBreakOnException` gives a first-chance pause on every throw
+  (`dprThrow`); `DebugBreakOnUncaughtException` — only if there is no `hkCatch` in the current or
+  outer frames (`dprException`).
+- `TJSFunctionProto` stores a private source→target mapping. `DebugEvaluate`
+  imports the mapping from the frame's prototype, so `this.#x`/private methods
+  work in a debug expression inside the class. `DebugGetVariable('#x')` and
+  `DebugSetVariable('#x')` read/write the private storage of the current `this`.
+- `DebugSourceText` returns the registered source for the CLI `list`.
+
+#### M57.2. Stepping and CLI
+
+- Step over/out were tested on class methods and `finally`: step over a method
+  call does not step into it; `return` inside `try` stops in `finally`,
+  then at the caller frame. Frame depth remains the main criterion.
+- CLI commands: `info`, `frame <n>`, `l/locals [frame]`, `list [line]`,
+  `p/log <expr>`, `watch <expr>`, `unwatch <n>`, `watches`; the selected frame
+  is used by `p/log/watch`.
+- On call/return/throw the CLI prints the function name, return value or exception
+  value; watch expressions are printed at every pause (limit 16).
+- `tests/debug_test.lpr` covers call/return, first-chance/uncaught,
+  private-aware eval/get/set, step over a class method and finally.
+  `debug_cli` covers info/list/frame/watch/log/locals/unwatch.
+
+Criteria met: call/return/throw/uncaught events, private-aware
+eval/get/set, step over through classes/finally, new CLI commands; full
+`run_tests.sh` green.
+
+### 15.47. ES5.1 wrappers and conformance (M58, implemented)
+
+- `TJSStringObject`/`TJSNumberObject`/`TJSBooleanObject` store a primitive
+  value; `new String/Number/Boolean` return a wrapper, a call without `new` —
+  a primitive. `Object(primitive)` performs ToObject.
+- The String wrapper has ES5 `length` and indices (non-writable, indices
+  enumerable/non-configurable), correct `Object.keys`/descriptors.
+- `DefaultValue`/`ToBoolean` of wrappers do not allow recursion; `valueOf`/
+  `toString` of String/Number/Boolean check the receiver and no longer coerce
+  a foreign primitive.
+- A non-strict call with a primitive `this` boxes it; strict preserves the primitive.
+- `Object.prototype.toString` yields ES5 tags for primitive/Null/Undefined/
+  wrappers, Error/TypeError, Math and JSON.
+- `Object.keys/getOwnPropertyNames` on primitives yield TypeError;
+  `Object.prototype.valueOf/hasOwnProperty/propertyIsEnumerable` perform
+  ToObject; `preventExtensions/isSealed/isFrozen` handle non-objects per
+  ES5.
+- `Number.prototype.toFixed` uses exact binary double rounding;
+  `toExponential/toPrecision` normalize `e`/the exponent, digit ranges and
+  pad zeros per precision.
+- Array-like `length`/`apply`/`split` use ES5 ToUint32 (0..2^32-1);
+  `sort` moves `undefined` and holes to the end and validates the comparator.
+- `Date.parse` validates component ranges, timezone offset and `24:00`.
+- Remaining limitations: RegExp retains some legacy/Unicode-case
+  nuances; Number fractional radix for radix ≠ 10 is
+  implementation-defined and limited by bit width; `Date.parse` does not accept
+  extended/shortened ISO forms outside ES5 core.
+
+Criteria: `wrappers_es5.js` and `es5_conformance.js` (call/new, valueOf/toString,
+Boolean false, length/indices, descriptors, Object(...), primitive this, tags,
+exact toFixed, ToUint32 length, sort/split, Date validation) and full
+`run_tests.sh` green.
+
+### 15.48. Binding optimization: NameId, sorted-index and direct stores (implemented)
+
+- `TJSHeap.Names` — per-heap `TJSNameTable` (`UnicodeString -> NameId`,
+  hash 16 buckets, load factor 2.0); `NameId` is unique within the heap and starts at 1.
+- `ckName` stores the `NameId` and text; `TJSBinding` stores the `NameId`.
+- `TJSBindingList` stores the original order (`FOrder`) and an incremental
+  sorted-index by `NameId`; for `N < 8` the search is linear, then binary search.
+- `TJSEnv.ResolveBindingEx` returns the env and the `TJSBinding`; hot opcodes
+  use `NameId` and do not do a repeated `Find`.
+- `TJSNameReference` caches the binding and the env version; add/delete of a binding
+  invalidates the cache. `TJSFunctionProto.ParamNameIds` and mapped `arguments`
+  also use `NameId`.
+- `TJSFunctionProto.HasDynamicScope` is computed by a pre-scan of the AST (taking into account
+  `with` and direct `eval`, but without the bodies of nested functions). If the flag is
+  not set, identifier-assignment/update compile through
+  `opLoadName`/`opStoreName` without materializing a `TJSNameReference`; otherwise
+  the reference path is preserved, fixing the LHS target before the RHS.
+- Per `tests/bench_bindings.lpr`: lookup `N=256` — ~68 ns for
+  `TJSBindingList` and ~128 ns for `env_get` (was ~3.4 µs and ~7.25 µs);
+  env construction — ~72 µs (was ~655 µs); JS-level `sum N=256` — 384 ms
+  instead of 2437 ms.
+- Property lookup, global/with and string dynamic keys remain
+  string-based; numeric array-index keys are optimized separately (§15.49).
+- Detailed tables, methodology and limitations — `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+
+### 15.49. Numeric PropertyKey (implemented)
+
+- `TJSValue.PropertyKey` for a number that is a canonical array index
+  (integer `0…2^32−2`, including `-0`) forms a string through `IntToStr`.
+- For fractional, negative, `NaN`, `Infinity` and numbers outside the range
+  the common `JSNumberToString` is retained: its result must match
+  `ToString` per ES5.
+- The optimization does not change the property map and does not bypass accessor properties:
+  `TJSArray.Get/Put` still check descriptors and `length`.
+- Effect: `PropertyKey` in callgrind 47.44%→5.85% (`array`) and 36.58%→5.66%
+  (`property`); benchmark `array` 3.80×, `property` 3.11× over the initial
+  baseline. Check — `tests/cases/numeric_keys.js`.
+
+### 15.50. VM hot path and TList (implemented)
+
+- `RunFrame` keeps one `try` per instruction series; `InOpcode` distinguishes
+  an exception from an opcode and from debug/budget preparation, so the JS handler
+  of the current frame intercepts only the former.
+- `DebugActive` is inlined in the hot loop; `DebugCheckInstruction`
+  is called only when the debugger is active.
+- `Code.Memory`/`Code.Size` are cached on frame entry; the opcode and operand
+  are read directly, without `TJSChunk.ReadOp/ReadOperand` on every instruction.
+- Hot list accessors (`TJSValueList`, `TJSStringList`, `TJSBindingList`,
+  `TJSPropertyList`, `TJSConstantList`, `TJSLineList`, `TJSHandlerList`)
+  read elements through `List^[i]`; indices are validated by the caller code.
+- `TJSChunk.LineIndexForPC` obtains the `PPointerList` once and does not call
+  `LineAt`/`TList.Get` on every step of the binary search.
+- `TJSVM.Push/Pop/Peek`, `TJSValueList` accessors and
+  `TJSBindingList.IndexLowerBound` are marked inline.
+- `TJSValueStack` (VM operand stack) uses `TList` only as a buffer,
+  stores an explicit `FUsed` and caches `PPointerList` in `FData`;
+  `Push`/`Pop`/`Truncate` do not call `Add`/`Delete`/`Notify`. The inherited
+  `TList.Count` is not used by the stack.
+- `LineIndexForPC` caches `FLineData` and checks neighboring records from
+  the last index before the binary search.
+- Effect: SEH in callgrind 10–13%→5–8%; final benchmark over baseline
+  `loop` 7.19×, `call` 8.97×, `bindings` 3.20×, `property` 6.04×,
+  `array` 7.22×, `regexp` 1.81×.
+
+### 15.51. Dense elements Array (implemented)
+
+- `TJSArray` has a dense mode: `FDense=True`, index elements in
+  `TJSValueList` (nil = hole); the property map remains for non-index properties.
+- Invariant: a dense array contains no index properties in `FProperties`;
+  holes/length/descriptors/accessors are allowed only in sparse mode.
+- `Properties` — getter; `GetOwnProperty`/`DefineDataProperty`/
+  `DefineAccessorProperty` virtual. descriptors/keys/for-in/freeze/seal/
+  spread materialize dense elements into the property map.
+- Dense Put/Delete support holes and length; indices `>= 65536`,
+  non-extensible hole creation, defineProperty/accessor and inspection switch
+  the array to sparse mode. `TryGetDenseIndex` participates in lookup along the
+  prototype chain.
+- `TJSArguments` is forced sparse and overrides `GetIndex/PutIndex`;
+  `TraceChildren` traces dense elements, `Destroy` frees the list.
+- VM `opGetPropDyn`/`opPutPropDyn` use numeric `GetIndex/PutIndex`
+  without `PropertyKey`/string property map.
+- Effect: `array` +28%, `property` +17%; check —
+  `tests/cases/dense_array.js`, full Test262 8087/8087 + 15269/15269.
+
+### 15.52. Superinstructions (pilot implemented)
+
+- The format remains 5 bytes: 1 byte opcode + int32 operand; a side-table for
+  multiple operands is not introduced yet.
+- First fused opcodes: `opPreIncName`/`opPreDecName`/`opPostIncName`/
+  `opPostDecName` and `opBitAndConst`/`opBitOrConst`.
+- `CompileUpdate` for an identifier without dynamic scope emits a single update-opcode
+  instead of the chain `load_name/pos/dup/inc/store_name/pop`.
+- `CompileBinary` for `&`/`|` with a numeric literal right operand
+  uses the const-opcode without `load_const`.
+- ToNumber/ToInt32 semantics, strict/global binding errors and `arguments`
+  are preserved; with `with`/direct eval the old reference path remains.
+- The opcode profiler shows which pairs are actually hot; new
+  opcodes are added only after measurement.
+- Effect: `loop` +18%, `property` +11%, `array` +12%; over baseline `loop`
+  8.25×, `array` 10.04×. Check — `tests/cases/superinstructions.js`,
+  full Test262 8087/8087 + 15269/15269.
+
+### 15.53. Frame slots for locals/params (implemented)
+
+- Enabled only for functions with simple unique parameters and without
+  nested functions/classes, `with`/direct eval, `arguments`, try/catch,
+  for-in, lexical declarations and destructuring.
+- `TJSFunctionProto.UseLocalSlots`, `SlotNames`, `SlotNameIds`;
+  `TJSFrame.Slots` contains params (in parameter order), then hoisted var.
+- `opLoadSlot`/`opStoreSlot` and fused `opPre/PostInc/DecSlot`; a nil slot
+  means `undefined`.
+- For a slot function `CallFunction` does not create a local `TJSEnv`; `Env`
+  points to the outer environment. GC traces frame slots.
+- When the debugger is enabled, the compiler conservatively disables slots so that
+  `DebugLocal*`/`DebugEvaluate` continue to work through env.
+- Fused slot-opcodes: `load_slot2` (two slot-indices in int32),
+  `store_slot_pop`, `store_slot_const_pop`, `store_slot_completion`,
+  `add_slot`, `add_slot2`, `bit_and/or_const_slot`.
+- Effect: `bindings` +141% from env-slots and another +32% from fused slot,
+  `call` +40%/+5%, `loop` +29%; application `18.8→27.1` ticks/s. Check —
+  `tests/cases/local_slots.js`, `superinstructions.js`, full Test262
+  8087/8087 + 15269/15269.
+
+### 15.54. Memory limit (implemented)
+
+- `TJSHeap` keeps an approximate `MemoryUsed`/`PeakMemory` and accepts
+  `MemoryLimit` (0 = no limit). `TJSEngine` exports these properties and
+  `EJSMemoryLimitExceeded`.
+- Values/strings, env, bindings, `TJSPropertyMap` properties and
+  Array dense slots are accounted. Bytecode, host memory and RTL overhead are not included.
+- `NoteMemory` is called when registering values/env, changing properties,
+  bindings and dense arrays; when the limit is exceeded an exception is thrown before
+  adding the next portion. The exception is not an `EJSThrow` and is not
+  caught by JS `catch`.
+- Counters are per-engine; after the exception the host can reset the limit, call
+  `CollectGarbage` and continue. Check — `tests/memory_test.lpr`.
+- The cost of always-on accounting is a few percent on allocation-heavy
+  benchmarks; this is a deliberate trade-off to protect the host process.
+
+## 16. CLI
+
+```
+JScript file.js
+JScript -e "code"
+JScript --debug file.js # line-oriented CLI debugger
+JScript                 # REPL if stdin is interactive or a pipe is supplied
+JScript -h | --help
+```
+
+- The source is read as UTF-8 and converted to `UnicodeString`.
+- The global `print(...)` is a host extension; output is UTF-8 with a newline.
+- Exit codes: 0 — success; 1 — JS exception, compilation error, or IO;
+  2 — usage error (unknown mode/no code for `-e`).
+- Syntax errors are printed with the file name, line, and column; runtime errors
+  output the exception value/message.
+- Additional arguments after the file name are not used.
+
+### CLI debugger
+
+- `JScript --debug file.js` (`-d`) enables `DebugEnabled`, pause on entry, and
+  `DebugBreakOnException`.
+- During a pause, commands are read from stdin: `b line [cond]`, `d id`,
+  `c/continue/run`, `s/step`, `n/next`, `o/out`, `r line`, `bt`, `info`,
+  `frame n`, `l/locals [frame]`, `list [line]`, `p/log expr`, `watch expr`,
+  `unwatch n`, `watches`, `q`.
+- On a stop, the reason and source:line:column are printed; prompts `(dbg) `
+  only on a TTY. `q`/EOF unwind execution via the internal `EDebugQuit`.
+
+### REPL
+
+- With no arguments, a REPL starts with one `TJSEngine` per session; global
+  `var`/functions are preserved between entered fragments.
+- In interactive mode, prompts `js> ` and `...> ` are printed; when a pipe is
+  supplied, prompts are not printed, so the output is deterministic.
+- A completed expression prints its completion value if it is not `undefined`.
+- Incomplete input (open brackets, unterminated string/comment/regexp) continues
+  on the next line. The incompleteness indicator is determined by a trial parse
+  of the accumulated buffer and the position of `EJSSyntaxError` at the end of
+  the source.
+- Errors do not terminate the REPL; they are printed and the session continues.
+- Commands: `.help`, `.exit`, `.quit`, `.clear` (reset the context by creating a
+  new engine). An empty line is ignored.
+- EOF executes the remaining buffer (if any) and ends the session with code 0.
+
+## 17. Lexer, parser, compiler
+
+- Lexer: UnicodeString, position, line/column; tokens are classes.
+- Contextual regex literals: the parser calls `RescanRegExp` at the expression
+  position when necessary so that `/` is treated as division or the start of a
+  pattern.
+- ASI: rules for inserting `;` based on line breaks, `}`, EOF, and grammar
+  restrictions.
+- Parser: recursive descent with precedence; AST — classes, lists — `TJSNodeList`.
+- Compiler `jscompiler.pas` walks the AST and generates `TJSFunctionProto`:
+  hoisting prologue, function bodies, jumps, and inline `finally`.
+- The AST is freed after compilation; bytecode and prototypes live in the
+  engine's arena.
+
+## 18. Testing
+
+- `tests/cases/*.js` + `*.expected`; `tests/run_tests.sh` builds the CLI,
+  compares stdout/stderr against the reference outputs, and runs `thread_test`,
+  `gc_test`, `host_test`, `deferred_test`, `debug_test`, `budget_test`,
+  `events_test`, `protect_test`, `fs_test`. The ES5.1 Test262 is run separately
+  via `tests/test262/run_es5.py` (full run: 8087/8087 files, 15269/15269 runs,
+  timeout 40s).
+- Covered: literals/operators, functions and closures, loops, objects/arrays,
+  `for-in`, `with`, `switch`, `try/catch/finally`, get/set, descriptors,
+  freeze/seal, `eval`/`Function`, RegExp and string regex methods, Date (UTC),
+  JSON, prototypes/`instanceof`, computed `++/--`, multi-threaded isolation.
+- Dev utilities: `tests/lexer_dump.lpr`, `tests/parser_test.lpr`,
+  `tests/compile_test.lpr` (built manually via `fpc`, not part of the automatic
+  run).
+- Date: `tests/cases/dates2.js` covers UTC setters, `getYear`, and the presence
+  of locale methods; `dates3.js` — overflow normalization, `dates4.js` — ISO
+  offsets/fractions.
+- GC tests: threshold and auto-collection, `Protect/Unprotect`, closure
+  survival, prototype release, bound functions, deferred collection in a
+  callback and during an exception; additionally `gc_test` is run when building
+  with `-dDEBUG_GC`.
+- `tests/host_test.lpr` (M12): properties/methods of a Pascal object, extracted
+  methods, GC, `DetachObject`, RTTI of published properties.
+- `tests/deferred_test.lpr` (M13/M13.4/M17): call queue, timers, cancellation,
+  errors, virtual time, GC roots, global
+  `setTimeout/setInterval/clear*`, cross-thread `PostCall`/`PostMessage`.
+- `arguments.js`: mapped/strict `arguments`, delete/length/callee.
+- `es5_extras.js`: `Object.create` with a second argument,
+  `defineProperties`, locale methods.
+- `tests/repl_input.txt` + `repl.expected`: a REPL pipe session with a
+  multi-line function, completion value, an error, and `.exit`.
+- `tests/debug_cli_input.txt` + `debug_cli.expected`: a CLI debugger pipe
+  session with breakpoint/`p`/clear/continue (M28).
+- `tests/fs_test.lpr` (M16/M23): opt-in `fs.*`, sandbox/absolute/symlink,
+  read-only permissions, UTF-8, Disable/re-enable, extracted methods, and async
+  callback forms via `ProcessDeferred`.
+- `tests/budget_test.lpr`: `StepLimit`/`TimeLimitMs`/`EvalBudget`,
+  `RequestCancel`, budgets for deferred/eval/debug.
+- `tests/events_test.lpr`: `RegisterEventHandler`/`EmitEvent`, subscribers,
+  errors, and the emit budget.
+- `tests/protect_test.lpr`: `DebugValueLifetime`, quarantine, and
+  `EJSValueLifetimeError`.
+- `tests/bench_bindings.lpr`: dev measurement of binding lookup and structures
+  (`NameId`/sorted-index/hash); not part of `run_tests.sh`.
+- `iterators_es6.js`, `template_es6.js`: `Symbol`/iterator protocol/`for-of`,
+  template literals/tagged templates/`strings.raw`.
+- `functions.js`: additionally duplicate parameters.
+- `define_property.js`: attributes, non-configurable, data/accessor,
+  invalid descriptors, and nonextensible (M18).
+- `numbers2.js`: fractional radix 2/8/16, binary fractions, subnormal round-trip
+  (M19).
+- `regex2.js`: negative class escapes, octal/`\B` in a class, and `{2,1}` (M20).
+- `regex3.js`: multi-digit backrefs and legacy octal fallback (M21).
+- `exotic.js`: `Array.length` and mapped `arguments` in the descriptor path (M22).
+- `unicode.js`: Unicode upper/lower, locale forms, regex `/i` (M24).
+- `array_length.js`: full ArraySetLength with a non-configurable tail (M25).
+- `whitespace.js`: ES5 WhiteSpace in trim/regex and class ignoreCase (M26).
+- `special_case.js`: ß/ligatures/ŉ/ǰ and final sigma (M27).
+- `regex4.js`: full backtracking alternation/quantifier/captures (M29).
+- `eval2.js`: direct/indirect eval via `opCallEval` (M30).
+- `array_generic.js`: array-like/arguments/holes and generic Array methods (M31).
+- `let_const.js`, `let_loop.js`, `classes.js`, `classes2.js`, `arrows.js`,
+  `new_target.js`, `super_computed.js`, `super_set.js`, `class_computed.js`,
+  `class_fields.js`, `class_fields_computed.js`, `class_static_block.js`,
+  `class_private.js`, `eval3.js`, `locale_number.js`: ES6 lexical bindings,
+  per-iteration let, classes/extends/super, arrows, `new.target`, computed super,
+  and strict eval (M32–M39).
+- `tests/debug_test.lpr` (M14/M57): line/function/conditional/temporary/ignore
+  breakpoints, stepping/class/finally, call/return/throw/uncaught, stack,
+  locals/this, private get/set, debug eval, exception pause, and the prohibition
+  of `Evaluate`/GC during a pause.
+- Regression tests are added for every fixed defect.
+
+## 19. Milestones
+
+- [x] M0. Documentation, `compile.sh`, module skeleton, `TJSValue`/objects/arena/environment.
+- [x] M1. ES5 lexer.
+- [x] M2. AST + ES5.1 parser (strict validation partially).
+- [x] M3. Bytecode (`jsopcode.pas`), compiler, disassembler.
+- [x] M4. Stack VM, calls, closures, `arguments`, `try/catch/finally`.
+- [~] M5. Built-in objects: Object/Function/Array/String/Number/Boolean/Math/Error/JSON.
+- [~] M6. RegExp (basic backtracking), string `match/search/replace/split`.
+- [x] M7. Date, `eval`, Function constructor; Date setters/locale added later.
+- [x] M8. CLI (`file`/`-e`/`-h`), REPL, `TJSEngine` API, tests.
+- [x] M9. Header revision of all `src/*.pas` modules:
+  `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`, `jscompiler`, `jsvm`,
+  `jsdisasm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`, `jsregex`,
+  `jsengine`, and `JScript.lpr`.
+- [x] M10. Revision of comments on functions and key algorithm points
+  (VM, compiler, properties/descriptors, RegExp, Unicode, memory).
+- [x] M11. Memory management: mark & sweep GC, `Protect/Unprotect`,
+  `CollectGarbage`, prototype refcount, traced bound functions,
+  constant invariant, VM safe points.
+- [x] M12. Documented Pascal object API: wrapper, manual registration of
+  methods and properties, `BindPublished` for published properties, `host_test`.
+- [x] M13. Deferred call queue: `PostCall`/`PostMessage`,
+  `SetTimeout`/`SetInterval`, `ProcessDeferred`, queue GC roots,
+  `deferred_test`.
+- [x] M14. Debugger: breakpoints, step into/over/out, run-to-line, stack,
+  variables/get/set, `DebugEvaluate`, exception pause, `debug_test`.
+- [x] M15. ES5 gaps: mapped/strict `arguments`, `Object.create` with a second
+  argument, locale methods Array/Number/Boolean/String, tests `arguments`/
+  `es5_extras`.
+- [x] M16. Opt-in file extension: `Enable/DisableFileSystem`, sandbox-root and
+  permissions, synchronous `fs.*`, UTF-8, `fs_test`. Async callback forms
+  implemented as M23.
+- [x] M17. Global JS timers `setTimeout/setInterval/clearTimeout/
+  clearInterval` on top of M13, tests `deferred_test`.
+- [x] M18. Full `DefineOwnProperty` for JS descriptors: validation,
+  attribute preservation, non-configurable and data/accessor transitions,
+  `define_property.js`. Exotic Array/arguments — a separate task.
+- [x] M19. Precision of `Number::toString`: fractional radix 2–36 and shortest
+  subnormal representation, `numbers2.js`.
+- [x] M20. RegExp: negative class escapes, `\B`/octal in a class,
+  `{m,n}` validation, `regex2.js`.
+- [x] M21. RegExp: multi-digit backrefs and legacy octal fallback, `regex3.js`.
+- [x] M22. Exotic `Array.length`/mapped `arguments` in `DefineOwnProperty`,
+  `exotic.js`.
+- [x] M23. Async fs callback forms on top of the deferred queue, `fs_test`.
+- [x] M24. Unicode case mapping, locale methods, and regex `/i`, `unicode.js`.
+- [x] M25. Full ArraySetLength with a non-configurable tail, `array_length.js`.
+- [x] M26. ES5 WhiteSpace in trim/regex and class ignoreCase, `whitespace.js`.
+- [x] M27. Unicode special casing (`ß`/ligatures/final sigma), `special_case.js`.
+- [x] M28. CLI debugger `--debug`, pipe test.
+- [x] M29. Full RegExp backtracking via continuations, `regex4.js`.
+- [x] M30. Direct/indirect eval (`opCallEval`/`IsEval`), `eval2.js`.
+- [x] M31. Generic Array methods/array-like and holes, `array_generic.js`.
+- [x] M32. let/const, block environments, and TDZ, `let_const.js`.
+- [x] M33. Classes without `extends/super`, `classes.js`.
+- [x] M34. Arrow functions, `arrows.js`.
+- [x] M35. `class extends/super`, `classes2.js`.
+- [x] M36. Per-iteration `let` bindings, `let_loop.js`.
+- [x] M37. `new.target`, `new_target.js`.
+- [x] M38. Computed super and receiver getters, `super_computed.js`.
+- [x] M39. Strict inheritance of direct eval, `eval3.js`.
+- [x] M40. Date component normalization, `dates3.js`.
+- [x] M41. Date.parse offsets/fractions, `dates4.js`.
+- [x] M42. Computed class method names, `class_computed.js`.
+- [x] M43. Super setters, `super_set.js`.
+- [x] M44. Locale-number formatting, `locale_number.js`.
+- [x] M45. `++/-- super.x`, extended `super_set.js`.
+- [x] M46. Class fields, `class_fields.js`.
+- [x] M47. Computed class fields, `class_fields_computed.js`.
+- [x] M48. Class static blocks, `class_static_block.js`.
+- [x] M49. super/class-name in static blocks, extended `class_static_block.js`.
+- [x] M50. Private fields/methods (without brand-checking), `class_private.js`.
+- [x] M51. ES6 object literal shorthand/method/computed, `object_literal_es6.js`.
+- [x] M52. Array/object spread, `spread.js`.
+- [x] M53. Call/construct spread, `spread_call.js`.
+- [x] M54. ES6 default/rest/pattern parameters, `params_es6.js`.
+- [x] M55. Destructuring declarations/assignments, `destructuring.js`.
+- [x] M56. Private brand-checking and lexical private-scope, `class_private_brand.js`.
+- [x] M57. Debugger: call/return/throw/uncaught events, private-aware eval,
+  step through class/finally, CLI info/frame/list/watch/log.
+- [x] M58. ES5.1 wrappers, boxing this, object tags/ToObject, exact
+  toFixed/toPrecision, ToUint32 length, sort/split/Date validation,
+  `wrappers_es5.js` + `es5_conformance.js`.
+- [x] Bindings performance: per-heap `TJSNameTable`/`NameId`, sorted-index,
+  `ResolveBindingEx`, Reference cache, `ParamNameIds`; benchmark
+  `bench_bindings`, see §15.48. ES5.1 Test262 remains green (round25).
+
+Completion criterion for each milestone: `./compile.sh` without errors and `./tests/run_tests.sh` green.
+
+## 20. Risks
+
+- Precision of `Number::toString` and number parsing.
+- Time zones, ISO formats, and locales in `Date`.
+- RegExp completeness and performance, replacement patterns.
+- Corners of strict mode, ASI, hoisting, and `arguments`.
+- STW GC pauses and the absence of generations/incrementality in the first version.
+- The `Protect` contract: a forgotten `Unprotect` retains a value until `Destroy`.
+- M12: FPC provides no method-RTTI — methods only manually; published properties
+  are limited to simple types. Risk of dangling Pascal pointers if the ownership
+  contract is violated; extracted methods must retain the wrapper.
+- M13/M13.4/M17: infinite re-posting of callbacks, errors in timers; cross-thread
+  posting and GC roots are implemented, but the remaining methods must be called
+  only from the owner thread.
+- M14: accuracy of source/line and step semantics, reentrancy of debug callbacks,
+  safety of modifying variables, and performance of debug hooks. The basic
+  implementation is covered by `debug_test`; limitations from §15.4 remain
+  (native exceptions outside the VM, UI/protocol).
+- REPL: input incompleteness is determined by a heuristic based on the position
+  of `EJSSyntaxError` at the end of the buffer; rare errors at EOF may require
+  an additional line or `.clear`.
+- M16: sandbox/symlink checking is implemented for Unix; on Windows the symlink
+  escape is not yet checked. The async API (M23) defers only the callback — the
+  I/O itself is synchronous; true worker I/O is not implemented. Filesystem
+  differences remain (case, permissions, rename atomicity).
+- Performance of linear/hash structures on TList.
+- Complexity of `DefineOwnProperty` and descriptors.
+- Bytecode correctness: jump patching, inline `finally`, exception handlers.
+- Performance of property lookup/global/with, bytecode interpretation, and call overhead.
+
+## 21. Decision log
+
+- 2026-12-11 — Goal: ECMA-262 5.1 (ES5, formerly ES3.1), full scope.
+- 2026-12-11 — `TJSValue` is implemented as a class; objects are subclasses.
+- 2026-12-11 — Memory: engine arena with freeing in `Destroy`; GC deferred.
+- 2026-12-11 — Strings: UTF-16 internally, UTF-8 at the boundaries.
+- 2026-12-11 — RegExp: custom backtracking engine.
+- 2026-12-11 — Collections: only `TList` subclasses; no generics or dynamic arrays.
+- 2026-12-11 — Sources in `src/`, CLI in the root `JScript.lpr`.
+- 2026-12-11 — `compile.sh.orig` is preserved as the original build script.
+- 2026-12-11 — Execution: compilation of AST to bytecode + stack VM; no AST interpreter.
+- 2026-12-11 — Bytecode: packed stream (opcode + int32) in `TMemoryStream`.
+- 2026-12-11 — Variables: dynamic resolution along the `TJSEnv` chain.
+- 2026-12-11 — `finally`: inline duplication; Pascal exceptions only for `throw`.
+- 2026-12-11 — Implemented `jsopcode`, `jscompiler`, `jsvm`, `jsdisasm`.
+- 2026-12-11 — Public engine `TJSEngine`; added a multi-threaded isolation test.
+- 2026-12-11 — Global `var`/functions create properties of the global object.
+- 2026-12-11 — Implemented JSON, Date, basic RegExp, and string regex methods.
+- 2026-12-11 — `finally` is also executed on `return`/`break`/`continue` (inline).
+- 2026-12-11 — Implemented `eval`, the `Function` constructor, and the completion
+  value of the last expression of a program.
+- 2026-12-11 — `TJSFunctionHost` connects the object model to the VM: getters/setters
+  and `valueOf/toString` can call script functions.
+- 2026-12-11 — The compiler supports get/set in object literals.
+- 2026-12-11 — Script functions receive `prototype` and `length`; fixed the order
+  of creating `Function.prototype` (all functions inherit its methods).
+- 2026-12-11 — Implemented `Object.freeze/seal/preventExtensions` and checks,
+  as well as computed `++/--` via `opRot4`.
+- 2026-12-11 — Introduced a mandatory rule: every module starts with a
+  header comment; added milestone M9 (revision of all modules).
+- 2026-12-11 — M9 completed: headers added to all `src/*.pas` modules
+  and to `JScript.lpr`; build and tests green.
+- 2026-12-11 — Introduced a rule on mandatory comments for non-trivial
+  functions and key algorithm points; added milestone M10.
+- 2026-12-11 — Public API: a single class `TJSEngine`; internal units hidden.
+- 2026-12-11 — Multiple engine instances in different threads; prohibition of
+  global mutable state.
+- 2026-12-12 — Documentation updated for the new chat: quick reference,
+  real module/test structure, refined method names, known
+  limitations, and priorities of the next tasks.
+- 2026-12-12 — Memory: adopted an exact stop-the-world mark & sweep GC; the arena
+  is freed by the collector, not only in `Destroy`.
+- 2026-12-12 — GC collects `TJSValue`, `TJSEnv`, and `TJSFunctionProto`; the roots are
+  the global object/environment, the VM stack, explicit frames, prototypes, constants,
+  and `Protect` values. There are no finalizers, only destructors.
+- 2026-12-12 — Auto-GC is enabled by default, the threshold is adaptive based on the
+  number of allocations; safe points are backward jumps and calls; inside native calls
+  and during an active exception, collection is deferred.
+- 2026-12-12 — The host stores `TJSValue` only via `Protect/Unprotect`;
+  tokens are `Int64`, nested, unknown token — `EArgumentException`.
+  `CollectGarbage` is public; from a callback it is deferred.
+- 2026-12-12 — `TJSFunctionProto` received a refcount; `TJSFunction` retains
+  the prototype. `TJSConstant.Value` — primitives only. Bound functions were moved
+  into `TJSFunction` (`jfkBound`) and are traced by the GC.
+- 2026-12-12 — The VM uses an explicit frame stack; this gives the GC roots for active
+  `This`, environments, `arguments`, and prototypes.
+- 2026-12-12 — M11 completed: added mark & sweep GC, `Protect/Unprotect`,
+  `CollectGarbage`, GC statistics, prototype refcount, traced
+  bound functions, and the primitive constant invariant; the `gc_test` and `thread_test`
+  tests pass.
+- 2026-12-12 — Adopted the M12 plan: Pascal object API via `TJSEngine`.
+  Methods are registered manually (FPC has no portable method-RTTI);
+  published properties can be automated via `TypInfo`. The engine does not
+  own the Pascal object, the wrapper is an ordinary GC object; the lifetime contract,
+  `Protect`, and owner tracing are described in §15.2.
+- 2026-12-12 — Adopted the M13 plan: per-engine deferred call queue for
+  timers, messages, and asynchronous callbacks. The engine does not start background
+  threads; the host calls `ProcessDeferred` in its event loop. The queue is a
+  GC root; callback errors do not break the loop; details — §15.3.
+- 2026-12-12 — M10 completed: added comments on non-trivial functions and
+  key points in `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`,
+  `jscompiler`, `jsvm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`,
+  `jsregex`, `jsdisasm`, `jsengine`; build and tests green.
+- 2026-12-12 — M12 implemented: `src/jshost.pas`, `WrapObject`, `BindProperty`,
+  `BindMethod`, `BindPublished`, `DetachObject`, value factory in `TJSEngine`;
+  `tests/host_test.lpr` checks methods, extracted functions, read-only,
+  `DetachObject`, and RTTI of published properties.
+- 2026-12-12 — M13 (core) implemented: `src/jsdefer.pas`, `PostCall`,
+  `PostMessage`, `SetTimeout`, `SetInterval`, `ClearDeferred`,
+  `ProcessDeferred`, `NextDeferredDueMs`; the queue is a GC root;
+  `tests/deferred_test.lpr` checks timers, cancellation, errors, and virtual time.
+  At this milestone the global JS timer functions are not yet installed;
+  they were added later in M17.
+- 2026-12-12 — Adopted the M14 plan: debugger in `TJSEngine`/VM (breakpoints,
+  stepping, stack, variables, `DebugEvaluate`, exception pause). Debugging
+  is disabled by default; details — §15.4.
+- 2026-12-12 — Date: implemented local/UTC `set*`, `setYear`, and
+  `toLocaleString/toLocaleDateString/toLocaleTimeString`; `getYear` brought
+  to legacy `year - 1900`; added `tests/cases/dates2.js`.
+- 2026-12-12 — M14 implemented: `src/jsdebug.pas`, VM debug hooks, line/function/
+  conditional breakpoints, step into/over/out, run-to-line, exception pause,
+  stack/frames, locals/this, get/set, and `DebugEvaluate`; `tests/debug_test.lpr`
+  is part of `run_tests.sh`. Debug hooks are disabled by default.
+- 2026-12-12 — Adopted and implemented M15: mapped/strict `arguments`
+  (`TJSArguments`, delete/length/callee), the second argument of `Object.create`/
+  `defineProperties` (all own names and descriptor validation), and
+  locale methods Array/Number/Boolean/String; added `arguments.js` and
+  `es5_extras.js`. Details — §15.5.
+- 2026-12-12 — Implemented the REPL: one engine per session, completion value,
+  multi-line input based on incomplete parsing, `.help/.exit/.quit/.clear`,
+  prompts only on a TTY; added `-h/--help` and a pipe test.
+- 2026-12-12 — Adopted: true worker/async I/O is deferred by the user's decision;
+  priority — ES5 gaps. The M13 queue remains without background
+  threads.
+- 2026-12-12 — Implemented M58: String/Number/Boolean wrappers, `Object(...)`,
+  non-strict this boxing, ES5 tags/ToObject, exact toFixed/toPrecision,
+  ToUint32 length/apply/split, sort holes/undefined, Date range validation;
+  added `wrappers_es5.js` and `es5_conformance.js`.
+- 2026-12-12 — Implemented M57: `dprCall/dprReturn/dprThrow`, uncaught-pause,
+  `DebugReturnValue`/`DebugCurrentException`, private-aware `DebugEvaluate` and
+  get/set, CLI info/frame/list/watch/log; extended `debug_test`/`debug_cli`.
+- 2026-12-12 — Implemented M56: unique private storage/brand keys, lexical
+  private-scope, `opPrivateGet/Put/In/Brand`, prohibition of external access/delete;
+  added `class_private_brand.js`.
+- 2026-12-12 — Implemented M54/M55: default/rest/pattern parameters,
+  destructuring declarations/assignments, catch/for-in patterns; added
+  `params_es6.js` and `destructuring.js`.
+- 2026-12-12 — Implemented M53: call/construct spread via a temporary args
+  array; added `spread_call.js`.
+- 2026-12-12 — Implemented M52: `...` in array/object literals, append/spread
+  opcodes, and object copy; added `spread.js`.
+- 2026-12-12 — Implemented M51: object shorthand, method shorthand, and
+  computed keys; added `object_literal_es6.js`.
+- 2026-12-12 — Implemented M50: `#private` fields/methods as non-enumerable
+  properties; added `class_private.js`.
+- 2026-12-12 — Implemented M49: class binding before static blocks and
+  `opSetHomeObject` for `super` from a static block.
+- 2026-12-12 — Implemented M47/M48: computed fields via a hidden key scope and
+  static blocks as a hidden function with this=class.
+- 2026-12-12 — Implemented M46: instance/static class fields, a hidden
+  `$fields` initializer; added `class_fields.js`.
+- 2026-12-12 — Implemented M45: prefix/postfix `super.x`/`super[expr]`.
+- 2026-12-12 — Implemented M44: locale `Number.prototype.toLocaleString`
+  via RTL FormatFloat; added `locale_number.js`.
+- 2026-12-12 — Implemented M43: `SetWithReceiver`, `opPutSuperProp/Dyn`,
+  compound super assignment; added `super_set.js`.
+- 2026-12-12 — Implemented M42: computed class method/static/get/set and
+  `opDefine*Dyn`; added `class_computed.js`.
+- 2026-12-12 — Implemented M41: Date.parse `Z/±HH:MM` and long fractional
+  seconds; added `dates4.js`.
+- 2026-12-12 — Implemented M40: ES5 MakeDay/MakeTime normalization via
+  DaysFromCivil; added `dates3.js`.
+- 2026-12-12 — Implemented M39: strict-context parser/eval, direct eval this;
+  added `eval3.js`.
+- 2026-12-12 — Implemented M38: `opLoadSuperPropDyn`, `GetWithReceiver` for
+  super-getters; added `super_computed.js`.
+- 2026-12-12 — Implemented M37: `new.target` via frame/arrow capture;
+  added `new_target.js`.
+- 2026-12-12 — Implemented M36: `opRenewLexScope`, per-iteration let in for/
+  for-in; added `let_loop.js`.
+- 2026-12-12 — Implemented M35: `class extends/super`, HomeObject,
+  prototype-chain lowering, default derived constructor; added `classes2.js`.
+- 2026-12-12 — Implemented M32/M33/M34: let/const + block env/TDZ, classes
+  without extends/super, and arrow functions with lexical this/arguments; added
+  `let_const.js`, `classes.js`, `arrows.js`.
+- 2026-12-12 — Implemented M31: generic Array methods for array-like/arguments,
+  skipping holes in callback methods, and generic push/pop/join; added
+  `array_generic.js`.
+- 2026-12-12 — Implemented M30: `opCallEval`, `TJSFunction.IsEval`,
+  direct eval in the current env, indirect/alias/`eval.call` in the global one;
+  added `eval2.js`.
+- 2026-12-12 — Implemented M29: continuation-passing matcher, full
+  backtracking alternatives/groups/quantifiers, resetting captures between iterations;
+  added `regex4.js`.
+- 2026-12-12 — Implemented M28: `JScript --debug`/`-d`, line-oriented commands
+  on top of the debug API, `EDebugQuit`, pipe test `debug_cli`.
+- 2026-12-12 — Implemented M27: minimal Unicode SpecialCasing
+  (ß/ligatures/ŉ/ǰ/final sigma) on top of simple mapping; added
+  `special_case.js`.
+- 2026-12-12 — Implemented M26: full ES5 WhiteSpace in trim/ToNumber and
+  regex `\s/\S`, fixed class ignoreCase; added `whitespace.js`.
+- 2026-12-12 — Implemented M25: full ArraySetLength with stopping at a
+  non-configurable index, partial truncate, AThrow, and updating the arguments
+  mapping; added `array_length.js`.
+- 2026-12-12 — Implemented M24: RTL Unicode simple case mapping
+  (`cwstring`/`UnicodeUpperCase/LowerCase`), locale forms, `UnicodeCompareText`,
+  and regex `/i`; added `unicode.js`.
+- 2026-12-12 — Implemented M23: async callback forms of `fs.*` via the
+  deferred queue, without background threads; the operation is synchronous, the callback
+  is deferred. Covered by `fs_test`.
+- 2026-12-12 — Implemented M22: `TJSArray.LengthWritable`, exotic
+  `Array.length` in getOwnPropertyDescriptor/getOwnPropertyNames/freeze/seal,
+  hook `PropertyDefined` for mapped `arguments`; added `exotic.js`.
+- 2026-12-12 — Implemented M21: multi-digit backrefs and legacy octal fallback
+  via preliminary counting of capturing groups; added `regex3.js`.
+- 2026-12-12 — Implemented M20: negative `\D/\W/\S` inside `[...]`,
+  `\B`/octal in a class, and `{m,n}` validation; added `regex2.js`. Multi-digit
+  backrefs and full legacy fallback remain a separate task.
+- 2026-12-12 — Implemented M19: fractional `radix` 2–36 (integer part by long
+  division, exact powers of two), shortest round-trip representation of subnormal;
+  added `numbers2.js`.
+- 2026-12-12 — Implemented M18: full `DefineOwnProperty` for
+  `Object.defineProperty/defineProperties/create` with attribute preservation,
+  descriptor validation, SameValue, and ES5 transitions; test
+  `define_property.js`. Exotic Array/arguments — a separate task.
+- 2026-12-12 — Implemented M17: global `setTimeout/setInterval/
+  clearTimeout/clearInterval` on top of the per-engine deferred queue, without background
+  threads; tokens are numeric, arguments/clearing/errors covered by `deferred_test`.
+  CLI/REPL do not pump callbacks — the host's `ProcessDeferred` is needed.
+- 2026-12-12 — Implemented M16 (synchronous core): `src/jsfs.pas`,
+  `Enable/DisableFileSystem`, per-engine sandbox-root and permissions, `fs.readFile/
+  writeFile/appendFile/exists/stat/remove/rename/mkdir/rmdir/readDir`,
+  UTF-8, and `fs_test`. Async callback forms were later implemented as M23; without
+  enabling, there are no file globals.
+- 2026-12-12 — Fixed the line table: when the PC of several labels coincides
+  (block/try and the first statement), the later inner label is kept;
+  this improved source/line for breakpoints and exceptions.
+
+- 2026-12-12 — The ES5.1 Test262 subset is fully green: 8087/8087 files
+  (15269/15269 runs, report `tests/test262/report-es5-round25.json`).
+  Fixed: selecting the innermost try handler by `TryStart` and the depth of the
+  try stack; nested catch environments; `finally` with `return/continue`; `for-in`
+  (shadowing non-enumerable, deletion during traversal); loop labels;
+  Array.length/index in `defineProperty`; `SameValue` for `±0`; inheritance of
+  non-writable via the prototype; strict-eval environments; `caller/arguments`
+  of strict functions; `arguments`/ErrorPrototype/getPrototypeOf; `concat`
+  generic semantics; postfix `++/--` ToNumber; String slice/substring/
+  split/trim; unicode escape in identifiers; NBSP/line terminators;
+  comments at the end of an eval source. Additionally: Reference/PutValue for
+  `with`/eval, completion values of loops/eval, CreateDataProperty for literals,
+  arguments length/indices, generic Array ToLength, ES remainder and order of
+  ToNumber, full SpecialCasing for toUpperCase/toLowerCase, RegExp
+  lastIndex/exec without arguments/SyntaxError of quantifiers, TimeClip, and
+  the Date function without arguments, `\u{...}`, Test262 raw mode, timeout 20s.
+  Additionally closed: extreme Date Annex B years (custom civil
+  conversion), atomic positive lookahead, backreference captures, and
+  stack overflow of XML regexp (reduced TRegCaps); stress tests pass
+  with timeout 40s. Implemented execution budgets and cancellation
+  (`StepLimit`/`EvalBudget`/`TimeLimitMs`, `EJSBudgetExceeded`,
+  `RequestCancel`/`ResetCancel`) with checks at VM safe points and
+  `ProcessDeferred`/`DebugEvaluate`; added `budget_test`. Implemented the
+  host event API (`RegisterEventHandler`/`EmitEvent`) with `events_test`.
+  Implemented debug control of value lifetime (`DebugValueLifetime`,
+  quarantine, `EJSValueLifetimeError`) with `protect_test`. Implemented `Symbol`,
+  the iterator protocol, and `for-of` for Array/String/arguments/custom
+  iterables; added `iterators_es6.js`. Implemented template literals
+  (interpolation, raw/cooked, nested and tagged) with `template_es6.js`.
+  The Debug API received `DebugLocalState`/`DebugVariableState` (TDZ vs missing),
+  the `DetachObject`/`UserData` contract was documented. Optimized the hot
+  string path: binary search and PC->line range cache, `LineForPC` is no longer
+  called on every instruction. Implemented M13.4:
+  `PostCall`/`PostMessage` are protected by a critical section and allow
+  cross-thread posting with prior `Protect` of values.
+  Implemented the bindings optimization: per-heap `TJSNameTable`/`NameId`,
+  `TJSBinding.NameId`, `TJSBindingList` with an incremental sorted-index,
+  `TJSEnv.ResolveBindingEx` without repeated `Find`, a Reference cache with an env version,
+  `ParamNameIds` on `TJSFunctionProto`, `TJSArguments` with NameId. According to the
+  `tests/bench_bindings.lpr` benchmark, `N=256` lookup dropped from ~3.4 µs to ~68 ns for
+  `TJSBindingList` and ~128 ns for `env_get`; env construction — from ~655 µs to
+  ~72 µs. JS-level `sum N=256` sped up from 2437 ms to 384 ms. Test262
+  remains green (8087/8087 files, 15269/15269 runs); details —
+  `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+
+- 2026-12-13 — Product packaging: `README.md`, MIT `LICENSE`,
+  `.gitignore`, GitHub Actions CI, and `scripts/package_release.sh`
+  (date version, test run, archive with `src/docs/bench/tests` and SHA-256).
+  Verified `./compile.sh`, `./tests/run_tests.sh`, and the release archive
+  `dist/jscript-2026.12.13-linux-x86_64.tar.gz`. Added a cross-engine
+  benchmark `bench/bench.js` + `bench/run_compare.py` (loop/call/bindings/
+  property/array/regexp, `ops/sec`, median across runs); verified on JScript
+  and Node, external engines are picked up if present. Node is used as the
+  JIT upper bound, not as an honest comparison with interpreters.
+- 2026-12-13 — Profiling: contamination of the first category scripts by the shared
+  setup `propertyObject`/`propertyArray` was discovered; the data was re-collected
+  with clean `prof2`/`cg2`. Callgrind confirmed `TJSNameReference` (36.99% in
+  `loop`), `PropertyKey` (29.97% in `array`), `MakeArguments` (27.49% in
+  `call`), and SEH (8.52–11.48%). Adopted candidate 0: direct binding stores without
+  `TJSNameReference` for functions without `with`/direct `eval`; the dynamic
+  environment is determined by a pre-scan of the AST. Details and the order of further
+  optimizations — `docs/PERFORMANCE_PROFILING.md`, §22.2 item 3.
+- 2026-12-13 — Candidate 0 introduced: `TJSFunctionProto.HasDynamicScope`,
+  pre-scan of `with`/direct `eval`, direct `opLoadName`/`opStoreName` for
+  identifier assignment/update. Benchmark median: `loop` 3.34×, `property`
+  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×;
+  the repeated callgrind contains no `TJSNameReference`. Repeated perf:
+  IPC 1.57→1.72, cache-references 285.6M→173.6M, cache-misses 127.1M→55.9M
+  (44.52%→32.22%). `./tests/run_tests.sh` and Test262 8087/8087 + 15269/15269
+  are green.
+- 2026-12-13 — Candidate 1 introduced: `TJSValue.PropertyKey` formats a
+  canonical array index (`0…2^32−2`, integer, including `-0`) via
+  `IntToStr`, other numbers go through `JSNumberToString`. Callgrind:
+  `PropertyKey` 47.44%→5.85% (`array`) and 36.58%→5.66% (`property`).
+  Benchmark: `array` +89%, `property` +40%; from baseline `array` 3.80×,
+  `property` 3.11×. `tests/cases/numeric_keys.js`, `run_tests.sh`, and Test262
+  are green.
+- 2026-12-13 — Candidate 2 introduced: `TJSFunctionProto.NeedsArguments`,
+  the compiler marks `arguments`/`typeof`/targets/delete/for-in, arrows
+  inherit the owner, direct eval/with force the flag; the debugger creates
+  `arguments` in the frame. `MakeArguments` disappeared from `call`/`bindings`.
+  Benchmark: `call` 46 023→167 494 (3.64×), `bindings` 14 895→20 480
+  (1.38×); from baseline `call` 5.42×. `tests/cases/lazy_arguments.js`,
+  `run_tests.sh`, and Test262 are green.
+- 2026-12-13 — Candidate 3, part 1: `RunFrame` inlines the check
+  `FDebugger/Enabled/Suppress/Paused` and calls `DebugCheckInstruction`
+  only when the debugger is active. Benchmark +7–10% in all categories except
+  `regexp` (+3%); from baseline `loop` 3.79×, `call` 5.91×, `array` 4.17×.
+  `run_tests.sh`, `debug_cli`/`debug_test`, and Test262 are green.
+- 2026-12-13 — Candidate 3 completed: a single frame-level `try` instead of
+  per-instruction; `InOpcode` prevents a JS handler from intercepting
+  debug/budget exceptions. Callgrind SEH 10–13%→5–8%, benchmark +2…5%.
+- 2026-12-13 — Hot `TList` accessors (`TJSValueList`, line/constant/handler/
+  property/binding lists) read `List^[i]`; `LineIndexForPC` uses
+  `PPointerList`; `RunFrame` reads the opcode/operand directly.
+- 2026-12-13 — `TJSValueStack` caches `PPointerList`, line lookup received a
+  hint and `FLineData`, stack methods inline. Total from baseline: `loop` 7.19×,
+  `call` 8.97×, `bindings` 3.20×, `property` 6.04×, `array` 7.22×,
+  `regexp` 1.81×. Final perf: IPC 1.57→1.74, cache-references
+  285.6M→208.7M, cache-misses 127.1M→26.1M (44.52%→12.50%).
+  `run_tests.sh` and Test262 8087/8087 + 15269/15269 green.
+- 2026-12-13 — Dense elements Array: `FDense`/`FElements`, numeric
+  `GetIndex/PutIndex` in the VM, materialize for descriptors/keys/for-in/freeze/
+  seal and fallback to the property map; `TJSArguments` remains sparse. Benchmark
+  `array` 256 000→327 680, `property` 242 846→284 444; from baseline `array`
+  8.96×, `property` 6.99×. Final perf: IPC 1.57→1.76, cache-misses
+  44.52%→10.49%. `dense_array.js`, `run_tests.sh`, and Test262 are green.
+- 2026-12-13 — Added opt-in opcode profiler `JS_OP_PROFILE`
+  (`-dJS_OP_PROFILE`, per-VM counts) and `bench/op_profile_report.py`;
+  opcode/pair profiles were collected by category. A normal build contains no
+  counters; Test262 remains green.
+- 2026-12-13 — Superinstructions pilot: fused update opcodes and
+  `bit_and/or_const` without changing the 5-byte format. Benchmark `loop` +18%,
+  `property` +11%, `array` +12%; from baseline `loop` 8.25×, `array` 10.04×.
+  `superinstructions.js`, `run_tests.sh`, and Test262 are green.
+- 2026-12-13 — Frame slots for locals/params: `UseLocalSlots`/`SlotNames`,
+  `TJSFrame.Slots`, `opLoad/StoreSlot`, and fused slot update; simple functions
+  no longer create a local env/binding. Benchmark `loop` +29%, `call`
+  +40%, `bindings` +141%; app 18.8→27.0 ticks/s. `local_slots.js`,
+  `run_tests.sh`, and Test262 are green.
+- 2026-12-13 — Fused slot opcodes: `load_slot2`, `store_slot_pop`,
+  `store_slot_const_pop`, `store_slot_completion`, `add_slot`, `add_slot2`,
+  `bit_and/or_const_slot`. `bindings` another +32%, `call` +5%, `loop` +3%;
+  app 27.0→27.1. Fused compare/jump was tried and rolled back: unstable,
+  in places a worse application-level result. `run_tests.sh` and Test262 are green.
+- 2026-12-13 — Added per-engine `MemoryLimit`/`MemoryUsed`/`PeakMemory`
+  and `EJSMemoryLimitExceeded`; values/strings/env/bindings/
+  properties/dense slots are accounted for. The allocation-heavy benchmark slowed down by a few
+  percent, but a script can no longer endlessly consume the JS heap. `memory_test`.
+- 2026-12-14 — Public API: `TJSEngine.UndefinedValue` returns the canonical
+  `undefined` without exposing `TJSHeap`; the README is split into English
+  `README.md` and Russian `README.ru.md`, and English `*.en.md` documentation
+  copies were added. `host_test`, `run_tests.sh`, and Test262 are green.
+
+## 22. Current implementation state (updated 2026-12-14)
+
+Implemented and covered by tests (`tests/run_tests.sh`):
+
+- Template literals: interpolation, raw/cooked, nested, tagged templates with
+  `strings.raw` and frozen arrays; verified by `template_es6.js`.
+- Cross-thread `PostCall`/`PostMessage`: queue under a critical section,
+  values must be previously protected with `Protect`; verified by
+  `deferred_test`.
+- `Symbol`/iterator protocol/`for-of`: primitive Symbol, `Symbol.iterator`,
+  Array/String/arguments iterators, custom iterables, closing on break/return;
+  verified by `iterators_es6.js`.
+- Debug API distinguishes `dvsValue`/`dvsMissing`/`dvsUninitialized` via
+  `DebugLocalState`/`DebugVariableState`; verified by `debug_test`.
+- Debug lifetime control of `TJSValue`: `DebugValueLifetime` + quarantine and
+  `EJSValueLifetimeError` to detect a forgotten `Protect`; verified by
+  `protect_test`.
+- Host events: `RegisterEventHandler`/`UnregisterEventHandler`/`EmitEvent`/
+  `ClearEventHandlers`, subscribers are GC roots; verified by `events_test`.
+- Execution budgets: `StepLimit`/`EvalBudget`, `TimeLimitMs`, `EJSBudgetExceeded`,
+  `RequestCancel`/`ResetCancel`; checks in VM safe points and `ProcessDeferred`/
+  `DebugEvaluate`; verified by `budget_test`.
+- Memory limit: `MemoryLimit`/`MemoryUsed`/`PeakMemory`,
+  `EJSMemoryLimitExceeded`, per-engine approximate accounting of values/strings/env/
+  bindings/properties/dense; verified by `memory_test`.
+- ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
+  current report `tests/test262/report-es5-round25.json`. No open failures;
+  further work — property lookup/global/with, call overhead and maintaining the
+  full Test262 run.
+
+- Debugger M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
+  stack/locals/this, get/set, `DebugEvaluate`, exception pause; disabled by
+  default.
+- M15: mapped/strict `arguments`, `Object.create` with a second argument,
+  `Object.defineProperties` over all own names, locale methods of
+  Array/Number/Boolean/String; verified by `arguments.js` and `es5_extras.js`.
+- M16: opt-in file I/O via `EnableFileSystem`/`DisableFileSystem`,
+  `fs.*` with sandbox-root and permissions, UTF-8; verified by `fs_test`.
+- M17: global JS timers `setTimeout/setInterval/clearTimeout/
+  clearInterval` on top of M13; verified by `deferred_test`.
+- M18: full `DefineOwnProperty` for JS descriptors; verified by
+  `define_property.js`.
+- M19: fractional radix 2–36 and shortest subnormal representation in
+  `Number::toString`; verified by `numbers2.js`.
+- M20: negative class escapes, `\B`/octal in a class and validation of
+  `{m,n}`; verified by `regex2.js`.
+- M21: multi-digit backrefs and legacy octal fallback; verified by `regex3.js`.
+- M22: `Array.length` and mapped `arguments` in the descriptor path; verified by
+  `exotic.js`.
+- M23: async callback forms of `fs.*` on top of the deferred queue; verified by
+  `fs_test`.
+- M24: Unicode simple case mapping, locale forms and regex `/i`; verified by
+  `unicode.js`.
+- M25: full ArraySetLength; verified by `array_length.js`.
+- M26: ES5 WhiteSpace and class ignoreCase; verified by `whitespace.js`.
+- M27: Unicode SpecialCasing; verified by `special_case.js`.
+- M28: CLI debugger `--debug`; verified by `debug_cli`.
+- M29: full RegExp backtracking; verified by `regex4.js` and the Node corpus.
+- M30: direct/indirect eval; verified by `eval2.js`.
+- M31: generic Array methods and holes; verified by `array_generic.js`.
+- M32: let/const and block environments; verified by `let_const.js`.
+- M33: classes without extends/super; verified by `classes.js`.
+- M34: arrow functions; verified by `arrows.js`.
+- M35: class extends/super; verified by `classes2.js`.
+- M36: per-iteration let; verified by `let_loop.js`.
+- M37: `new.target`; verified by `new_target.js`.
+- M38: computed super and receiver getters; verified by `super_computed.js`.
+- M39: strict inheritance of direct eval; verified by `eval3.js`.
+- M40: Date component normalization; verified by `dates3.js`.
+- M41: Date.parse offsets/fractions; verified by `dates4.js`.
+- M42: computed class methods; verified by `class_computed.js`.
+- M43: super setters; verified by `super_set.js`.
+- M44: locale-number formatting; verified by `locale_number.js`.
+- M45: `++/-- super.x`; verified by `super_set.js`.
+- M46: class fields; verified by `class_fields.js`.
+- M47: computed class fields; verified by `class_fields_computed.js`.
+- M48: class static blocks; verified by `class_static_block.js`.
+- M49: super/class-name in static blocks; verified by `class_static_block.js`.
+- M50: private fields/methods; verified by `class_private.js`.
+- M51: ES6 object literal enhancements; verified by `object_literal_es6.js`.
+- M52: array/object spread; verified by `spread.js`.
+- M53: call/construct spread; verified by `spread_call.js`.
+- M54: default/rest/pattern parameters; verified by `params_es6.js`.
+- M55: destructuring declarations/assignments/catch/for-in; verified by
+  `destructuring.js`.
+- M56: private brand-checking, private-scope and `#x in`; verified by
+  `class_private_brand.js`.
+- M57: debug events, private-aware eval/get/set, CLI commands;
+  verified by `debug_test`/`debug_cli`.
+- M58: ES5.1 wrappers/ToObject/this boxing/tags/toFixed/ToUint32/Date/sort;
+  verified by `wrappers_es5.js` and `es5_conformance.js`.
+- ES5 lexer: literals, strings/escape, regex context, ASI, Unicode whitespace.
+- ES5.1 parser: operators, functions, objects/arrays, get/set, `switch`,
+  `try/catch/finally`, `with`, labels, `for-in`, strict checks.
+- Compiler to bytecode, jump patching, hoisting, inline `finally`
+  (including `return`/`break`/`continue`), get/set literals, computed `++/--`,
+  disassembler.
+- Stack VM: environments, closures, mapped `arguments` in non-strict and
+  poison `callee` in strict, calls/constructors, exception handlers,
+  `with`, `for-in`, `TJSFunctionHost` for calling script functions.
+- Built-in objects: Object (descriptors, keys, create, getPrototypeOf,
+  freeze/seal/preventExtensions), Function (`call/apply/bind/toString`),
+  Array (core methods), String (including regex methods), Number, Boolean,
+  Math, Error, JSON, Date (UTC/getters), RegExp, URI encoding,
+  `escape/unescape`.
+- Global functions: `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `eval`,
+  `print`; `Function` constructor; completion value of the last expression.
+- `TJSEngine` is the only public class; instance isolation is verified by
+  a multithreaded test (`tests/thread_test.lpr`).
+- Pascal object API (M12): `WrapObject/BindProperty/BindMethod/BindPublished/
+  DetachObject`, value factory; canonical `UndefinedValue` without heap access;
+  verified by `tests/host_test.lpr`.
+- Memory: exact mark & sweep GC of values and environments, `Protect/Unprotect`,
+  `CollectGarbage`, statistics, prototype refcount, traced bound functions,
+  explicit VM frame stack; `tests/gc_test.lpr` checks collection and lifetime.
+- CLI: `JScript file.js`, `JScript -e "code"`, `JScript --debug file.js`,
+  `JScript -h|--help`, REPL without arguments and line-oriented CLI debugger
+  (pipe tests `repl`, `debug_cli`).
+- All `src/*.pas` modules and the CLI have header comments; M10 completed:
+  non-trivial functions and key algorithms are commented.
+- String/Number/Boolean wrappers M58; `wrappers_es5.js` and
+  `es5_conformance.js` are part of the suite.
+
+Known limitations:
+
+- Direct/indirect `eval` are distinguishable by call-site (M30), the strict
+  context of direct eval is passed from the current frame (M39).
+- Strict eval creates a separate declarative environment; non-strict eval
+  shares the caller's/global environment according to ES5 rules.
+- `Number.prototype.toLocaleString` uses RTL locale formatting;
+  `Boolean.prototype.toLocaleString` is equivalent to `toString`. The numeric format
+  depends on the system locale and remains implementation-defined per ES5.
+- Unicode case mapping covers the main SpecialCasing (ß/ligatures/ŉ/ǰ/final
+  sigma), but not the full Unicode set and not Turkish locale rules.
+- Date: `set*`, locale methods, overflow normalization, ISO offsets/fractions,
+  range validation and `24:00` are implemented; extended/abbreviated
+  non-ES5 ISO forms of `Date.parse` remain limited.
+- `Object.defineProperty`/`defineProperties`/`create` implement the full
+  `DefineOneProperty`, including `Array.length`, mapped `arguments` and
+  ArraySetLength with stopping at a non-configurable index.
+- RegExp: not all rare ES5 corners (special casing, certain legacy escapes,
+  performance on large backtracking patterns).
+- `Number::toString`/`toFixed`/`toPrecision` are exact for decimal binary double;
+  for fractional radix (other than 10) the representation is implementation-defined and limited
+  to 32 digits.
+- GC is implemented as stop-the-world mark & sweep; there are no generations and
+  no incrementality. Collection happens at safe points (backward jumps, call/construct),
+  inside native calls and an active exception it is deferred.
+- `TJSValue`/`TJSEnv` are collected by GC; `TJSFunctionProto` are accounted for by refcount
+  and freed at `Evaluate`/GC boundaries; bound functions are traced.
+- Primitive memory is reused via a limited free-list; large
+  strings are freed when they enter the free-list.
+- Binding performance has been optimized: `NameId`, incremental
+  sorted-index, unified lookup and Reference cache (see
+  `docs/BINDING_LOOKUP_PERFORMANCE.md`). Direct binding stores (§15.48),
+  numeric array-index `PropertyKey` (§15.49), lazy `arguments`, frame-level
+  SEH, direct `TList` access, inline decoding, dense Array (§15.51),
+  superinstructions (§15.52), frame slots (§15.53) and MemoryLimit (§15.54)
+  are introduced. Property lookup/global/with and string dynamic keys
+  remain string-based; the main remaining limitations are GC/allocator,
+  shape/inline caches and backtracking RegExp.
+
+Immediate tasks (in priority order):
+
+1. Product packaging: README, LICENSE, CI, reproducible release
+   artifact and publication (see §22.2, item 1).
+2. Cross-engine benchmarks: the first slice for Duktape/QuickJS/MuJS/BESEN/
+   Node is done, report — `docs/CROSS_ENGINE_BENCHMARKS.md` (see §22.2, item 2).
+3. Performance: direct stores, `PropertyKey`, lazy `arguments`, frame-level
+   SEH, inline decoding, dense Array, superinstructions, frame slots,
+   fused slot opcodes and MemoryLimit are introduced (see §22.2 item 3 and
+   `docs/PERFORMANCE_PROFILING.md`). The milestone of major optimizations is complete;
+   new ones — only based on a real profile. Bindings creation for simple
+   functions no longer uses env (`§15.53`), and lookups are optimized
+   (`NameId`, sorted-index, Reference cache; see §15.48 and
+   `docs/BINDING_LOOKUP_PERFORMANCE.md`).
+4. Maintain ES5.1 Test262 in a green state; do not tune the timeout.
+5. Debugger/CLI remote/DAP and profiler — as needed.
+6. Further ES features (Promise/async/await, modules, generators) — only
+   after a real need; they remain outside the current subset.
+
+### 22.1. Closed embedding gaps
+
+- **[x] Execution budgets.** Add `StepLimit`, `TimeLimit`/`EvalBudget` and
+  `EJSBudgetExceeded`; check the budget at VM safe points (backward jumps,
+  calls, loops) and in `ProcessDeferred`/`DebugEvaluate`. Without this,
+  `while(true){}` in the UI thread hangs the application.
+- **[x] Execution cancellation.** An explicit `Cancel` flag/token checked at the same
+  safe points; API `RequestCancel`/`ResetCancel`, document
+  the interaction with budgets and re-execution.
+- **[x] `Protect` contract.** Explicitly state: `TJSValue` must not be stored in a
+  Pascal field between calls without `Protect`/reachability from a JS object.
+  Add a debug mode/diagnostics for a forgotten `Protect` (for example, checking
+  live values during GC/detecting use-after-free in a debug build).
+- **[x] M13.4.** Cross-thread submission of `PostCall`/`PostMessage`: queue
+  per-engine, UI↔worker marshalling without a direct call to `TJSEngine` from another
+  thread; define ownership of `TJSValue` and cancellation tokens between threads.
+- **[x] Host events.** API `RegisterEventHandler`/`UnregisterEventHandler`/
+  `EmitEvent` (or equivalents) instead of manually building `PostCall`/`PostMessage`.
+- **[x] TDZ debugging.** `DebugLocalValue`/`DebugGetVariable` must distinguish
+  a missing variable from a binding in TDZ/uninitialized state;
+  introduce a separate status/exception instead of `undefined`.
+- **[x] `DetachObject` and `UserData`.** Define the contract: who owns
+  `UserData`, whether the finalizer is called, whether the field is cleared, what the
+  wrapper sees after detach; reflect this in the API and manual.
+- **[x] Integration documentation.** Add sections to `USER_API_MANUAL.md`:
+  "Protection against hanging / execution budgets", "Integration with the application"
+  (Document/Layer/Selection, lifecycle of the wrapper when an object is deleted,
+  when `TJSArray` and when an array-like host object, undo/redo, closing a
+  document with live scripts, event loop without the old `HostNowMs` error);
+  an extended section §8.3 "Integration with the application" has been added with a complete
+  session skeleton, events, budgets, Protect/GC, collections, undo/redo,
+  document closing and a checklist.
+- **Maintaining Test262.** The ES5.1 slice is fully green (8087/8087 files,
+  15269/15269 runs, 40s timeout). New changes are verified by a full
+  run; the timeout is not tuned to individual tests.
+
+### 22.2. External audit recommendations
+
+Priorities are formed by impact on the engine's suitability for real
+embedding, not by code volume.
+
+- **[x] 1. Product packaging.** Added `README.md`, `LICENSE` (MIT),
+  `.gitignore`, GitHub Actions CI (`build` + `run_tests` + smoke benchmark)
+  and `scripts/package_release.sh` with a version based on the build date, checksum and
+  contents: binary, `src/`, `docs/`, `bench/`, `tests/`, `README`,
+  `LICENSE`, build scripts. Verified locally: `./compile.sh`,
+  `./tests/run_tests.sh`, release archive
+  `dist/jscript-2026.12.13-linux-x86_64.tar.gz` + SHA-256. The first
+  GitHub Actions run will be after push; local workflow commands
+  verified.
+- **[x] 2. Cross-engine benchmarks.** Added ES5.1-compatible
+  `bench/bench.js` and `bench/run_compare.py`: loop, call, bindings,
+  property, array, regexp; the runner itself finds JScript/QuickJS/Duktape/
+  MuJS/BESEN/JerryScript/Node, prints a Markdown table of medians
+  (`ops/sec`) and `--verbose` records the command and engine paths. The first slice
+  was performed on JScript, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
+  BESEN (commit `a9985c9`, local FPC `-O2` build, JIT) and Node
+  20.20.2; report, methodology and limitations —
+  `docs/CROSS_ENGINE_BENCHMARKS.md`, raw output —
+  `tmp/bench_compare_system.md`. Node is marked as a JIT upper bound,
+  not an honest comparison with interpreters. JScript is expectedly slower than
+  all interpreters on basic operations; BESEN is faster than JScript on
+  `loop`/`call`/`bindings`/`property`/`array`/`regexp`, but slower than
+  Duktape/MuJS on most measurements. The main candidates are property
+  lookup, sparse arrays and call overhead.
+- **[ ] 3. Dense arrays, property lookup and call overhead.** A separate
+  performance milestone: direct binding stores, dense elements for Array,
+  `NameId`/shape for properties, inline caches for hot opcodes, call overhead.
+  Profiling is complete: methodology, baseline, clean category
+  callgrind data and plan — `docs/PERFORMANCE_PROFILING.md`. The old
+  category figures were distorted by the shared setup `propertyObject`/
+  `propertyArray` and were replaced with clean `prof2`/`cg2` measurements. Callgrind
+  showed: `TJSNameReference` — 36.99% in `loop`, 22.35% in `property`,
+  20.96% in `array`, 16.87% in `call`; `PropertyKey` — 29.97% in `array` and
+  22.21% in `property`; `MakeArguments` — 27.49% in `call`; SEH — 8.52–11.48%
+  in all categories. Candidate 0 implemented: `TJSFunctionProto.HasDynamicScope`
+  is computed by pre-scanning the AST before code generation; without `with`/direct `eval`
+  identifier-assignment/update use `opLoadName`/`opStoreName`, otherwise
+  `TJSNameReference` is retained. Benchmark median: `loop` 3.34×, `property`
+  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×.
+  Repeated callgrind finds no `TJSNameReference`. Candidate 1 implemented:
+  the canonical array index in `TJSValue.PropertyKey` is formatted via
+  `IntToStr`, bypassing the shared `JSNumberToString`; `PropertyKey` dropped to 5.85%
+  (`array`) and 5.66% (`property`) in callgrind. Candidate 2 implemented:
+  `TJSFunctionProto.NeedsArguments` is set by the compiler, arrows
+  inherit the owner, direct eval/with force the flag, the debugger preserves
+  `arguments` in the frame; `MakeArguments` disappeared from `call`/`bindings`.
+  `RunFrame` inlines `DebugActive`, then uses a single frame-level `try`
+  instead of per-instruction SEH. Hot `TList` accessors read `List^[i]`,
+  line lookup uses `PPointerList`, opcode/operand are read directly.
+  `TJSValueStack` uses TList as a buffer with an explicit `FUsed` and a `PPointerList`
+  cache; line lookup caches `FLineData` and checks neighboring
+  entries. Dense elements Array is implemented with materialize/fallback to
+  the property map, holes/length and sparse `TJSArguments`. The superinstruction pilot
+  (`post/pre inc/dec name`, `bit_and/or_const`) removed part of the dispatch.
+  Frame slots and fused slot opcodes removed the local env/binding and part of the
+  dispatch; a per-engine JS-heap limit was added. From the original baseline:
+  `loop` 10.24×, `call` 13.51×, `bindings` 9.55×, `property` 8.95×,
+  `array` 11.55×, `regexp` 1.65×. Application benchmark 18.8→26.1 ticks/s.
+  Final perf: IPC 1.57→1.77, cache-misses 127.1M→27.69M (44.52%→11.50%).
+  Test262 8087/8087 files, 15269/15269 runs.
+- **[ ] 4. Untrusted code security.** The JS-heap memory limit is
+  implemented (§15.54), but interruption of catastrophic RegExp by
+  budget, fuzzing and differential tests against Node for the supported
+  subset remain; verify combinations of MemoryLimit with deferred/worker.
+- **[ ] 5. ES6 conformance.** Run the supported ES2015 subset
+  through Test262, not only through own tests; record the
+  list of exceptions and do not consider it full ES2015.
+- **[ ] 6. Tooling.** DAP/remote debugging, source maps, profiler,
+  heap snapshot, `console`; without this the engine is inconvenient for application
+  developers.
+- **[ ] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet`,
+  `Promise`/`queueMicrotask`, then modules/generators — only with
+  confirmed need. Do not try to catch up with all of ES2020.
+
+Rule for this section: an item is moved to `[x]` only after
+verification in a clean environment and updating README/manual.
+
+## 23. Function comments and key points
+
+- A non-trivial function/procedure is documented briefly: purpose, meaning of
+  parameters and result, side effects, thrown exceptions.
+- Key algorithm points are commented substantively: jump patching,
+  hoisting, `finally` and completion unwinding, name and prototype resolution,
+  property descriptors, `EJSThrow` handling, RegExp backtracking, UTF-16/UTF-8
+  boundaries, object ownership in the arena, GC roots and safe points, `Protect`,
+  prototype refcount, thread isolation.
+- A comment explains **why** and **what exactly happens**, rather than repeating
+  code line by line. Obvious getters/setters and one-liners are not commented.
+- When the behavior of a function or algorithm changes, the comment is updated together
+  with the code (milestone M10 and the task lifecycle in `AGENTS.md`).

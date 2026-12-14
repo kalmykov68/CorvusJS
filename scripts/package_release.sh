@@ -19,7 +19,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE" "$DIST"
 
 cp "$ROOT/JScript" "$STAGE/"
-cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/compile.sh" \
+cp "$ROOT/README.md" "$ROOT/README.ru.md" "$ROOT/LICENSE" "$ROOT/compile.sh" \
   "$ROOT/JScript.lpr" "$ROOT/JScript.lpi" "$STAGE/"
 cp -R "$ROOT/src" "$ROOT/docs" "$ROOT/bench" "$ROOT/tests" \
   "$ROOT/scripts" "$STAGE/"

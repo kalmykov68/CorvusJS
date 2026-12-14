@@ -170,6 +170,7 @@ type
     function NewBoolean(const AValue: Boolean): TJSValue;
     function NewObject: TJSObject;
     function NewArray: TJSArray;
+    function UndefinedValue: TJSValue; inline;
 
     function WrapObject(AObject: TObject): TJSObject;
     procedure DetachObject(AWrapper: TJSObject);
@@ -1470,6 +1471,11 @@ end;
 function TJSEngine.NewArray: TJSArray;
 begin
   Result := FHeap.NewArray(FHeap.ArrayPrototype);
+end;
+
+function TJSEngine.UndefinedValue: TJSValue;
+begin
+  Result := FHeap.Undefined;
 end;
 
 function TJSEngine.WrapObject(AObject: TObject): TJSObject;

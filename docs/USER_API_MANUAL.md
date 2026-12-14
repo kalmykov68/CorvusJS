@@ -158,6 +158,8 @@ AArgs.SetValueAt(0, E.NewNumber(2))
 
 Не создавайте `TJSValue` вручную через `TJSValue.Create`: используйте
 `NewNumber/NewString/NewBoolean/NewObject/NewArray` или значения движка.
+`UndefinedValue` возвращает канонический `undefined` этого движка — его следует
+использовать в native callback-ах, когда нужно вернуть именно JS `undefined`.
 
 ### Время жизни и Protect
 
@@ -220,7 +222,8 @@ E.RegisterFunction('add', @Host.Add, nil);
 
 - Callback — метод объекта (`of object`).
 - `AThis` — текущий `this`, `AArgs` — список аргументов.
-- Возврат `nil` означает `undefined`.
+- Возврат `nil` означает `undefined`; для явного канонического значения
+  используйте `E.UndefinedValue`.
 - Для JS-исключения поднимайте `EJSThrow`; обычные Pascal-исключения не
   ловятся `try/catch` в JS.
 - Чтобы JS получил содержательный `Error`, передайте в `EJSThrow` JS-значение
@@ -246,9 +249,12 @@ function NewString(const AValue: UnicodeString): TJSValue;
 function NewBoolean(const AValue: Boolean): TJSValue;
 function NewObject: TJSObject;
 function NewArray: TJSArray;
+function UndefinedValue: TJSValue; inline;
 ```
 
 Возвращённые значения подчиняются общему контракту `Protect`.
+`UndefinedValue` не создаёт новое значение: это канонический singleton
+`undefined` данного экземпляра движка.
 
 ## 6. API Pascal-объектов
 
@@ -1332,7 +1338,7 @@ symlink-проверка не реализована. Глобальных `requ
 ## 11. Ограничения и рекомендации
 
 - Не создавайте `TJSValue` через `TJSValue.Create` напрямую: используйте
-  `NewNumber/NewString/...` или значения движка.
+  `NewNumber/NewString/...`, `UndefinedValue` или значения движка.
 - Не освобождайте `TJSValue`/`TJSObject` вручную.
 - Не используйте внутренние `TJSHeap`/`jshost` как стабильный API.
 - Один `TJSEngine` — один поток.

@@ -79,7 +79,8 @@ FPC-приложения. Подробнее — §15.48–§15.54 и §22.
 ## 3. Структура проекта
 
 ```
-README.md                  быстрый старт, сборка, CLI, API, release
+README.md                  быстрый старт, сборка, CLI, API, release (EN)
+README.ru.md               русская версия README
 LICENSE                    MIT
 .gitignore                 сборочные артефакты и временные каталоги
 .github/workflows/ci.yml   GitHub Actions: сборка + run_tests + smoke benchmark
@@ -138,6 +139,7 @@ docs/
   BINDING_LOOKUP_PERFORMANCE.md  исследование поиска binding-ов и NameId
   CROSS_ENGINE_BENCHMARKS.md     сравнение с внешними движками
   PERFORMANCE_PROFILING.md       журнал профилирования и hotspots
+  *.en.md                        английские копии документов
 ```
 
 Отдельного `jsnum.pas` нет: `JSNumberToString`/`JSStringToNumber` находятся в
@@ -584,6 +586,7 @@ type
     function NewBoolean(const AValue: Boolean): TJSValue;
     function NewObject: TJSObject;
     function NewArray: TJSArray;
+    function UndefinedValue: TJSValue; inline;
 
     function WrapObject(AObject: TObject): TJSObject;
     procedure DetachObject(AWrapper: TJSObject);
@@ -641,7 +644,8 @@ published-свойств; методы всё равно регистрирую�
 - Getter/setter/method — нативные функции с общей binding-записью; wrapper
   владеет записями, а функции удерживают wrapper через GC-трассировку.
 - `NewNumber/NewString/NewBoolean/NewObject/NewArray` дают хосту значения без
-  доступа к `TJSHeap`; возвращённые значения подчиняются общему контракту
+  доступа к `TJSHeap`; `UndefinedValue` возвращает канонический `undefined`
+  этого экземпляра. Возвращённые значения подчиняются общему контракту
   `Protect`.
 - `BindPublished` использует `TypInfo.GetPropList`/`GetPropValue`/
   `SetPropValue`; методы не обходятся, потому что FPC не предоставляет
@@ -2627,8 +2631,12 @@ JScript -h | --help
   и `EJSMemoryLimitExceeded`; учитываются values/strings/env/bindings/
   свойства/dense-слоты. Allocation-heavy benchmark замедлился на несколько
   процентов, зато скрипт не может бесконечно съесть JS-heap. `memory_test`.
+- 2026-12-14 — Публичный API: `TJSEngine.UndefinedValue` возвращает канонический
+  `undefined` без раскрытия `TJSHeap`; README разделён на английский `README.md`
+  и русский `README.ru.md`, добавлены английские копии документов `*.en.md`.
+  `host_test`, `run_tests.sh` и Test262 зелёные.
 
-## 22. Текущее состояние реализации (обновлено 2026-12-13)
+## 22. Текущее состояние реализации (обновлено 2026-12-14)
 
 Реализовано и покрыто тестами (`tests/run_tests.sh`):
 
@@ -2738,7 +2746,8 @@ JScript -h | --help
 - `TJSEngine` — единственный публичный класс; изоляция экземпляров проверена
   многопоточным тестом (`tests/thread_test.lpr`).
 - API Pascal-объектов (M12): `WrapObject/BindProperty/BindMethod/BindPublished/
-  DetachObject`, value factory; проверено `tests/host_test.lpr`.
+  DetachObject`, value factory; канонический `UndefinedValue` без доступа к
+  heap; проверено `tests/host_test.lpr`.
 - Память: точный mark & sweep GC значений и окружений, `Protect/Unprotect`,
   `CollectGarbage`, статистика, refcount прототипов, трассируемые bound-функции,
   явный стек фреймов VM; `tests/gc_test.lpr` проверяет сборку и время жизни.

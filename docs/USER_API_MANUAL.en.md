@@ -1,0 +1,1369 @@
+> English translation of the Russian original: [USER_API_MANUAL.md](USER_API_MANUAL.md).
+
+# JScript — API guide for user programs
+
+The document describes the **public API** of the engine. The internal units `jscore`,
+`jsvm`, `jshost` and others are not a stable contract. The exception is
+the types that explicitly appear in API signatures: `TJSValue`/`TJSObject`/`TJSArray`,
+`TJSValueList`, `EJSThrow`, as well as types from `jsengine`.
+
+### Supported JavaScript
+
+The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
+
+- `let`/`const`, block environments and TDZ;
+- classes: `extends/super`, methods/static/get/set, computed names, fields,
+  private `#names` with brand-checking, static blocks;
+- arrow functions;
+- object/array spread, call/construct spread;
+- shorthand/method/computed object literals;
+- default/rest/pattern parameters and destructuring declarations/assignments;
+- ES5 primitive wrappers (`new String/Number/Boolean`, `Object(primitive)`),
+  correct non-strict boxing of `this`, ES5 `Object.prototype.toString` tags,
+  ToUint32 length/apply/split, exact `toFixed/toPrecision`, sort/Date
+  validation;
+- `Symbol`/iterator protocol, `for...of`, template literals (including tagged
+  templates and `strings.raw`).
+
+The following are **not yet implemented**: `import/export`, generators, `async/await`,
+`Promise`, `Map`/`Set`/`WeakMap`/`WeakSet`, typed arrays, `Proxy`/`Reflect`,
+`BigInt`, `Intl`, full-fledged modules and worker threads.
+
+### Quick start
+
+```pascal
+uses SysUtils, jscore, jsengine;
+
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    E.SetGlobal('hostValue', E.NewNumber(10));
+    E.Evaluate(
+      'function twice(x) { return x * 2; }' + #10 +
+      'twice(hostValue);', 'example.js');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+Use one thread per `TJSEngine`. Different instances are fully
+isolated and can run in parallel.
+
+## 1. Connecting
+
+```pascal
+uses
+  SysUtils, jscore, jsengine;
+```
+
+The public entry point is `TJSEngine`. One instance is fully isolated:
+its own heap, global object, environments and VM.
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate('var x = 1 + 2;', 'init');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+One instance cannot be used simultaneously from multiple threads
+(`PostCall`/`PostMessage` are the exception, see §8.3.6). Different threads must
+create different `TJSEngine` instances.
+
+## 2. Executing code
+
+```pascal
+function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
+function ExecuteFile(const FileName: UTF8String): TJSValue;
+```
+
+- The source is UTF-16 `UnicodeString`; `ExecuteFile` reads a UTF-8 file and
+  uses the file name as `SourceName`.
+- Returns the completion value of the last expression or `undefined`.
+- `Evaluate`/`ExecuteFile` can throw more than JS exceptions: `ExecuteFile`
+  on a file access error raises a regular Pascal IO exception
+  (`EFOpenError` and the like).
+- Errors: `EJSSyntaxError`, `EJSCompileError`, `EJSThrow`; the text is also
+  available in `LastError`.
+- Global `var`/function declarations become properties of the global
+  object and persist between calls.
+- `SourceName` is used in error messages, breakpoints and
+  `DebugFrameSource`; provide stable names (`app.js`, `<eval>`).
+- `LastError` is cleared at the start of `Evaluate` and filled in on error; this is
+  convenient for logs, but the exception itself is still propagated.
+- `Evaluate` during a debugger pause yields `EInvalidOp`.
+
+Typed errors:
+
+```pascal
+try
+  E.Evaluate('var x = ;', 'bad.js');
+except
+  on Ex: EJSSyntaxError do
+    WriteLn('syntax: ', Ex.Message, ' at ', Ex.SourceName, ':',
+      Ex.Line, ':', Ex.Column);
+  on Ex: EJSCompileError do
+    WriteLn('compile: ', Ex.Message);
+  on Ex: EJSThrow do
+    if Ex.Value <> nil then
+      WriteLn('runtime: ', Ex.Value.ToString)
+    else
+      WriteLn('runtime: ', Ex.Message);
+end;
+```
+
+The classes `EJSSyntaxError`/`EJSCompileError` are declared in `jslexer`/`jscompiler`;
+include those units if you want to catch them separately. `EJSThrow` is in
+`jscore`.
+
+## 3. `TJSValue` values
+
+`TJSValue` is the base value class. Main checks/conversions:
+
+```pascal
+Value.IsUndefined / IsNull / IsBoolean / IsNumber / IsString / IsObject
+Value.ToBoolean / ToNumber / ToString
+Value.AsObject
+```
+
+Objects are `TJSObject`; functions are `TJSFunction`; arrays are `TJSArray`.
+Primitive wrappers are `TJSStringObject`/`TJSNumberObject`/`TJSBooleanObject`:
+`new String/Number/Boolean` create them, calling without `new` returns a primitive,
+`Object(primitive)` performs ToObject. Usually you do not need to work with these
+classes directly — use JS semantics.
+
+Values belong to the engine's heap. **Do not free them manually.**
+
+Argument lists and temporary value collections are `TJSValueList`:
+
+```pascal
+AArgs.Count
+AArgs.ValueAt(0)
+AArgs.AddValue(E.NewNumber(1))
+AArgs.SetValueAt(0, E.NewNumber(2))
+```
+
+For arrays, `TJSArray.Get(name)`, `Put(name, value, throw)`,
+`LengthValue`, `HasProperty(name)` are available; for objects — `TJSObject.Get/Put`,
+`DefineDataProperty`, `DefineAccessorProperty`, `GetOwnProperty`,
+`HasProperty`. These are low-level operations: JS-level access errors are better
+checked through the JS code itself or `EJSThrow`.
+
+Do not create `TJSValue` manually via `TJSValue.Create`: use
+`NewNumber/NewString/NewBoolean/NewObject/NewArray` or engine values.
+`UndefinedValue` returns the engine's canonical `undefined`; use it in native
+callbacks when the callback must return the JS `undefined` value.
+
+### Lifetime and Protect
+
+A value obtained from `Evaluate`, `GetGlobal` or a callback is guaranteed to
+live until the next `Evaluate`/GC if it is not protected.
+
+```pascal
+Token := E.Protect(Value);
+try
+  // the value can be stored between calls
+finally
+  E.Unprotect(Token);
+end;
+```
+
+- Tokens are `Int64`, nested, and not reused.
+- An unknown token in `Unprotect` yields `EArgumentException`.
+- `UserData` is not traced by GC: if it stores a `TJSValue`, the host must
+  protect it via `Protect`.
+
+## 4. Global values and functions
+
+```pascal
+function GetGlobal(const AName: UnicodeString): TJSValue;
+procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
+```
+
+```pascal
+E.SetGlobal('answer', E.NewNumber(42));
+```
+
+### Native function
+
+```pascal
+type
+  TJSFunctionCallback = function(const AThis: TJSValue;
+    AArgs: TJSValueList; AUserData: Pointer): TJSValue of object;
+```
+
+```pascal
+type
+  THost = class
+  public
+    Engine: TJSEngine;
+    function Add(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+  end;
+
+function THost.Add(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := Engine.NewNumber(
+    AArgs.ValueAt(0).ToNumber + AArgs.ValueAt(1).ToNumber);
+end;
+
+Host := THost.Create;
+Host.Engine := E;
+E.RegisterFunction('add', @Host.Add, nil);
+```
+
+- The callback is an object method (`of object`).
+- `AThis` is the current `this`, `AArgs` is the argument list.
+- Returning `nil` means `undefined`; for the explicit canonical value, use
+  `E.UndefinedValue`.
+- For a JS exception, raise `EJSThrow`; ordinary Pascal exceptions are not
+  caught by `try/catch` in JS.
+- For JS to receive a meaningful `Error`, pass a JS error value to `EJSThrow`.
+  When `Value = nil`, `catch` receives `undefined`, and the text remains in
+  `Message`/`LastError`.
+- `RegisterFunction` creates a global function with `length = 0`.
+- The engine also installs the host extensions `print(...)`, `setTimeout`,
+  `setInterval`, `clearTimeout`, `clearInterval`; `fs.*` appears only
+  after `EnableFileSystem`. `print` writes UTF-8 to stdout with a newline and
+  is not part of ECMAScript.
+- `UserData` is not traced by GC; store only non-GC data there or
+  protect `TJSValue` via `Protect`.
+- Do not call `ProcessDeferred`/`CollectGarbage` from a native callback;
+  the engine is busy. A nested `Evaluate` from a callback is a reentrant VM run;
+  avoid it unless necessary, and arrange deferred work via
+  `PostCall`/`SetTimeout`.
+
+## 5. Value factory
+
+```pascal
+function NewNumber(const AValue: Double): TJSValue;
+function NewString(const AValue: UnicodeString): TJSValue;
+function NewBoolean(const AValue: Boolean): TJSValue;
+function NewObject: TJSObject;
+function NewArray: TJSArray;
+function UndefinedValue: TJSValue; inline;
+```
+
+The returned values are subject to the general `Protect` contract.
+`UndefinedValue` does not create a new value: it is the canonical `undefined`
+singleton of this engine instance.
+
+## 6. Pascal object API
+
+The engine does not own the Pascal object: the host manages its lifetime. The wrapper is
+an ordinary `TJSObject` that lives according to GC rules.
+
+```pascal
+type
+  TJSHostGetter = function(AObject: TObject): TJSValue of object;
+  TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
+  TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
+    AArgs: TJSValueList): TJSValue of object;
+```
+
+```pascal
+function WrapObject(AObject: TObject): TJSObject;
+procedure DetachObject(AWrapper: TJSObject);
+
+procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostGetter;
+  ASetter: TJSHostSetter = nil; AEnumerable: Boolean = True;
+  AConfigurable: Boolean = False);
+
+procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; ACallback: TJSHostMethod;
+  ALength: Integer = 0);
+
+procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
+```
+
+Example:
+
+```pascal
+type
+  TMyObject = class
+  public
+    Name: string;
+    Value: Integer;
+  end;
+
+  TMyAdapter = class
+  public
+    Engine: TJSEngine;
+    function GetName(AObject: TObject): TJSValue;
+    procedure SetName(AObject: TObject; const AValue: TJSValue);
+    function Add(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+  end;
+
+function TMyAdapter.GetName(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TMyObject(AObject).Name));
+end;
+
+procedure TMyAdapter.SetName(AObject: TObject; const AValue: TJSValue);
+begin
+  TMyObject(AObject).Name := AnsiString(AValue.ToString);
+end;
+
+function TMyAdapter.Add(AObject: TObject; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+begin
+  Result := Engine.NewNumber(TMyObject(AObject).Value +
+    AArgs.ValueAt(0).ToNumber);
+end;
+
+Obj := TMyObject.Create;
+Wrapper := E.WrapObject(Obj);
+E.BindProperty(Wrapper, Obj, 'name', @Adapter.GetName, @Adapter.SetName);
+E.BindMethod(Wrapper, Obj, 'add', @Adapter.Add, 1);
+E.SetGlobal('myObj', Wrapper);
+```
+
+In JS:
+
+```js
+myObj.name;
+myObj.name = 'new';
+myObj.add(10);
+```
+
+### Contracts
+
+- **Ownership.** The host must not free the Pascal object while the wrapper or
+  an extracted method is reachable from JS. Before freeing, call
+  `DetachObject(Wrapper)`: subsequent accesses will yield `TypeError`.
+- **`DetachObject` and `UserData`.** `UserData` belongs to native functions
+  (`RegisterFunction`/callbacks), not to the wrapper; the engine does not
+  trace it, free it, or clear it on `DetachObject`. The owner of
+  `UserData` must define its lifecycle itself. `DetachObject`
+  only clears the wrapper↔Pascal object link and makes the bindings
+  invalid.
+- **Methods.** Registered only manually: FPC does not provide portable
+  method RTTI.
+- **Extracted method.** `var f = myObj.add` keeps the wrapper alive through
+  GC tracing of the owner.
+- **Descriptors.** Properties are by default `configurable = false`; methods
+  are not writable/configurable, so that JS cannot replace the binding.
+- **Errors.** Getters/setters/methods must raise `EJSThrow` for JS errors.
+- **Threads.** A binding is used in the thread of its `TJSEngine`.
+
+### RTTI: published properties
+
+```pascal
+{$M+}
+TMyRtti = class
+private
+  FTitle: string;
+  FCount: Integer;
+published
+  property Title: string read FTitle write FTitle;
+  property Count: Integer read FCount write FCount;
+end;
+{$M-}
+
+E.BindPublished(Wrapper, RttiObject);
+```
+
+Simple published properties are supported: Boolean, integers, Float/Double,
+string/UnicodeString, enum. Methods are not connected via RTTI: use
+`BindMethod`. Complex types (`TDateTime`, records, collections, `TObject`,
+`var/out`) should be handled with explicit bindings.
+
+## 7. Garbage collection
+
+```pascal
+function Protect(const AValue: TJSValue): Int64;
+procedure Unprotect(AToken: Int64);
+function CollectGarbage: Int64;
+```
+
+Settings and statistics:
+
+```pascal
+GCAutoEnabled: Boolean
+GCThreshold: Integer
+GCCollectionCount: Int64
+GCLiveValueCount: Integer
+GCLiveEnvCount: Integer
+GCProtectedCount: Integer
+GCLastCollectedCount: Int64
+MemoryLimit: Int64
+MemoryUsed: Int64
+PeakMemory: Int64
+```
+
+- Auto-GC is enabled by default.
+- `CollectGarbage` is deferred inside a native callback and an active
+  exception.
+- **`Protect` contract:** you must not store a `TJSValue` in a Pascal field, a host local
+  structure, or a list between `Evaluate` calls without `Protect` or without
+  guaranteed reachability from a JS object. Otherwise the value may be
+  collected by GC, and access becomes use-after-free. `UserData` does not protect
+  the value and is not a GC root.
+- After `DetachObject`, the wrapper is no longer linked to the Pascal object; `UserData`
+  is not freed or cleared by the engine — the owner must itself determine
+  its lifecycle before/after detach.
+
+## 7.1. Debug control of value lifetimes
+
+```pascal
+type
+  EJSValueLifetimeError = class(Exception);
+
+property DebugValueLifetime: Boolean;
+```
+
+- Enable it **before** creating the values you want to check.
+- In this mode, unreachable values are not freed but placed in
+  quarantine and marked dead. Any access to such a `TJSValue`
+  (`ToNumber`/`ToString`/`Protect` etc.) throws
+  `EJSValueLifetimeError`.
+- This is diagnostics for a forgotten `Protect`: the quarantine keeps values and their
+  reachable children, so memory grows. Do not use the mode in production.
+- After `Unprotect`, the value may become unreachable again; a repeated
+  attempt to use the old pointer will be detected.
+
+## 8. Deferred call queue and timers (M13/M13.4/M17)
+
+The queue is per-engine; the engine does not start background threads. The host itself calls
+`ProcessDeferred` in its event loop when the engine is free.
+
+```pascal
+function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
+  AArgs: TJSValueList): Int64;
+function PostMessage(const ACallback, AData: TJSValue): Int64;
+function SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
+  AArgs: TJSValueList = nil): Int64;
+function SetInterval(const ACallback: TJSValue; AIntervalMs: Integer;
+  AArgs: TJSValueList = nil): Int64;
+function ClearDeferred(AToken: Int64): Boolean;
+function ProcessDeferred(AMaxCalls: Integer = 0;
+  AStopOnError: Boolean = False; ANowMs: Int64 = -1): Integer;
+function NextDeferredDueMs: Int64;
+
+property DeferredCount: Integer;
+property DeferredErrorCount: Int64;
+```
+
+- The callback must be a function; the arguments are copied into the record.
+- `PostCall`/`SetTimeout` are GC roots until execution/cancellation.
+- `ProcessDeferred` executes only ready calls. `ANowMs >= 0` substitutes
+  virtual time for tests; `NextDeferredDueMs` returns the absolute time
+  of the nearest timer or -1.
+- `ClearDeferred` removes a queued timer or cancels the current interval.
+- A callback error does not break the queue if `AStopOnError = False`; the text
+  is written to `LastError`, the counter — to `DeferredErrorCount`.
+- `this` for `SetTimeout`/`SetInterval` is currently `undefined` (in non-strict,
+  the callback receives the global object).
+- The global JS functions `setTimeout(callback, delay, ...args)`,
+  `setInterval(...)`, `clearTimeout(token)`, `clearInterval(token)` are installed; the token —
+  a number. Like the Pascal API, they fire only via `ProcessDeferred`.
+- `ProcessDeferred` must not be called with active frames/a native call or
+  an exception: there will be `EInvalidOp`.
+- `PostMessage(callback, data)` is equivalent to a deferred call with a single
+  argument `data`; returns a token for `ClearDeferred`.
+- **M13.4 / cross-thread:** `PostCall`/`PostMessage` can be called from
+  another thread after the callback/this/args have been created and protected
+  (`Protect`) in the engine's thread, and the passed `TJSValueList` is no longer
+  modified. The queue is protected by a critical section; the other `TJSEngine`
+  methods (`Evaluate`, `ProcessDeferred`, debugger, events) still
+  must be called only from the thread that owns the engine.
+
+Host event loop scheme (host time in ms Unix epoch is passed explicitly):
+
+```pascal
+// HostClockMs — host function: current time in ms Unix epoch.
+while True do
+begin
+  HostNowMs := HostClockMs;
+  Due := E.NextDeferredDueMs;
+  if Due < 0 then
+    Break;
+  if Due > HostNowMs then
+  begin
+    Sleep(Due - HostNowMs);
+    // After Sleep the time has changed: otherwise a matured timer would wait
+    // for the next event loop iteration.
+    HostNowMs := HostClockMs;
+  end;
+  E.ProcessDeferred(0, False, HostNowMs);
+end;
+```
+
+`ProcessDeferred` executes only ready records; with `AStopOnError = False`,
+an error in one callback does not stop the others. In a real application,
+the loop also handles external events and the stop condition.
+
+## 8.1. Execution budgets and cancellation
+
+`Evaluate`/`ExecuteFile`/`ProcessDeferred`/`DebugEvaluate` are synchronous. To
+protect the UI thread from `while(true){}` and heavy scripts, budgets are set:
+
+```pascal
+type
+  EJSBudgetExceeded = class(Exception);
+
+property StepLimit: Int64;      // VM instructions per top-level run, 0 = no limit
+property EvalBudget: Int64;     // alias of StepLimit for compatibility with hosts
+property TimeLimitMs: Int64;    // milliseconds per top-level run, 0 = no limit
+property ExecutionCancelled: Boolean; // read-only
+procedure RequestCancel;        // can be called from another thread
+procedure ResetCancel;
+```
+
+- The budget restarts for each top-level `Evaluate`/`ExecuteFile`/
+  `ProcessDeferred`/`DebugEvaluate`; nested functions/eval share it.
+- Checks are performed at VM safe points: instructions, backward jumps,
+  calls/constructors. When StepLimit/TimeLimit is exceeded or Cancel is set,
+  `EJSBudgetExceeded` is thrown; JS `catch` does not intercept it.
+- `RequestCancel` is an asynchronous flag: the UI can set it from another thread,
+  and the executing thread will receive an exception at the nearest safe point.
+  After cancellation, call `ResetCancel` before the next run.
+- The budget is not a substitute for an event loop: a long script still occupies
+  the thread until the limit triggers. For UI, a worker thread or a small TimeLimitMs is recommended.
+- `ProcessDeferred` checks the budget for each callback and does not leave
+  the queue in an incorrect state upon cancellation.
+
+### 8.1.1. Memory limit
+
+```pascal
+type
+  EJSMemoryLimitExceeded = class(Exception);
+
+property MemoryLimit: Int64;  // approximate JS-heap limit in bytes, 0 = no limit
+property MemoryUsed: Int64;   // current accounted consumption
+property PeakMemory: Int64;   // peak accounted consumption
+```
+
+- Values, strings, envs, bindings, object properties, and dense slots of
+  Array are accounted for. Bytecode, host allocations, and RTL overhead are not included; the limit
+  is approximate, but it prevents a script from growing the JS-heap indefinitely.
+- When exceeded, `EJSMemoryLimitExceeded` is thrown; JS `catch` does not
+  intercept it. The host can catch the exception, release references, and call
+  `CollectGarbage`.
+- `MemoryLimit` is set before running a heavy scenario. After the exception,
+  `MemoryLimit := 0` is recommended, or increase the limit, then `CollectGarbage`
+  and `Evaluate` again.
+- The limit is per-engine; multiple `TJSEngine` instances do not share the counter.
+
+## 8.2. Host events → JavaScript
+
+```pascal
+function RegisterEventHandler(const AName: UnicodeString;
+  const ACallback: TJSValue): Int64;
+function UnregisterEventHandler(AToken: Int64): Boolean;
+function EmitEvent(const AName: UnicodeString;
+  AArgs: TJSValueList = nil): Integer;
+procedure ClearEventHandlers;
+property EventHandlerCount: Integer;
+```
+
+- `RegisterEventHandler` subscribes a JS function to a named event.
+  The callback is a GC root until `UnregisterEventHandler`/`ClearEventHandlers`.
+- `EmitEvent` synchronously calls the subscribers registered at the moment of
+  entry; `this` = `undefined`, arguments are passed as is. Returns the number of
+  calls.
+- `EmitEvent` is allowed only in the idle state (not in a native callback,
+  not while the debugger is paused). Repeated/reentrant emit is prohibited.
+- A callback error or budget overrun is propagated to the host; the budget
+  applies to the entire `EmitEvent`.
+- `UnregisterEventHandler`/`ClearEventHandlers` affect subsequent emits;
+  an emit already in progress uses the fixed set of subscribers.
+
+## 8.3. Application integration
+
+Below is a practical embedding scenario: a document, layers, selection, events,
+timers, budgets, cancellation, GC, and document closing. The examples are not required to
+compile as a single piece: these are templates that must be adapted to the
+application model.
+
+### 8.3.1. Basic ownership model
+
+1. **One `TJSEngine` — one document/isolated context.** Do not
+   reuse one engine for two documents: global JS variables,
+   prototypes, and timers would become shared.
+2. **One engine — one thread.** `Evaluate`, `ProcessDeferred`, the debugger,
+   `EmitEvent`, and GC are called on the owning thread. `PostCall`/`PostMessage`
+   can be called from another thread only after `Protect`ing values.
+3. **The engine does not own Pascal objects.** The owner is the application. Before
+   freeing an object, call `DetachObject` for its wrapper.
+4. **`TJSValue` is not stored in Pascal fields without `Protect`.** Otherwise GC may
+   free the value; enable `DebugValueLifetime` to catch such
+   errors during development.
+5. **JS must not directly modify the document's internal structures.** All
+   changes go through registered wrapper methods, so that the application
+   controls invariants, undo/redo, and redrawing.
+
+Recommended scheme:
+
+| Layer | Owner | Comment |
+|---|---|---|
+| Pascal object (`TDocument`, `TLayer`) | application | the engine does not free it |
+| JS wrapper (`TJSObject`) | engine GC | the host keeps a `Protect` token if access is needed between calls |
+| `TJSValue` in Pascal | host | only under `Protect` or via a JS reference |
+| `TJSEngine` | document/session | created and freed together with the document |
+
+### 8.3.2. Minimal Document → JS bridge
+
+```pascal
+type
+  TLayer = class
+  public
+    Name: string;
+    Visible: Boolean;
+    constructor Create(const AName: string);
+  end;
+
+  TDocument = class
+  public
+    Title: string;
+    Layers: TList;     // TList stores TLayer; this is not a TJSValue
+    Selected: TLayer;
+    Modified: Boolean;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TDocumentAdapter = class
+  public
+    Engine: TJSEngine;
+    function GetTitle(AObject: TObject): TJSValue;
+    procedure SetTitle(AObject: TObject; const AValue: TJSValue);
+    function LayerCount(AObject: TObject): TJSValue;
+    function AddLayer(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function SelectLayer(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+  end;
+
+constructor TLayer.Create(const AName: string);
+begin
+  inherited Create;
+  Name := AName;
+  Visible := True;
+end;
+
+constructor TDocument.Create;
+begin
+  inherited Create;
+  Layers := TList.Create;
+  Title := 'Untitled';
+end;
+
+destructor TDocument.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Layers.Count - 1 do
+    TLayer(Layers[I]).Free;
+  Layers.Free;
+  inherited Destroy;
+end;
+
+function TDocumentAdapter.GetTitle(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDocument(AObject).Title));
+end;
+
+procedure TDocumentAdapter.SetTitle(AObject: TObject;
+  const AValue: TJSValue);
+begin
+  TDocument(AObject).Title := AnsiString(AValue.ToString);
+  TDocument(AObject).Modified := True;
+end;
+
+function TDocumentAdapter.LayerCount(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewNumber(TDocument(AObject).Layers.Count);
+end;
+
+function TDocumentAdapter.AddLayer(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  D: TDocument;
+  L: TLayer;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: addLayer(name)', nil, 0, 0);
+  D := TDocument(AObject);
+  L := TLayer.Create(AnsiString(AArgs.ValueAt(0).ToString));
+  D.Layers.Add(L);
+  D.Modified := True;
+  // We return the index, not a Pascal pointer: JS code must not see the address.
+  Result := Engine.NewNumber(D.Layers.Count - 1);
+end;
+
+function TDocumentAdapter.SelectLayer(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  D: TDocument;
+  Index: Integer;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: selectLayer(index)', nil, 0, 0);
+  D := TDocument(AObject);
+  Index := Trunc(AArgs.ValueAt(0).ToNumber);
+  if (Index < 0) or (Index >= D.Layers.Count) then
+    raise EJSThrow.Create('RangeError: layer index', nil, 0, 0);
+  D.Selected := TLayer(D.Layers[Index]);
+  Result := Engine.NewNumber(Index);
+end;
+```
+
+Setting up the bridge:
+
+```pascal
+var
+  Doc: TDocument;
+  Adapter: TDocumentAdapter;
+  Wrapper: TJSObject;
+  WrapperToken: Int64;
+begin
+  Doc := TDocument.Create;
+  Adapter := TDocumentAdapter.Create;
+  Adapter.Engine := E;
+  try
+    Wrapper := E.WrapObject(Doc);
+    // The token is needed so the host can reliably live until DetachObject/Free.
+    WrapperToken := E.Protect(Wrapper);
+
+    E.BindProperty(Wrapper, Doc, 'title',
+      @Adapter.GetTitle, @Adapter.SetTitle);
+    E.BindProperty(Wrapper, Doc, 'layerCount', @Adapter.LayerCount);
+    E.BindMethod(Wrapper, Doc, 'addLayer', @Adapter.AddLayer, 1);
+    E.BindMethod(Wrapper, Doc, 'selectLayer', @Adapter.SelectLayer, 1);
+    E.SetGlobal('document', Wrapper);
+
+    E.Evaluate(
+      'document.title = "Scene";' + #10 +
+      'var i = document.addLayer("Background");' + #10 +
+      'document.selectLayer(i);' + #10 +
+      'document.title + ":" + document.layerCount;', 'document-init');
+
+    E.DetachObject(Wrapper); // only after JS no longer uses the wrapper
+    E.Unprotect(WrapperToken);
+    Doc.Free;
+  finally
+    Adapter.Free;
+    // E.Free — separately, when the document/session is closed.
+  end;
+end;
+```
+
+In this example, `DocumentAdapter` is a long-lived session object. If
+the adapter is freed before the engine, the callbacks become dangling. Keep the
+adapter and engine together in a single session object.
+
+### 8.3.3. Complete document session skeleton
+
+```pascal
+type
+  TDocumentSession = class
+  private
+    FEngine: TJSEngine;
+    FDocument: TDocument;
+    FAdapter: TDocumentAdapter;
+    FWrappers: TList;       // TJSObject*, protected by tokens below
+    FProtectTokens: TList;  // PtrInt
+    FTimerTokens: TList;    // Int64 in Pointer
+    procedure TrackWrapper(AWrapper: TJSObject);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure CloseDocument;
+    property Engine: TJSEngine read FEngine;
+    property Document: TDocument read FDocument;
+  end;
+
+constructor TDocumentSession.Create;
+var
+  W: TJSObject;
+begin
+  inherited Create;
+  FEngine := TJSEngine.Create;
+  FDocument := TDocument.Create;
+  FAdapter := TDocumentAdapter.Create;
+  FAdapter.Engine := FEngine;
+  FWrappers := TList.Create;
+  FProtectTokens := TList.Create;
+  FTimerTokens := TList.Create;
+
+  W := FEngine.WrapObject(FDocument);
+  TrackWrapper(W);
+  FEngine.BindProperty(W, FDocument, 'title',
+    @FAdapter.GetTitle, @FAdapter.SetTitle);
+  FEngine.BindMethod(W, FDocument, 'addLayer', @FAdapter.AddLayer, 1);
+  FEngine.BindMethod(W, FDocument, 'selectLayer', @FAdapter.SelectLayer, 1);
+  FEngine.SetGlobal('document', W);
+end;
+
+procedure TDocumentSession.TrackWrapper(AWrapper: TJSObject);
+begin
+  FWrappers.Add(Pointer(AWrapper));
+  FProtectTokens.Add(Pointer(PtrInt(FEngine.Protect(AWrapper))));
+end;
+
+destructor TDocumentSession.Destroy;
+begin
+  CloseDocument;
+  FAdapter.Free;
+  FDocument.Free;
+  FEngine.Free;
+  FTimerTokens.Free;
+  FProtectTokens.Free;
+  FWrappers.Free;
+  inherited Destroy;
+end;
+
+procedure TDocumentSession.CloseDocument;
+var
+  I: Integer;
+begin
+  // 1. Stop execution if it is still running in a background worker.
+  FEngine.RequestCancel;
+
+  // 2. Remove UI → JS subscriptions.
+  FEngine.ClearEventHandlers;
+
+  // 3. Cancel known timers. If the tokens were not kept — simply
+  //    destroy the engine: the queue will be freed with it.
+  for I := 0 to FTimerTokens.Count - 1 do
+    FEngine.ClearDeferred(Int64(PtrInt(FTimerTokens[I])));
+
+  // 4. Detach all wrappers; after this, JS references yield TypeError.
+  for I := 0 to FWrappers.Count - 1 do
+    FEngine.DetachObject(TJSObject(FWrappers[I]));
+
+  // 5. Release the Protect tokens. Only after this can the wrappers be
+  //    collected by GC; the engine is still needed for Unprotect.
+  for I := 0 to FProtectTokens.Count - 1 do
+    FEngine.Unprotect(PtrInt(FProtectTokens[I]));
+  FWrappers.Clear;
+  FProtectTokens.Clear;
+end;
+```
+
+The order matters: `TDocument` must not be freed before `DetachObject`.
+`Unprotect` must not be called after `TJSEngine.Free`.
+
+### 8.3.4. UI → JavaScript events
+
+```pascal
+var
+  SelectionSub: Int64;
+  Args: TJSValueList;
+begin
+  SelectionSub := E.RegisterEventHandler('selectionChanged',
+    E.Evaluate('(function (index, name) {' + #10 +
+      '  // this === undefined; arguments are ordinary JS values' + #10 +
+      '  log("selected " + index + ": " + name);' + #10 +
+      '})', 'ui-events'));
+
+  // Called from the UI thread when the engine is free.
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(E.NewNumber(2));
+    Args.AddValue(E.NewString('foreground'));
+    E.EmitEvent('selectionChanged', Args);
+  finally
+    Args.Free;
+  end;
+
+  E.UnregisterEventHandler(SelectionSub);
+end;
+```
+
+`EmitEvent` is synchronous: do not call it from inside a native callback or
+while the debugger is paused. For asynchronous delivery, use
+`PostCall`/`PostMessage` and `ProcessDeferred`.
+
+### 8.3.5. Event loop and timers
+
+```pascal
+// Call periodically from the UI loop (for example, from a 10–50 ms timer).
+procedure PumpEngine(E: TJSEngine);
+var
+  NowMs, Due: Int64;
+begin
+  NowMs := Int64(GetTickCount64);
+  Due := E.NextDeferredDueMs;
+  if (Due >= 0) and (Due <= NowMs) then
+    E.ProcessDeferred(0, False, NowMs)
+  else if Due >= 0 then
+  begin
+    // Do not block the UI: simply return, the next Pump will fire later.
+    // Sleep(Due - NowMs) is acceptable only in a separate event-loop thread.
+  end;
+end;
+```
+
+If a blocking loop is needed:
+
+```pascal
+while Running do
+begin
+  NowMs := Int64(GetTickCount64);
+  Due := E.NextDeferredDueMs;
+  if Due < 0 then
+    Break;
+  if Due > NowMs then
+  begin
+    Sleep(Due - NowMs);
+    // After Sleep the time has changed: otherwise the matured timer fires only
+    // on the next iteration.
+    NowMs := Int64(GetTickCount64);
+  end;
+  E.ProcessDeferred(0, False, NowMs);
+end;
+```
+
+`ProcessDeferred` executes callbacks outside the queue's critical section. An error
+in one callback does not break the queue when `AStopOnError=False`; budget and cancellation
+are propagated as `EJSBudgetExceeded`.
+
+### 8.3.6. Budgets, cancellation, and worker thread
+
+```pascal
+E.StepLimit := 5000000;   // maximum VM instructions per top-level run
+E.TimeLimitMs := 500;     // maximum milliseconds per top-level run
+try
+  E.Evaluate('while (true) {}', 'budgeted.js');
+except
+  on Ex: EJSBudgetExceeded do
+    Log('script stopped: ' + Ex.Message);
+end;
+E.StepLimit := 0;
+E.TimeLimitMs := 0;
+E.ResetCancel;
+```
+
+- `StepLimit`/`EvalBudget` and `TimeLimitMs` are set for each top-level
+  `Evaluate`/`ExecuteFile`/`ProcessDeferred` callback/`DebugEvaluate`.
+- `RequestCancel` can be set from another thread; execution will stop
+  at the nearest safe point. After this, call `ResetCancel`.
+- If `Evaluate` runs on the UI thread, a Cancel button on the same thread will not
+  be processed in time. For interactive cancellation, run the script in a worker thread with
+  a separate `TJSEngine`, while the UI thread sets the flag/calls `RequestCancel`.
+- For UI ↔ worker exchange, use `PostCall`/`PostMessage`: the callback,
+  `this`, and arguments must be created and `Protect`ed on the engine thread;
+  the queue is protected by a critical section. Do not call other engine methods from
+  the worker thread.
+- Results that the worker must return to the UI must not be passed as
+  `TJSValue` between different engines. Serialize them into a string/number/host
+  structure, or create the values anew in the target engine.
+
+### 8.3.7. Protect and GC diagnostics
+
+```pascal
+type
+  TScriptHandle = class
+  private
+    FEngine: TJSEngine;
+    FValue: TJSValue;
+    FToken: Int64;
+  public
+    constructor Create(AEngine: TJSEngine; const AValue: TJSValue);
+    destructor Destroy; override;
+    property Value: TJSValue read FValue;
+  end;
+
+constructor TScriptHandle.Create(AEngine: TJSEngine; const AValue: TJSValue);
+begin
+  inherited Create;
+  FEngine := AEngine;
+  FValue := AValue;
+  FToken := FEngine.Protect(FValue);
+end;
+
+destructor TScriptHandle.Destroy;
+begin
+  FEngine.Unprotect(FToken);
+  inherited Destroy;
+end;
+```
+
+`TScriptHandle` must die before `TJSEngine`. For diagnostics, enable:
+
+```pascal
+E.DebugValueLifetime := True; // debug build only
+```
+
+After GC, accessing an unprotected `TJSValue` yields `EJSValueLifetimeError`.
+The mode keeps freed values in quarantine, so memory grows; do not enable it in
+production.
+
+### 8.3.8. Collections and iterators
+
+- To pass a set to JS, create a `TJSArray` and fill it with numbers/
+  strings/objects; the engine handles GC and `length` itself.
+- For large host collections, do not copy everything unnecessarily: expose `count`,
+  `at(index)`, `add(...)`, `remove(index)` methods via `BindMethod`.
+- If JS needs `for-of`, return a snapshot in a `TJSArray` or register a
+  host method that returns an iterable. Do not hand out the internal `TList` as a
+  `TJSValue`.
+- Protect `TJSArray`/`TJSValue` stored in host fields with `Protect`.
+- User iterables in JS work via `Symbol.iterator`; for a
+  host object it is simpler to return a `TJSArray` snapshot if the collection is small.
+
+```pascal
+function TDocumentAdapter.GetLayerNames(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  D: TDocument;
+  A: TJSArray;
+  I: Integer;
+begin
+  D := TDocument(AObject);
+  A := Engine.NewArray;
+  for I := 0 to D.Layers.Count - 1 do
+    A.Put(IntToStr(I), Engine.NewString(
+      UnicodeString(TLayer(D.Layers[I]).Name)), False);
+  Result := A;
+end;
+```
+
+### 8.3.9. Undo/redo and transactions
+
+Keep undo/redo on the host side, not in JS. JS commands must call
+transactional methods:
+
+```pascal
+function TDocumentAdapter.BeginEdit(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+begin
+  TDocument(AObject).BeginTransaction;
+  Result := Engine.GetGlobal('undefined');
+end;
+
+function TDocumentAdapter.EndEdit(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+begin
+  TDocument(AObject).CommitTransaction;
+  Result := Engine.GetGlobal('undefined');
+end;
+```
+
+In JS:
+
+```js
+document.beginEdit();
+try {
+  document.title = 'New title';
+  document.addLayer('Foreground');
+} finally {
+  document.endEdit();
+}
+```
+
+Do not allow the script to mutate the undo stack directly. Start a long operation
+with `TimeLimitMs`, and pass user cancellation through
+`RequestCancel`.
+
+### 8.3.10. Errors and logging
+
+```pascal
+try
+  E.Evaluate(Source, 'user-script');
+except
+  on Ex: EJSSyntaxError do
+    Log('syntax: ' + Ex.Message);
+  on Ex: EJSCompileError do
+    Log('compile: ' + Ex.Message);
+  on Ex: EJSBudgetExceeded do
+    Log('stopped: ' + Ex.Message);
+  on Ex: EJSMemoryLimitExceeded do
+    Log('memory limit: ' + Ex.Message);
+  on Ex: EJSValueLifetimeError do
+    Log('host bug: unprotected TJSValue');
+  on Ex: EJSThrow do
+  begin
+    if Ex.Value <> nil then
+      Log('js: ' + Ex.Value.ToString)
+    else
+      Log('js: ' + Ex.Message);
+  end;
+end;
+```
+
+Native callbacks must raise `EJSThrow` for JS errors
+(`TypeError`, `RangeError`, etc.), not `Exception`/`Halt`. The
+`EJSBudgetExceeded`, `EJSMemoryLimitExceeded`, and `EJSValueLifetimeError` errors are not
+intercepted by JS code.
+
+### 8.3.11. File access and security
+
+The file API is disabled by default. Enable it only for trusted
+scenarios:
+
+```pascal
+E.EnableFileSystem('/path/to/document/sandbox', [fsoRead, fsoWrite]);
+```
+
+Paths outside the sandbox root, absolute/`..`/symlink escapes are rejected. Do not enable
+`fsoWrite`/`fsoDelete` if the script must not modify data. For
+user scripts, restrict `TimeLimitMs`, `StepLimit`, and the set of
+host functions.
+
+### 8.3.12. Integration checklist
+
+- [ ] One engine per document; no shared `TJSValue` between engines.
+- [ ] All `TJSValue` between calls are under `Protect` or reachable from JS.
+- [ ] Wrappers are tracked; `DetachObject` is called before `Free`.
+- [ ] Callback adapters and `TJSEngine` live longer than JS references.
+- [ ] Native method errors are `EJSThrow`.
+- [ ] `ProcessDeferred` is pumped in the UI/event loop, `NextDeferredDueMs`
+  is re-read after `Sleep`.
+- [ ] For UI scripts, `TimeLimitMs`/`StepLimit`/`MemoryLimit` are set; Cancel is available.
+- [ ] The debugger is disabled in production; `DebugValueLifetime` only in debug.
+- [ ] When closing the document: cancel → remove events → cancel timers →
+  detach wrappers → unprotect → free engine/objects.
+- [ ] For long operations/searches, use a separate worker engine and
+  serialized exchange, rather than calling one `TJSEngine` directly from two threads.
+
+## 9. Debugger (M14/M57)
+
+The debugger is built into `TJSEngine`; the mode is disabled by default. Enable it:
+
+```pascal
+E.DebugEnabled := True;
+E.OnDebugPause := @HandlePause;
+```
+
+Main capabilities:
+
+```pascal
+property DebugEnabled: Boolean;
+property DebugPaused: Boolean;
+property DebugCurrentSource: UnicodeString;
+property DebugCurrentLine: Integer;
+property DebugCurrentColumn: Integer;
+property DebugBreakOnException: Boolean;
+property DebugBreakOnUncaughtException: Boolean;
+property DebugBreakOnCall: Boolean;
+property DebugBreakOnReturn: Boolean;
+property DebugPauseReason: TJSDebugPauseReason;
+property DebugCurrentException: TJSValue;
+property DebugReturnValue: TJSValue;
+property OnDebugPause: TJSDebugEvent;
+```
+
+`OnDebugPause` is called synchronously from the VM with the reason `dprBreakpoint`,
+`dprStep`, `dprPause`, `dprEntry`, `dprCall`, `dprReturn`, `dprThrow` or
+`dprException` (uncaught). Frames and variables are available in the callback; the host
+must call `DebugContinue`/`DebugStepInto`/`DebugStepOver`/
+`DebugStepOut`/`DebugRunToLine`, otherwise execution continues as after
+`DebugContinue`. If `OnDebugPause` is not assigned, the pause ends immediately.
+
+Example handler:
+
+```pascal
+procedure TApp.HandlePause(AEngine: TJSEngine;
+  AReason: TJSDebugPauseReason);
+begin
+  case AReason of
+    dprCall:
+      WriteLn('call ', AEngine.DebugFrameName(0));
+    dprReturn:
+      if AEngine.DebugReturnValue <> nil then
+        WriteLn('return ', AEngine.DebugReturnValue.ToString)
+      else
+        WriteLn('return undefined');
+    dprThrow, dprException:
+      if AEngine.DebugCurrentException <> nil then
+        WriteLn('exception ', AEngine.DebugCurrentException.ToString)
+      else
+        WriteLn('exception <internal>');
+  else
+    WriteLn('pause at ', AEngine.DebugCurrentLine);
+  end;
+  AEngine.DebugContinue;
+end;
+```
+
+The pause reason is also available in `DebugPauseReason`; `DebugBreakOnException`
+gives first-chance (`dprThrow`), `DebugBreakOnUncaughtException` — only
+uncaught (`dprException`).
+
+| Reason | When it occurs |
+|---|---|
+| `dprBreakpoint` | line/function breakpoint, including conditional/temporary |
+| `dprStep` | step into/over/out or run-to-line |
+| `dprPause` | `DebugPause` from the host |
+| `dprEntry` | reserved; the current CLI uses `dprPause` |
+| `dprCall` | entry into a script function when `DebugBreakOnCall` is set |
+| `dprReturn` | return from a script function when `DebugBreakOnReturn` is set |
+| `dprThrow` | any throw/VM error when `DebugBreakOnException` is set |
+| `dprException` | uncaught throw when `DebugBreakOnUncaughtException` is set |
+
+```pascal
+Id := E.SetBreakpoint('app.js', 10, 'i == 3');
+E.SetBreakpointEnabled(Id, False);
+E.ClearBreakpoint(Id);
+E.ClearAllBreakpoints;
+E.SetFunctionBreakpoint('foo');
+E.DebugPause;
+```
+
+- Source/line are compared by the `SourceName` passed to `Evaluate`.
+- `SetFunctionBreakpoint` compares `TJSFunctionProto.Name`; anonymous
+  functions and arrows have no stable name for such a breakpoint.
+- `SetBreakpointEx` sets `IgnoreCount` and `Temporary` (one-shot).
+- `DebugSourceText` returns the last text registered for
+  `SourceName` (used by the CLI `list`).
+- The condition is evaluated in the stopped frame; a condition error causes a pause and
+  `LastError`.
+- `DebugBreakOnException` stops every `throw`/VM error before unwinding
+  (reason `dprThrow`); `DebugBreakOnUncaughtException` — only if there is no catch
+  handler in any frame (reason `dprException`).
+- `DebugBreakOnCall`/`DebugBreakOnReturn` pause on function entry and before
+  return; the return value is available in `DebugReturnValue`, a throw — in
+  `DebugCurrentException`.
+
+Stack and variables (index `0` is the current frame):
+
+```pascal
+SrcText := E.DebugSourceText('app.js');
+N := E.DebugFrameCount;
+Name := E.DebugFrameName(0);
+Src := E.DebugFrameSource(0);
+Line := E.DebugFrameLine(0);
+Col := E.DebugFrameColumn(0);
+This := E.DebugFrameThis(0);
+
+Count := E.DebugLocalCount(0);
+LocalName := E.DebugLocalName(0, I);
+LocalValue := E.DebugLocalValue(0, I);
+LocalState := E.DebugLocalState(0, I);
+V := E.DebugGetVariable('x', 0);
+VarState := E.DebugVariableState('x', 0);
+E.DebugSetVariable('x', E.NewNumber(42), 0);
+V := E.DebugEvaluate('x + this.delta', 0);
+P := E.DebugGetVariable('#privateField', 0);
+E.DebugSetVariable('#privateField', E.NewNumber(7), 0);
+```
+
+- Locals are the own bindings of the frame's current environment; the global
+  frame and `with` expose the properties of their object.
+- `DebugGetVariable` resolves the name along the frame's environment chain; an unknown
+  name returns `undefined`.
+- `DebugSetVariable` changes an existing binding; an unknown name gives
+  `EArgumentException`. A private name `#x` is looked up in `this` and requires
+  the corresponding brand; an unknown/foreign private name gives an exception.
+- `DebugLocalValue` for an uninitialized binding returns
+  `undefined`; `DebugGetVariable` for an unknown name also gives `undefined`.
+  To distinguish them, use `DebugLocalState`/`DebugVariableState`:
+  `dvsValue`, `dvsMissing`, `dvsUninitialized` (TDZ/uninitialized
+  binding).
+- `DebugEvaluate` executes an expression in the environment and `this` of the selected frame;
+  the private source→target mapping is imported from the frame's prototype, so
+  `this.#x` works in a debug expression inside a class.
+- `DebugGetVariable`/`DebugSetVariable` with the name `#x` read/write the private
+  storage of the current `this`; `DebugSourceText` returns the registered
+  source.
+- While `DebugPaused = True`, `Evaluate`, `ProcessDeferred` and `CollectGarbage`
+  are forbidden (`EInvalidOp`); values during a pause live until `Continue`, to
+  store them afterward — `Protect`.
+
+The CLI debugger (`JScript --debug file.js`) supports `b/d/c/s/n/o/r/bt`,
+`info`, `frame n`, `l/locals [frame]`, `list [line]`, `p/log expr`,
+`watch/unwatch/watches`, `q`; call/return/throw print the function name,
+return/exception value.
+
+Current limitations: the debugger is single-threaded, remote/DAP protocol and
+profiler are not implemented; pausing on native exceptions outside the VM is not
+implemented.
+
+## 10. File extension (M16/M23)
+
+File operations are not part of ES5 and are absent by default. The host enables them
+explicitly and sets the sandbox directory:
+
+```pascal
+type
+  TJSFileSystemOptions = set of (fsoRead, fsoWrite, fsoCreate, fsoDelete,
+    fsoList, fsoMeta);
+
+E.EnableFileSystem('data', [fsoRead, fsoWrite, fsoCreate, fsoMeta]);
+// after that the global fs.* is available
+E.FileSystemEnabled;      // True
+E.FileSystemRoot;         // canonical root
+E.DisableFileSystem;
+```
+
+After enabling, the synchronous functions are available:
+
+- `fs.readFile(path[, encoding])` / `fs.writeFile(path, data[, encoding])` /
+  `fs.appendFile(path, data[, encoding])` — UTF-8 text; other encodings
+  are rejected.
+- `fs.exists(path)`, `fs.stat(path)` — `stat` returns `size`, `mtime` (ms Unix
+  epoch), `isFile`, `isDirectory`.
+- `fs.remove(path)`, `fs.rename(old, new)`.
+- `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
+
+Paths are relative to `FileSystemRoot`; absolute paths, `..` escapes and Unix symlink escapes
+are rejected. `writeFile`/`appendFile` require `fsoWrite`, creating a new file
+— also `fsoCreate`; deletion — `fsoDelete`; directory listing — `fsoList`;
+`exists/stat` — `fsoMeta`. Errors arrive as JS exceptions (`EJSThrow`).
+
+`EnableFileSystem` can be called again: the old `fs` is detached, the root and
+permissions are replaced. After `DisableFileSystem` the global `fs` is removed, and already
+retrieved JS methods begin to throw "extension is disabled" (they do not crash
+in native code).
+
+Async forms accept a callback as the last argument:
+
+```javascript
+fs.readFile('a.txt', function (err, data) { /* err === null on success */ });
+fs.writeFile('b.txt', 'x', function (err) {});
+fs.stat('b.txt', function (err, st) {});
+```
+
+The operation is performed immediately, but the callback is placed in the per-engine deferred queue
+and is called only from `ProcessDeferred`. This is an async API by contract, but not
+parallel I/O: real worker I/O is not yet implemented.
+
+Limitations of the current version: UTF-8 text without a binary API; on Windows
+the symlink check is not implemented. There are no global `require`, `process` or
+`readFile/writeFile` outside `fs`.
+
+## 11. Limitations and recommendations
+
+- Do not create `TJSValue` via `TJSValue.Create` directly: use
+  `NewNumber/NewString/...`, `UndefinedValue`, or engine values.
+- Do not free `TJSValue`/`TJSObject` manually.
+- Do not use the internal `TJSHeap`/`jshost` as a stable API.
+- One `TJSEngine` — one thread.
+- For long-lived JS values in Pascal fields, use `Protect`.
+- For Pascal objects, manage the lifetime explicitly and call
+  `DetachObject` before freeing.
+- Do not rely on the internal private storage/brand names (`$p...$#x`):
+  the `#x` syntax is not tied to them, but string access and
+  `Object.getOwnPropertyNames` may expose them. This is a diagnostic detail,
+  not an API and not a security mechanism.
+- The debugger is not a remote server: `OnDebugPause` is synchronous and
+  single-threaded. For a UI/network protocol you need your own layer.
+- FS async forms do not create background threads: callbacks are executed only
+  via `ProcessDeferred` in the host's event loop.
+- Local bindings are optimized (`NameId` + sorted-index, a single lookup,
+  Reference cache); the public API has not changed. Property lookup,
+  global/with and host objects still use string keys; for
+  performance-sensitive places, check the profile.
+  Reference point of the internal benchmark (`-O1`, development machine): lookup
+  of `TJSBindingList` at `N=256` — ~68 ns, `env_get` — ~128 ns, env construction —
+  ~72 µs, JS-level `sum N=256` — ~384 ms. This is not an API contract; details —
+  `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+- Remaining ES5.1 nuances: RegExp has separate legacy/Unicode-case
+  limitations; fractional `Number.toString` for radix ≠ 10 is
+  implementation-defined and limited to 32 digits; `Date.parse` does not accept
+  extended/abbreviated non-ES5 ISO forms.

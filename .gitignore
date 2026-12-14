@@ -32,3 +32,4 @@ start_session.sh
 start.sh
 my-session.json
 opencode.json
+do_commit.sh
