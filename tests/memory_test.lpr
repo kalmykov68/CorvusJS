@@ -1,7 +1,12 @@
 program memory_test;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: memory_test — JS-heap limit check.
+  Purpose: public TJSEngine, MemoryLimit/MemoryUsed/PeakMemory and
+  EJSMemoryLimitExceeded; after exception engine must remain usable.
+  Links: jsengine/jscore; run from tests/run_tests.sh.}{$H+}
 
-{ memory_test — проверка лимита JS-heap.
+{ memory_test — проверка лимита JS-heap. / JS-heap limit tests.
+  EN: TJSEngine MemoryLimit/MemoryUsed/PeakMemory and predictable EJSMemoryLimitExceeded at safe loop boundary.
   Назначение: публичный TJSEngine, MemoryLimit/MemoryUsed/PeakMemory и
   EJSMemoryLimitExceeded; после исключения движок должен оставаться рабочим.
   Связи: jsengine/jscore; запускается из tests/run_tests.sh. }

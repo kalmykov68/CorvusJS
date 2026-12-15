@@ -9,7 +9,17 @@ unit jsregex;
   lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m; захваты
   хранятся в фиксированном массиве TRegCaps (до 31 группы).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
-  replace/split использует jsstdlib. }
+  replace/split использует jsstdlib.
+
+  EN: jsregex — ECMAScript 5 regular expressions.
+  Purpose: pattern parsing, backtracking matcher, and TJSRegExp object with
+  exec/test/toString and source/global/ignoreCase/multiline/lastIndex properties.
+  Design: pattern compiles to an alternation/sequence/term/node tree; matcher
+  recursively explores alternatives, supports classes, groups, backrefs, lookahead,
+  anchors, greedy/lazy quantifiers, and g/i/m flags; captures are stored in a
+  fixed TRegCaps array (up to 31 groups).
+  Links: literals are created by jsvm via CreateRegExp; string match/search/replace/
+  split is used by jsstdlib. }
 
 interface
 
@@ -308,6 +318,8 @@ type
 // Предварительный подсчёт capturing groups: нужен, чтобы отличить
 // multi-digit backreference от legacy-octal fallback. Игнорирует `(?:`,
 // lookahead, escaped-скобки и содержимое character class.
+// EN: Pre-count capturing groups: needed to distinguish multi-digit backreference from legacy-octal
+// EN: fallback. Ignores `(?:`, lookahead, escaped brackets, and character-class contents.
 function CountCapturingGroups(const APattern: UnicodeString): Integer;
 var
   I: Integer;
@@ -472,6 +484,8 @@ end;
 
 // Zero-length атом не повторяем сверх Min: это защищает от бесконечности и
 // соответствует поведению `(a?)*` (лишние пустые захваты не создаются).
+// EN: Zero-length atom is not repeated beyond Min: protects from infinite loop and matches `(a?)*`
+// EN: behavior (extra empty captures are not created).
 function TRegQuantCont.Run(APos: Integer): Boolean;
 begin
   if APos = PrevPos then
@@ -494,6 +508,7 @@ end;
 
 // Positive lookahead: inner captures сохраняются, но outer продолжает с
 // исходной позиции.
+// EN: Positive lookahead: inner captures are preserved, but outer continues from original position.
 function TRegLookCont.Run(APos: Integer): Boolean;
 begin
   Result := Outer.Run(StartPos);
@@ -561,6 +576,7 @@ begin
 end;
 
 // alternation := sequence ('|' sequence)*; порядок ветвей важен для backtracking.
+// EN: alternation := sequence ('|' sequence)*; branch order matters for backtracking.
 function TRegParser.ParseAlternation: TRegAlternation;
 begin
   Result := TRegAlternation.Create;
@@ -573,6 +589,7 @@ begin
 end;
 
 // sequence — список термов до '|', ')' или конца шаблона.
+// EN: sequence is a list of terms up to '|', ')', or end of pattern.
 function TRegParser.ParseSequence: TRegSequence;
 begin
   Result := TRegSequence.Create;
@@ -581,6 +598,7 @@ begin
 end;
 
 // term := atom quantifier?; quantifier применяется к одному атому.
+// EN: term := atom quantifier?; quantifier applies to one atom.
 function TRegParser.ParseTerm: TRegTerm;
 var
   Node: TRegNode;
@@ -591,6 +609,7 @@ begin
 end;
 
 // Квантификаторы *, +, ?, {m}, {m,}, {m,n}; '?' после них делает матч ленивым.
+// EN: Quantifiers *, +, ?, {m}, {m,}, {m,n}; trailing '?' makes match lazy.
 procedure TRegParser.ParseQ(ATerm: TRegTerm);
 var
   Min, Max, V: Integer;
@@ -661,6 +680,7 @@ begin
     Advance;
   end;
   // Повторный квантификатор после уже применённого — SyntaxError.
+  // EN: Repeated quantifier after an already quantified atom is SyntaxError.
   if (Peek = '*') or (Peek = '+') or (Peek = '?') or
     ((Peek = '{') and (FIndex < Length(FPattern)) and
      (FPattern[FIndex + 1] >= '0') and (FPattern[FIndex + 1] <= '9')) then
@@ -668,6 +688,7 @@ begin
 end;
 
 // Атомы: группы/захваты/lookahead, классы, точки, ^/$ и escapes.
+// EN: Atoms: groups/captures/lookahead, classes, dots, ^/$, and escapes.
 function TRegParser.ParseAtom: TRegNode;
 var
   C: WideChar;
@@ -744,6 +765,8 @@ end;
 
 // Escape-последовательности: \d\w\s, backreferences, hex/unicode, управляющие
 // символы; AInClass меняет допустимость некоторых escape.
+// EN: Escape sequences: \d\w\s, backreferences, hex/unicode, control chars; AInClass changes validity
+// EN: of some escapes.
 function TRegParser.ParseEscape(AInClass: Boolean): TRegNode;
 var
   C: WideChar;
@@ -942,6 +965,8 @@ begin
           end;
           // legacy fallback: вернуть позицию после первой цифры и прочитать
           // максимум три octal-цифры; остальные цифры станут литералами.
+          // EN: Legacy fallback: return position after first digit and read at most three octal digits;
+          // EN: remaining digits become literals.
           FIndex := SaveIndex;
           Result := TRegNode.Create(rnChar);
           if C <= '7' then
@@ -1082,6 +1107,8 @@ begin
   end;
   // ES5 15.10.7: source/global/ignoreCase/multiline/lastIndex — собственные
   // свойства экземпляра, а не только виртуальные значения.
+  // EN: ES5 15.10.7: source/global/ignoreCase/multiline/lastIndex are own instance properties, not just
+  // EN: virtual values.
   DefineDataProperty('source', AHeap.NewString(FSource), False, False, False);
   DefineDataProperty('global', AHeap.NewBoolean(FGlobal), False, False, False);
   DefineDataProperty('ignoreCase', AHeap.NewBoolean(FIgnoreCase),
@@ -1119,6 +1146,7 @@ begin
   if AName = 'lastIndex' then
   begin
     // Храним исходное значение; ToInteger выполняется только в exec.
+    // EN: Store original value; ToInteger is performed only in exec.
     inherited Put(AName, AValue, AThrow);
     Exit;
   end;
@@ -1139,6 +1167,7 @@ end;
 
 // Сравнение кодовых единиц с учётом ignoreCase; Unicode case folding ограничен
 // ASCII (см. §22).
+// EN: Code-unit comparison with ignoreCase; Unicode case folding is limited to ASCII (see §22).
 function TJSRegExp.CharEq(A, B: WideChar): Boolean;
 begin
   if A = B then
@@ -1162,6 +1191,7 @@ end;
 
 // Проверка символа в классе [...] с negated и ignoreCase; диапазоны хранятся
 // в TRegRangeList.
+// EN: Character check in [...] class with negated and ignoreCase; ranges are stored in TRegRangeList.
 function TJSRegExp.CharInClass(ANode: TRegNode; C: WideChar): Boolean;
 var
   I: Integer;
@@ -1199,6 +1229,8 @@ end;
 
 // Сопоставление одного атома. Захваты/lookahead сохраняют FCaps и
 // восстанавливают их при неудаче, чтобы backtracking не оставлял мусор.
+// EN: Match one atom. Captures/lookahead save FCaps and restore them on failure so backtracking does
+// EN: not leave garbage.
 function TJSRegExp.MatchAtom(ANode: TRegNode; APos: Integer;
   out AEndPos: Integer): Boolean;
 var
@@ -1317,6 +1349,7 @@ end;
 
 // Рекурсивное сопоставление последовательности; терм без квантора просто
 // передаёт позицию следующему.
+// EN: Recursive sequence matching; a term without quantifier simply passes position to next.
 function TJSRegExp.MatchSeq(ASeq: TRegSequence; AIndex, APos: Integer;
   out AEndPos: Integer): Boolean;
 var
@@ -1341,6 +1374,8 @@ end;
 
 // Backtracking для жадных/ленивых кванторов: сначала пытается набрать/не
 // набрать повторения, затем продолжить последовательность.
+// EN: Backtracking for greedy/lazy quantifiers: first try to consume/not consume repetitions, then
+// EN: continue sequence.
 function TJSRegExp.TryQuant(ASeq: TRegSequence; AIndex: Integer;
   ATerm: TRegTerm; APos, ACount: Integer; out AEndPos: Integer): Boolean;
 var
@@ -1384,6 +1419,10 @@ end;
 // pattern и пробует варианты до тех пор, пока continuation не согласится.
 // Сбрасывает captures, принадлежащие атому quantifier-а, перед каждой
 // повторной попыткой: иначе `((a)|b)+` сохраняет group2 от предыдущей итерации.
+// EN: Continuation-passing matcher: each node receives continuation of remaining
+// EN: pattern and tries alternatives until continuation agrees. Resets captures
+// EN: belonging to quantifier atom before each retry: otherwise `((a)|b)+`
+// EN: keeps group2 from previous iteration.
 procedure TJSRegExp.ClearCapsInNode(ANode: TRegNode);
 var
   I: Integer;
@@ -1391,6 +1430,7 @@ begin
   if ANode = nil then
     Exit;
   // Backreference хранит номер группы, но не должен сбрасывать её capture.
+  // EN: Backreference stores group number but must not reset its capture.
   if (ANode.Kind = rnGroup) and (ANode.GroupIndex > 0) then
   begin
     FCaps[ANode.GroupIndex].Valid := False;
@@ -1620,6 +1660,7 @@ begin
         begin
           // Positive lookahead атомарен: внутренние альтернативы не
           // пересматриваются, если внешний continuation не сработал.
+          // EN: Positive lookahead is atomic: inner alternatives are not retried if outer continuation failed.
           Accept := TRegAcceptCont.Create(Self);
           try
             OK := MatchAltCont(ANode.Child, APos, Accept);
@@ -1641,6 +1682,7 @@ begin
 end;
 
 // Перебор альтернатив с восстановлением захватов при неудаче ветви.
+// EN: Iterate alternatives restoring captures on branch failure.
 function TJSRegExp.MatchAlt(AAlt: TRegAlternation; APos: Integer;
   out AEndPos: Integer): Boolean;
 var
@@ -1660,6 +1702,8 @@ end;
 
 // Поиск совпадения с AStart: для неглобального regexp перебирает стартовые
 // позиции, сбрасывая захваты перед каждой попыткой.
+// EN: Search for match from AStart: for non-global regexp iterates start positions, resetting
+// EN: captures before each attempt.
 function TJSRegExp.ExecAt(const S: UnicodeString; AStart: Integer;
   out AMatchStart, AMatchEnd: Integer): Boolean;
 var
@@ -1771,6 +1815,8 @@ end;
 
 // Getter-ы RegExp.prototype.source/global/ignoreCase/multiline: свойства
 // прототипа — accessor-ы, а у экземпляров есть собственные data-свойства.
+// EN: Getters for RegExp.prototype.source/global/ignoreCase/multiline: prototype properties are
+// EN: accessors, while instances have own data properties.
 function TRegExpSupport.ProtoSource(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin

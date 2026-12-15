@@ -1,7 +1,8 @@
 unit jshost;
 {$mode objfpc}{$H+}
 
-{ jshost — внутренняя реализация API Pascal-объектов (M12).
+{ jshost — внутренняя реализация API Pascal-объектов (M12). / Internal Pascal-object API.
+  EN: Wraps TObject as TJSObject; manual property/method registration, optional BindPublished via TypInfo.
   Назначение: wrapper TJSObject вокруг TObject, ручная регистрация свойств и
   методов, опциональный BindPublished через TypInfo.
   Устройство: TJSHostObject хранит TObject и список binding-записей;
@@ -120,6 +121,8 @@ end;
 
 // RTTI getter для простых published-свойств; неподдерживаемые типы дают
 // undefined, чтобы их можно было заменить явным binding-ом.
+// EN: RTTI getter for simple published properties; unsupported types yield undefined so they can
+// EN: be replaced by an explicit binding.
 function RTTIGetValue(AHeap: TJSHeap; AObject: TObject;
   AProp: PPropInfo): TJSValue;
 var
@@ -150,6 +153,7 @@ begin
 end;
 
 // RTTI setter: числа/строки/boolean/enum; ошибки конверсии — EJSThrow.
+// EN: RTTI setter: numbers/strings/boolean/enum; conversion errors are EJSThrow.
 procedure RTTISetValue(AObject: TObject; AProp: PPropInfo;
   const AValue: TJSValue);
 var
@@ -191,6 +195,8 @@ end;
 
 // Вызов binding-функции. Native-depth запрещает GC во время пользовательского
 // getter/setter/method; DetachObject превращает вызов в TypeError.
+// EN: Binding function call. Native-depth forbids GC during user getter/setter/method;
+// EN: DetachObject turns call into TypeError.
 function TJSHostFunction.Call(const AThis: TJSValue;
   AArgs: TJSValueList): TJSValue;
 var
@@ -246,6 +252,8 @@ end;
 
 // Извлечённый метод должен удерживать wrapper живым: отмечаем owner, чтобы
 // записи binding-ов и TObject не остались с висячим указателем.
+// EN: Extracted method must keep wrapper alive: mark owner so binding records and TObject do not
+// EN: become dangling pointers.
 procedure TJSHostFunction.TraceChildren(AHeap: TJSHeap);
 begin
   inherited TraceChildren(AHeap);
@@ -255,6 +263,8 @@ end;
 
 // Создаёт GC-wrapper вокруг TObject; объект не становится собственностью
 // движка и не освобождается автоматически.
+// EN: Creates a GC wrapper around TObject; object does not become engine-owned and is not freed
+// EN: automatically.
 function WrapObject(AHeap: TJSHeap; AObject: TObject): TJSObject;
 begin
   Result := TJSHostObject.Create(AHeap, AObject);
@@ -270,6 +280,8 @@ end;
 
 // Accessor-свойство: getter/setter — методы хоста; отсутствие setter-а
 // делает свойство read-only.
+// EN: Accessor property: getter/setter are host methods; missing setter makes the property
+// EN: read-only.
 procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; AGetter: TJSHostGetter;
   ASetter: TJSHostSetter; AEnumerable: Boolean; AConfigurable: Boolean);
@@ -299,6 +311,8 @@ end;
 
 // Метод — обычная native-функция с owner-wrapper; FPC не даёт method-RTTI,
 // поэтому список методов задаётся хостом явно.
+// EN: Method is a plain native function with owner wrapper; FPC provides no method RTTI, so
+// EN: method list is specified explicitly by host.
 procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; ACallback: TJSHostMethod; ALength: Integer);
 var
@@ -320,6 +334,8 @@ end;
 
 // Автоматически подключает published-свойства через TypInfo; методы не
 // обходятся. PropList выделяется через GetMem и освобождается после привязки.
+// EN: Automatically binds published properties via TypInfo; methods are not traversed. PropList
+// EN: is allocated via GetMem and freed after binding.
 procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
 var
   W: TJSHostObject;

@@ -7,7 +7,15 @@ unit jsast;
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
-  Связи: создаётся jsparser, обходится jscompiler; сам AST не исполняется. }
+  Связи: создаётся jsparser, обходится jscompiler; сам AST не исполняется.
+
+  EN: jsast — ES5.1 and ES6-subset syntax tree.
+  Purpose: AST node classes for statements, expressions, functions, objects,
+  arrays, classes, spread, and binding patterns.
+  Design: each node is a class with Kind, source position, and flags; child lists
+  are TJSNodeList (TList descendant); TJSProgram owns the node arena and frees
+  the whole tree in Destroy without relying on recursive ownership.
+  Links: created by jsparser, traversed by jscompiler; the AST itself is not executed. }
 
 interface
 
@@ -458,6 +466,8 @@ end;
 
 // Освобождает узлы в обратном порядке. Используется ареной TJSProgram;
 // обычные списки детей (Body/Params/...) только хранят указатели.
+// EN: Frees nodes in reverse order. Used by TJSProgram arena; regular child lists
+// EN: (Body/Params/...) only store pointers.
 procedure TJSNodeList.FreeNodes;
 var
   I: Integer;
@@ -479,6 +489,8 @@ end;
 
 // Владелец всего AST: Arena содержит все узлы, поэтому дерево освобождается
 // одним проходом без рекурсивного владения дочерними ссылками.
+// EN: Owner of the whole AST: Arena contains all nodes, so the tree is freed in one pass without
+// EN: recursive ownership of child references.
 destructor TJSProgram.Destroy;
 begin
   Arena.FreeNodes;

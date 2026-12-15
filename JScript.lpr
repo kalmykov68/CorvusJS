@@ -8,13 +8,22 @@ program JScript;
   пробному парсингу и команды .help/.exit/.quit/.clear. Ошибки REPL не
   завершают сессию; prompts печатаются только для TTY.
   Связи: использует публичный jsengine и парсер для проверки незавершённого
-  ввода. }
+  ввода.
+
+  EN: PasJS — CLI wrapper over TJSEngine.
+  Purpose: run a script file, code from -e, help, and interactive REPL.
+  Design: creates a separate TJSEngine per run; REPL keeps one engine per session,
+  prints completion value, supports multiline input via trial parsing and
+  .help/.exit/.quit/.clear commands. REPL errors do not terminate the session;
+  prompts are printed only for TTY.
+  Links: uses public jsengine and parser to detect incomplete input. }
 
 uses
   {$IFDEF UNIX}TermIO,{$ENDIF}
   SysUtils, jscore, jslexer, jsast, jsparser, jscompiler, jsengine;
 
 // Печатает типизированную ошибку в stderr в формате CLI/REPL.
+// EN: Prints a typed error to stderr in CLI/REPL format.
 procedure PrintException(E: Exception);
 begin
   Flush(Output);
@@ -86,6 +95,8 @@ end;
 
 // Prompt/баннер включаются только на терминале, чтобы pipe-вывод REPL был
 // детерминированным и пригодным для тестов.
+// EN: Prompt/banner are enabled only on a terminal so piped REPL output is
+// EN: deterministic and suitable for tests.
 function IsInteractive: Boolean;
 begin
   {$IFDEF UNIX}
@@ -97,6 +108,7 @@ end;
 
 // Позиция EOF в UTF-16 source; используется для отличения незавершённого
 // ввода от настоящей синтаксической ошибки.
+// EN: from a real syntax error.
 procedure SourceEndPosition(const ASource: UnicodeString;
   out ALine, AColumn: Integer);
 var
@@ -118,6 +130,8 @@ end;
 
 // Пробный парсинг: если ошибка указывает на конец буфера или это
 // "unexpected end of input", REPL запрашивает продолжение строки.
+// EN: Trial parse: if the error points to end of buffer or is
+// EN: "unexpected end of input", REPL asks for line continuation.
 function IsIncompleteSource(const ASource: UnicodeString): Boolean;
 var
   Parser: TJSParser;
@@ -202,6 +216,8 @@ end;
 
 // Печатает несколько строк исходника вокруг ACenter; используется командой
 // `list`, не требует хранения массива строк.
+// EN: Prints several source lines around ACenter; used by the
+// EN: `list` command, does not require storing a line array.
 procedure TDebugCLI.ListSource(AEngine: TJSEngine; ACenter: Integer);
 var
   Source, Text: UnicodeString;
@@ -241,6 +257,8 @@ end;
 
 // Watch-выражения вычисляются в выбранном кадре; ошибка печатается, но не
 // прерывает сессию отладчика.
+// EN: Watch expressions are evaluated in the selected frame; an error is printed but does not
+// EN: interrupt the debugger session.
 procedure TDebugCLI.PrintWatches(AEngine: TJSEngine);
 var
   I: Integer;
@@ -263,6 +281,8 @@ end;
 
 // Line-oriented debugger: callback сам читает команды, поэтому host и VM
 // остаются однопоточными и синхронными.
+// EN: Line-oriented debugger: callback reads commands itself, so host and VM
+// EN: remain single-threaded and synchronous.
 procedure TDebugCLI.Pause(AEngine: TJSEngine;
   AReason: TJSDebugPauseReason);
 var

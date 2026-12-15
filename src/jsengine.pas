@@ -1,9 +1,10 @@
 unit jsengine;
 {$mode objfpc}{$H+}
 
-{ jsengine — публичный API встраивания.
+{ jsengine — публичный API встраивания. / Public embedding API.
   Назначение: единственный публичный класс TJSEngine, подключаемый к
   пользовательским программам на Lazarus/FPC.
+  EN: Single public TJSEngine class for embedding in Lazarus/FPC applications.
   Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
   встроенными библиотеками; Evaluate/ExecuteFile разбирают и компилируют код,
   исполняют программу и освобождают pending-прототипы на следующей границе;
@@ -311,6 +312,8 @@ end;
 
 // Верхнеуровневые прототипы отпускаются на следующей границе Evaluate/GC;
 // выжившие замыкания удерживают свои вложенные прототипы сами.
+// EN: Top-level prototypes are released at the next Evaluate/GC boundary; surviving closures
+// EN: keep their nested prototypes themselves.
 procedure TJSEngine.ReleasePendingProtos;
 var
   I: Integer;
@@ -442,6 +445,8 @@ end;
 
 // Ручная сборка разрешена только вне нативного вызова/активного исключения
 // и вне паузы отладчика.
+// EN: Manual collection is allowed only outside a native call/active exception and outside
+// EN: debugger pause.
 function TJSEngine.CollectGarbage: Int64;
 begin
   if FDebugger.Paused then
@@ -614,6 +619,8 @@ end;
 
 // Включает/перенастраивает opt-in файловое расширение. При повторном вызове
 // старый fs отцепляется; при ошибке Attach новый экземпляр освобождается.
+// EN: Enables/reconfigures the opt-in file extension. On repeated call old fs is detached; on
+// EN: Attach error the new instance is freed.
 procedure TJSEngine.EnableFileSystem(const ARootDir: UnicodeString;
   AOptions: TJSFileSystemOptions);
 var
@@ -650,6 +657,7 @@ begin
 end;
 
 // delay по правилам host-timers: NaN/negative → 0, верхняя граница Integer.
+// EN: Delay by host-timer rules: NaN/negative -> 0, upper bound is Integer.
 function TJSEngine.TimerDelay(AArgs: TJSValueList; AIndex: Integer): Integer;
 var
   D: Double;
@@ -665,6 +673,7 @@ begin
 end;
 
 // Token — положительное целое из JS Number; 0 означает "нечего отменять".
+// EN: Token is a positive integer from JS Number; 0 means "nothing to cancel".
 function TJSEngine.TimerToken(AArgs: TJSValueList): Int64;
 var
   D: Double;
@@ -731,6 +740,8 @@ end;
 
 // Устанавливает глобальные JS-timers; сами callback-и исполняет только
 // ProcessDeferred, поэтому CLI/REPL и host event loop остаются однопоточными.
+// EN: Installs global JS timers; callbacks are executed only by ProcessDeferred, so CLI/REPL and
+// EN: host event loop remain single-threaded.
 procedure TJSEngine.SetupTimerFunctions;
 var
   Fn: TJSFunction;
@@ -820,6 +831,8 @@ end;
 
 // Синхронный callback VM: ошибка условия breakpoint-а попадает в LastError,
 // затем управление передаётся хосту. Пока callback активен, DebugPaused=True.
+// EN: Synchronous VM callback: breakpoint condition error goes to LastError, then control is
+// EN: passed to host. While callback is active, DebugPaused=True.
 procedure TJSEngine.DebugPauseNotify(AReason: TJSDebugPauseReason);
 begin
   if FDebugger.LastConditionError <> '' then
@@ -929,6 +942,7 @@ begin
 end;
 
 // Adapter jsfs -> M13: async fs callback становится обычной deferred-записью.
+// EN: Adapter jsfs -> M13: async fs callback becomes a regular deferred entry.
 function TJSEngine.FileSystemPostCallback(const ACallback: TJSValue;
   AArgs: TJSValueList): Boolean;
 begin
@@ -942,6 +956,7 @@ end;
 
 // Дополнительные корни движка: глобальное окружение, pending-прототипы и
 // активные фреймы VM.
+// EN: Additional engine roots: global environment, pending prototypes, and active VM frames.
 procedure TJSEngine.MarkExtraRoots(AHeap: TJSHeap);
 var
   I: Integer;
@@ -967,6 +982,8 @@ end;
 // Полный цикл: освободить pending-прототипы на idle-границе, разобрать,
 // скомпилировать, выполнить в глобальном окружении и сохранить прототип до
 // следующего Evaluate/GC.
+// EN: Full cycle: release pending prototypes at idle boundary, parse, compile, execute in global
+// EN: environment, and keep prototype until next Evaluate/GC.
 procedure TJSEngine.MarkDeferredRoots(AHeap: TJSHeap);
 var
   I, J: Integer;
@@ -1010,6 +1027,7 @@ begin
 end;
 
 // Подписка хоста: callback хранится как GC-корень до Unregister/Clear.
+// EN: Host subscription: callback is kept as a GC root until Unregister/Clear.
 function TJSEngine.RegisterEventHandler(const AName: UnicodeString;
   const ACallback: TJSValue): Int64;
 var
@@ -1055,6 +1073,8 @@ end;
 
 // Синхронный вызов всех подписчиков события. Набор подписчиков фиксируется
 // на входе; Unregister во время emit влияет на следующие вызовы.
+// EN: Synchronous call of all event subscribers. Subscriber set is fixed on entry; Unregister
+// EN: during emit affects next calls.
 function TJSEngine.EmitEvent(const AName: UnicodeString;
   AArgs: TJSValueList): Integer;
 var
@@ -1115,6 +1135,7 @@ begin
 end;
 
 // Немедленный отложенный вызов; запись становится GC-корнем до выполнения.
+// EN: Immediate deferred call; entry becomes a GC root until execution.
 function TJSEngine.PostCall(const ACallback: TJSValue; const AThis: TJSValue;
   AArgs: TJSValueList): Int64;
 var
@@ -1148,6 +1169,7 @@ begin
 end;
 
 // Однократный timer; DueMs считается от монотонного времени.
+// EN: One-shot timer; DueMs is calculated from monotonic time.
 function TJSEngine.SetTimeout(const ACallback: TJSValue; ADelayMs: Integer;
   AArgs: TJSValueList): Int64;
 var
@@ -1170,6 +1192,8 @@ end;
 
 // Повторяющийся timer; после callback запись переставляется на следующий срок,
 // если не отменена из самого callback-а.
+// EN: Repeating timer; after callback the entry is rescheduled for next due time unless
+// EN: cancelled from the callback itself.
 function TJSEngine.SetInterval(const ACallback: TJSValue;
   AIntervalMs: Integer; AArgs: TJSValueList): Int64;
 var
@@ -1191,6 +1215,7 @@ begin
 end;
 
 // Снимает queued timer или помечает текущий interval cancelled.
+// EN: Removes queued timer or marks current interval as cancelled.
 function TJSEngine.ClearDeferred(AToken: Int64): Boolean;
 var
   I: Integer;
@@ -1247,6 +1272,8 @@ end;
 // Выполняет только готовые записи в idle-состоянии. ANowMs позволяет
 // подставить виртуальное время в тестах; ошибки callback-ов не ломают цикл,
 // если AStopOnError=False.
+// EN: Executes only ready entries in idle state. ANowMs allows virtual time in tests; callback
+// EN: errors do not break the loop if AStopOnError=False.
 function TJSEngine.ProcessDeferred(AMaxCalls: Integer;
   AStopOnError: Boolean; ANowMs: Int64): Integer;
 var
@@ -1428,6 +1455,8 @@ end;
 
 // Регистрирует native-функцию как глобальное свойство (writable/enumerable/
 // configurable); UserData не трассируется GC.
+// EN: Registers a native function as a global property (writable/enumerable/configurable);
+// EN: UserData is not traced by GC.
 procedure TJSEngine.RegisterFunction(const AName: UnicodeString;
   ACallback: TJSFunctionCallback; AUserData: Pointer);
 var

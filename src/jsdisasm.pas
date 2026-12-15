@@ -6,7 +6,14 @@ unit jsdisasm;
   строк и вложенные функции для отладки и тестов компилятора.
   Устройство: читает TJSChunk через ReadOp/ReadOperand и LineForPC; рекурсивно
   обходит константы-прототипы.
-  Связи: зависит только от jsopcode/jscore; в основном пути VM не используется. }
+  Связи: зависит только от jsopcode/jscore; в основном пути VM не используется.
+
+  EN: jsdisasm — bytecode disassembler.
+  Purpose: prints function prototypes, constant pool, instructions, line numbers,
+  and nested functions for debugging and compiler tests.
+  Design: reads TJSChunk via ReadOp/ReadOperand and LineForPC; recursively walks
+  prototype constants.
+  Links: depends only on jsopcode/jscore; not used in the main VM path. }
 
 interface
 
@@ -19,6 +26,7 @@ procedure DumpChunk(AChunk: TJSChunk);
 implementation
 
 // Человекочитаемое представление константы; вне диапазона печатает #index.
+// EN: Human-readable constant representation; prints #index when out of range.
 function ConstText(AChunk: TJSChunk; AIndex: Integer): AnsiString;
 var
   C: TJSConstant;
@@ -44,6 +52,8 @@ end;
 
 // Печатает пул констант и инструкции; строка/колонка выводятся только при
 // смене записи таблицы.
+// EN: Prints constant pool and instructions; line/column are printed only when the table entry
+// EN: changes.
 procedure DumpChunk(AChunk: TJSChunk);
 var
   PC, Operand, Line, Col, LastLine: Integer;

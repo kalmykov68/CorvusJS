@@ -2,9 +2,6 @@
 
 # PasJS
 
-The project is **PasJS**. For compatibility, the CLI binary and source file names
-remain `JScript` (`JScript.lpr`, `./JScript`); file names are intentionally unchanged.
-
 A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
 ES6 subset. Used as a CLI interpreter and as an embeddable engine
 in Lazarus/FPC applications through the public class `TJSEngine`.
@@ -27,7 +24,7 @@ Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 ## Requirements
 
 - Free Pascal 3.2.2+ in ObjFPC mode.
-- Linux for the current build configuration; the engine uses RTL/FCL without LCL.
+- Linux for the current build configuration; the engine uses RTL/FCL without LCL. But no real limitation to compile to other platform ans OS
 - No external libraries required.
 
 ## Build

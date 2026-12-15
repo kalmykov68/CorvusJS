@@ -1,7 +1,11 @@
 program deferred_test;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: deferred_test — deferred-call queue check (M13).
+  Purpose: PostCall/PostMessage, timers, ClearDeferred, ProcessDeferred,
+  GC roots of entries, callback errors, and non-reentrant pump guard.}{$H+}
 
-{ deferred_test — проверка очереди отложенных вызовов (M13).
+{ deferred_test — проверка очереди отложенных вызовов (M13). / Deferred-call queue tests.
+  EN: PostCall/PostMessage, timers, ClearDeferred, host-event integration, redelivery, nested-execution protection.
   Назначение: PostCall/PostMessage, timers, ClearDeferred, ProcessDeferred,
   GC-корни записей, ошибки callback-ов и запрет реентерабельного pump. }
 

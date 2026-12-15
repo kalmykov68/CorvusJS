@@ -1,8 +1,9 @@
 unit jsvm;
 {$mode objfpc}{$H+}
 
-{ jsvm — стековая виртуальная машина.
+{ jsvm — стековая виртуальная машина. / Stack-based virtual machine.
   Назначение: исполняет байт-код TJSFunctionProto в изолированном окружении.
+  EN: Executes TJSFunctionProto bytecode in an isolated environment.
   Устройство: операндный стек TJSValueStack (TList-буфер с явным FUsed и
   кэшем PPointerList) и явный стек TJSFrame; переменные
   разрешаются динамически через TJSEnv по NameId, а Reference кэширует binding
@@ -36,12 +37,15 @@ uses
 
 type
   // Бюджет/отмена: не EJSThrow, чтобы JS catch не мог перехватить.
+// EN: Budget/cancel: not EJSThrow so JS catch cannot intercept it.
   EJSBudgetExceeded = class(Exception);
 
   TJSDebugVariableState = (dvsValue, dvsMissing, dvsUninitialized);
 
   // Глубины операндного стека на входе в try, по уникальному id попытки.
   // Хранится в кадре, поэтому не зависит от окружений и прыжков break/continue.
+  // EN: Operand stack depths on try entry, keyed by unique try id. Stored in frame so it does not
+  // EN: depend on envs or break/continue jumps.
   TJSTryDepthList = class(TList)
   public
     function DepthAt(AIndex: Integer): Integer;
@@ -51,6 +55,8 @@ type
   // Операндный стек VM: TList предоставляет буфер, FUsed — фактическую длину.
   // Наследный TList.Count не используется (остаётся 0), поэтому Push/Pop не
   // задействуют Add/Delete/Notify и их проверки/уведомления.
+  // EN: VM operand stack: TList provides buffer, FUsed is actual length. Inherited TList.Count is not
+  // EN: used (stays 0), so Push/Pop avoid Add/Delete/Notify and their checks.
   TJSValueStack = class(TList)
   private
     FUsed: Integer;
@@ -259,6 +265,8 @@ implementation
 type
   // Внутренний Reference для identifier: фиксирует environment record,
   // найденный при вычислении LHS, и имя. На стек VM не попадает в JS-код.
+  // EN: Internal Reference for identifier: captures environment record found while evaluating LHS and
+  // EN: name. It never appears on VM stack as JS code.
   TJSNameReference = class(TJSObject)
   public
     RefEnv: TJSEnv;
@@ -299,6 +307,8 @@ type
 
   // Экзотический arguments non-strict: индексы < mappedCount читают/пишут
   // binding параметра. Слот можно разорвать через delete или уменьшение length.
+  // EN: Exotic non-strict arguments: indices < mappedCount read/write parameter binding. Slot can be
+  // EN: detached via delete or length reduction.
   TJSArguments = class(TJSArray)
   private
     FEnv: TJSEnv;
@@ -346,6 +356,7 @@ begin
   DisableDenseStorage;
   FEnv := AEnv;
   // length — обычное собственное data-свойство arguments (W:true, E:false, C:true).
+// EN: length is an ordinary own data property of arguments (W:true, E:false, C:true).
   DefineDataProperty('length', AHeap.NewNumber(0), True, False, True);
   DefineDataProperty(AHeap.SymbolIterator.StringValue,
     AHeap.NewNativeFunction('', 0, @AHeap.ArrayIteratorMethod, nil),
@@ -363,6 +374,7 @@ begin
     Slot.NameId := AProto.ParamNameIdAt(I);
     // При дублирующихся параметрах отображение имеет только последнее
     // вхождение имени.
+    // EN: For duplicate parameters mapping keeps only the last occurrence of the name.
     Slot.Mapped := True;
     for J := I + 1 to AProto.ParamNames.Count - 1 do
       if AProto.ParamNames.NameAt(J) = Slot.Name then
@@ -445,6 +457,8 @@ end;
 
 // Запись в mapped-индекс сначала обновляет свойство (проверка writable), затем
 // binding параметра; так замороженный arguments не меняет параметр.
+// EN: Write to mapped index updates property first (writable check), then parameter binding; so
+// EN: frozen arguments does not change parameter.
 procedure TJSArguments.Put(const AName: UnicodeString; AValue: TJSValue;
   AThrow: Boolean);
 var
@@ -479,6 +493,8 @@ begin
     begin
       // Собственный index создаётся напрямую: сеттер/Object.prototype[0]
       // не должен участвовать в инициализации arguments.
+      // EN: Own index is created directly: setter/Object.prototype[0] must not participate in arguments
+      // EN: initialization.
       DefineDataProperty(AName, AValue, True, True, True);
       if Index >= LengthValue then
         SetLengthValue(Heap.NewNumber(Index + 1));
@@ -508,6 +524,7 @@ begin
 end;
 
 // delete удаляет свойство и разрывает mapping только при успешном удалении.
+// EN: delete removes property and breaks mapping only on successful deletion.
 function TJSArguments.DeleteProperty(const AName: UnicodeString;
   AThrow: Boolean): Boolean;
 var
@@ -550,6 +567,7 @@ begin
     if P <> nil then
       P.Value := Heap.NewNumber(LengthValue);
     // Mapping рвётся только при сокращении, не при росте during создания.
+// EN: Mapping is broken only on shrink, not on growth during creation.
     if LengthValue < OldLen then
       for I := 0 to FSlots.Count - 1 do
         if I >= LengthValue then
@@ -559,6 +577,8 @@ end;
 
 // Object.defineProperty на mapped-индексе: data-value обновляет параметр,
 // accessor-дескриптор разрывает mapping.
+// EN: Object.defineProperty on mapped index: data value updates parameter, accessor descriptor breaks
+// EN: mapping.
 procedure TJSArguments.PropertyDefined(const AName: UnicodeString;
   const AValue: TJSValue; AIsAccessor: Boolean);
 var
@@ -578,6 +598,7 @@ begin
     if AValue <> nil then
       FEnv.SetMutableBindingId(Slot.NameId, AValue, False);
     // ES5 10.6: определение writable:false разрывает parameter map.
+// EN: ES5 10.6: defining writable:false breaks parameter map.
     P := GetOwnProperty(AName);
     if (P <> nil) and (P.Kind = jpkData) and (not P.Writable) then
       Slot.Mapped := False;
@@ -615,6 +636,8 @@ end;
 
 // Пока версия окружения не менялась, найденный binding можно использовать
 // повторно. Add/delete увеличивает версию, поэтому stale-указатель не читается.
+// EN: While environment version is unchanged, found binding can be reused. Add/delete increments
+// EN: version, so stale pointer is not read.
 function TJSNameReference.ReadValue(AStrict: Boolean): TJSValue;
 begin
   if RefBinding = nil then
@@ -696,6 +719,7 @@ begin
         P := O.Properties.PropAt(I);
         // Неперечислимое собственное свойство всё равно затеняет
         // одноимённое свойство прототипа.
+        // EN: Non-enumerable own property still shadows same-named prototype property.
         if (not JSIsSymbolKey(P.Name)) and (not Seen.HasName(P.Name)) then
         begin
           Seen.AddName(P.Name);
@@ -714,6 +738,8 @@ end;
 
 // Brand-ключ выводится из storage-ключа `$p<id>$#name`; prefix не содержит
 // '#', поэтому первый '#' отделяет private-часть.
+// EN: Brand key is derived from storage key `$p<id>$#name`; prefix has no '#', so first '#' separates
+// EN: private part.
 function PrivateBrandName(const AName: UnicodeString): UnicodeString;
 var
   P: Integer;
@@ -728,6 +754,8 @@ end;
 // Выбирает самый внутренний обработчик, содержащий APC. Порядок добавления
 // не подходит: внешний catch добавляется после вложенного finally, но не
 // должен перехватывать исключение раньше него.
+// EN: Selects innermost handler containing APC. Add order is not suitable: outer catch is added after
+// EN: nested finally but must not catch exception before it.
 function FindHandler(AProto: TJSFunctionProto; APC: Integer): TJSHandler;
 var
   I: Integer;
@@ -745,6 +773,7 @@ end;
 
 // Фрейм удерживает прототип refcount-ом и перечисляет всё, что нужно GC
 // на время выполнения функции.
+// EN: Frame holds prototype by refcount and enumerates everything GC needs during function execution.
 constructor TJSFrame.Create(AProto: TJSFunctionProto; AFunction: TJSFunction;
   AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
   AArgs: TJSValueList);
@@ -969,6 +998,7 @@ end;
 {$ENDIF}
 
 // Top-level запуск начинает новый бюджет; вложенные вызовы/eval делят его.
+// EN: Top-level run starts a new budget; nested calls/eval share it.
 procedure TJSVM.BeginExecutionBudget;
 begin
   Inc(FBudgetDepth);
@@ -1002,6 +1032,7 @@ begin
 end;
 
 // Safe point: инструкции VM, вызовы и обратные переходы.
+// EN: Safe point: VM instructions, calls, and backward jumps.
 procedure TJSVM.CheckExecutionBudget(ALine, AColumn: Integer);
 begin
   Inc(FStepCount);
@@ -1016,6 +1047,8 @@ end;
 
 // Точка входа авто-GC из VM: сборка запрещена внутри нативных вызовов,
 // при активном исключении и во время уже идущего sweep.
+// EN: Auto-GC entry from VM: collection is forbidden inside native calls, during active exception,
+// EN: and while sweep is already running.
 procedure TJSVM.MaybeCollect;
 begin
   if Assigned(FHeap.OnMarkRoots) and FHeap.AutoGC and FHeap.GCRequested and
@@ -1037,6 +1070,8 @@ end;
 
 // Корни VM: стек, текущее/глобальное окружение, все активные фреймы
 // (This, Env, with-стек, прототип).
+// EN: VM roots: stack, current/global environment, all active frames (This, Env, with-stack,
+// EN: prototype).
 procedure TJSVM.MarkRoots;
 var
   I, J: Integer;
@@ -1075,6 +1110,8 @@ end;
 // Компилирует и исполняет код в заданном окружении и с заданным this
 // (direct eval/Function/debug eval). Верхнеуровневый прототип освобождается
 // после RunFrame; замыкания держат вложенные прототипы сами.
+// EN: Compiles and executes code in given environment and this (direct eval/Function/debug eval).
+// EN: Top-level prototype is released after RunFrame; closures keep nested prototypes themselves.
 function TJSVM.EvalInEnvEx(const ASource: UnicodeString; AEnv: TJSEnv;
   const ASourceName: UnicodeString; const AThis: TJSValue;
   AStrict: Boolean; APrivateProto: TJSFunctionProto): TJSValue;
@@ -1103,6 +1140,7 @@ begin
       end;
     except
       // Ошибки eval/Function должны быть ловимыми JS SyntaxError.
+// EN: eval/Function errors must be catchable JS SyntaxError.
       on E: EJSSyntaxError do
         raise EJSThrow.Create('SyntaxError: ' + E.Message,
           ErrorValueForMessage('SyntaxError: ' + E.Message), E.Line, E.Column);
@@ -1138,6 +1176,8 @@ end;
 
 // Компилирует отдельное выражение (условие breakpoint-а или debug eval) в
 // самостоятельный прототип; владение возвращается вызывающему.
+// EN: Compiles a single expression (breakpoint condition or debug eval) into standalone prototype;
+// EN: ownership is returned to caller.
 function TJSVM.CompileDebugSource(const ASource, ASourceName: UnicodeString):
   TJSFunctionProto;
 var
@@ -1170,6 +1210,8 @@ end;
 
 // Верхний кадр имеет индекс 0: отладчик нумерует стек от текущего вызова
 // наружу, а внутренний TJSFrameList хранит кадры от корня к вершине.
+// EN: Top frame has index 0: debugger numbers stack from current call outward, while internal
+// EN: TJSFrameList stores frames from root to top.
 function TJSVM.DebugFrameAt(AIndex: Integer): TJSFrame;
 begin
   if (AIndex < 0) or (AIndex >= FFrames.Count) then
@@ -1180,6 +1222,8 @@ end;
 // Единая точка остановки: заполняет текущую позицию, сбрасывает прежний
 // step-режим и вызывает синхронный callback. Новый step-режим может быть
 // выставлен хостом только из callback-а.
+// EN: Single stop point: fills current position, resets previous step mode, and calls synchronous
+// EN: callback. New step mode may be set by host only from callback.
 procedure TJSVM.DebugStop(AReason: TJSDebugPauseReason;
   const ASource: UnicodeString; ALine, AColumn: Integer);
 begin
@@ -1208,6 +1252,8 @@ end;
 // Условие компилируется один раз и исполняется в окружении остановки.
 // Ошибка компиляции/исполнения трактуется как срабатывание breakpoint-а,
 // текст сохраняется для LastError.
+// EN: Condition is compiled once and executed in stop environment. Compile/runtime error is treated
+// EN: as breakpoint hit, text is stored in LastError.
 function TJSVM.DebugConditionTrue(ABreakpoint: TJSDebugBreakpoint;
   AEnv: TJSEnv; const AThis: TJSValue): Boolean;
 var
@@ -1237,6 +1283,8 @@ end;
 // Функциональный breakpoint проверяется один раз при входе в кадр. После
 // остановки на PC=0 первый instruction-hook пропускается, чтобы линейный
 // breakpoint на той же строке не дал вторую паузу.
+// EN: Function breakpoint is checked once on frame entry. After stop at PC=0 first instruction hook
+// EN: is skipped so line breakpoint on same line does not pause twice.
 procedure TJSVM.DebugCheckFunctionEntry(AProto: TJSFunctionProto;
   AFrame: TJSFrame);
 var
@@ -1256,6 +1304,7 @@ begin
   DoStop := False;
   Reason := dprCall;
   // Call event имеет приоритет над function breakpoint на том же входе.
+// EN: Call event has priority over function breakpoint on the same entry.
   if FDebugger.BreakOnCall and (AFrame.FunctionValue <> nil) then
     DoStop := True
   else if AProto.Name <> '' then
@@ -1293,6 +1342,8 @@ end;
 
 // Проверка перед инструкцией: ручная пауза, line breakpoint-ы, step-режим.
 // Все проверки выполняются только при включённом отладчике.
+// EN: Pre-instruction check: manual pause, line breakpoints, step mode. All checks run only when
+// EN: debugger is enabled.
 procedure TJSVM.DebugCheckInstruction(AProto: TJSFunctionProto;
   AFrame: TJSFrame; APC, ALine, AColumn: Integer);
 var
@@ -1316,6 +1367,8 @@ begin
   // Line breakpoint-ы проверяются на входе в строку, а не на каждой
   // инструкции; обратный переход (PC <= предыдущего) открывает строку снова,
   // поэтому breakpoint в однострочном цикле срабатывает каждую итерацию.
+  // EN: Line breakpoints are checked on line entry, not on every instruction; backward jump (PC <=
+  // EN: previous) reopens line, so breakpoint in one-line loop fires every iteration.
   LineBoundary := (ALine <> AFrame.LastDebugLine) or
     (APC <= AFrame.LastDebugPC);
   AFrame.LastDebugPC := APC;
@@ -1393,6 +1446,8 @@ end;
 
 // Ищет catch-обработчик в текущем и вызывающих кадрах. hkFinally не
 // считается обработчиком: он лишь выполняет finally и повторно бросает.
+// EN: Looks for catch handler in current and caller frames. hkFinally is not a handler: it only runs
+// EN: finally and rethrows.
 function TJSVM.DebugExceptionHasHandler: Boolean;
 var
   I, J: Integer;
@@ -1417,6 +1472,8 @@ end;
 
 // Пауза по исключению до раскрутки стека. dprThrow — first-chance
 // (DebugBreakOnException), dprException — только uncaught
+// EN: Pause on exception before stack unwind. dprThrow is first-chance (DebugBreakOnException),
+// EN: dprException is uncaught-only.
 // (DebugBreakOnUncaughtException).
 procedure TJSVM.DebugExceptionStop(const AValue: TJSValue;
   ALine, AColumn: Integer);
@@ -1446,6 +1503,8 @@ end;
 
 // Пауза перед возвратом из script-функции; кадр ещё жив, поэтому хост видит
 // locals и this, а возвращаемое значение доступно в DebugReturnValue.
+// EN: Pause before return from script function; frame is still alive, so host sees locals and this,
+// EN: and return value is available in DebugReturnValue.
 procedure TJSVM.DebugReturnStop(const AValue: TJSValue;
   const ASource: UnicodeString; ALine, AColumn: Integer);
 var
@@ -1467,12 +1526,14 @@ begin
 end;
 
 // Indirect eval/alias/eval.call исполняется в глобальном окружении.
+// EN: Indirect eval/alias/eval.call executes in global environment.
 function TJSVM.EvalIndirect(const ASource: UnicodeString): TJSValue;
 begin
   Result := EvalInEnv(ASource, FGlobalEnv, '<eval>');
 end;
 
 // Direct eval получает текущее окружение вызывающего кода.
+// EN: Direct eval receives current environment of calling code.
 function TJSVM.DirectEval(AArgs: TJSValueList): TJSValue;
 var
   F: TJSFrame;
@@ -1569,6 +1630,7 @@ begin
 end;
 
 // ES5 ToUint32: NaN/Inf → 0, усечение к целому и модуль 2^32.
+// EN: ES5 ToUint32: NaN/Inf -> 0, truncate to integer and modulo 2^32.
 function TJSVM.ToUint32(const N: Double): Cardinal;
 var
   D: Double;
@@ -1647,6 +1709,9 @@ end;
 // конкатенация, иначе числовое сложение.
 // ES5 11.5.3: сначала ToNumber левого, затем правого; остаток по IEEE,
 // включая сохранение знака нуля и правила с бесконечностями.
+// EN: Operator '+': if after ToPrimitive any operand is string — concatenation, else numeric
+// EN: addition. ES5 11.5.3: ToNumber left then right; remainder per IEEE, including signed zero and
+// EN: infinities.
 function TJSVM.ModuloValues(A, B: TJSValue): Double;
 var
   Left, Right, R: Double;
@@ -1688,6 +1753,8 @@ end;
 
 // <,>,<=,>=: строки сравниваются лексикографически (UTF-16), иначе
 // численно; NaN даёт несравнимый результат 2.
+// EN: <,>,<=,>=: strings compare lexicographically (UTF-16), otherwise numerically; NaN yields
+// EN: incomparable result 2.
 function TJSVM.CompareOrdered(A, B: TJSValue): Integer;
 var
   PA, PB: TJSValue;
@@ -1721,6 +1788,8 @@ end;
 
 // Получение iterator по well-known Symbol.iterator; строки используют
 // String.prototype[Symbol.iterator], аргументы — собственный iterator.
+// EN: Get iterator by well-known Symbol.iterator; strings use String.prototype[Symbol.iterator],
+// EN: arguments use own iterator.
 function TJSVM.GetIterator(const AValue: TJSValue): TJSValue;
 var
   M: TJSValue;
@@ -1766,6 +1835,7 @@ begin
 end;
 
 // Числовой ключ, являющийся каноническим array index 0..2^32-2.
+// EN: Numeric key that is a canonical array index 0..2^32-2.
 function TryArrayIndexNumber(const AValue: TJSValue; out AIndex: Int64): Boolean;
 var
   N: Double;
@@ -1831,6 +1901,7 @@ begin
 end;
 
 // Poison accessor strict arguments.callee: чтение/запись дают TypeError.
+// EN: Poison accessor for strict arguments.callee: read/write throw TypeError.
 function TJSVM.ArgumentsCalleeGetter(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
@@ -1847,6 +1918,8 @@ end;
 
 // Создаёт arguments: индексы и length, mapped-параметры для non-strict,
 // callee-функция либо poison accessor в strict.
+// EN: Creates arguments: indices and length, mapped params for non-strict, callee function or poison
+// EN: accessor in strict.
 function TJSVM.MakeArguments(AArgs: TJSValueList; AFunction: TJSFunction;
   AEnv: TJSEnv; AProto: TJSFunctionProto): TJSArray;
 var
@@ -1876,6 +1949,7 @@ begin
 end;
 
 // Выполняет скрытый initializer instance-полей класса на готовом this.
+// EN: Executes hidden initializer of class instance fields on ready this.
 procedure TJSVM.RunFieldInitializer(AFunction: TJSFunction;
   const AThis: TJSValue);
 var
@@ -1892,6 +1966,7 @@ begin
 end;
 
 // Разворачивает array/array-like/string в список аргументов для call spread.
+// EN: Expands array/array-like/string into argument list for call spread.
 procedure TJSVM.ExpandArgs(const AValue: TJSValue; AArgs: TJSValueList);
 var
   I, Len: Integer;
@@ -1928,6 +2003,9 @@ end;
 // с ненулевой глубиной нативных вызовов heap, поэтому GC внутри них откладывается.
 // Диспетчер вызова: native/bound выполняются с native-depth, script получает
 // собственное declarative-окружение, параметры, arguments и TJSFrame.
+// EN: Script call gets its own TJSFrame; native/bound calls run with non-zero heap native-call depth
+// EN: so GC is deferred inside them. Call dispatcher: native/bound run with native-depth, script gets
+// EN: own declarative env, params, arguments, and TJSFrame.
 function TJSVM.CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
   AArgs: TJSValueList; AConstructing: Boolean;
   const ANewTarget: TJSValue): TJSValue;
@@ -1978,6 +2056,7 @@ begin
     ThrowError('TypeError: function has no code', 0, 0);
   if Proto.UseLocalSlots then
     // Locals/params уже лежат в TJSFrame.Slots; локальный env не нужен.
+// EN: Locals/params already live in TJSFrame.Slots; local env is not needed.
     Env := AFunction.Env
   else
   begin
@@ -1991,6 +2070,8 @@ begin
       B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
       // Complex parameter lists инициализируются прологом compiler-а: это даёт
       // TDZ для ещё не вычисленных defaults и не требует mapped arguments.
+      // EN: Complex parameter lists are initialized by compiler prologue: this provides TDZ for
+      // EN: not-yet-evaluated defaults and does not require mapped arguments.
       if (not Proto.HasComplexParams) and (I < AArgs.Count) then
         B.Value := AArgs.ValueAt(I)
       else
@@ -1999,6 +2080,8 @@ begin
     end;
     // Отладчику arguments нужен даже в функции без статических обращений:
     // DebugLocalValue/DebugEvaluate должны видеть его в кадре.
+    // EN: Debugger needs arguments even in function without static references:
+    // EN: DebugLocalValue/DebugEvaluate must see it in frame.
     if (not AFunction.IsArrow) and (not HasArgumentsParam) and
       (Proto.NeedsArguments or Self.DebugActive) then
     begin
@@ -2039,6 +2122,8 @@ end;
 
 // new: создаёт объект с prototype функции и вызывает функцию как конструктор;
 // bound делегирует конструктору цели.
+// EN: new: creates object with function prototype and calls function as constructor; bound delegates
+// EN: to target constructor.
 function TJSVM.ConstructFunction(AFunction: TJSFunction;
   AArgs: TJSValueList): TJSValue;
 var
@@ -2171,6 +2256,8 @@ end;
 
 // Run-to-line привязан к source текущего кадра; ожидание смены строки
 // защищает от повторной паузы на строке, где уже стоим.
+// EN: Run-to-line is bound to current frame source; waiting for line change prevents repeated stop on
+// EN: the line we are already on.
 procedure TJSVM.DebugRunToLine(ALine: Integer);
 var
   F: TJSFrame;
@@ -2215,6 +2302,8 @@ end;
 
 // Имя кадра: именованные функции — по Proto.Name; верхний уровень — <global>,
 // прочие анонимные — <anonymous>.
+// EN: Frame name: named functions use Proto.Name; top level is <global>, other anonymous are
+// EN: <anonymous>.
 function TJSVM.DebugFrameName(AIndex: Integer): UnicodeString;
 var
   F: TJSFrame;
@@ -2280,6 +2369,8 @@ end;
 
 // Локальные — собственные binding-и окружения кадра; object/global env
 // показывают свойства своего объекта.
+// EN: Locals are own bindings of frame environment; object/global env show properties of their
+// EN: object.
 function TJSVM.DebugLocalCount(AIndex: Integer): Integer;
 var
   F: TJSFrame;
@@ -2345,6 +2436,7 @@ begin
 end;
 
 // Отличает реальное значение от отсутствующего binding-а и TDZ.
+// EN: Distinguishes a real value from missing binding and TDZ.
 function TJSVM.DebugLocalState(AIndex, AItem: Integer): TJSDebugVariableState;
 var
   F: TJSFrame;
@@ -2375,6 +2467,7 @@ begin
 end;
 
 // Состояние имени в окружении кадра: missing/TDZ/value.
+// EN: Name state in frame environment: missing/TDZ/value.
 function TJSVM.DebugVariableState(const AName: UnicodeString;
   AFrame: Integer): TJSDebugVariableState;
 var
@@ -2415,6 +2508,7 @@ begin
 end;
 
 // private source-имя кадра -> внутренний storage-ключ (для debug API).
+// EN: private source name in frame -> internal storage key (for debug API).
 function TJSVM.DebugPrivateTarget(AFrame: TJSFrame;
   const AName: UnicodeString): UnicodeString;
 var
@@ -2431,6 +2525,9 @@ end;
 // Разрешение имени по всей цепочке окружений выбранного кадра (locals,
 // closure, global). Неизвестное/неинициализированное имя даёт undefined.
 // Имена вида `#x` читаются из this через сохранённый private mapping.
+// EN: Resolve name along whole env chain of selected frame (locals, closure, global).
+// EN: Unknown/uninitialized name yields undefined. Names like `#x` are read from this via saved
+// EN: private mapping.
 function TJSVM.DebugGetVariable(const AName: UnicodeString;
   AFrame: Integer): TJSValue;
 var
@@ -2462,6 +2559,7 @@ begin
 end;
 
 // Изменяется только существующий binding; новое имя не создаётся.
+// EN: Only existing binding is changed; new name is not created.
 procedure TJSVM.DebugSetVariable(const AName: UnicodeString;
   const AValue: TJSValue; AFrame: Integer);
 var
@@ -2491,6 +2589,8 @@ end;
 
 // Выражение исполняется в окружении и this выбранного кадра; debug-hooks и
 // GC на время вычисления подавлены.
+// EN: Expression is executed in selected frame env and this; debug hooks and GC are suppressed during
+// EN: evaluation.
 function TJSVM.DebugEvaluate(const ASource: UnicodeString;
   AFrame: Integer): TJSValue;
 var
@@ -2554,10 +2654,14 @@ begin
   FFrames.AddFrame(Frame);
   // Байт-код неизменен во время исполнения: читаем опкод/операнд напрямую,
   // не вызывая TJSChunk.ReadOp/ReadOperand на каждой инструкции.
+  // EN: Bytecode is immutable during execution: read opcode/operand directly without calling
+  // EN: TJSChunk.ReadOp/ReadOperand on every instruction.
   CodeMem := PByte(AProto.Chunk.Code.Memory);
   CodeSize := AProto.Chunk.Code.Size;
   // ES5-арифметика должна давать IEEE Infinity/NaN, а не Pascal FPU traps
   // (1/0, 0/0, Math.sqrt(-1), overflow в Math.exp и т.п.).
+  // EN: ES5 arithmetic must produce IEEE Infinity/NaN, not Pascal FPU traps (1/0, 0/0, Math.sqrt(-1),
+  // EN: overflow in Math.exp, etc.).
   OldFPU := GetExceptionMask;
   SetExceptionMask(OldFPU + [exInvalidOp, exDenormalized, exZeroDivide,
     exOverflow, exUnderflow, exPrecision]);
@@ -2572,6 +2676,9 @@ begin
     // Один try на серию инструкций: EJSThrow из opcode ищется по текущему PC.
     // Подготовка инструкции (debug/budget) идёт с InOpcode=False и не может
     // быть перехвачена JS-обработчиком текущего кадра.
+    // EN: One try for an instruction sequence: EJSThrow from opcode is looked up by current PC.
+    // EN: Instruction preparation (debug/budget) runs with InOpcode=False and cannot be caught by current
+    // EN: frame JS handler.
     try
       while True do
       begin
@@ -2610,6 +2717,8 @@ begin
         end;
         // Inline-проверка вместо вызова DebugActive на каждой инструкции:
         // при выключенном отладчике достаточно проверить nil/Enabled/Suppress.
+        // EN: Inline check instead of DebugActive call on every instruction: when debugger is off it is
+        // EN: enough to check nil/Enabled/Suppress.
         if (FDebugger <> nil) and FDebugger.Enabled and
           (FDebugSuppress = 0) and (not FDebugger.Paused) then
           DebugCheckInstruction(AProto, Frame, PC, Line, Col);
@@ -3071,6 +3180,7 @@ begin
             SourceObj := TJSObject(Src);
             Obj := FHeap.NewObject(FHeap.ObjectPrototype);
             // Keys — массив уже использованных имён, а не свойств-индексов.
+// EN: Keys is array of already used names, not property indices.
             for I := 0 to SourceObj.Properties.Count - 1 do
             begin
               P := SourceObj.Properties.PropAt(I);
@@ -3214,6 +3324,7 @@ begin
             begin
               // Свойство могло быть удалено во время перечисления — тогда
               // оно уже не посещается.
+              // EN: Property may have been deleted during enumeration — then it must not be visited.
               if (Iter.Source = nil) or
                 Iter.Source.HasProperty(Iter.Names.NameAt(Iter.Index)) then
               begin
@@ -3957,6 +4068,8 @@ begin
         end;
         // Снимаем только временные значения, появившиеся после входа в try.
         // Внешние for-in итераторы и уже вычисленные операнды сохраняются.
+        // EN: Pop only temporary values that appeared after try entry. Outer for-in iterators and already
+        // EN: computed operands are preserved.
         TryDepth := Frame.TryDepths.DepthAt(H.TryId);
         if TryDepth < Base then
           TryDepth := Base;

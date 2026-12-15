@@ -1,7 +1,12 @@
 program debug_test;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: debug_test — M14 debugger check.
+  Purpose: line/function/conditional/temporary/ignore breakpoints,
+  pause/resume, step into/over/out, run-to-line, stack, locals/this, get/set,
+  DebugEvaluate, and exception pause. Test uses only public API.}{$H+}
 
-{ debug_test — проверка отладчика M14.
+{ debug_test — проверка отладчика M14. / Debugger (M14) tests.
+  EN: Breakpoints, pause/resume/stepping, opCall accuracy, scope/eval, VM hooks and debug events.
   Назначение: line/function/conditional/temporary/ignore breakpoint-ы,
   pause/resume, step into/over/out, run-to-line, стек, locals/this, get/set,
   DebugEvaluate и пауза по исключению. Тест использует только публичный API. }

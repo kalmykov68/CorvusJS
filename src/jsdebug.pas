@@ -9,7 +9,17 @@ unit jsdebug;
   ignore/temporary, hit count и лениво скомпилированный прототип условия;
   TJSDebugBreakpointList/TJSDebugSourceList — TList-наследники. TJSDebugger
   владеет списками и callback-ом OnPause, не содержит глобального состояния.
-  Связи: используется jsvm (hooks) и jsengine (публичные методы/свойства). }
+  Связи: используется jsvm (hooks) и jsengine (публичные методы/свойства).
+
+  EN: jsdebug — internal debugger state (M14/M57).
+  Purpose: breakpoints, source registry, pause/step mode, current stop state, and
+  call/return/throw/uncaught events. Public API remains in TJSEngine; this unit
+  is not a stable host contract.
+  Design: TJSDebugBreakpoint stores source/line or function name, condition,
+  ignore/temporary flags, hit count, and a lazily compiled condition prototype;
+  TJSDebugBreakpointList/TJSDebugSourceList are TList descendants. TJSDebugger
+  owns the lists and OnPause callback and has no global state.
+  Links: used by jsvm (hooks) and jsengine (public methods/properties). }
 
 interface
 
@@ -169,6 +179,8 @@ end;
 
 // Реестр хранит последний текст для sourceName; повторная регистрация
 // заменяет текст, не создавая дубликат.
+// EN: Registry stores the latest text for sourceName; re-registration
+// EN: replaces text without creating a duplicate.
 procedure TJSDebugSourceList.PutSource(const AName, AText: UnicodeString);
 var
   S: TJSDebugSource;
@@ -202,6 +214,8 @@ end;
 
 // Прототип условия живёт вместе с breakpoint-ом; Release освобождает его
 // только после последней ссылки.
+// EN: Condition prototype lives with the breakpoint; Release frees it
+// EN: only after the last reference.
 destructor TJSDebugBreakpoint.Destroy;
 begin
   if ConditionProto <> nil then
@@ -312,6 +326,7 @@ begin
 end;
 
 // Line breakpoint; ignore-счётчик и temporary применяются при срабатывании.
+// EN: Line breakpoint; ignore counter and temporary flag are applied on hit.
 function TJSDebugger.SetBreakpointEx(const ASourceName: UnicodeString;
   ALine: Integer; const ACondition: UnicodeString; AIgnoreCount: Integer;
   ATemporary: Boolean): Integer;
@@ -392,6 +407,8 @@ end;
 
 // Фиксирует точку отсчёта шага. Для run-to-line включается ожидание смены
 // текущей строки, чтобы не остановиться повторно на ней же.
+// EN: Fixes the step reference point. For run-to-line, waiting for current line
+// EN: change is enabled to avoid stopping on the same line again.
 procedure TJSDebugger.ArmStep(AMode: TJSDebugStepMode; ADepth: Integer;
   const ASource: UnicodeString; ALine, APC, ATargetLine: Integer);
 begin

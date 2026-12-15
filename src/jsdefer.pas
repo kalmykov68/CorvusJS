@@ -6,7 +6,14 @@ unit jsdefer;
   Устройство: TJSDeferredEntry содержит callback/this/args, DueMs и Token;
   TJSDeferredList — TList записей. Движок сам владеет очередью и вызывает
   ProcessDeferred; фоновых потоков нет.
-  Связи: используется jsengine; значения записей маркируются в MarkExtraRoots. }
+  Связи: используется jsengine; значения записей маркируются в MarkExtraRoots.
+
+  EN: jsdefer — internal deferred-call queue (M13).
+  Purpose: stores calls/timers that the engine executes only when it is free.
+  Design: TJSDeferredEntry holds callback/this/args, DueMs, and Token;
+  TJSDeferredList is a TList of entries. The engine owns the queue and calls
+  ProcessDeferred; there are no background threads.
+  Links: used by jsengine; entry values are marked in MarkExtraRoots. }
 
 interface
 

@@ -7,7 +7,15 @@ unit jsjson;
   Устройство: Parse использует собственный рекурсивный разборщик строки с
   проверкой JSON-грамматики; Stringify рекурсивно сериализует значения, следит
   за циклами через стек объектов, экранирует строки и форматирует отступы.
-  Связи: регистрируется в jsengine через TJSJson.Setup; использует jscore/jsvm. }
+  Связи: регистрируется в jsengine через TJSJson.Setup; использует jscore/jsvm.
+
+  EN: jsjson — JSON implementation for ES5.
+  Purpose: JSON.parse with optional reviver and JSON.stringify with replacer
+  (function or array), spacing, and toJSON.
+  Design: Parse uses its own recursive string parser with JSON grammar checks;
+  Stringify recursively serializes values, tracks cycles via an object stack,
+  escapes strings, and formats indentation.
+  Links: registered in jsengine via TJSJson.Setup; uses jscore/jsvm. }
 
 interface
 
@@ -84,6 +92,8 @@ end;
 
 // JSON.parse: исходная строка + необязательный reviver; парсер полностью
 // рекурсивный и не использует eval.
+// EN: JSON.parse: source string + optional reviver; parser is fully
+// EN: recursive and does not use eval.
 function TJSJson.ParseCallback(const AThis: TJSValue; AArgs: TJSValueList;
   AUserData: Pointer): TJSValue;
 var
@@ -105,6 +115,7 @@ begin
 end;
 
 // JSON-строка в кавычках: обязательные escapes и \uXXXX для control-символов.
+// EN: Quoted JSON string: required escapes and \uXXXX for control characters.
 function TJSJson.QuoteString(const S: UnicodeString): UnicodeString;
 var
   I: Integer;
@@ -155,6 +166,8 @@ end;
 
 // Рекурсивная сериализация: toJSON/replacer, массивы и объекты, отступы;
 // AStack отслеживает циклы, AAllowed — фильтр ключей для replacer-массива.
+// EN: Recursive serialization: toJSON/replacer, arrays and objects, indentation;
+// EN: AStack tracks cycles, AAllowed is the key filter for array replacer.
 function TJSJson.Serialize(const AValue: TJSValue; const AKey: UnicodeString;
   AReplacer, AHolder: TJSValue; AStack: TList; const AGap, AIndent: UnicodeString;
   AAllowed: TJSStringList): UnicodeString;
@@ -456,6 +469,7 @@ begin
 end;
 
 // JSON-массив: элементы добавляются в TJSArray, length обновляется Put.
+// EN: JSON array: elements are added to TJSArray, length is updated by Put.
 function TJsonParser.ParseArrayValue: TJSValue;
 var
   Arr: TJSArray;
@@ -494,6 +508,7 @@ begin
 end;
 
 // JSON-объект: имена строковые, значения рекурсивно; порядок ключей сохраняется.
+// EN: JSON object: string names, values recursively; key order is preserved.
 function TJsonParser.ParseObjectValue: TJSValue;
 var
   Obj: TJSObject;
@@ -536,6 +551,7 @@ begin
 end;
 
 // Диспетчер JSON-значений: object/array/string/number/true/false/null.
+// EN: JSON value dispatcher: object/array/string/number/true/false/null.
 function TJsonParser.ParseValue: TJSValue;
 begin
   SkipWhitespace;
@@ -582,6 +598,8 @@ end;
 
 // Reviver обходит массив/объект в обратном порядке и вызывает reviver для
 // каждого ключа; undefined удаляет свойство.
+// EN: Reviver walks array/object in reverse order and calls reviver for
+// EN: each key; undefined deletes the property.
 function TJsonParser.ParseRevive(const AKey: UnicodeString;
   const AValue: TJSValue; AHolder: TJSObject): TJSValue;
 var
@@ -631,6 +649,7 @@ begin
 end;
 
 // Применяет reviver к корневому объекту через фиктивный holder с ключом ''.
+// EN: Applies reviver to the root object via a dummy holder with key ''.
 procedure TJsonParser.ReviveObject(const AObject: TJSObject);
 var
   V: TJSValue;
@@ -655,6 +674,8 @@ end;
 
 // Разбирает ровно одно значение и проверяет отсутствие мусора в конце;
 // при наличии reviver строит root-holder и обходит дерево снизу вверх.
+// EN: Parses exactly one value and checks there is no trailing garbage;
+// EN: with reviver builds a root holder and walks the tree bottom-up.
 function TJsonParser.Parse: TJSValue;
 var
   RootObj: TJSObject;
