@@ -9,7 +9,16 @@ unit jslexer;
   (нет глобального изменяемого состояния); regexp-литерал распознаётся по
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
   флаг NewlineBefore используется для ASI.
-  Связи: токены потребляет jsparser; ошибки — EJSSyntaxError. }
+  Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
+
+  EN: jslexer — ECMAScript 5.1 lexer.
+  Purpose: turns UTF-16 source into a token stream (numbers, strings, identifiers,
+  keywords, punctuators, regexp literals, EOF).
+  Design: hand-written scanner with position/line/column, skipping comments and
+  Unicode whitespace; keyword table is created per lexer instance (no mutable
+  global state); regexp literal is recognized by FRegexAllowed context, parser may
+  rescan a token via RescanRegExp; NewlineBefore flag is used for ASI.
+  Links: tokens are consumed by jsparser; errors are EJSSyntaxError. }
 
 interface
 
@@ -127,12 +136,16 @@ function JSIsWhitespace(C: WideChar): Boolean;
 implementation
 
 // ES5 LineTerminator включает LF, CR, LS (U+2028) и PS (U+2029).
+// EN: ES5 LineTerminator includes LF, CR, LS (U+2028), and PS (U+2029).
+// EN: ES5 LineTerminator includes LF, CR, LS (U+2028), and PS (U+2029).
 function JSIsLineTerminator(C: WideChar): Boolean;
 begin
   Result := (C = #10) or (C = #13) or (C = #$2028) or (C = #$2029);
 end;
 
 // WhiteSpace ES5: TAB/VT/FF/SP и Unicode-пробелы (включая NBSP и BOM).
+// EN: ES5 WhiteSpace: TAB/VT/FF/SP and Unicode spaces (including NBSP and BOM).
+// EN: ES5 WhiteSpace: TAB/VT/FF/SP and Unicode spaces (including NBSP and BOM).
 function JSIsWhitespace(C: WideChar): Boolean;
 begin
   if C <= ' ' then
@@ -149,6 +162,10 @@ end;
 
 // Упрощённая проверка IdentifierStart: латиница, _/$ и любые кодовые
 // единицы >= 128. Полный Unicode ID_Start намеренно не реализован.
+// EN: Simplified IdentifierStart check: Latin letters, _/$ and any code units >= 128. Full
+// EN: Unicode ID_Start is intentionally not implemented.
+// EN: Simplified IdentifierStart check: Latin letters, _/$ and any code units >= 128. Full
+// EN: Unicode ID_Start is intentionally not implemented.
 function JSIsIdentifierStart(C: WideChar): Boolean;
 begin
   if JSIsWhitespace(C) or JSIsLineTerminator(C) then
@@ -384,6 +401,10 @@ end;
 
 // Пропускает пробелы/переводы строк и //, /* */ комментарии. Любой
 // LineTerminator внутри комментария взводит FNewlineBefore для ASI.
+// EN: Skips whitespace/line breaks and //, /* */ comments. Any LineTerminator inside a comment
+// EN: sets FNewlineBefore for ASI.
+// EN: Skips whitespace/line breaks and //, /* */ comments. Any LineTerminator inside a comment
+// EN: sets FNewlineBefore for ASI.
 procedure TJSLexer.SkipWhitespaceAndComments;
 var
   C, N: WideChar;
@@ -441,6 +462,10 @@ end;
 // Главный вход лексера. Выбор regex/деления зависит от FRegexAllowed,
 // который обновляется по предыдущему токену; FNewlineBefore нужен парсеру
 // для automatic semicolon insertion.
+// EN: Main lexer entry. Regex/division choice depends on FRegexAllowed updated by previous
+// EN: token; FNewlineBefore is needed by parser for automatic semicolon insertion.
+// EN: Main lexer entry. Regex/division choice depends on FRegexAllowed updated by previous
+// EN: token; FNewlineBefore is needed by parser for automatic semicolon insertion.
 function TJSLexer.NextToken: TToken;
 var
   C: WideChar;
@@ -488,6 +513,8 @@ begin
 end;
 
 // Идентификатор или ключевое слово; Unicode-часть пока принимается широко.
+// EN: Identifier or keyword; Unicode part is currently accepted broadly.
+// EN: Identifier or keyword; Unicode part is currently accepted broadly.
 procedure TJSLexer.ScanIdentifier(AToken: TToken);
 var
   C: WideChar;
@@ -541,6 +568,10 @@ end;
 
 // Числовой литерал: hex, decimal/exponent, .5, а также legacy octal
 // (помечается IsLegacyOctal для strict-проверки).
+// EN: Numeric literal: hex, decimal/exponent, .5, and legacy octal (marked IsLegacyOctal for
+// EN: strict check).
+// EN: Numeric literal: hex, decimal/exponent, .5, and legacy octal (marked IsLegacyOctal for
+// EN: strict check).
 procedure TJSLexer.ScanNumber(AToken: TToken);
 var
   Start, IntStart, D, P, E, Dot, First, Exp10: Integer;
@@ -631,6 +662,10 @@ begin
   begin
     // TryStrToFloat не различает overflow/underflow. Для положительного
     // литерала оцениваем десятичный порядок старшей цифры.
+    // EN: TryStrToFloat does not distinguish overflow/underflow. For a positive literal estimate
+    // EN: decimal order of the leading digit.
+    // EN: TryStrToFloat does not distinguish overflow/underflow. For a positive literal estimate
+    // EN: decimal order of the leading digit.
     P := Pos('e', Text);
     if P = 0 then
       P := Pos('E', Text);
@@ -675,6 +710,10 @@ begin
   AToken.Text := Copy(FSource, Start, FIndex - Start);
   // Ведущий ноль делает литерал legacy octal только без дробной части и
   // экспоненты; например 0e1 — обычный десятичный литерал.
+  // EN: Leading zero makes literal legacy octal only without fraction and exponent; e.g. 0e1 is a
+  // EN: normal decimal literal.
+  // EN: Leading zero makes literal legacy octal only without fraction and exponent; e.g. 0e1 is a
+  // EN: normal decimal literal.
   if (IntStart < FIndex) and (FSource[IntStart] = '0') and
     (FIndex - IntStart > 1) and (Pos('.', AToken.Text) = 0) and
     (Pos('e', AToken.Text) = 0) and (Pos('E', AToken.Text) = 0) then
@@ -683,6 +722,10 @@ end;
 
 // Строковый литерал с escapes x/u/octal и line continuation; флаги
 // HasEscape/HasOctalEscape нужны strict-валидации.
+// EN: String literal with x/u/octal escapes and line continuation; HasEscape/HasOctalEscape
+// EN: flags are needed for strict validation.
+// EN: String literal with x/u/octal escapes and line continuation; HasEscape/HasOctalEscape
+// EN: flags are needed for strict validation.
 procedure TJSLexer.ScanString(AToken: TToken);
 var
   Quote, C: WideChar;
@@ -743,6 +786,8 @@ begin
             if PeekChar(0) = '{' then
             begin
               // ES6 code point escape: \u{...}; кодируем в UTF-16 surrogate pair.
+              // EN: ES6 code point escape: \u{...}; encode as UTF-16 surrogate pair.
+              // EN: ES6 code point escape: \u{...}; encode as UTF-16 surrogate pair.
               AdvanceChar;
               I := 0;
               while (FIndex <= FLength) and (PeekChar(0) <> '}') do
@@ -782,6 +827,8 @@ begin
         '0'..'7':
           begin
             // \0 без следующей десятичной цифры — допустимый NUL даже в strict.
+            // EN: \0 without a following decimal digit is a valid NUL even in strict mode.
+            // EN: \0 without a following decimal digit is a valid NUL even in strict mode.
             if (C <> '0') or
               ((PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
               AToken.HasOctalEscape := True;
@@ -811,6 +858,10 @@ end;
 
 // Regex-литерал сканируется как текст: учитываются escapes и классы [...],
 // чтобы '/' внутри класса не закрывал литерал. Флаги только g/i/m.
+// EN: Regex literal is scanned as text: escapes and [...] classes are handled so '/' inside
+// EN: class does not close the literal. Flags only g/i/m.
+// EN: Regex literal is scanned as text: escapes and [...] classes are handled so '/' inside
+// EN: class does not close the literal. Flags only g/i/m.
 procedure TJSLexer.ScanRegExp(AToken: TToken);
 var
   Pattern, Flags: UnicodeString;
@@ -898,6 +949,10 @@ end;
 // как regexp вместо деления: курсор возвращается к StartIndex токена.
 // Шаблонный литерал: сканирует сегмент до ${ или `.
 // Text хранит raw-сегмент, StringValue — cooked (с раскрытыми escapes).
+// EN: Parser calls this when '/.../' must be rescanned as regexp instead of
+// EN: division in expression position: cursor returns to token StartIndex.
+// EN: Template literal: scans segment up to ${ or `. Text stores raw segment,
+// EN: StringValue stores cooked (with resolved escapes).
 procedure TJSLexer.ScanTemplate(AToken: TToken; AContinuation: Boolean);
 var
   C, N: WideChar;
@@ -1046,6 +1101,10 @@ begin
     begin
       // Cooked-значение нормализует CR/CRLF/LS/PS к LF; raw ниже берётся
       // из исходного диапазона.
+      // EN: Cooked value normalizes CR/CRLF/LS/PS to LF; raw below is taken from the original source
+      // EN: range.
+      // EN: Cooked value normalizes CR/CRLF/LS/PS to LF; raw below is taken from the original source
+      // EN: range.
       AdvanceChar;
       Value := Value + #10;
       Continue;
@@ -1091,6 +1150,8 @@ begin
 end;
 
 // Максимальное «жадное» распознавание пунктуаторов ES5 (>>>=, === и т.п.).
+// EN: Maximal-munch recognition of ES5 punctuators (>>>=, ===, etc.).
+// EN: Maximal-munch recognition of ES5 punctuators (>>>=, ===, etc.).
 procedure TJSLexer.ScanPunctuator(AToken: TToken);
 var
   C, N, N2, N3: WideChar;
@@ -1232,6 +1293,10 @@ end;
 
 // После литерала/идентификатора '/' означает деление; после операторов и
 // ')' ']' '}' '++' '--' — тоже деление, иначе допускается regexp.
+// EN: After literal/identifier '/' means division; after operators and ')' ']' '}' '++' '--' it
+// EN: is also division, otherwise regexp is allowed.
+// EN: After literal/identifier '/' means division; after operators and ')' ']' '}' '++' '--' it
+// EN: is also division, otherwise regexp is allowed.
 procedure TJSLexer.UpdateRegexAllowed(AToken: TToken);
 begin
   case AToken.Kind of

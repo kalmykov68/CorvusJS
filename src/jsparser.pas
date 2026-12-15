@@ -11,7 +11,18 @@ unit jsparser;
   строгие проверки (octal, with, delete имени, дубли параметров); regexp-
   литералы при необходимости пересканируются лексером; ASI реализована через
   NewlineBefore и ExpectSemicolon.
-  Связи: использует jslexer и jsast; результат — TJSProgram для jscompiler. }
+  Связи: использует jslexer и jsast; результат — TJSProgram для jscompiler.
+
+  EN: jsparser — recursive ECMAScript 5.1 + ES6-subset parser.
+  Purpose: builds AST by ES5.1 grammar, including functions, object literals with
+  get/set, arrays, switch, try/catch/finally, with, labels, and for-in; plus
+  let/const, class/extends/super, arrow functions, object/array spread,
+  default/rest/pattern parameters, and destructuring declarations.
+  Design: one lookahead token plus FNext buffer; expressions are parsed by
+  operator precedence; "use strict" directives enable strict checks (octal, with,
+  delete identifier, duplicate params); regexp literals are rescanned by lexer
+  when needed; ASI is implemented via NewlineBefore and ExpectSemicolon.
+  Links: uses jslexer and jsast; result is TJSProgram for jscompiler. }
 
 interface
 
@@ -150,6 +161,8 @@ end;
 
 // Точка входа: создаёт TJSProgram-арену, разбирает директивный пролог
 // (use strict) и тело программы, требуя EOF в конце.
+// EN: Entry point: creates TJSProgram arena, parses directive prologue (use strict) and program body,
+// EN: requiring EOF at end.
 function TJSParser.Parse: TJSProgram;
 var
   BodyList: TJSNodeList;
@@ -236,6 +249,8 @@ end;
 
 // ASI: ';' можно не писать перед '}', EOF или если между токенами был
 // перевод строки (FCurrent.NewlineBefore).
+// EN: ASI: ';' may be omitted before '}', EOF, or when there was a line break between tokens
+// EN: (FCurrent.NewlineBefore).
 procedure TJSParser.ExpectSemicolon;
 begin
   if IsPunct(';') then
@@ -250,6 +265,8 @@ end;
 
 // Освобождает текущий токен и переходит к следующему; FNext используется
 // для lookahead (метки, postfix ++/--, regex-rescan).
+// EN: Frees current token and advances to next; FNext is used for lookahead (labels, postfix ++/--,
+// EN: regex-rescan).
 procedure TJSParser.Advance;
 begin
   FCurrent.Free;
@@ -283,6 +300,8 @@ end;
 
 // Все созданные узлы попадают в арену программы (TJSProgram.Arena), чтобы
 // освобождать AST без рекурсивного владения.
+// EN: All created nodes go to program arena (TJSProgram.Arena) to free AST without recursive
+// EN: ownership.
 function TJSParser.Track(ANode: TJSNode): TJSNode;
 begin
   FArena.AddNode(ANode);
@@ -335,6 +354,8 @@ end;
 // Разбирает список операторов и распознаёт директивный пролог: строковый
 // литерал "use strict" без escapes включает strict; octal-escape в прологе
 // проверяется после обнаружения strict.
+// EN: Parses statement list and recognizes directive prologue: string literal "use strict" without
+// EN: escapes enables strict; octal escape in prologue is checked after strict is detected.
 function TJSParser.ParseDirectiveStatementList(const AEndPunct: UnicodeString;
   out ASawStrict: Boolean): TJSNodeList;
 var
@@ -398,6 +419,8 @@ end;
 
 // Диспетчер операторов ES5 по первому токену; всё остальное — expression
 // statement (включая labeled statement, распознанный по lookahead ':').
+// EN: ES5 statement dispatcher by first token; everything else is expression statement (including
+// EN: labeled statement recognized by ':' lookahead).
 function TJSParser.ParseStatement: TJSNode;
 var
   L, C: Integer;
@@ -497,6 +520,8 @@ end;
 
 // Разбирает binding pattern: identifier, array или object. Default и rest
 // обрабатываются вызывающим ParseBindingElement/ParseBindingArrayPattern.
+// EN: Parses binding pattern: identifier, array, or object. Default and rest are handled by caller
+// EN: ParseBindingElement/ParseBindingArrayPattern.
 function TJSParser.ParseBindingPattern: TJSNode;
 var
   L, C: Integer;
@@ -516,6 +541,7 @@ begin
 end;
 
 // BindingElement: pattern с необязательным `= default`.
+// EN: BindingElement: pattern with optional `= default`.
 function TJSParser.ParseBindingElement: TJSNode;
 var
   L, C: Integer;
@@ -529,6 +555,7 @@ begin
 end;
 
 // Array binding pattern: holes, вложенные patterns, defaults и rest.
+// EN: Array binding pattern: holes, nested patterns, defaults, and rest.
 function TJSParser.ParseArrayBindingPattern: TJSNode;
 var
   L, C: Integer;
@@ -573,6 +600,7 @@ begin
 end;
 
 // Object binding pattern: shorthand, computed keys, defaults и rest.
+// EN: Object binding pattern: shorthand, computed keys, defaults, and rest.
 function TJSParser.ParseObjectBindingPattern: TJSNode;
 var
   L, C, KL, KC: Integer;
@@ -638,6 +666,8 @@ end;
 
 // Преобразует expression-форму (array/object literal, assignment, spread)
 // в binding pattern. Используется для arrow-параметров и assignment patterns.
+// EN: Converts expression form (array/object literal, assignment, spread) to binding pattern. Used
+// EN: for arrow parameters and assignment patterns.
 function TJSParser.ConvertToPattern(ANode: TJSNode;
   AAllowMember: Boolean): TJSNode;
 var
@@ -697,6 +727,7 @@ begin
 end;
 
 // Собирает identifier-узлы binding pattern-а в порядке появления.
+// EN: Collects identifier nodes of binding pattern in order of appearance.
 procedure TJSParser.CollectBindingNames(ANode: TJSNode; ANames: TJSNodeList);
 var
   I: Integer;
@@ -724,6 +755,7 @@ begin
 end;
 
 // Простой parameter list — только identifiers без default/rest/patterns.
+// EN: Simple parameter list — identifiers only, no default/rest/patterns.
 function TJSParser.ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
 var
   I: Integer;
@@ -767,6 +799,8 @@ end;
 
 // FunctionDeclaration/FunctionExpression: имя, параметры и тело. Проверки
 // strict выполняются как при разборе имён, так и после тела (ValidateFunctionStrict).
+// EN: FunctionDeclaration/FunctionExpression: name, params, and body. Strict checks run both while
+// EN: parsing names and after body (ValidateFunctionStrict).
 function TJSParser.ParseFunction(AIsDeclaration: Boolean): TJSFunctionNode;
 var
   L, C: Integer;
@@ -826,6 +860,8 @@ end;
 
 // Тело функции имеет собственный strict-контекст и FInAllowed=True;
 // директива use strict внутри тела делает strict всю функцию.
+// EN: Function body has its own strict context and FInAllowed=True; use strict directive inside body
+// EN: makes the whole function strict.
 function TJSParser.ParseFunctionBody(
   AFunction: TJSFunctionNode): TJSBlockStatement;
 var
@@ -859,6 +895,8 @@ end;
 
 // Постпроверки strict-функции: запрет eval/arguments и reserved words в
 // имени/параметрах, а также дубликатов параметров.
+// EN: Post-checks for strict function: forbid eval/arguments and reserved words in name/params, and
+// EN: duplicate parameters.
 procedure TJSParser.ValidateFunctionStrict(AFunction: TJSFunctionNode);
 var
   I, J: Integer;
@@ -1145,6 +1183,8 @@ end;
 
 // for и for-in: при разборе init временно отключается 'in', чтобы
 // 'var x in y' не был принят за бинарный оператор; затем проверяется for-in.
+// EN: for and for-in: while parsing init 'in' is temporarily disabled so 'var x in y' is not parsed
+// EN: as binary operator; then for-in is checked.
 function TJSParser.ParseForStatement: TJSNode;
 var
   L, C: Integer;
@@ -1363,6 +1403,8 @@ end;
 
 // try/catch/finally: нужен хотя бы один из catch/finally; catch-параметр
 // проверяется как binding (strict).
+// EN: try/catch/finally: at least one of catch/finally is required; catch parameter is checked as
+// EN: binding (strict).
 function TJSParser.ParseTryStatement: TJSNode;
 var
   L, C: Integer;
@@ -1457,6 +1499,8 @@ end;
 
 // Цель присваивания — identifier или member expression; в strict нельзя
 // присваивать eval/arguments.
+// EN: Assignment target is identifier or member expression; in strict mode assigning to
+// EN: eval/arguments is forbidden.
 procedure TJSParser.CheckAssignmentTarget(ATarget: TJSNode);
 begin
   if not (ATarget.Kind in [nkIdentifier, nkMember, nkArrayLiteral,
@@ -1472,6 +1516,7 @@ begin
 end;
 
 // Преобразует expression-форму параметров `(a,b)` / `a` в список identifier.
+// EN: Converts expression-form params `(a,b)` / `a` into identifier list.
 procedure TJSParser.ArrowParamsFromExpression(AExpr: TJSNode;
   AParams: TJSNodeList);
 var
@@ -1512,6 +1557,7 @@ begin
 end;
 
 // Текущий токен — `=>`. AParams переходит во владение FunctionNode.
+// EN: Current token is `=>`. AParams ownership is transferred to FunctionNode.
 function TJSParser.ParseArrowBody(AParams: TJSNodeList; ALine,
   AColumn: Integer): TJSFunctionNode;
 var
@@ -1554,6 +1600,8 @@ begin
     Advance;
     // После `...` допустим только binding pattern; conditional-expression
     // достаточно для identifier/array/object без default.
+    // EN: After `...` only binding pattern is allowed; conditional-expression is enough for
+    // EN: identifier/array/object without default.
     Exit(Track(TJSSpreadExpression.Create(L, C,
       ParseConditionalExpression)));
   end;
@@ -1978,6 +2026,8 @@ end;
 // Первичные выражения и литералы. Если текущий токен '/' был распознан как
 // деление, но стоит в позиции выражения, он перечитывается как regexp через
 // RescanRegExp; FNext при этом сбрасывается.
+// EN: Primary expressions and literals. If current '/' token was recognized as division but stands in
+// EN: expression position, it is rescanned as regexp via RescanRegExp; FNext is reset.
 function TJSParser.ParsePrimaryExpression: TJSNode;
 var
   L, C: Integer;
@@ -2140,6 +2190,7 @@ begin
 end;
 
 // Template literal после backtick/`${`. ATag <> nil для tagged template.
+// EN: Template literal after backtick/`${`. ATag <> nil for tagged template.
 function TJSParser.ParseTemplateLiteral(ATag: TJSNode): TJSNode;
 var
   L, C: Integer;
@@ -2392,6 +2443,8 @@ begin
         Value := Track(TJSIdentifier.Create(KL, KC, KeyName));
         // CoverInitializedName: `{a = 1}` допустим только как pattern, но
         // expression parser не может знать контекст до `=>`/`=`.
+        // EN: CoverInitializedName: `{a = 1}` is allowed only as pattern, but expression parser cannot know
+        // EN: context before `=>`/`=` .
         if AcceptPunct('=') then
           Value := Track(TJSAssignmentExpression.Create(KL, KC, '=', Value,
             ParseAssignmentExpression));

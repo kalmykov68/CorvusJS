@@ -1,7 +1,12 @@
 program fs_test;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: fs_test — opt-in file extension check (M16).
+  Purpose: Enable/DisableFileSystem, sandbox/absolute/symlink, permissions,
+  sync fs.*, UTF-8, and re-enable after Disable. Works only with
+  temporary paths inside tests/.fs_tmp.}{$H+}
 
-{ fs_test — проверка opt-in файлового расширения M16.
+{ fs_test — проверка opt-in файлового расширения M16. / Opt-in filesystem extension tests.
+  EN: Enable/DisableFileSystem, sandbox checks, read/write/append, UTF-8 bytes, rename/copy/delete, listFiles/listDirs, JSON/state helpers.
   Назначение: Enable/DisableFileSystem, sandbox/absolute/symlink, права,
   sync fs.*, UTF-8 и повторное включение после Disable. Работает только с
   временными путями внутри tests/.fs_tmp. }

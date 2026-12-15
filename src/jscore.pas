@@ -1,12 +1,16 @@
 unit jscore;
 {$mode objfpc}{$H+}
 
-{ jscore — базовая объектная модель и значения JavaScript.
+{ jscore — базовая объектная модель и значения JavaScript. / Core JS object model and values.
   Назначение: TJSValue, TJSObject, свойства, прототипы, окружения, арена и
   конверсии ToPrimitive/ToString/ToNumber; фундамент для парсера, компилятора
   и VM. PropertyKey для канонического array index использует IntToStr вместо
   общего JSNumberToString. TJSArray хранит обычные индексы dense-списком и
   materialize-ит их в property map при descriptors/keys/for-in/freeze/seal.
+  EN: TJSValue/TJSObject/properties/prototypes/environments/arena and
+  ToPrimitive/ToString/ToNumber conversions; foundation for parser/compiler/VM.
+  PropertyKey uses IntToStr for canonical array indices. TJSArray stores normal
+  indices in a dense list and materializes them into property map on demand.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSEnv разрешают имена динамически, а per-heap TJSNameTable выдаёт стабильные
@@ -24,6 +28,8 @@ uses
 const
   // Выше этого индекса/длины dense-хранилище не создаётся: разреженные
   // массивы остаются в property map.
+  // EN: Above this index/length dense storage is not created: sparse arrays remain in the property
+  // EN: map.
   JSDenseArrayMaxLength = 65536;
 
 type
@@ -386,6 +392,8 @@ type
 
   // Единая таблица имён heap-а: UnicodeString -> стабильный NameId.
   // Нужна для сравнения bindings по integer и для обратного NameId -> строка.
+  // EN: Unified heap name table: UnicodeString -> stable NameId. Needed for integer binding
+  // EN: comparison and reverse NameId -> string.
   TJSNameTable = class
   private
     FEntries: TList;
@@ -438,6 +446,7 @@ type
     FObject: TJSObject;
     FMark: Boolean;
     // Увеличивается при add/delete binding-а; инвалидирует кэш Reference.
+    // EN: Incremented on binding add/delete; invalidates Reference cache.
     FVersion: Integer;
   public
     constructor CreateDeclarative(AHeap: TJSHeap; AOuter: TJSEnv);
@@ -638,6 +647,7 @@ function JSHasOwnFunction(const AObject: TJSObject;
 implementation
 
 // ES5 WhiteSpace + LineTerminator; используется trim и ToNumber.
+// EN: ES5 WhiteSpace + LineTerminator; used by trim and ToNumber.
 function JSIsWhitespaceChar(C: WideChar): Boolean;
 begin
   Result := (C = #9) or (C = #10) or (C = #11) or (C = #12) or (C = #13) or
@@ -661,6 +671,8 @@ end;
 
 // ES5 требует фиксированную запись для диапазона 1e-6..1e21; RTL может вернуть
 // экспоненциальную форму, поэтому разворачиваем её вручную.
+// EN: ES5 requires fixed notation for range 1e-6..1e21; RTL may return exponential form, so we
+// EN: expand it manually.
 function ExpandExponential(const AText: AnsiString): UnicodeString;
 var
   P, EPos, DotPos, ExpVal, I: Integer;
@@ -711,6 +723,8 @@ end;
 
 // Приводим экспоненту к виду ES5: строчная 'e', обязательный знак и без
 // ведущих нулей в показателе.
+// EN: Normalize exponent to ES5 form: lowercase 'e', mandatory sign, and no leading zeros in
+// EN: exponent.
 function JSFormatExponent(const AText: AnsiString): UnicodeString;
 var
   EPos, I: Integer;
@@ -738,6 +752,8 @@ end;
 
 // Округление decimal-digits до ADigitsCount значащих цифр; AExp — экспонента
 // первой цифры. При переносе 99..9 → 1 и AExp увеличивается.
+// EN: Round decimal digits to ADigitsCount significant digits; AExp is exponent of first digit.
+// EN: On carry 99..9 -> 1, AExp is incremented.
 procedure RoundDecimalDigits(var ADigits: AnsiString; ADigitsCount: Integer;
   var AExp: Integer);
 var
@@ -787,6 +803,8 @@ end;
 // RTL печатает subnormal с минимум двумя значащими цифрами. Пробуем более
 // короткие округления и берём первую запись, которая round-trip-ится в тот же
 // Double (например, 4.9e-324 → 5e-324).
+// EN: RTL prints subnormal with at least two significant digits. Try shorter roundings and take
+// EN: first representation that round-trips to the same Double (e.g. 4.9e-324 -> 5e-324).
 function ShortenSubnormal(const AValue: Double; const AText: AnsiString;
   const AFS: TFormatSettings): AnsiString;
 var
@@ -822,6 +840,8 @@ end;
 // Подбираем минимальное число значащих цифр, которое перечитывается в тот же
 // Double (round-trip), затем выбираем фиксированную или экспоненциальную форму
 // по порогам ES5.
+// EN: Pick minimal number of significant digits that round-trips to the same Double, then choose
+// EN: fixed or exponential form by ES5 thresholds.
 function JSNumberToString(const N: Double): UnicodeString;
 var
   FS: TFormatSettings;
@@ -852,6 +872,7 @@ begin
       Break;
   end;
   // subnormal: RTL-строка длиннее кратчайшей round-trip записи.
+  // EN: subnormal: RTL string is longer than shortest round-trip representation.
   if Abs(N) < 2.2250738585072014e-308 then
   begin
     if N < 0 then
@@ -890,6 +911,8 @@ end;
 
 // ToNumber для строк: trim, Infinity, hex-литерал и десятичная запись с точкой.
 // Пустая строка даёт 0, некорректный текст — NaN.
+// EN: ToNumber for strings: trim, Infinity, hex literal, and decimal notation with dot. Empty
+// EN: string gives 0, invalid text gives NaN.
 function JSStringToNumber(const S: UnicodeString): Double;
 var
   T: UnicodeString;
@@ -929,6 +952,8 @@ end;
 
 // Канонический индекс массива: только десятичные цифры без ведущих нулей,
 // в диапазоне 0..2^32-2 (ES5 Array index).
+// EN: Canonical array index: decimal digits only without leading zeros, in range 0..2^32-2 (ES5
+// EN: Array index).
 function JSIsSymbolKey(const AName: UnicodeString): Boolean;
 begin
   Result := (Length(AName) >= 9) and (Copy(AName, 1, 9) = '@@symbol:');
@@ -961,6 +986,7 @@ begin
 end;
 
 // Проверка «собственное data-свойство является функцией» без обхода прототипов.
+// EN: Check "own data property is a function" without prototype traversal.
 function JSHasOwnFunction(const AObject: TJSObject;
   const AName: UnicodeString): Boolean;
 var
@@ -972,6 +998,8 @@ end;
 
 // Вызов функции из объектной модели (getter/setter/ToPrimitive) с одним
 // необязательным аргументом; ошибки JS пробрасываются как EJSThrow.
+// EN: Call function from object model (getter/setter/ToPrimitive) with one optional argument; JS
+// EN: errors are rethrown as EJSThrow.
 function CallJSFunction(AFunction: TJSValue; const AThis: TJSValue;
   AArg: TJSValue; AHasArg: Boolean): TJSValue;
 var
@@ -990,6 +1018,7 @@ begin
 end;
 
 // FNV-1a по кодовым единицам UTF-16; используется только для выбора bucket-а.
+// EN: FNV-1a over UTF-16 code units; used only for bucket selection.
 function JSHashString(const S: UnicodeString): Cardinal;
 var
   I: Integer;
@@ -1055,6 +1084,8 @@ end;
 
 // Удваиваем buckets при load factor 2.0. Идентификаторы уже выданных имён
 // не меняются: entries остаются в исходном порядке.
+// EN: Double buckets at load factor 2.0. IDs of already issued names do not change: entries
+// EN: remain in original order.
 procedure TJSNameTable.Rehash;
 var
   NewBuckets: TList;
@@ -1077,6 +1108,7 @@ begin
 end;
 
 // Id начинается с 1; 0 зарезервирован как «нет имени».
+// EN: Id starts at 1; 0 is reserved as "no name".
 function TJSNameTable.InternName(const AName: UnicodeString): Integer;
 var
   E: TJSNameEntry;
@@ -1171,6 +1203,7 @@ begin
 end;
 
 // ToBoolean по таблице ES5: false для undefined/null/±0/NaN/пустой строки.
+// EN: ToBoolean by ES5 table: false for undefined/null/±0/NaN/empty string.
 function TJSValue.ToBoolean: Boolean;
 begin
   CheckAlive;
@@ -1246,6 +1279,7 @@ end;
 
 // Для объектов единственный нетривиальный случай — DefaultValue; примитивы
 // возвращаются как есть.
+// EN: For objects the only non-trivial case is DefaultValue; primitives are returned as-is.
 function TJSValue.ToPrimitive(AHint: TJSValueKind): TJSValue;
 begin
   CheckAlive;
@@ -1277,6 +1311,9 @@ end;
 // Внутренний ключ свойства: у Symbol уникальный строковый ключ.
 // Канонический array index (целое 0..2^32-2) форматируется напрямую:
 // общий JSNumberToString делает до 17 FloatToStrF round-trip-ов на число.
+// EN: Internal property key: Symbol has a unique string key. Canonical array index (integer
+// EN: 0..2^32-2) is formatted directly: generic JSNumberToString does up to 17 FloatToStrF
+// EN: round-trips per number.
 function TJSValue.PropertyKey: UnicodeString;
 var
   Index: Int64;
@@ -1300,6 +1337,8 @@ end;
 
 // VM-stack: индексы уже проверены вызывающим кодом, поэтому List^ избегает
 // CheckIndex/Get на каждой инструкции.
+// EN: VM stack: indices are already checked by caller, so List^ avoids CheckIndex/Get on every
+// EN: instruction.
 function TJSValueList.ValueAt(AIndex: Integer): TJSValue; inline;
 begin
   Result := TJSValue(List^[AIndex]);
@@ -1479,6 +1518,8 @@ end;
 
 // Удваиваем число buckets при превышении load factor 2.0. Порядок свойств
 // хранится отдельно в FOrder и при rehash не меняется.
+// EN: Double bucket count when load factor exceeds 2.0. Property order is stored separately in
+// EN: FOrder and does not change on rehash.
 procedure TJSPropertyMap.Rehash;
 var
   NewBuckets: TList;
@@ -1503,6 +1544,8 @@ end;
 
 // Вставка/замена свойства. При замене старый TJSProperty освобождается;
 // TJSPropertyMap владеет объектами свойств.
+// EN: Insert/replace property. On replacement old TJSProperty is freed; TJSPropertyMap owns
+// EN: property objects.
 procedure TJSPropertyMap.Put(AProperty: TJSProperty);
 var
   Existing: TJSProperty;
@@ -1533,6 +1576,8 @@ end;
 
 // Удаляем свойство из bucket-а и упорядоченного списка; значение свойства
 // (TJSValue) не освобождается — им владеет GC.
+// EN: Remove property from bucket and ordered list; property value (TJSValue) is not freed — GC
+// EN: owns it.
 procedure TJSPropertyMap.Delete(const AName: UnicodeString);
 var
   Existing: TJSProperty;
@@ -1581,6 +1626,7 @@ begin
 end;
 
 // GC обходит прототип и все значения/аксессоры свойств.
+// EN: GC traverses prototype and all property values/accessors.
 procedure TJSObject.TraceChildren(AHeap: TJSHeap);
 var
   I: Integer;
@@ -1607,6 +1653,8 @@ end;
 
 // Базовый объект не имеет отдельного dense-хранилища. TJSArray
 // materialize-ит элементы перед выдачей property map для инспекции.
+// EN: Base object has no separate dense storage. TJSArray materializes elements before exposing
+// EN: property map for inspection.
 function TJSObject.GetProperties: TJSPropertyMap;
 begin
   Result := FProperties;
@@ -1614,6 +1662,8 @@ end;
 
 // [[Prototype]], видимый для Object.getPrototypeOf; exotic-объекты могут
 // скрывать внутренний prototype (arguments).
+// EN: [[Prototype]] visible to Object.getPrototypeOf; exotic objects may hide internal prototype
+// EN: (arguments).
 function TJSObject.VisiblePrototype: TJSObject;
 begin
   Result := FPrototype;
@@ -1627,6 +1677,9 @@ end;
 // Упрощённый [[DefineOwnProperty]] для data-дескриптора: учитывает
 // non-configurable/non-writable и запрет расширения, но не реализует все
 // тонкости ES5-переходов (см. §22).
+// EN: Simplified [[DefineOwnProperty]] for data descriptor: handles
+// EN: non-configurable/non-writable and extensibility prohibition, but does not implement all
+// EN: ES5 transition nuances (see §22).
 function TJSObject.DefineDataProperty(const AName: UnicodeString;
   AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
 var
@@ -1661,6 +1714,8 @@ end;
 
 // Accessor-дескриптор: getter/setter должны быть функциями или nil;
 // non-configurable свойство переопределить нельзя.
+// EN: Accessor descriptor: getter/setter must be functions or nil; non-configurable property
+// EN: cannot be redefined.
 function TJSObject.DefineAccessorProperty(const AName: UnicodeString;
   AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
 var
@@ -1689,6 +1744,8 @@ end;
 
 // Поиск свойства по цепочке прототипов. Data-свойство возвращается напрямую,
 // accessor-свойство вызывает getter с исходным объектом в качестве this.
+// EN: Property lookup along prototype chain. Data property is returned directly, accessor
+// EN: property calls getter with original object as this.
 function TJSObject.Get(const AName: UnicodeString): TJSValue;
 var
   P: TJSProperty;
@@ -1716,6 +1773,8 @@ end;
 
 // Присваивание по правилам ES5: writable data-свойство, setter в прототипе,
 // либо создание нового свойства у extensible-объекта.
+// EN: Assignment by ES5 rules: writable data property, setter in prototype, or creation of a new
+// EN: property on extensible object.
 procedure TJSObject.Put(const AName: UnicodeString; AValue: TJSValue;
   AThrow: Boolean);
 var
@@ -1747,6 +1806,8 @@ begin
   begin
     // Dense data-свойство прототипа ведёт себя как обычное writable data:
     // создаём собственное свойство у extensible-получателя.
+    // EN: Dense data property of prototype behaves like ordinary writable data: create own property
+    // EN: on extensible receiver.
     if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Break;
     P := C.FProperties.Find(AName);
@@ -1762,6 +1823,7 @@ begin
       end;
       // Унаследованное non-writable data-свойство блокирует создание
       // собственного свойства при присваивании.
+      // EN: Inherited non-writable data property blocks creation of own property on assignment.
       if not P.Writable then
       begin
         if AThrow then
@@ -1783,6 +1845,8 @@ end;
 
 // Как Get, но accessor получает явный receiver (нужно для super: getter
 // должен видеть this производного объекта, а не home prototype).
+// EN: Like Get, but accessor receives explicit receiver (needed for super: getter must see derived
+// EN: object this, not home prototype).
 function TJSObject.GetWithReceiver(const AName: UnicodeString;
   const AReceiver: TJSValue): TJSValue;
 var
@@ -1811,6 +1875,8 @@ end;
 
 // [[Set]] с явным receiver (super): accessor вызывается с receiver, writable
 // data создаёт/меняет собственное свойство receiver.
+// EN: [[Set]] with explicit receiver (super): accessor is called with receiver, writable data
+// EN: creates/changes own property of receiver.
 function TJSObject.SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
   const AReceiver: TJSValue; AThrow: Boolean): Boolean;
 var
@@ -1876,6 +1942,8 @@ end;
 
 // delete удаляет только собственное configurable-свойство; non-configurable
 // свойство остаётся, а в strict-режиме даёт TypeError.
+// EN: delete removes only own configurable property; non-configurable property remains, and in strict
+// EN: mode gives TypeError.
 function TJSObject.DeleteProperty(const AName: UnicodeString;
   AThrow: Boolean): Boolean;
 var
@@ -1896,6 +1964,8 @@ end;
 
 // ToPrimitive для объекта: valueOf/toString в порядке, зависящем от hint;
 // если оба вернули объект — TypeError.
+// EN: ToPrimitive for object: valueOf/toString in hint-dependent order; if both return object —
+// EN: TypeError.
 function TJSObject.DefaultValue(AHint: TJSValueKind): TJSValue;
 var
   Method: TJSValue;
@@ -1930,6 +2000,8 @@ end;
 
 // ES5 String/Number/Boolean wrappers хранят primitive value внутри объекта и
 // переопределяют ToPrimitive, иначе valueOf/toString рекурсивно вызывают себя.
+// EN: ES5 String/Number/Boolean wrappers store primitive value inside object and override
+// EN: ToPrimitive, otherwise valueOf/toString call themselves recursively.
 constructor TJSStringObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
   const AValue: UnicodeString);
 begin
@@ -1941,6 +2013,7 @@ function TJSStringObject.DefaultValue(AHint: TJSValueKind): TJSValue;
 begin
   // Обычный ToPrimitive: пользовательские valueOf/toString должны иметь
   // приоритет над внутренним [[StringData]].
+  // EN: Ordinary ToPrimitive: user valueOf/toString must have priority over internal [[StringData]].
   Result := inherited DefaultValue(AHint);
 end;
 
@@ -1965,6 +2038,8 @@ end;
 
 // Объект всегда truthy, даже new Boolean(false); внутреннее значение читают
 // Boolean.prototype.toString/valueOf через свойство Value.
+// EN: Object is always truthy, even new Boolean(false); internal value is read by
+// EN: Boolean.prototype.toString/valueOf via Value property.
 function TJSBooleanObject.ToBoolean: Boolean;
 begin
   Result := True;
@@ -1977,6 +2052,8 @@ end;
 
 // Hook для exotic-объектов после изменения собственного свойства. Базовый
 // объект ничего не делает; arguments разрывает/обновляет parameter map.
+// EN: Hook for exotic objects after own property change. Base object does nothing; arguments
+// EN: breaks/updates parameter map.
 procedure TJSObject.PropertyDefined(const AName: UnicodeString;
   const AValue: TJSValue; AIsAccessor: Boolean);
 begin
@@ -1995,6 +2072,8 @@ end;
 
 // Прототипы разделяются функциями и константами; Release освобождает объект
 // только когда исчезла последняя ссылка.
+// EN: Prototypes are shared by functions and constants; Release frees object only when last reference
+// EN: disappears.
 procedure TJSFunctionCode.AddRef;
 begin
   Inc(FRefCount);
@@ -2045,6 +2124,8 @@ end;
 
 // Script-функция удерживает прототип refcount-ом и получает собственный
 // prototype-объект; FEnv — замыкание на момент создания.
+// EN: Script function holds prototype by refcount and gets its own prototype object; FEnv is closure
+// EN: at creation time.
 constructor TJSFunction.CreateScript(AHeap: TJSHeap; APrototype: TJSObject;
   AProto: TJSFunctionCode; AEnv: TJSEnv; AStrict: Boolean;
   AIsArrow: Boolean; AIsMethod: Boolean);
@@ -2104,6 +2185,8 @@ end;
 
 // Bound-функция хранит цель и связанные аргументы в трассируемых полях;
 // отдельного нативного TBoundFunction больше нет.
+// EN: Bound function stores target and bound args in traceable fields; there is no separate native
+// EN: TBoundFunction anymore.
 constructor TJSFunction.CreateBound(AHeap: TJSHeap; ATarget: TJSFunction;
   const AThis: TJSValue; AArgs: TJSValueList);
 var
@@ -2157,6 +2240,7 @@ begin
 end;
 
 // Корни функции: окружение замыкания, константы прототипа и bound-поля.
+// EN: Function roots: closure environment, prototype constants, and bound fields.
 procedure TJSFunction.TraceChildren(AHeap: TJSHeap);
 var
   I: Integer;
@@ -2185,6 +2269,8 @@ end;
 
 // Native/bound вызовы выполняются под native-depth, поэтому GC не может
 // прервать callback; script-вызов уходит в TJSFunctionHost.
+// EN: Native/bound calls run under native-depth, so GC cannot interrupt callback; script call goes to
+// EN: TJSFunctionHost.
 function TJSFunction.Call(const AThis: TJSValue;
   AArgs: TJSValueList): TJSValue;
 var
@@ -2235,6 +2321,8 @@ end;
 
 // Конструктор создаёт объект с prototype функции и вызывает Call; bound
 // делегирует конструктору цели.
+// EN: Constructor creates object with function prototype and calls Call; bound delegates to target
+// EN: constructor.
 function TJSFunction.Construct(AArgs: TJSValueList): TJSValue;
 var
   ProtoVal: TJSValue;
@@ -2302,6 +2390,8 @@ end;
 
 // Dense -> sparse: переносим существующие элементы в property map. Holes
 // остаются отсутствующими свойствами, length не меняется.
+// EN: Dense -> sparse: move existing elements to property map. Holes remain absent properties, length
+// EN: does not change.
 procedure TJSArray.MaterializeElements;
 var
   I: Integer;
@@ -2331,6 +2421,8 @@ end;
 
 // Используется TJSArguments: arguments имеет собственные mapped-индексы и
 // не должен попадать в dense-путь TJSArray.
+// EN: Used by TJSArguments: arguments has its own mapped indices and must not go through TJSArray
+// EN: dense path.
 procedure TJSArray.DisableDenseStorage;
 begin
   MaterializeElements;
@@ -2353,6 +2445,7 @@ begin
 end;
 
 // Возвращает iterator для Array/String/array-like по внутреннему Symbol.iterator.
+// EN: Returns iterator for Array/String/array-like by internal Symbol.iterator.
 function TJSHeap.NewArrayIterator(const ATarget: TJSValue): TJSObject;
 var
   Iter: TJSArrayIterator;
@@ -2411,6 +2504,7 @@ begin
       if Iter.Target.IsString then
       begin
         // String iterator выдаёт code points, а не отдельные UTF-16 units.
+        // EN: String iterator yields code points, not individual UTF-16 units.
         if (Iter.Index + 1 < Len) and
           (Ord(Iter.Target.StringValue[Iter.Index + 1]) >= $D800) and
           (Ord(Iter.Target.StringValue[Iter.Index + 1]) <= $DBFF) and
@@ -2492,6 +2586,8 @@ begin
     begin
       // Существующий индекс может быть accessor-свойством (defineProperty):
       // обычный Put соблюдает дескриптор и вызывает setter.
+      // EN: Existing index may be an accessor property (defineProperty): ordinary Put respects descriptor
+      // EN: and calls setter.
       if GetOwnProperty(AName) <> nil then
       begin
         inherited Put(AName, AValue, AThrow);
@@ -2505,6 +2601,8 @@ begin
   end;
   // Неиндексное свойство после dense-элементов materialize-им, чтобы
   // сохранить порядок индексов перед строковыми свойствами.
+  // EN: Non-index property after dense elements forces materialization to preserve index order before
+  // EN: string properties.
   if FDense and (FElements <> nil) and (FElements.Count > 0) then
     MaterializeElements;
   inherited Put(AName, AValue, AThrow);
@@ -2552,6 +2650,7 @@ begin
 end;
 
 // Проверка собственного dense-индекса для поиска по цепочке прототипов.
+// EN: Check own dense index for prototype-chain lookup.
 function TJSArray.TryGetDenseIndex(const AName: UnicodeString;
   out AValue: TJSValue): Boolean;
 var
@@ -2664,6 +2763,9 @@ end;
 // ES5 ArraySetLength: при уменьшении идём от старших индексов вниз. Если
 // встречается non-configurable индекс, удаляются только элементы выше него,
 // length фиксируется на badIndex+1, затем AThrow решает — бросить TypeError.
+// EN: ES5 ArraySetLength: when shrinking go from higher indices down. If a non-configurable index is
+// EN: found, only elements above it are deleted, length is fixed to badIndex+1, then AThrow decides
+// EN: whether to throw TypeError.
 procedure TJSArray.SetLengthValue(const AValue: TJSValue; AThrow: Boolean);
 var
   N: Double;
@@ -2678,6 +2780,7 @@ begin
   U := Cardinal(Trunc(N));
   // Верхняя граница 2^32-1 проверяется явно: приведение к Cardinal не должно
   // проскочить при переполнении.
+  // EN: Upper bound 2^32-1 is checked explicitly: cast to Cardinal must not slip through on overflow.
   if (N < 0) or (N > 4294967295.0) or (Double(U) <> N) then
     raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
   NewLen := Int64(U);
@@ -2823,6 +2926,9 @@ end;
 // Индекс сортируется по NameId только при переходе через порог, дальше
 // поддержание идёт вставкой. Это важно для CreateMutableBinding: он вызывает
 // Find перед каждым Add, и ленивая перестройка была бы O(n^2 log n).
+// EN: Index is sorted by NameId only when crossing threshold, then maintained by insertion. Important
+// EN: for CreateMutableBinding: it calls Find before each Add, and lazy rebuild would be O(n^2 log
+// EN: n).
 procedure TJSBindingList.BuildIndex;
 var
   I: Integer;
@@ -2962,6 +3068,7 @@ begin
 end;
 
 // Окружение удерживает внешнюю цепочку, объект with/global и значения binding-ов.
+// EN: Environment holds outer chain, with/global object, and binding values.
 procedure TJSEnv.Trace(AHeap: TJSHeap);
 var
   I: Integer;
@@ -3010,6 +3117,9 @@ end;
 // Разрешение по цепочке Outer с возвратом найденного declarative binding-а.
 // Для object-env (global/with) ABinding = nil: вызывающий работает через
 // BindingObject. Это убирает повторный Find после ResolveBinding.
+// EN: Resolve along Outer chain returning found declarative binding. For object-env (global/with)
+// EN: ABinding = nil: caller works via BindingObject. This removes repeated Find after
+// EN: ResolveBinding.
 function TJSEnv.ResolveBindingEx(AId: Integer;
   out ABinding: TJSBinding): TJSEnv;
 var
@@ -3052,6 +3162,8 @@ end;
 
 // Чтение binding-а с учётом object-env (глобальный объект/with) и
 // неинициализированных переменных (TDZ/hoisting).
+// EN: Read binding considering object-env (global object/with) and uninitialized variables
+// EN: (TDZ/hoisting).
 function TJSEnv.GetBindingValueId(AId: Integer; AStrict: Boolean): TJSValue;
 var
   E: TJSEnv;
@@ -3091,6 +3203,8 @@ end;
 
 // Чтение/запись именно в этом environment record (Reference уже сохранён).
 // Нужно для with/eval: повторный ResolveBinding мог бы выбрать другой binding.
+// EN: Read/write exactly in this environment record (Reference is already captured). Needed for
+// EN: with/eval: repeated ResolveBinding could select another binding.
 function TJSEnv.GetResolvedBindingValueId(AId: Integer;
   AStrict: Boolean): TJSValue;
 var
@@ -3157,6 +3271,8 @@ end;
 
 // Присваивание в найденный binding; для object-env используется Put, для
 // отсутствующего имени — глобальный объект (non-strict) или ReferenceError.
+// EN: Assignment to found binding; for object-env uses Put, for missing name — global object
+// EN: (non-strict) or ReferenceError.
 procedure TJSEnv.SetMutableBindingId(AId: Integer; AValue: TJSValue;
   AStrict: Boolean);
 var
@@ -3242,6 +3358,8 @@ end;
 
 // Возвращает существующий binding или создаёт неинициализированный; значение
 // появляется позже (hoisting/параметры/var).
+// EN: Returns existing binding or creates uninitialized one; value appears later
+// EN: (hoisting/params/var).
 function TJSEnv.CreateMutableBindingId(AId: Integer;
   ADeletable: Boolean): TJSBinding;
 var
@@ -3269,6 +3387,7 @@ begin
 end;
 
 // Инициализация lexical binding в точке let/const объявления.
+// EN: Initialization of lexical binding at let/const declaration point.
 procedure TJSEnv.InitializeBindingId(AId: Integer; AValue: TJSValue);
 var
   B: TJSBinding;
@@ -3389,6 +3508,8 @@ end;
 
 // Уникальный идентификатор private-класса в пределах heap: нужен для
 // непересекающихся storage/brand-ключей разных классов и компиляций.
+// EN: Unique private-class identifier within heap: needed for non-colliding storage/brand keys of
+// EN: different classes and compilations.
 function TJSHeap.NewPrivateId: Int64;
 begin
   Inc(FNextPrivateId);
@@ -3424,6 +3545,9 @@ end;
 // в безопасной точке VM или вручную.
 // Пока выполняется нативный callback (включая геттеры/сеттеры и builtins),
 // сборка запрещена: его временные TJSValue не перечислены в корнях VM.
+// EN: Allocation counter sets adaptive threshold; collection runs only at VM safe point or manually.
+// EN: While native callback runs (including getters/setters and builtins), GC is forbidden: its
+// EN: temporary TJSValues are not enumerated in VM roots.
 procedure TJSHeap.EnterNative;
 begin
   Inc(FNativeDepth);
@@ -3451,6 +3575,8 @@ end;
 
 // Приблизительный учёт JS-heap: значения/строки, env, свойства, bindings и
 // dense-слоты. Байт-код и host-память сюда не входят.
+// EN: Approximate JS-heap accounting: values/strings, envs, properties, bindings, and dense slots.
+// EN: Bytecode and host memory are not included.
 function TJSHeap.EstimateValueMemory(AValue: TJSValue): Int64;
 begin
   Result := AValue.InstanceSize + 64;
@@ -3541,6 +3667,8 @@ end;
 
 // Примитивы переиспользуются из free-list: это снижает churn аллокатора,
 // но kind и строковое поле обязательно сбрасываются.
+// EN: Primitives are reused from free-list: this reduces allocator churn, but kind and string field
+// EN: must be reset.
 function TJSHeap.NewNumber(const AValue: Double): TJSValue;
 begin
   Result := FFreeValues.PopValue;
@@ -3645,6 +3773,7 @@ end;
 
 // Примитив только помечается, объект дополнительно ставится в worklist для
 // обхода его детей.
+// EN: Primitive is only marked; object is also put into worklist to traverse its children.
 procedure TJSHeap.MarkValue(AValue: TJSValue);
 begin
   if (AValue = nil) or AValue.FMark then
@@ -3655,6 +3784,7 @@ begin
 end;
 
 // Окружения обходятся отдельным worklist-ом: у них нет Kind-а TJSValue.
+// EN: Environments are traversed by a separate worklist: they have no TJSValue Kind.
 procedure TJSHeap.MarkEnv(AEnv: TJSEnv);
 begin
   if (AEnv = nil) or AEnv.FMark then
@@ -3664,6 +3794,7 @@ begin
 end;
 
 // Фиксированные корни heap и значения, защищённые хостом через Protect.
+// EN: Fixed heap roots and values protected by host via Protect.
 procedure TJSHeap.MarkFixedRoots;
 var
   I: Integer;
@@ -3690,6 +3821,8 @@ end;
 
 // Обход продолжается, пока оба worklist-а не опустеют: TraceChildren и
 // TJSEnv.Trace могут добавлять новые значения и окружения.
+// EN: Traversal continues while both worklists are non-empty: TraceChildren and TJSEnv.Trace may add
+// EN: new values and environments.
 procedure TJSHeap.ProcessMarkWork;
 var
   V: TJSValue;
@@ -3712,6 +3845,8 @@ end;
 
 // Уплотняет арену. Неживые примитивы уходят в ограниченный free-list,
 // объекты и окружения освобождаются деструкторами.
+// EN: Compacts arena. Dead primitives go to bounded free-list, objects and environments are freed by
+// EN: destructors.
 function TJSHeap.Sweep: Int64;
 var
   I, WritePos: Integer;
@@ -3798,6 +3933,8 @@ end;
 
 // Защита — обычный GC-корень; токен уникален и снимается только своим
 // Unprotect, поэтому вложенные защиты независимы.
+// EN: Protection is a regular GC root; token is unique and removed only by its own Unprotect, so
+// EN: nested protections are independent.
 function TJSHeap.Protect(AValue: TJSValue): Int64;
 var
   Entry: TJSProtection;
@@ -3831,6 +3968,8 @@ end;
 
 // Полная stop-the-world сборка. После sweep порог пересчитывается от числа
 // выживших, чтобы не сканировать слишком часто при большом живом графе.
+// EN: Full stop-the-world collection. After sweep threshold is recalculated from survivor count to
+// EN: avoid scanning too often on large live graph.
 function TJSHeap.CollectGarbage: Int64;
 var
   Live, I: Integer;
@@ -3843,6 +3982,8 @@ begin
     FMarkEnvs.Clear;
     // Сбрасываем возможные метки от прерванной/предыдущей сборки, чтобы
     // достижимость считалась с нуля.
+    // EN: Reset possible marks from interrupted/previous collection so reachability is computed from
+    // EN: scratch.
     for I := 0 to FValues.Count - 1 do
       FValues.ValueAt(I).FMark := False;
     for I := 0 to FEnvs.Count - 1 do

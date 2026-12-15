@@ -8,7 +8,16 @@ unit jsbuiltins;
   Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
   чтобы все функции наследовали call/apply/toString.
-  Связи: вызывается jsengine до jsstdlib/jsjson/jsdate/jsregex. }
+  Связи: вызывается jsengine до jsstdlib/jsjson/jsdate/jsregex.
+
+  EN: jsbuiltins — base built-in objects and prototypes.
+  Purpose: creates Object.prototype, Function.prototype, Array.prototype,
+  Object/Array/Function/Error constructors and minimal methods (toString,
+  valueOf, hasOwnProperty, generic push/pop/join, isArray, print).
+  Design: TJSBuiltins receives heap/global/env and creates native closure
+  functions; order matters: Function.prototype is created before Object methods so
+  all functions inherit call/apply/toString.
+  Links: called by jsengine before jsstdlib/jsjson/jsdate/jsregex. }
 
 interface
 
@@ -94,6 +103,7 @@ begin
 end;
 
 // Методы прототипов: writable, non-enumerable, configurable.
+// EN: Prototype methods: writable, non-enumerable, configurable.
 procedure TJSBuiltins.DefineMethod(AObject: TJSObject; const AName: AnsiString;
   ACallback: TJSFunctionCallback; ALength: Integer);
 var
@@ -112,6 +122,8 @@ end;
 
 // Создаёт native-конструктор, связывает его с prototype и ставит обратный
 // constructor на прототип.
+// EN: Creates a native constructor, links it with prototype, and sets reverse constructor on the
+// EN: prototype.
 function TJSBuiltins.NewConstructor(const AName: AnsiString;
   ACallback: TJSFunctionCallback; APrototype: TJSObject;
   ALength: Integer): TJSFunction;
@@ -136,12 +148,15 @@ begin
   DefineMethod(Proto, 'toString', @ErrorToString, 0);
   Fn := NewConstructor(AName, @ErrorConstructor, Proto, 1);
   // Конструкторы подтипов наследуют от Error (ES5 15.11.3).
+  // EN: Subtype constructors inherit from Error (ES5 15.11.3).
   Fn.Prototype := AParentCtor;
   DefineGlobal(AName, Fn, True);
 end;
 
 // Порядок критичен: сначала Object.prototype и Function.prototype, затем
 // методы Object и только потом конструкторы остальных встроенных объектов.
+// EN: Order is critical: first Object.prototype and Function.prototype, then Object methods, and
+// EN: only then constructors of remaining built-ins.
 procedure TJSBuiltins.Setup;
 var
   ObjProto, ArrProto, ErrProto: TJSObject;
@@ -229,6 +244,7 @@ begin
 end;
 
 // ES5 ToObject для Object.prototype методов; null/undefined дают TypeError.
+// EN: ES5 ToObject for Object.prototype methods; null/undefined throw TypeError.
 function TJSBuiltins.ToObjectValue(const AValue: TJSValue): TJSObject;
 begin
   if AValue.IsObject then
@@ -299,6 +315,7 @@ begin
   if AArgs.Count > 0 then
   begin
     // length массива — собственное экзотическое свойство, не хранится в карте.
+    // EN: Array length is an own exotic property, not stored in the property map.
     if (Obj is TJSArray) and Obj.IsArrayObject and
       (AArgs.ValueAt(0).ToString = 'length') then
       Result := FHeap.TrueValue

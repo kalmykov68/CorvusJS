@@ -1,7 +1,11 @@
 program host_test;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: host_test — Pascal object API check (M12).
+  Purpose: manual TObject property/method registration, extracted method,
+  read-only/delete, DetachObject, BindPublished via RTTI, and value factory.}{$H+}
 
-{ host_test — проверка API Pascal-объектов (M12).
+{ host_test — проверка API Pascal-объектов (M12). / Pascal-object API tests.
+  EN: Manual TObject property/method registration, native-object extraction, GC root behavior, per-engine isolation.
   Назначение: ручная регистрация свойств/методов TObject, извлечённый метод,
   read-only/delete, DetachObject, BindPublished через RTTI и value factory. }
 

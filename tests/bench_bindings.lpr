@@ -1,7 +1,18 @@
 program bench_bindings;
-{$mode objfpc}{$H+}
+{$mode objfpc
+  EN: Diagnostic benchmark for name-resolution cost.
+  Purpose: separate binding lookup from VM/GC and compare storage variants:
+  linear list by string, linear by NameId, sorted index by NameId, and hash
+  by NameId. Also measures current TJSBindingList and TJSEnv
+  (ResolveBinding/GetBindingValue/SetMutableBinding), and environment build cost.
 
-{ Диагностический benchmark стоимости разрешения имён.
+  Benchmark is not part of run_tests.sh and does not change the engine. Run:
+    ./tests/bench_bindings            — synthetic measurements only;
+    ./tests/bench_bindings js         — old JS-level baseline.
+  Output is TSV suitable for saving to tmp/ and later analysis.}{$H+}
+
+{ Диагностический benchmark стоимости разрешения имён. / Name-resolution cost benchmark.
+  EN: Separates binding lookup cost from VM/GC and compares global-environment storage variants.
   Назначение: отделить lookup binding-ов от VM/GC и сравнить варианты
   хранения: линейный список по строке, линейный по NameId, sorted-index по
   NameId и hash по NameId. Дополнительно замеряется текущий TJSBindingList и
@@ -153,6 +164,8 @@ end;
 
 // Предварительное интернирование имён: реальный bytecode-путь получает
 // готовый NameId, поэтому env-замеры не должны включать InternName на каждый
+// EN: Pre-intern names: real bytecode path gets ready NameId, so env measurements must not
+// EN: include InternName per lookup.
 // CreateMutableBinding.
 function MakeNameIds(AHeap: TJSHeap; ACount: Integer): TList;
 var
@@ -549,6 +562,8 @@ end;
 
 // Автокалибровка: выполняем чанки по 10k операций, пока замер не достигнет
 // 100 мс. Это даёт устойчивое ns/op при разной стоимости вариантов.
+// EN: Auto-calibration: run 10k-op chunks until measurement reaches 100 ms. This gives stable
+// EN: ns/op across variants with different costs.
 function MeasureFindName(AFind: TFindNameBool; const AName: UnicodeString;
   out AOps: Int64): QWord;
 const
@@ -596,6 +611,7 @@ begin
 end;
 
 // Замер построения индекса: чанки по 100 построений до 100 мс.
+// EN: Index build measurement: chunks of 100 builds until 100 ms.
 function MeasureBuild(AKind: TBenchIndexKind; ACount: Integer;
   out ABuilds: Int64): QWord;
 const
@@ -721,6 +737,8 @@ end;
 // Один "вызов": построить окружение из N binding-ов, затем выполнить
 // A Lookups обращений к последнему имени. Это отделяет стоимость setup-а от
 // стоимости lookup-а и показывает, где выгоднее индекс.
+// EN: One "call": build environment with N bindings, then perform A lookups of the last name.
+// EN: This separates setup cost from lookup cost and shows where index pays off.
 function MeasureCombinedIndex(AKind: TBenchIndexKind; ACount, ALookups: Integer;
   out ACalls: Int64): QWord;
 const
@@ -1130,6 +1148,8 @@ end;
 
 // Старый JS-level baseline: полезен как проверка, что синтетические выводы
 // согласуются с реальным выполнением, но не используется для выбора структуры.
+// EN: Old JS-level baseline: useful as a sanity check that synthetic results match real
+// EN: execution, but not used for structure selection.
 function MakeReadSource(N, Iterations: Integer): UnicodeString;
 var
   I: Integer;

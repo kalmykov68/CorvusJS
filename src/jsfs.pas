@@ -9,7 +9,17 @@ unit jsfs;
   Синхронное ядро и async callback-формы: операция выполняется сразу, результат
   ставится в engine deferred-очередь через PostCallback. Текст на границе —
   UTF-8. Класс не использует глобального состояния и не зависит от jsengine.
-  Связи: используется jsengine; значения создаются через TJSHeap. }
+  Связи: используется jsengine; значения создаются через TJSHeap.
+
+  EN: jsfs — opt-in file-system extension (M16).
+  Purpose: per-engine sandbox root and `fs.*` for host-explicitly-enabled file
+  access. Without EnableFileSystem there are no global file functions.
+  Design: TJSFileSystem owns the native `fs` object, permissions, and root; all
+  paths are normalized and checked for root escape, absolute/`..`/symlink.
+  Synchronous core with async callback forms: operation runs immediately, result is
+  posted to engine deferred queue via PostCallback. Text at boundary is UTF-8.
+  The class uses no global state and does not depend on jsengine.
+  Links: used by jsengine; values are created via TJSHeap. }
 
 interface
 
@@ -153,6 +163,8 @@ end;
 
 // Создаёт неперечисляемые методы fs.* один раз; повторное включение
 // переиспользует объект, чтобы извлечённые методы не держали висячий Self.
+// EN: Creates non-enumerable fs.* methods once; re-enable
+// EN: reuses the object so extracted methods do not keep a dangling Self.
 procedure TJSFileSystem.BuildObject;
 begin
   FObject := FHeap.NewObject(FHeap.ObjectPrototype);
@@ -207,6 +219,9 @@ end;
 // Отключение убирает глобальный fs и запрещает вызовы уже извлечённых methods;
 // сам TJSFileSystem остаётся жив до Destroy, чтобы не оставить висячие
 // method-указатели в нативных функциях.
+// EN: Disable removes global fs and forbids calls to already extracted methods;
+// EN: TJSFileSystem itself stays alive until Destroy to avoid dangling
+// EN: method pointers in native functions.
 procedure TJSFileSystem.Detach(AGlobal: TJSObject);
 var
   P: TJSProperty;
@@ -251,6 +266,8 @@ end;
 
 // Последний аргумент — функция и аргументов не меньше AMinCount: это async
 // форма вызова, а не sync encoding/value.
+// EN: Last argument is a function and arg count >= AMinCount: this is async
+// EN: call form, not sync encoding/value.
 function TJSFileSystem.AsyncCallback(AArgs: TJSValueList;
   AMinCount: Integer): TJSFunction;
 begin
@@ -271,6 +288,7 @@ begin
 end;
 
 // Ставит callback в per-engine deferred-очередь через engine callback.
+// EN: Posts callback to per-engine deferred queue via engine callback.
 procedure TJSFileSystem.QueueAsync(const ACallback: TJSValue;
   const AErr: TJSValue; const AData: TJSValue; AHasData: Boolean);
 var
@@ -310,6 +328,8 @@ end;
 
 // Канонизирует путь и проверяет, что он остаётся внутри root. Absolute пути и
 // symlink-компоненты отклоняются; `..` схлопывается ExpandFileName.
+// EN: Canonicalizes path and checks it stays inside root. Absolute paths and
+// EN: symlink components are rejected; `..` is collapsed by ExpandFileName.
 function TJSFileSystem.ResolvePath(const APath: UnicodeString): UnicodeString;
 var
   Abs, Relative: UnicodeString;
@@ -331,6 +351,8 @@ end;
 
 // На Unix проверяет каждый существующий компонент относительного пути через
 // fpReadLink; на других платформах symlink-проверка пока не реализована.
+// EN: On Unix checks each existing relative-path component via
+// EN: fpReadLink; on other platforms symlink check is not implemented yet.
 function TJSFileSystem.HasSymlink(const ARelativePath: UnicodeString): Boolean;
 {$IFDEF UNIX}
 var
@@ -387,6 +409,8 @@ end;
 
 // Запись всегда требует fsoWrite; создание нового файла — ещё и fsoCreate.
 // appendFile создаёт отсутствующий файл и дописывает существующий.
+// EN: Write always requires fsoWrite; creating a new file also requires fsoCreate.
+// EN: appendFile creates a missing file and appends to an existing one.
 procedure TJSFileSystem.WriteBytes(const APath: UnicodeString;
   const AData: AnsiString; AAppend: Boolean);
 var
@@ -530,6 +554,7 @@ begin
 end;
 
 // mtime отдаётся числом миллисекунд Unix epoch; для недоступного времени — 0.
+// EN: mtime is returned as Unix-epoch milliseconds; unavailable time yields 0.
 function TJSFileSystem.StatCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var

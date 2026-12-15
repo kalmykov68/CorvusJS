@@ -1,8 +1,9 @@
 unit jscompiler;
 {$mode objfpc}{$H+}
 
-{ jscompiler — компилятор AST в байт-код.
+{ jscompiler — компилятор AST в байт-код. / Compiler from AST to bytecode.
   Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM.
+  EN: Walks TJSProgram/TJSNode and generates TJSFunctionProto for the VM.
   Устройство: эмитит инструкции через TJSChunk, интернирует имена в
   TJSHeap.Names и кладёт NameId в ckName; собирает hoisting var/function,
   патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
@@ -62,6 +63,12 @@ type
     // Прототип ближайшей non-arrow функции, которой принадлежит arguments.
     // Для arrow он наследуется от родителя; для program/обычной функции
     // совпадает с FProto либо равен nil на верхнем уровне.
+    // EN: Prototype of the nearest non-arrow function owning arguments. For arrows it is inherited
+    // EN: from parent; for program/ordinary function it matches FProto or is nil at top level.
+    // EN: Prototype of the nearest non-arrow function owning arguments. For arrows it is inherited
+    // EN: from parent; for program/ordinary function it matches FProto or is nil at top level.
+    // EN: Prototype of the nearest non-arrow function owning arguments. For arrows it is inherited
+    // EN: from parent; for program/ordinary function it matches FProto or is nil at top level.
     FArgumentsOwner: TJSFunctionProto;
     FSlotNames: TJSNameList;
     FEnableLocalSlots: Boolean;
@@ -316,6 +323,9 @@ end;
 
 // Восстанавливает private-scope для debug expression из сохранённого
 // прототипа кадра.
+// EN: Restores private scope for debug expression from saved frame prototype.
+// EN: Restores private scope for debug expression from saved frame prototype.
+// EN: Restores private scope for debug expression from saved frame prototype.
 procedure TJSCompiler.ImportPrivateMappings(ASources, ATargets: TJSStringList);
 var
   I: Integer;
@@ -338,6 +348,12 @@ end;
 
 // Сохраняет lexical private mapping в прототип функции для DebugEvaluate
 // после того, как compile-time scope уже раскручен.
+// EN: Stores lexical private mapping in function prototype for DebugEvaluate after compile-time
+// EN: scope has been unwound.
+// EN: Stores lexical private mapping in function prototype for DebugEvaluate after compile-time
+// EN: scope has been unwound.
+// EN: Stores lexical private mapping in function prototype for DebugEvaluate after compile-time
+// EN: scope has been unwound.
 procedure TJSCompiler.ExportPrivateState;
 var
   I: Integer;
@@ -354,6 +370,9 @@ begin
 end;
 
 // Текущее байтовое смещение в chunk-е; все переходы патчатся абсолютно.
+// EN: Current byte offset in chunk; all jumps are patched absolutely.
+// EN: Current byte offset in chunk; all jumps are patched absolutely.
+// EN: Current byte offset in chunk; all jumps are patched absolutely.
 function TJSCompiler.Here: Integer;
 begin
   Result := FProto.Chunk.Position;
@@ -365,6 +384,9 @@ begin
 end;
 
 // Эмитит переход с нулевым операндом и возвращает позицию для Patch/PatchAll.
+// EN: Emits a jump with zero operand and returns position for Patch/PatchAll.
+// EN: Emits a jump with zero operand and returns position for Patch/PatchAll.
+// EN: Emits a jump with zero operand and returns position for Patch/PatchAll.
 function TJSCompiler.EmitJump(AOp: TJSOPCode): Integer;
 begin
   Result := FProto.Chunk.Position;
@@ -378,12 +400,21 @@ end;
 
 // Списки патчей хранят абсолютные позиции как Pointer(PtrInt), чтобы не
 // заводить отдельный класс для каждой ветви break/continue.
+// EN: Patch lists store absolute positions as Pointer(PtrInt) to avoid a separate class for each
+// EN: break/continue branch.
+// EN: Patch lists store absolute positions as Pointer(PtrInt) to avoid a separate class for each
+// EN: break/continue branch.
+// EN: Patch lists store absolute positions as Pointer(PtrInt) to avoid a separate class for each
+// EN: break/continue branch.
 procedure TJSCompiler.AddPatch(AList: TList; APosition: Integer);
 begin
   AList.Add(Pointer(PtrInt(APosition)));
 end;
 
 // Патчит все накопленные переходы на одну цель (конец цикла/switch).
+// EN: Patches all accumulated jumps to one target (end of loop/switch).
+// EN: Patches all accumulated jumps to one target (end of loop/switch).
+// EN: Patches all accumulated jumps to one target (end of loop/switch).
 procedure TJSCompiler.PatchAll(AList: TList; ATarget: Integer);
 var
   I: Integer;
@@ -404,6 +435,12 @@ end;
 
 // Собирает var-имена и function declarations по всему телу функции,
 // включая вложенные блоки/циклы/try, но не входя в тела функций.
+// EN: Collects var names and function declarations across the whole function body, including
+// EN: nested blocks/loops/try, but not entering function bodies.
+// EN: Collects var names and function declarations across the whole function body, including
+// EN: nested blocks/loops/try, but not entering function bodies.
+// EN: Collects var names and function declarations across the whole function body, including
+// EN: nested blocks/loops/try, but not entering function bodies.
 procedure TJSCompiler.CollectHoists(ANode: TJSNode; ANames, AFuncs: TList);
 var
   I: Integer;
@@ -486,6 +523,15 @@ end;
 // Ищет with/direct eval в выражениях текущей функции. Тела вложенных
 // функций и class-методов/field initializer-ов пропускаются: у них своё
 // окружение, поэтому их eval не может перенацелить identifier-LHS снаружи.
+// EN: Looks for with/direct eval in current function expressions. Nested function bodies and
+// EN: class methods/field initializers are skipped: they have their own environment, so their
+// EN: eval cannot retarget an outer identifier LHS.
+// EN: Looks for with/direct eval in current function expressions. Nested function bodies and
+// EN: class methods/field initializers are skipped: they have their own environment, so their
+// EN: eval cannot retarget an outer identifier LHS.
+// EN: Looks for with/direct eval in current function expressions. Nested function bodies and
+// EN: class methods/field initializers are skipped: they have their own environment, so their
+// EN: eval cannot retarget an outer identifier LHS.
 function TJSCompiler.ListHasDynamicScope(ANodes: TJSNodeList): Boolean;
 var
   I: Integer;
@@ -523,6 +569,9 @@ begin
       end;
     nkFunction:
       // Вложенная функция имеет собственное variable environment.
+      // EN: Nested function has its own variable environment.
+      // EN: Nested function has its own variable environment.
+      // EN: Nested function has its own variable environment.
       Exit(False);
     nkProgram:
       Result := Self.ListHasDynamicScope(TJSProgram(ANode).Body);
@@ -581,6 +630,12 @@ begin
           Exit(True);
         // Методы, field initializer-ы и static blocks исполняются в своих
         // прототипах; в текущем окружении вычисляются только ключи.
+        // EN: Methods, field initializers, and static blocks execute in their own prototypes; only keys
+        // EN: are evaluated in the current environment.
+        // EN: Methods, field initializers, and static blocks execute in their own prototypes; only keys
+        // EN: are evaluated in the current environment.
+        // EN: Methods, field initializers, and static blocks execute in their own prototypes; only keys
+        // EN: are evaluated in the current environment.
         for I := 0 to Cl.Elements.Count - 1 do
         begin
           El := TJSClassElement(Cl.Elements.NodeAt(I));
@@ -638,12 +693,24 @@ begin
   else
     // Листовые узлы (identifier/literal/this/super/new.target, break,
     // continue, debugger) и empty expressions не содержат окружений.
+    // EN: Leaf nodes (identifier/literal/this/super/new.target, break, continue, debugger) and empty
+    // EN: expressions contain no environments.
+    // EN: Leaf nodes (identifier/literal/this/super/new.target, break, continue, debugger) and empty
+    // EN: expressions contain no environments.
+    // EN: Leaf nodes (identifier/literal/this/super/new.target, break, continue, debugger) and empty
+    // EN: expressions contain no environments.
     Result := False;
   end;
 end;
 
 // Отмечает использование arguments у ближайшей non-arrow функции. Для arrow
 // FArgumentsOwner указывает на внешнюю функцию; на верхнем уровне он nil.
+// EN: Marks arguments usage for the nearest non-arrow function. For arrows FArgumentsOwner
+// EN: points to outer function; at top level it is nil.
+// EN: Marks arguments usage for the nearest non-arrow function. For arrows FArgumentsOwner
+// EN: points to outer function; at top level it is nil.
+// EN: Marks arguments usage for the nearest non-arrow function. For arrows FArgumentsOwner
+// EN: points to outer function; at top level it is nil.
 procedure TJSCompiler.NoteArgumentsUse;
 begin
   if FArgumentsOwner <> nil then
@@ -663,6 +730,15 @@ end;
 // Ограниченный slot-режим: только функции без замыканий, with/eval,
 // arguments, try/catch, lexical declarations и destructuring. В этих
 // случаях локальное имя однозначно принадлежит текущему кадру.
+// EN: Limited slot mode: only functions without closures, with/eval, arguments, try/catch,
+// EN: lexical declarations, and destructuring. In these cases a local name unambiguously belongs
+// EN: to the current frame.
+// EN: Limited slot mode: only functions without closures, with/eval, arguments, try/catch,
+// EN: lexical declarations, and destructuring. In these cases a local name unambiguously belongs
+// EN: to the current frame.
+// EN: Limited slot mode: only functions without closures, with/eval, arguments, try/catch,
+// EN: lexical declarations, and destructuring. In these cases a local name unambiguously belongs
+// EN: to the current frame.
 function TJSCompiler.NodeAllowsLocalSlots(ANode: TJSNode): Boolean;
 var
   I: Integer;
@@ -818,6 +894,12 @@ end;
 
 // Открывает private-scope класса: source-имена `#x` получают уникальные
 // storage-ключи, а FPrivateBrand задаёт brand-ключ для instance/static.
+// EN: Opens class private scope: source names `#x` get unique storage keys, and FPrivateBrand
+// EN: sets the brand key for instance/static.
+// EN: Opens class private scope: source names `#x` get unique storage keys, and FPrivateBrand
+// EN: sets the brand key for instance/static.
+// EN: Opens class private scope: source names `#x` get unique storage keys, and FPrivateBrand
+// EN: sets the brand key for instance/static.
 procedure TJSCompiler.PushPrivateClass(ANode: TJSClassNode);
 var
   I: Integer;
@@ -855,6 +937,12 @@ end;
 
 // Дочерний compiler функции внутри класса наследует лексически видимые
 // private-имена и brand; собственный класс добавит свои записи поверх.
+// EN: Child compiler of a function inside class inherits lexically visible private names and
+// EN: brand; its own class adds its entries on top.
+// EN: Child compiler of a function inside class inherits lexically visible private names and
+// EN: brand; its own class adds its entries on top.
+// EN: Child compiler of a function inside class inherits lexically visible private names and
+// EN: brand; its own class adds its entries on top.
 procedure TJSCompiler.CopyPrivateState(ACompiler: TJSCompiler);
 var
   I: Integer;
@@ -872,6 +960,9 @@ begin
 end;
 
 // Разрешает `#name` через лексический private-scope; вне класса — ошибка.
+// EN: Resolves `#name` via lexical private scope; outside class it is an error.
+// EN: Resolves `#name` via lexical private scope; outside class it is an error.
+// EN: Resolves `#name` via lexical private scope; outside class it is an error.
 function TJSCompiler.PrivateTarget(const AName: UnicodeString;
   ALine, AColumn: Integer): UnicodeString;
 var
@@ -889,6 +980,9 @@ begin
 end;
 
 // Есть ли у класса private-элементы выбранного вида (instance/static).
+// EN: Whether the class has private elements of the selected kind (instance/static).
+// EN: Whether the class has private elements of the selected kind (instance/static).
+// EN: Whether the class has private elements of the selected kind (instance/static).
 function TJSCompiler.ClassHasPrivate(ANode: TJSClassNode;
   AStatic: Boolean): Boolean;
 var
@@ -911,6 +1005,12 @@ end;
 
 // Собирает имена binding pattern-а в порядке появления; для lexical
 // declarations все имена получают признак const.
+// EN: Collects binding-pattern names in order of appearance; for lexical declarations all names
+// EN: get the const flag.
+// EN: Collects binding-pattern names in order of appearance; for lexical declarations all names
+// EN: get the const flag.
+// EN: Collects binding-pattern names in order of appearance; for lexical declarations all names
+// EN: get the const flag.
 procedure TJSCompiler.CollectPatternNames(ANode: TJSNode;
   ANames: TJSNameList; AIsConst: Boolean);
 var
@@ -944,6 +1044,15 @@ end;
 // Связывает значение, лежащее на стеке, с pattern-ом и потребляет его.
 // bmInitialize используется для params/let/const, bmStore — для var и
 // destructuring assignment. Defaults проверяют strict equality с undefined.
+// EN: Binds the value on stack to a pattern and consumes it. bmInitialize is used for
+// EN: params/let/const, bmStore for var and destructuring assignment. Defaults check strict
+// EN: equality with undefined.
+// EN: Binds the value on stack to a pattern and consumes it. bmInitialize is used for
+// EN: params/let/const, bmStore for var and destructuring assignment. Defaults check strict
+// EN: equality with undefined.
+// EN: Binds the value on stack to a pattern and consumes it. bmInitialize is used for
+// EN: params/let/const, bmStore for var and destructuring assignment. Defaults check strict
+// EN: equality with undefined.
 procedure TJSCompiler.CompilePattern(ANode: TJSNode; AMode: TJSBindingMode);
 var
   I, JF: Integer;
@@ -1050,6 +1159,9 @@ begin
           Emit(opLoadConst, AddValue(FHeap.NewString(
             TJSIdentifier(TJSMemberExpression(ANode).PropertyExpr).Name)));
         // [value, object, key] -> [object, key, value] для opPutPropDyn.
+        // EN: [value, object, key] -> [object, key, value] for opPutPropDyn.
+        // EN: [value, object, key] -> [object, key, value] for opPutPropDyn.
+        // EN: [value, object, key] -> [object, key, value] for opPutPropDyn.
         Emit(opSwapUnder);
         Emit(opSwap);
         Emit(opPutPropDyn);
@@ -1064,6 +1176,15 @@ end;
 // Параметры без patterns/defaults/rest VM связывает напрямую. Для complex
 // списка compiler сам загружает аргументы и инициализирует bindings, поэтому
 // порядок и TDZ соответствуют последовательному вычислению defaults.
+// EN: Parameters without patterns/defaults/rest are bound directly by VM. For a complex list the
+// EN: compiler loads arguments and initializes bindings itself, so order and TDZ match
+// EN: sequential default evaluation.
+// EN: Parameters without patterns/defaults/rest are bound directly by VM. For a complex list the
+// EN: compiler loads arguments and initializes bindings itself, so order and TDZ match
+// EN: sequential default evaluation.
+// EN: Parameters without patterns/defaults/rest are bound directly by VM. For a complex list the
+// EN: compiler loads arguments and initializes bindings itself, so order and TDZ match
+// EN: sequential default evaluation.
 procedure TJSCompiler.EmitParameterInitializers(AFunction: TJSFunctionNode);
 var
   I: Integer;
@@ -1094,6 +1215,9 @@ begin
 end;
 
 // ES Function.length: число параметров до первого default/rest.
+// EN: ES Function.length: number of parameters before first default/rest.
+// EN: ES Function.length: number of parameters before first default/rest.
+// EN: ES Function.length: number of parameters before first default/rest.
 function TJSCompiler.FunctionParamLength(AFunction: TJSFunctionNode): Integer;
 var
   I: Integer;
@@ -1109,6 +1233,12 @@ end;
 
 // Пролог hoisting: сначала объявляет все var (undefined), затем создаёт и
 // сохраняет function declarations; порядок соответствует ES5.
+// EN: Hoisting prologue: first declares all vars (undefined), then creates and stores function
+// EN: declarations; order follows ES5.
+// EN: Hoisting prologue: first declares all vars (undefined), then creates and stores function
+// EN: declarations; order follows ES5.
+// EN: Hoisting prologue: first declares all vars (undefined), then creates and stores function
+// EN: declarations; order follows ES5.
 procedure TJSCompiler.EmitPrologue(ABody: TJSNodeList);
 var
   Names: TJSNameList;
@@ -1145,6 +1275,12 @@ end;
 
 // Компилирует программу в верхнеуровневый прототип; completion value —
 // результат последнего expression statement, иначе undefined.
+// EN: Compiles program into top-level prototype; completion value is the result of the last
+// EN: expression statement, otherwise undefined.
+// EN: Compiles program into top-level prototype; completion value is the result of the last
+// EN: expression statement, otherwise undefined.
+// EN: Compiles program into top-level prototype; completion value is the result of the last
+// EN: expression statement, otherwise undefined.
 function TJSCompiler.CompileProgram(AProgram: TJSProgram): TJSFunctionProto;
 var
   I: Integer;
@@ -1181,6 +1317,12 @@ end;
 
 // Компилирует тело функции в отдельный TJSFunctionProto. Вложенные
 // прототипы складываются в chunk родителя через AddFunction (владение).
+// EN: Compiles function body into a separate TJSFunctionProto. Nested prototypes are added to
+// EN: parent chunk via AddFunction (ownership transfer).
+// EN: Compiles function body into a separate TJSFunctionProto. Nested prototypes are added to
+// EN: parent chunk via AddFunction (ownership transfer).
+// EN: Compiles function body into a separate TJSFunctionProto. Nested prototypes are added to
+// EN: parent chunk via AddFunction (ownership transfer).
 function TJSCompiler.CompileFunctionNode(
   AFunction: TJSFunctionNode): TJSFunctionProto;
 var
@@ -1307,6 +1449,12 @@ end;
 
 // Собирает только direct lexical declarations текущего блока; вложенные
 // блоки имеют собственные env.
+// EN: Collects only direct lexical declarations of current block; nested blocks have their own
+// EN: env.
+// EN: Collects only direct lexical declarations of current block; nested blocks have their own
+// EN: env.
+// EN: Collects only direct lexical declarations of current block; nested blocks have their own
+// EN: env.
 procedure TJSCompiler.CollectLexicalDecls(ABody: TJSNodeList;
   ANames: TJSNameList);
 var
@@ -1381,6 +1529,12 @@ end;
 
 // В точке объявления lexical binding уже создан в TDZ; остаётся вычислить
 // инициализатор и вызвать opInitializeName.
+// EN: At declaration point lexical binding is already created in TDZ; only initializer
+// EN: evaluation and opInitializeName remain.
+// EN: At declaration point lexical binding is already created in TDZ; only initializer
+// EN: evaluation and opInitializeName remain.
+// EN: At declaration point lexical binding is already created in TDZ; only initializer
+// EN: evaluation and opInitializeName remain.
 procedure TJSCompiler.CompileLexicalStatement(ANode: TJSVariableStatement);
 var
   I: Integer;
@@ -1500,6 +1654,9 @@ begin
         begin
           Self.CompileExpression(TJSExpressionStatement(ANode).Expression);
           // Запоминаем completion value для eval/циклов.
+          // EN: Remember completion value for eval/loops.
+          // EN: Remember completion value for eval/loops.
+          // EN: Remember completion value for eval/loops.
           Emit(opSetCompletion);
         end;
       end;
@@ -1595,6 +1752,9 @@ begin
   Ctx.Labels.Assign(FLabelStack);
   // Метки относятся только к этому циклу; вложенные циклы не должны
   // наследовать внешние метки.
+  // EN: Labels apply only to this loop; nested loops must not inherit outer labels.
+  // EN: Labels apply only to this loop; nested loops must not inherit outer labels.
+  // EN: Labels apply only to this loop; nested loops must not inherit outer labels.
   FLabelStack.Clear;
   Ctx.FinallyDepth := FFinallyStack.Count;
   FLoops.Add(Pointer(Ctx));
@@ -1660,6 +1820,9 @@ begin
   Self.EmitActiveFinallys(Ctx.FinallyDepth);
   Self.EmitIteratorExit(Ctx, True);
   // Break завершает цикл с empty completion value (важно для eval).
+  // EN: Break exits loop with empty completion value (important for eval).
+  // EN: Break exits loop with empty completion value (important for eval).
+  // EN: Break exits loop with empty completion value (important for eval).
   if Ctx.IsLoop then
     Emit(opClearCompletion);
   SavedDepth := FScopeDepth;
@@ -1688,6 +1851,9 @@ begin
 end;
 
 // while: тест в начале, обратный переход в конце; continue патчится на тест.
+// EN: while: test at start, backward jump at end; continue is patched to test.
+// EN: while: test at start, backward jump at end; continue is patched to test.
+// EN: while: test at start, backward jump at end; continue is patched to test.
 procedure TJSCompiler.CompileWhile(ANode: TJSWhileStatement);
 var
   LoopStart, JF, EndPC: Integer;
@@ -1711,6 +1877,9 @@ begin
 end;
 
 // do-while: тело выполняется хотя бы раз; continue ведёт на проверку условия.
+// EN: do-while: body runs at least once; continue goes to condition check.
+// EN: do-while: body runs at least once; continue goes to condition check.
+// EN: do-while: body runs at least once; continue goes to condition check.
 procedure TJSCompiler.CompileDoWhile(ANode: TJSDoWhileStatement);
 var
   LoopStart, EndPC: Integer;
@@ -1733,6 +1902,9 @@ end;
 
 // for: init/test/update/body; continue патчится на update, затем обратный
 // переход на тест.
+// EN: for: init/test/update/body; continue is patched to update, then backward jump to test.
+// EN: for: init/test/update/body; continue is patched to update, then backward jump to test.
+// EN: for: init/test/update/body; continue is patched to update, then backward jump to test.
 procedure TJSCompiler.CompileFor(ANode: TJSForStatement);
 var
   LoopStart, JF, EndPC, ExitPC, TestStart, I: Integer;
@@ -1941,6 +2113,9 @@ begin
         for I := 0 to Tpl.Expressions.Count - 1 do
         begin
           // (acc + (expr + quasi)) гарантирует ToString для каждого значения.
+          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
+          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
+          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
           Self.CompileExpression(Tpl.Expressions.NodeAt(I));
           Emit(opLoadConst, AddValue(FHeap.NewString(
             Tpl.Quasis.PartAt(I + 1).Text)));
@@ -2080,6 +2255,9 @@ begin
       begin
         FuncProto := Self.CompileFunctionNode(TJSFunctionNode(ANode));
         // Named function expression создаёт binding своего имени в closure.
+        // EN: Named function expression creates a binding of its own name in a closure.
+        // EN: Named function expression creates a binding of its own name in a closure.
+        // EN: Named function expression creates a binding of its own name in a closure.
         if TJSFunctionNode(ANode).Name <> '' then
           FuncProto.BindSelf := True;
         Idx := FProto.Chunk.AddFunction(FuncProto);
@@ -2184,6 +2362,12 @@ begin
     RSlot := SlotIndex(TJSIdentifier(ANode.Right).Name);
   // Числовой литерал справа от bitwise-оператора не нужно грузить на стек:
   // const-opcode сам применяет ToInt32 к константе.
+  // EN: Numeric literal on the right of bitwise operator does not need to be pushed: const-opcode
+  // EN: applies ToInt32 to constant itself.
+  // EN: Numeric literal on the right of bitwise operator does not need to be pushed: const-opcode
+  // EN: applies ToInt32 to constant itself.
+  // EN: Numeric literal on the right of bitwise operator does not need to be pushed: const-opcode
+  // EN: applies ToInt32 to constant itself.
   if (ANode.Right <> nil) and (ANode.Right.Kind = nkLiteral) and
     (TJSLiteral(ANode.Right).LiteralKind = lkNumber) then
   begin
@@ -2311,12 +2495,21 @@ begin
       begin
         // Без with/direct eval окружение между LHS и записью не меняется:
         // reference-объект не нужен, store сам разрешает имя после RHS.
+        // EN: Without with/direct eval the environment between LHS and write does not change: reference
+        // EN: object is not needed, store resolves name itself after RHS.
+        // EN: Without with/direct eval the environment between LHS and write does not change: reference
+        // EN: object is not needed, store resolves name itself after RHS.
+        // EN: Without with/direct eval the environment between LHS and write does not change: reference
+        // EN: object is not needed, store resolves name itself after RHS.
         Self.CompileExpression(ANode.Right);
         Emit(opStoreName, AddName(Name));
       end
       else
       begin
         // Reference фиксируется до RHS: with/eval не должны перенацелить запись.
+        // EN: Reference is fixed before RHS: with/eval must not retarget the write.
+        // EN: Reference is fixed before RHS: with/eval must not retarget the write.
+        // EN: Reference is fixed before RHS: with/eval must not retarget the write.
         Emit(opResolveRefName, AddName(Name));
         Self.CompileExpression(ANode.Right);
         Emit(opPutRefName);
@@ -2400,6 +2593,12 @@ begin
     begin
       // GetValue должен произойти до RHS, Put — после; статическое окружение
       // позволяет сделать это без материализации Reference.
+      // EN: GetValue must happen before RHS, Put after; static environment allows this without
+      // EN: materializing a Reference.
+      // EN: GetValue must happen before RHS, Put after; static environment allows this without
+      // EN: materializing a Reference.
+      // EN: GetValue must happen before RHS, Put after; static environment allows this without
+      // EN: materializing a Reference.
       Emit(opLoadName, AddName(Name));
       Self.CompileExpression(ANode.Right);
       Emit(Op);
@@ -2456,6 +2655,12 @@ end;
 
 // ++/-- для identifier и member. Для postfix значение сохраняется на стеке,
 // для computed-member используется opRot4, чтобы не потерять object/key.
+// EN: ++/-- for identifier and member. For postfix the value is saved on stack; for computed
+// EN: member opRot4 is used to avoid losing object/key.
+// EN: ++/-- for identifier and member. For postfix the value is saved on stack; for computed
+// EN: member opRot4 is used to avoid losing object/key.
+// EN: ++/-- for identifier and member. For postfix the value is saved on stack; for computed
+// EN: member opRot4 is used to avoid losing object/key.
 procedure TJSCompiler.CompileUpdate(ANode: TJSUpdateExpression);
 var
   IncOp: TJSOPCode;
@@ -2490,6 +2695,12 @@ begin
     begin
       // Fused update: prefix возвращает новое значение, postfix — старое
       // числовое; binding разрешается внутри одной инструкции.
+      // EN: Fused update: prefix returns new value, postfix returns old numeric value; binding is
+      // EN: resolved inside one instruction.
+      // EN: Fused update: prefix returns new value, postfix returns old numeric value; binding is
+      // EN: resolved inside one instruction.
+      // EN: Fused update: prefix returns new value, postfix returns old numeric value; binding is
+      // EN: resolved inside one instruction.
       if ANode.Prefix then
       begin
         if IncOp = opInc then
@@ -2608,6 +2819,9 @@ begin
       begin
         // [obj, old] -> [obj, old, old] -> [obj, old, new];
         // swapUnder даёт [old, obj, new], put оставляет old.
+        // EN: swapUnder yields [old, obj, new], put leaves old.
+        // EN: swapUnder yields [old, obj, new], put leaves old.
+        // EN: swapUnder yields [old, obj, new], put leaves old.
         Emit(opPos);
         Emit(opDup);
         Emit(IncOp);
@@ -2643,6 +2857,12 @@ end;
 
 // Вызов: для member-expression на стек кладётся this, затем функция; для
 // обычного callee this = undefined.
+// EN: Call: for member expression this is pushed, then function; for plain callee this =
+// EN: undefined.
+// EN: Call: for member expression this is pushed, then function; for plain callee this =
+// EN: undefined.
+// EN: Call: for member expression this is pushed, then function; for plain callee this =
+// EN: undefined.
 function TJSCompiler.ArgsHaveSpread(AArgs: TJSNodeList): Boolean;
 var
   I: Integer;
@@ -2656,6 +2876,9 @@ begin
 end;
 
 // Создаёт array аргументов для call/construct spread.
+// EN: Builds argument array for call/construct spread.
+// EN: Builds argument array for call/construct spread.
+// EN: Builds argument array for call/construct spread.
 procedure TJSCompiler.CompileArgArray(AArgs: TJSNodeList);
 var
   I: Integer;
@@ -2751,6 +2974,9 @@ begin
     begin
       CallOp := opCallEval;
       // Прямой eval может обратиться к arguments без явного identifier.
+      // EN: Direct eval may access arguments without explicit identifier.
+      // EN: Direct eval may access arguments without explicit identifier.
+      // EN: Direct eval may access arguments without explicit identifier.
       NoteArgumentsUse;
     end;
     Emit(opLoadUndefined);
@@ -2788,6 +3014,9 @@ begin
 end;
 
 // Чтение свойства: статическое имя через opGetProp, computed — opGetPropDyn.
+// EN: Property read: static name via opGetProp, computed via opGetPropDyn.
+// EN: Property read: static name via opGetProp, computed via opGetPropDyn.
+// EN: Property read: static name via opGetProp, computed via opGetPropDyn.
 procedure TJSCompiler.CompileMemberGet(ANode: TJSMemberExpression);
 var
   Name: UnicodeString;
@@ -2824,6 +3053,12 @@ end;
 
 // delete: имя удаляется через binding, member — через DeleteProperty;
 // прочие выражения вычисляются и дают true.
+// EN: delete: name is removed via binding, member via DeleteProperty; other expressions are
+// EN: evaluated and yield true.
+// EN: delete: name is removed via binding, member via DeleteProperty; other expressions are
+// EN: evaluated and yield true.
+// EN: delete: name is removed via binding, member via DeleteProperty; other expressions are
+// EN: evaluated and yield true.
 procedure TJSCompiler.CompileDelete(ANode: TJSNode);
 var
   Name: UnicodeString;
@@ -2863,6 +3098,9 @@ begin
 end;
 
 // Создаёт Array строк для template object (cooked или raw).
+// EN: Creates Array of strings for template object (cooked or raw).
+// EN: Creates Array of strings for template object (cooked or raw).
+// EN: Creates Array of strings for template object (cooked or raw).
 procedure TJSCompiler.CompileTemplateArray(AParts: TJSStringPartList);
 var
   I: Integer;
@@ -2877,6 +3115,9 @@ begin
 end;
 
 // Аргументы вычисляются слева направо и остаются на стеке перед opCall.
+// EN: Arguments are evaluated left-to-right and remain on stack before opCall.
+// EN: Arguments are evaluated left-to-right and remain on stack before opCall.
+// EN: Arguments are evaluated left-to-right and remain on stack before opCall.
 procedure TJSCompiler.CompileArguments(AArgs: TJSNodeList);
 var
   I: Integer;
@@ -2888,6 +3129,12 @@ end;
 
 // try/catch/finally: finally дублируется инлайн на нормальном пути, а для
 // исключения создаётся hkFinally-обработчик с CompileFinallyRethrow.
+// EN: try/catch/finally: finally is inlined on normal path, and for exception an hkFinally
+// EN: handler with CompileFinallyRethrow is created.
+// EN: try/catch/finally: finally is inlined on normal path, and for exception an hkFinally
+// EN: handler with CompileFinallyRethrow is created.
+// EN: try/catch/finally: finally is inlined on normal path, and for exception an hkFinally
+// EN: handler with CompileFinallyRethrow is created.
 procedure TJSCompiler.CompileTry(ANode: TJSTryStatement);
 var
   TryStart, CatchStart, FinallyStart, HandlerStart, AfterPC, JmpNormal, JmpOver: Integer;
@@ -2900,6 +3147,12 @@ begin
   // Уникальный id попытки: VM сохраняет в кадре глубину стека на входе,
   // чтобы при исключении снять только временные значения try, не трогая
   // итераторы/временные внешних конструкций (например, for-in).
+  // EN: Unique try id: VM stores frame stack depth on entry so on exception it pops only try
+  // EN: temporaries, without touching iterators/temps of outer constructs (e.g. for-in).
+  // EN: Unique try id: VM stores frame stack depth on entry so on exception it pops only try
+  // EN: temporaries, without touching iterators/temps of outer constructs (e.g. for-in).
+  // EN: Unique try id: VM stores frame stack depth on entry so on exception it pops only try
+  // EN: temporaries, without touching iterators/temps of outer constructs (e.g. for-in).
   Inc(FTempCounter);
   TryId := FTempCounter;
   Emit(opSaveTryDepth, TryId);
@@ -2917,6 +3170,12 @@ begin
     begin
       // Для pattern исключение сначала попадает в скрытую переменную, затем
       // раскладывается по объявленным именам.
+      // EN: For pattern the exception first goes to a hidden variable, then is destructured into
+      // EN: declared names.
+      // EN: For pattern the exception first goes to a hidden variable, then is destructured into
+      // EN: declared names.
+      // EN: For pattern the exception first goes to a hidden variable, then is destructured into
+      // EN: declared names.
       Inc(FTempCounter);
       CatchName := UnicodeString('$catch') + UnicodeString(IntToStr(FTempCounter));
     end;
@@ -2924,6 +3183,12 @@ begin
       CatchStart, CatchName, FScopeDepth, TryId));
     // Catch-параметр живёт в отдельном лексическом окружении: вложенный
     // catch с тем же именем не должен менять внешнюю привязку.
+    // EN: Catch parameter lives in a separate lexical environment: nested catch with same name must
+    // EN: not change outer binding.
+    // EN: Catch parameter lives in a separate lexical environment: nested catch with same name must
+    // EN: not change outer binding.
+    // EN: Catch parameter lives in a separate lexical environment: nested catch with same name must
+    // EN: not change outer binding.
     Emit(opPushLexScope);
     Inc(FScopeDepth);
     Emit(opDeclareVar, AddName(CatchName));
@@ -2978,6 +3243,12 @@ end;
 // Выполняет все активные finally от текущего уровня до ATargetDepth
 // (используется на путях return/break/continue).
 // Закрывает/снимает итераторы циклов при break/continue/return.
+// EN: Executes all active finally blocks from current level down to ATargetDepth (used on
+// EN: return/break/continue paths). Closes/removes loop iterators on break/continue/return.
+// EN: Executes all active finally blocks from current level down to ATargetDepth (used on
+// EN: return/break/continue paths). Closes/removes loop iterators on break/continue/return.
+// EN: Executes all active finally blocks from current level down to ATargetDepth (used on
+// EN: return/break/continue paths). Closes/removes loop iterators on break/continue/return.
 procedure TJSCompiler.EmitIteratorExit(ATarget: TObject; AIncludeTarget: Boolean);
 var
   I: Integer;
@@ -3015,6 +3286,12 @@ begin
   // Временно убираем компилируемый finally из стека: return/break/continue
   // внутри него не должны запускать его повторно (иначе бесконечная
   // компиляция/повторный вход).
+  // EN: Temporarily remove the compiling finally from stack: return/break/continue inside it must
+  // EN: not trigger it again (otherwise infinite compilation/re-entry).
+  // EN: Temporarily remove the compiling finally from stack: return/break/continue inside it must
+  // EN: not trigger it again (otherwise infinite compilation/re-entry).
+  // EN: Temporarily remove the compiling finally from stack: return/break/continue inside it must
+  // EN: not trigger it again (otherwise infinite compilation/re-entry).
   for I := FFinallyStack.Count - 1 downto ATargetDepth do
   begin
     Node := TObject(FFinallyStack[I]);
@@ -3029,6 +3306,12 @@ end;
 
 // Обработчик finally для исключения: сохраняет значение в скрытую
 // переменную, выполняет finally и повторно бросает сохранённое значение.
+// EN: Finally handler for exception: stores value in hidden variable, runs finally, and rethrows
+// EN: the stored value.
+// EN: Finally handler for exception: stores value in hidden variable, runs finally, and rethrows
+// EN: the stored value.
+// EN: Finally handler for exception: stores value in hidden variable, runs finally, and rethrows
+// EN: the stored value.
 procedure TJSCompiler.CompileFinallyRethrow(ABody: TJSNode);
 var
   Hidden: UnicodeString;
@@ -3045,6 +3328,12 @@ end;
 
 // switch: последовательные сравнения discriminant со strict equality,
 // затем fallthrough по телам case; break патчится на конец.
+// EN: switch: sequential discriminant comparisons with strict equality, then fallthrough through
+// EN: case bodies; break is patched to end.
+// EN: switch: sequential discriminant comparisons with strict equality, then fallthrough through
+// EN: case bodies; break is patched to end.
+// EN: switch: sequential discriminant comparisons with strict equality, then fallthrough through
+// EN: case bodies; break is patched to end.
 procedure TJSCompiler.CompileSwitch(ANode: TJSSwitchStatement);
 var
   I, J, JF, MatchJump, NoMatch, BodyStart, BodiesEnd: Integer;
@@ -3165,8 +3454,10 @@ begin
   end;
 end;
 
-// for-in: итератор хранится на стеке; тело получает очередное имя, а
-// завершение итератора патчится на конец цикла.
+  // for-in: итератор хранится на стеке; тело получает очередное имя, а
+  // завершение итератора патчится на конец цикла.
+  // EN: for-in: iterator is stored on stack; body gets next name, and iterator
+  // EN: completion is patched to loop end.
 procedure TJSCompiler.CompileForIn(ANode: TJSForInStatement);
 var
   LoopStart, EndJump, Cleanup, AfterLoop: Integer;
@@ -3241,6 +3532,9 @@ begin
 end;
 
 // for-of: итератор хранится на стеке; next() вызывается перед каждой итерацией.
+// EN: for-of: iterator is stored on stack; next() is called before each iteration.
+// EN: for-of: iterator is stored on stack; next() is called before each iteration.
+// EN: for-of: iterator is stored on stack; next() is called before each iteration.
 procedure TJSCompiler.CompileForOf(ANode: TJSForInStatement);
 var
   LoopStart, EndJump, Cleanup, AfterLoop: Integer;
@@ -3311,6 +3605,12 @@ end;
 
 // Скрытая функция инициализирует instance-поля на готовом this. Она
 // компилируется в том же окружении класса и вызывается VM до/после super.
+// EN: Hidden function initializes instance fields on a ready this. It is compiled in the same
+// EN: class environment and called by VM before/after super.
+// EN: Hidden function initializes instance fields on a ready this. It is compiled in the same
+// EN: class environment and called by VM before/after super.
+// EN: Hidden function initializes instance fields on a ready this. It is compiled in the same
+// EN: class environment and called by VM before/after super.
 function TJSCompiler.CompileClassFieldInitializer(ANode: TJSClassNode;
   AKeyPrefix: Integer): TJSFunctionProto;
 var
@@ -3373,6 +3673,9 @@ begin
 end;
 
 // Static block компилируется в скрытую функцию; VM вызывает её с this=class.
+// EN: Static block is compiled into a hidden function; VM calls it with this=class.
+// EN: Static block is compiled into a hidden function; VM calls it with this=class.
+// EN: Static block is compiled into a hidden function; VM calls it with this=class.
 function TJSCompiler.CompileStaticBlock(
   AElement: TJSClassElement): TJSFunctionProto;
 var
@@ -3570,6 +3873,9 @@ begin
   end;
 
   // Class binding нужен static blocks/fields; оставляем C на стеке.
+  // EN: Class binding is needed for static blocks/fields; leave C on stack.
+  // EN: Class binding is needed for static blocks/fields; leave C on stack.
+  // EN: Class binding is needed for static blocks/fields; leave C on stack.
   if AAsStatement then
   begin
     Emit(opDup);
@@ -3582,6 +3888,9 @@ begin
   end;
 
   // Static brand должен существовать до static fields/blocks.
+  // EN: Static brand must exist before static fields/blocks.
+  // EN: Static brand must exist before static fields/blocks.
+  // EN: Static brand must exist before static fields/blocks.
   if StaticPrivate then
   begin
     Emit(opDup);
@@ -3589,6 +3898,9 @@ begin
   end;
 
   // Static fields/blocks выполняются в порядке объявления.
+  // EN: Static fields/blocks execute in declaration order.
+  // EN: Static fields/blocks execute in declaration order.
+  // EN: Static fields/blocks execute in declaration order.
   for I := 0 to ANode.Elements.Count - 1 do
   begin
     E := TJSClassElement(ANode.Elements.NodeAt(I));
@@ -3633,6 +3945,12 @@ begin
 
   // Instance fields: скрытый initializer, который VM вызовет на this.
   // Brand-only initializer нужен и классу с private methods без полей.
+  // EN: Instance fields: hidden initializer that VM will call on this. Brand-only initializer is
+  // EN: also needed for class with private methods but no fields.
+  // EN: Instance fields: hidden initializer that VM will call on this. Brand-only initializer is
+  // EN: also needed for class with private methods but no fields.
+  // EN: Instance fields: hidden initializer that VM will call on this. Brand-only initializer is
+  // EN: also needed for class with private methods but no fields.
   if InstPrivate then
   begin
     Proto := CompileClassFieldInitializer(ANode, KeyPrefix);
@@ -3671,6 +3989,9 @@ end;
 procedure TJSCompiler.CompileWithNode(ANode: TJSWithStatement);
 begin
   // Консервативно считаем, что with может скрыть динамическое обращение.
+  // EN: Conservatively assume that with may hide a dynamic access.
+  // EN: Conservatively assume that with may hide a dynamic access.
+  // EN: Conservatively assume that with may hide a dynamic access.
   NoteArgumentsUse;
   Self.CompileExpression(ANode.ObjectExpr);
   Emit(opPushScope);
@@ -3681,6 +4002,9 @@ begin
 end;
 
 // Метка регистрируется как breakable-контекст; continue ищет только циклы.
+// EN: Label is registered as breakable context; continue looks only for loops.
+// EN: Label is registered as breakable context; continue looks only for loops.
+// EN: Label is registered as breakable context; continue looks only for loops.
 function TJSCompiler.IsIterationNode(ANode: TJSNode): Boolean;
 begin
   if ANode = nil then
@@ -3695,6 +4019,12 @@ end;
 
 // Метка на цикле должна принадлежать самому циклу, иначе continue label не
 // находит цель. Метки на не-циклах остаются breakable-контекстами.
+// EN: Label on a loop must belong to the loop itself, otherwise continue label cannot find
+// EN: target. Labels on non-loops remain breakable contexts.
+// EN: Label on a loop must belong to the loop itself, otherwise continue label cannot find
+// EN: target. Labels on non-loops remain breakable contexts.
+// EN: Label on a loop must belong to the loop itself, otherwise continue label cannot find
+// EN: target. Labels on non-loops remain breakable contexts.
 procedure TJSCompiler.CompileLabeled(ANode: TJSLabeledStatement);
 var
   Ctx: TLoopContext;

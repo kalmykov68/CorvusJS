@@ -17,7 +17,24 @@ unit jsopcode;
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
   SlotNames для frame-slot locals и params.
-  Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm. }
+  Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
+
+  EN: jsopcode — bytecode and function metadata.
+  Purpose: opcodes, packed instruction stream, constant pool, line/column table,
+  exception handlers, and TJSFunctionProto.
+  Design: instruction = 1 opcode byte + int32 operand; code is written to a
+  TMemoryStream, jumps are patched by absolute byte offsets; constants (values,
+  names with NameId, nested protos, regexp) live in TJSConstantList;
+  TJSFunctionProto inherits refcount base TJSFunctionCode from jscore, owns
+  chunk/handlers, stores ParamNames/ParamNameIds/HasComplexParams/HasDynamicScope/
+  NeedsArguments, and traces constants for GC; private storage/brand keys are
+  passed as chunk constant names. ckValue allows only primitives; functions and
+  regexps are separate constant kinds. The line table keeps the innermost mark
+  for each PC (important for breakpoints); line lookup caches PPointerList and
+  checks neighbors before binary search. Instruction format stays 5 bytes;
+  superinstructions are added as separate opcodes with one operand.
+  TJSFunctionProto stores UseLocalSlots/SlotNames for frame-slot locals/params.
+  Links: produced by jscompiler, read by jsvm, jsdebug, and jsdisasm. }
 
 interface
 
@@ -166,11 +183,21 @@ type
     HasComplexParams: Boolean;
     // Есть with или direct eval: identifier-LHS обязан сохранять Reference,
     // иначе RHS/eval может изменить цель записи.
+    // EN: There is with or direct eval: identifier LHS must keep Reference, otherwise RHS/eval may
+    // EN: change write target.
+    // EN: There is with or direct eval: identifier LHS must keep Reference, otherwise RHS/eval may
+    // EN: change write target.
     HasDynamicScope: Boolean;
     // Функция или её arrow реально используют arguments (либо direct eval/with
     // может к нему обратиться); иначе VM не создаёт TJSArguments.
+    // EN: Function or its arrow actually uses arguments (or direct eval/with may access it);
+    // EN: otherwise VM does not create TJSArguments.
+    // EN: Function or its arrow actually uses arguments (or direct eval/with may access it);
+    // EN: otherwise VM does not create TJSArguments.
     NeedsArguments: Boolean;
     // Locals/params хранятся в TJSFrame.Slots, Env остаётся только внешним.
+    // EN: Locals/params are stored in TJSFrame.Slots, Env remains only external.
+    // EN: Locals/params are stored in TJSFrame.Slots, Env remains only external.
     UseLocalSlots: Boolean;
     BindSelf: Boolean;
     Handlers: TJSHandlerList;
@@ -429,6 +456,8 @@ begin
 end;
 
 // Инструкция всегда 5 байт: 1 байт opcode + 32-битный little-endian операнд.
+// EN: Instruction is always 5 bytes: 1 opcode byte + 32-bit little-endian operand.
+// EN: Instruction is always 5 bytes: 1 opcode byte + 32-bit little-endian operand.
 procedure TJSChunk.Emit(AOp: TJSOPCode; AOperand: Integer);
 var
   B: Byte;
@@ -442,6 +471,10 @@ end;
 
 // Патчинг абсолютного байтового смещения перехода без изменения позиции
 // потока (используется после генерации тела цикла/switch).
+// EN: Patch absolute jump byte offset without changing stream position (used after generating
+// EN: loop/switch body).
+// EN: Patch absolute jump byte offset without changing stream position (used after generating
+// EN: loop/switch body).
 procedure TJSChunk.Patch(APosition, AValue: Integer);
 var
   Old: Int64;
@@ -459,6 +492,10 @@ end;
 // Несколько узлов (блок/try и первый оператор внутри) могут находиться на
 // одном PC. Более поздняя, внутренняя метка точнее, поэтому заменяет
 // предыдущую запись для того же PC, а не отбрасывается.
+// EN: pc->line/column table for errors; repeated record for same PC is ignored.
+// EN: Several nodes (block/try and first inner statement) may share one PC.
+// EN: A later, inner mark is more precise, so it replaces previous record for
+// EN: the same PC instead of being discarded.
 procedure TJSChunk.MarkLine(APC, ALine, AColumn: Integer);
 var
   E: TJSLineEntry;
@@ -477,6 +514,10 @@ end;
 
 // Пул примитивных констант. Объекты и функции сюда не попадают: объектные
 // литералы создаются опкодами, функции — ckFunction, regexp — ckRegExp.
+// EN: Pool of primitive constants. Objects and functions do not go here: object literals are
+// EN: created by opcodes, functions by ckFunction, regexps by ckRegExp.
+// EN: Pool of primitive constants. Objects and functions do not go here: object literals are
+// EN: created by opcodes, functions by ckFunction, regexps by ckRegExp.
 function TJSChunk.AddValue(AValue: TJSValue): Integer;
 var
   C: TJSConstant;
@@ -491,6 +532,10 @@ end;
 
 // Имена дедуплицируются по NameId; текст сохраняется для debug, with и
 // global-object, но hot lookup идёт по integer.
+// EN: Names are deduplicated by NameId; text is kept for debug, with, and global object, but hot
+// EN: lookup uses integer.
+// EN: Names are deduplicated by NameId; text is kept for debug, with, and global object, but hot
+// EN: lookup uses integer.
 function TJSChunk.AddName(const AName: UnicodeString; ANameId: Integer): Integer;
 var
   I: Integer;
@@ -511,6 +556,8 @@ end;
 
 // Забирает владение вложенным прототипом; освобождение — через Release
 // при уничтожении TJSConstant.
+// EN: Takes ownership of nested prototype; freed via Release when TJSConstant is destroyed.
+// EN: Takes ownership of nested prototype; freed via Release when TJSConstant is destroyed.
 function TJSChunk.AddFunction(AProto: TJSFunctionProto): Integer;
 var
   C: TJSConstant;
@@ -554,6 +601,10 @@ end;
 
 // Индекс последней записи pc/line с PC <= APC. Бинарный поиск: таблица
 // строк может быть большой, а lookup выполняется в горячем цикле VM.
+// EN: Index of last pc/line record with PC <= APC. Binary search: line table can be large and
+// EN: lookup runs in VM hot loop.
+// EN: Index of last pc/line record with PC <= APC. Binary search: line table can be large and
+// EN: lookup runs in VM hot loop.
 function TJSChunk.LineIndexForPC(APC: Integer): Integer;
 var
   Lo, Hi, Mid, I: Integer;
@@ -568,6 +619,10 @@ begin
     Exit;
   // Сначала пробуем соседние записи от прошлого lookup: последовательное
   // исполнение и переходы по строкам часто попадают в них.
+  // EN: First try neighboring records from previous lookup: sequential execution and line jumps
+  // EN: often hit them.
+  // EN: First try neighboring records from previous lookup: sequential execution and line jumps
+  // EN: often hit them.
   I := FLastLineIndex;
   if (I >= 0) and (I <= Hi) then
   begin
@@ -626,6 +681,10 @@ end;
 
 // Возвращает не только строку, но и диапазон PC, где она действует. VM
 // кэширует диапазон, чтобы не обращаться к LineForPC на каждой инструкции.
+// EN: Returns not only line but also PC range where it applies. VM caches the range to avoid
+// EN: calling LineForPC on every instruction.
+// EN: Returns not only line but also PC range where it applies. VM caches the range to avoid
+// EN: calling LineForPC on every instruction.
 function TJSChunk.LineRangeForPC(APC: Integer; out ALine, AColumn,
   ASegStart, ASegEnd: Integer): Boolean;
 var
@@ -688,8 +747,8 @@ end;
 
 // Живой прототип удерживает свои ckValue-константы; вложенные прототипы
 // обходятся рекурсивно, пока на них есть ссылки.
-// Живой прототип удерживает ckValue-константы; вложенные прототипы
-// обходятся рекурсивно, пока на них есть ссылки.
+// EN: Live prototype retains its ckValue constants; nested prototypes are
+// EN: traversed recursively while they are referenced.
 procedure TJSFunctionProto.AddParamName(const AName: UnicodeString;
   ANameId: Integer);
 var

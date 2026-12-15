@@ -7,7 +7,15 @@ unit jsdate;
   Устройство: хранит Double time value; локальное/UTC время считается через
   DateUtils (LocalTimeToUniversal, DateTimeToUnix, UnixToDateTime); строки
   форматируются FormatDateTime, ISO-разбор поддерживает базовый формат.
-  Связи: TJSDateSupport регистрирует Date в jsengine; использует jscore. }
+  Связи: TJSDateSupport регистрирует Date в jsengine; использует jscore.
+
+  EN: jsdate — Date object and time conversions.
+  Purpose: TJSDate with millisecond epoch time value, Date constructor,
+  UTC/local getters, toString/toUTCString/toISOString/toJSON, Date.now/parse/UTC.
+  Design: stores Double time value; local/UTC time is computed via DateUtils
+  (LocalTimeToUniversal, DateTimeToUnix, UnixToDateTime); strings are formatted
+  with FormatDateTime, ISO parsing supports basic format.
+  Links: TJSDateSupport registers Date in jsengine; uses jscore. }
 
 interface
 
@@ -66,6 +74,7 @@ const
   MsPerDay = 86400000.0;
 
 // ES5 TimeClip: NaN/±Infinity/|v|>8.64e15 -> NaN, иначе ToInteger.
+// EN: ES5 TimeClip: NaN/±Infinity/|v|>8.64e15 -> NaN, otherwise ToInteger.
 function TimeClip(const V: Double): Double;
 begin
   if IsNaN(V) or IsInfinite(V) or (Abs(V) > 8640000000000000.0) then
@@ -112,6 +121,7 @@ begin
 end;
 
 // Дни от 1970-01-01 для пролептического григорианского календаря.
+// EN: Days since 1970-01-01 for proleptic Gregorian calendar.
 function DaysFromCivil(AYear, AMonth, ADay: Int64): Int64;
 var
   Y, M, Era, Yoe, Doy, Doe: Int64;
@@ -133,6 +143,8 @@ end;
 
 // ES5 MakeDay/MakeTime: компоненты нормализуются (месяц/день/часы могут
 // выходить за диапазон), затем local/UTC переводится в time value.
+// EN: ES5 MakeDay/MakeTime: components are normalized (month/day/hours may
+// EN: go out of range), then local/UTC is converted to time value.
 function CivilToMsLocal(AYear, AMonth, ADay, AHour, AMinute, ASecond,
   AMilliSecond: Integer): Double; forward;
 
@@ -167,12 +179,15 @@ begin
   begin
     // Локальная полночь переводится в UTC отдельно от времени суток: иначе
     // TDateTime теряет миллисекунды на больших отрицательных датах.
+    // EN: Local midnight is converted to UTC separately from time-of-day: otherwise
+    // EN: TDateTime loses milliseconds on large negative dates.
     DT := UnixToDateTime(Days * 86400, True);
     Result := LocalToMs(DT) + TimeMs;
   end;
 end;
 
 // Обратное к DaysFromCivil (Howard Hinnant), включая отрицательные годы.
+// EN: Inverse of DaysFromCivil (Howard Hinnant), including negative years.
 procedure CivilFromDays(Z: Int64; out AYear, AMonth, ADay: Integer);
 var
   Era, Doe, Yoe, Y, Doy, Mp, D, M: Int64;
@@ -200,6 +215,8 @@ end;
 
 // Текущее локальное смещение (без полной tz-базы) для экстремальных дат,
 // которые не помещаются в TDateTime.
+// EN: Current local offset (without full tz database) for extreme dates
+// EN: that do not fit into TDateTime.
 function LocalOffsetMs: Double;
 begin
   Result := LocalToMs(UnixToDateTime(0, True));
@@ -207,6 +224,8 @@ end;
 
 // Разложение time value на civil-поля без TDateTime; нужно для годов вне
 // диапазона 1..9999.
+// EN: Decompose time value into civil fields without TDateTime; needed for years outside
+// EN: the 1..9999 range.
 procedure MsToCivilParts(const ATimeMs: Double; ALocal: Boolean;
   out Y, Mo, D, H, Mi, Se, Ms: Integer);
 var
@@ -361,6 +380,8 @@ end;
 
 // Date.parse: пока поддерживается базовый ISO-подобный формат; при ошибке
 // возвращается NaN, а не исключение.
+// EN: Date.parse: currently supports basic ISO-like format; on error
+// EN: returns NaN, not an exception.
 function JSDateParseValue(const S: UnicodeString): Double;
 begin
   if not TryParseDate(S, Result) then
@@ -373,6 +394,7 @@ begin
 end;
 
 // Локальная строка Date с GMT-смещением; для NaN — 'Invalid Date'.
+// EN: Local Date string with GMT offset; for NaN — 'Invalid Date'.
 function JSDateToString(const ATimeMs: Double): UnicodeString;
 var
   D: TDateTime;
@@ -396,6 +418,7 @@ begin
 end;
 
 // ISO-8601 UTC с миллисекундами и 'Z'; NaN даёт RangeError, как в ES5.
+// EN: ISO-8601 UTC with milliseconds and 'Z'; NaN gives RangeError, as in ES5.
 function JSDateToISOString(const ATimeMs: Double): UnicodeString;
 var
   D: TDateTime;
@@ -410,6 +433,7 @@ begin
 end;
 
 // Date default hint — string (в отличие от обычных объектов).
+// EN: Date default hint is string (unlike ordinary objects).
 function TJSDate.DefaultValue(AHint: TJSValueKind): TJSValue;
 begin
   if AHint = jvkNumber then
@@ -444,6 +468,8 @@ end;
 
 // Регистрирует Date.prototype get*/setTime и конструктор Date (UTC-геттеры
 // и часть сеттеров реализуются в DateMethod).
+// EN: Registers Date.prototype get*/setTime and Date constructor (UTC getters
+// EN: and some setters are implemented in DateMethod).
 procedure TJSDateSupport.Setup;
 var
   Proto, Ctor: TJSObject;
@@ -501,6 +527,7 @@ begin
     if Names[I] <> '' then
       DefineMethod(Proto, Names[I], TDateOp(I), 1);
   // Annex B: toGMTString — тот же function object, что и toUTCString.
+  // EN: Annex B: toGMTString is the same function object as toUTCString.
   Proto.DefineDataProperty('toGMTString', Proto.Get('toUTCString'),
     True, False, True);
   Fn := FHeap.NewNativeFunction('Date', 7, @DateConstructor, nil);
@@ -518,6 +545,8 @@ end;
 
 // Date(): без аргументов — now; один аргумент — time value/ISO-строка;
 // несколько — локальные компоненты с нормализацией.
+// EN: Date(): no args — now; one arg — time value/ISO string;
+// EN: multiple — local components with normalization.
 function TJSDateSupport.DateConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -528,6 +557,7 @@ var
   Arg: TJSValue;
 begin
   // Date(...) как функция игнорирует аргументы и возвращает текущее время.
+  // EN: Date(...) as function ignores arguments and returns current time string.
   if not FHeap.NativeConstructing then
     Exit(FHeap.NewString(JSDateToString(JSNowMs)));
   V := JSNowMs;
@@ -573,6 +603,7 @@ begin
 end;
 
 // Date.UTC: компоненты интерпретируются как UTC; год 0..99 сдвигается на 1900.
+// EN: Date.UTC: components are interpreted as UTC; year 0..99 is shifted by 1900.
 function TJSDateSupport.DateUTC(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -601,6 +632,8 @@ end;
 
 // Применяет set*-операцию к компонентам даты. Отсутствующие аргументы
 // сохраняют текущие поля; AUTC выбирает local/UTC-представление.
+// EN: Applies set* operation to date components. Missing arguments
+// EN: preserve current fields; AUTC selects local/UTC representation.
 function ApplyDateSet(ATimeMs: Double; AArgs: TJSValueList; AUTC: Boolean;
   AOp: TDateOp): Double;
 var
@@ -614,6 +647,7 @@ begin
   if WasNaN then
     ATimeMs := 0;
   // При NaN spec берёт +0 как уже локальные компоненты, а не LocalTime(+0).
+  // EN: For NaN spec takes +0 as already-local components, not LocalTime(+0).
   if (not WasNaN) and IsExtremeTime(ATimeMs) then
     MsToCivilParts(ATimeMs, not AUTC, Y, Mo, D, H, Mi, Se, Ms)
   else
@@ -678,6 +712,8 @@ end;
 
 // Общий диспетчер Date.prototype: операция закодирована в UserData;
 // локальные и UTC-геттеры используют разные преобразования TDateTime.
+// EN: Common Date.prototype dispatcher: operation is encoded in UserData;
+// EN: local and UTC getters use different TDateTime conversions.
 function TJSDateSupport.DateMethod(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var

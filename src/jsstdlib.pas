@@ -5,14 +5,25 @@ unit jsstdlib;
   Назначение: String, Number, Boolean, Math, Function.call/apply/bind,
   Object statics и дескрипторы, generic Array extras для array-like/holes,
   locale-методы Array/Number/Boolean/String, глобальные parseInt/parseFloat/
-  isNaN/isFinite/eval,
-  URI-кодирование, escape/unescape, Function constructor; M58 wrappers,
+  isNaN/isFinite/encodeURI, URI-кодирование, escape/unescape, Function constructor; M58 wrappers,
   ES5 this-value checks и точный toFixed.
   Устройство: нативные колбэки с кодами операций в UserData; доступ к прототипам
   через heap; для вызова пользовательских функций (callbacks, getters) и eval
   используется TJSVM; bound-функции — обычные TJSFunction с трассируемыми
   Target/BoundThis/BoundArgs; regex-методы строк работают через jsregex.
-  Связи: создаётся jsengine после jsvm; дополняет jsbuiltins. }
+  Связи: создаётся jsengine после jsvm; дополняет jsbuiltins.
+
+  EN: jsstdlib — extended ES5 standard library.
+  Purpose: String, Number, Boolean, Math, Function.call/apply/bind,
+  Object statics and descriptors, generic Array extras for array-like/holes,
+  Array/Number/Boolean/String locale methods, global parseInt/parseFloat/
+  isNaN/isFinite/encodeURI, URI encoding, escape/unescape, Function constructor; M58
+  wrappers, ES5 this-value checks, and exact toFixed.
+  Design: native callbacks with operation codes in UserData; prototype access via
+  heap; TJSVM is used to call user functions (callbacks, getters) and eval;
+  bound functions are plain TJSFunction with traceable Target/BoundThis/BoundArgs;
+  string regex methods work via jsregex.
+  Links: created by jsengine after jsvm; extends jsbuiltins. }
 
 interface
 
@@ -163,6 +174,8 @@ function ArrayLikeLength(AObject: TJSObject): Int64; forward;
 
 // --- точное toFixed: арифметика над битами double в 256-битном целочисленном
 // буфере. Это нужно, чтобы 1.005.toFixed(2) учитывал реальное binary value.
+// EN: Exact toFixed: arithmetic over double bits in a 256-bit integer buffer.
+// EN: Needed so 1.005.toFixed(2) accounts for the real binary value.
 procedure BigSet(var A: TJSBigInt; AValue: QWord);
 var
   I: Integer;
@@ -345,6 +358,8 @@ end;
 
 // ES5 this-value checks для String/Number/Boolean prototypes: методы
 // valueOf/toString не должны молча коэрсить чужой primitive/object.
+// EN: ES5 this-value checks for String/Number/Boolean prototypes: valueOf/toString
+// EN: must not silently coerce a foreign primitive/object.
 function ThisStringValue(const AValue: TJSValue): UnicodeString;
 begin
   if AValue is TJSStringObject then
@@ -377,6 +392,8 @@ end;
 
 // Cased-символ для правила final sigma; simple mapping у ß/ligatures совпадает,
 // поэтому они добавляются явно.
+// EN: Cased character for final-sigma rule; simple mapping of ß/ligatures matches,
+// EN: so they are added explicitly.
 function IsCasedChar(C: WideChar): Boolean;
 begin
   if (C = #$00DF) or ((C >= #$FB00) and (C <= #$FB06)) then
@@ -386,6 +403,8 @@ end;
 
 // Приводит экспоненциальную запись к ES5-виду: нижний 'e', без ведущих
 // нулей в экспоненте, с явным знаком.
+// EN: Normalizes exponential notation to ES5 form: lowercase 'e', no leading
+// EN: zeros in exponent, with explicit sign.
 function NormalizeExponent(const S: UnicodeString): UnicodeString;
 var
   P, I: Integer;
@@ -415,6 +434,8 @@ end;
 
 // Преобразует обычную десятичную запись JSNumberToString в экспоненциальную
 // без потери цифр (используется toExponential без fractionDigits).
+// EN: Converts plain decimal JSNumberToString output to exponential without losing
+// EN: digits (used by toExponential without fractionDigits).
 function DecimalToExponential(const S: UnicodeString): UnicodeString;
 var
   T, IntPart, Frac, Digits, Mant: UnicodeString;
@@ -461,6 +482,7 @@ begin
 end;
 
 // Unicode SpecialCasing для toUpperCase (unconditional mappings).
+// EN: Unicode SpecialCasing for toUpperCase (unconditional mappings).
 function StrUpper(const S: UnicodeString): UnicodeString;
 var
   I: Integer;
@@ -586,6 +608,7 @@ begin
 end;
 
 // Свойства Cased/Case_Ignorable, нужные для Final_Sigma в UTF-16.
+// EN: Cased/Case_Ignorable properties needed for Final_Sigma in UTF-16.
 function IsCaseIgnorableChar(C: WideChar): Boolean;
 begin
   Result := (C = #$002E) or (C = #$00AD) or (C = #$0345) or
@@ -597,6 +620,7 @@ begin
   if ACode <= $FFFF then
     Exit(IsCasedChar(WideChar(ACode)));
   // Mathematical Alphanumeric Symbols: буквы (не digits).
+// EN: Mathematical Alphanumeric Symbols: letters (not digits).
   Result := (ACode >= $1D400) and (ACode <= $1D7CB);
 end;
 
@@ -627,6 +651,7 @@ begin
 end;
 
 // Simple lower + final sigma Σ→ς перед не-cased концом слова.
+// EN: Simple lowercasing + final sigma Σ->ς before non-cased word end.
 function StrLower(const S: UnicodeString): UnicodeString;
 var
   I, P, Adv: Integer;
@@ -704,6 +729,8 @@ end;
 
 // Поиск подстроки по кодовым единицам UTF-16; AStart уже нормализован
 // вызывающим методом String.
+// EN: Substring search by UTF-16 code units; AStart is already normalized
+// EN: by the calling String method.
 function StrIndexOf(const S, ASub: UnicodeString; AStart: Integer): Integer;
 var
   I, J: Integer;
@@ -724,6 +751,7 @@ begin
 end;
 
 // Обратный поиск; стартовая позиция по ES5 сначала зажимается в [0, len].
+// EN: Backward search; ES5 start position is clamped to [0, len] first.
 function StrLastIndexOf(const S, ASub: UnicodeString; AStart: Integer): Integer;
 var
   I, J: Integer;
@@ -754,6 +782,8 @@ const
 
 // Перевод десятичной строки целого в заданную систему счисления длинным
 // делением; работает и для double > Int64.
+// EN: Convert decimal integer string to given radix by long division;
+// EN: works for double > Int64 too.
 function DecimalToRadix(const ADecimal: AnsiString; ARadix: Integer): UnicodeString;
 var
   Cur, Next: AnsiString;
@@ -787,6 +817,9 @@ end;
 // Number.prototype.toString(radix): целая часть переводится точно, дробная —
 // multiply-by-radix. Для степеней двойки запись точная (до 1100 разрядов,
 // включая subnormal), для остальных radix — ограниченное приближение.
+// EN: Number.prototype.toString(radix): integer part is converted exactly, fraction
+// EN: by multiply-by-radix. For powers of two representation is exact (up to 1100
+// EN: digits, including subnormal), for other radixes it is a bounded approximation.
 function NumberToRadix(const N: Double; ARadix: Integer): UnicodeString;
 var
   A, IntPart, F: Double;
@@ -852,6 +885,8 @@ end;
 
 // ToInteger с насыщением в заданном диапазоне: защищает Integer-переменные
 // от переполнения при Infinity/огромных числах.
+// EN: ToInteger with saturation in given range: protects Integer variables
+// EN: from overflow on Infinity/huge numbers.
 function ToIntInRange(AValue: TJSValue; ALow, AHigh: Int64): Integer;
 var
   N: Double;
@@ -956,6 +991,8 @@ procedure TJSStdlib.AddArrayResult(AArray: TJSArray; AIndex: Int64;
 begin
   // Внутренняя сборка результата не должна попадать под setter-ы
   // Array.prototype для числовых имён.
+  // EN: Internal result construction must not hit Array.prototype setters
+  // EN: for numeric property names.
   AArray.DefineDataProperty(IntToStr(AIndex), AValue, True, True, True);
   if AIndex >= AArray.LengthValue then
     AArray.SetLengthValue(FHeap.NewNumber(AIndex + 1));
@@ -964,6 +1001,9 @@ end;
 // Достраивает стандартную библиотеку поверх jsbuiltins: прототипы String/
 // Number/Boolean, Math, Function.call/apply/bind, Object statics, Array extras,
 // глобальные функции и URI/eval helpers.
+// EN: Extends standard library on top of jsbuiltins: String/Number/Boolean
+// EN: prototypes, Math, Function methods, Object statics/defineProperty,
+// EN: global functions and URI/eval helpers.
 procedure TJSStdlib.Setup;
 var
   ObjProto, FnProto, ArrProto: TJSObject;
@@ -986,6 +1026,8 @@ begin
 
   // String.prototype сам является String-объектом с [[StringData]] = "";
   // иначе Object.prototype.toString и удалённый toString дают неверный тег.
+  // EN: String.prototype itself is a String object with [[StringData]] = "";
+  // EN: otherwise Object.prototype.toString and deleted toString produce wrong tag.
   StrProto := FHeap.NewStringObject('');
   StrProto.Prototype := ObjProto;
   FHeap.StringPrototype := StrProto;
@@ -1194,6 +1236,8 @@ end;
 
 // Floor/Ceil из RTL возвращают 32-битный Integer и ломаются на больших
 // doubles; здесь результат остаётся Double и корректен для |x| > 2^31.
+// EN: RTL Floor/Ceil return 32-bit Integer and break on large doubles;
+// EN: here result stays Double and is correct for |x| > 2^31.
 function ESFloor(const N: Double): Double;
 var
   I: Int64;
@@ -1241,6 +1285,8 @@ begin
   Op := TMathOp(PtrInt(AUserData));
   // ToNumber(undefined) = NaN: Math.floor()/ceil()/round() без аргумента
   // должны вернуть NaN, а не 0.
+  // EN: ToNumber(undefined) = NaN: Math.floor()/ceil()/round() with no argument
+  // EN: must return NaN, not 0.
   A := NaN;
   if AArgs.Count > 0 then
     A := AArgs.ValueAt(0).ToNumber;
@@ -1357,6 +1403,7 @@ var
 begin
   Op := TStringOp(PtrInt(AUserData));
   // Все String.prototype-методы требуют ObjectCoercible(this).
+// EN: All String.prototype methods require ObjectCoercible(this).
   if AThis.IsUndefined or AThis.IsNull then
     raise EJSThrow.Create('TypeError: String method called on null or undefined',
       nil, 0, 0);
@@ -1497,6 +1544,8 @@ begin
           begin
             // Пустое совпадение в текущей позиции не создаёт пустой префикс;
             // пустой regexp должен резать строку посимвольно.
+            // EN: Empty match at current position does not create empty prefix;
+            // EN: empty regexp must split string character by character.
             if (ME <> MS) or (MS > LastEnd) then
             begin
               AddArrayResult(Arr, Count, FHeap.NewString(Copy(S, LastEnd + 1,
@@ -1547,6 +1596,7 @@ begin
         else
           Limit := 4294967295;
         // ES5: ToUint32(limit) вычисляется до ToString(separator).
+// EN: ES5: ToUint32(limit) is computed before ToString(separator).
         Sep := AArgs.ValueAt(0).ToString;
         if Limit = 0 then
           Exit(Arr);
@@ -1831,6 +1881,7 @@ begin
             FracDigits := 0;
           SA := ExactToFixed(N, FracDigits);
           // Округление могло увеличить экспоненту (999.9 -> 1000).
+// EN: Rounding may have increased exponent (999.9 -> 1000).
           if Abs(StrToFloat(UTF8Encode(SA), FS)) >= Power(10, Digits) then
           begin
             Inc(E);
@@ -1893,6 +1944,8 @@ end;
 
 // Function.prototype.call: thisArg + остальные аргументы; вызов идёт через
 // FVM, поэтому script-функции получают нормальный кадр.
+// EN: Function.prototype.call: thisArg + remaining args; call goes through
+// EN: FVM so script functions get a normal frame.
 function TJSStdlib.FunctionCall(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -1917,6 +1970,8 @@ end;
 
 // Function.prototype.apply: второй аргумент — массивоподобный объект;
 // элементы копируются в TJSValueList.
+// EN: Function.prototype.apply: second arg is array-like object;
+// EN: elements are copied into TJSValueList.
 function TJSStdlib.FunctionApply(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -1955,6 +2010,8 @@ end;
 
 // bind создаёт TJSFunction(jfkBound) с Target/BoundThis/BoundArgs; отдельного
 // внешнего TBoundFunction больше нет.
+// EN: bind creates TJSFunction(jfkBound) with Target/BoundThis/BoundArgs;
+// EN: there is no separate external TBoundFunction anymore.
 function TJSStdlib.FunctionBind(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -1980,6 +2037,7 @@ begin
     BoundArgs.Free;
   end;
   // ES5 15.3.4.5 шаг 20: у bound-функции caller/arguments — poison accessor-ы.
+// EN: ES5 15.3.4.5 step 20: bound function has poison accessors for caller/arguments.
   Fn.DefineAccessorProperty('caller',
     FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
     FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
@@ -1994,6 +2052,7 @@ begin
 end;
 
 // Thrower для caller/arguments bound-функции.
+// EN: Thrower for bound-function caller/arguments.
 function TJSStdlib.RestrictedFunctionProperty(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
@@ -2001,6 +2060,7 @@ begin
 end;
 
 // ToObject для Object.*: null/undefined дают TypeError, примитивы оборачиваются.
+// EN: ToObject for Object.*: null/undefined throw TypeError, primitives are wrapped.
 function TJSStdlib.ToObjectValue(const AValue: TJSValue): TJSObject;
 begin
   if AValue.IsObject then
@@ -2069,6 +2129,7 @@ begin
   for I := 0 to Obj.Properties.Count - 1 do
   begin
     // length у String-обёртки экзотическое и должно идти последним.
+// EN: length of String wrapper is exotic and must go last.
     if (Obj is TJSStringObject) and
       (Obj.Properties.PropAt(I).Name = 'length') then
       Continue;
@@ -2402,6 +2463,9 @@ end;
 // ES5 [[DefineOwnProperty]] для JS-дескрипторов. Для существующего свойства
 // отсутствующие в дескрипторе поля сохраняются; non-configurable проверки
 // выполняются до любых изменений. Exotic Array/arguments сюда не входят.
+// EN: ES5 [[DefineOwnProperty]] for JS descriptors. For existing property missing
+// EN: descriptor fields are preserved; non-configurable checks run before any changes.
+// EN: Exotic Array/arguments are not handled here.
 procedure TJSStdlib.DefineOneProperty(AObject: TJSObject;
   const AName: UnicodeString; ADesc: TJSObject);
 var
@@ -2413,6 +2477,7 @@ var
   ArrIndex: Int64;
 
   // После определения индекса массива длина растёт до index+1.
+// EN: After defining an array index, length grows to index+1.
   procedure SyncArrayLength;
   begin
     if IsArrIndex and (ArrIndex >= TJSArray(AObject).LengthValue) then
@@ -2461,6 +2526,7 @@ begin
     C := ADesc.Get('configurable').ToBoolean;
 
   // Exotic Array.length: non-enumerable/non-configurable, особый writable.
+// EN: Exotic Array.length: non-enumerable/non-configurable, special writable semantics.
   if (AObject is TJSArray) and AObject.IsArrayObject and (AName = 'length') then
   begin
     if IsAccessor then
@@ -2481,6 +2547,8 @@ begin
       except
         // При неудачном сокращении дескриптор с writable:false всё равно
         // применяется к length перед пробросом TypeError (ES5 15.4.5.1).
+        // EN: On failed shrink, descriptor with writable:false is still applied to length
+        // EN: before throwing TypeError (ES5 15.4.5.1).
         if HasWritable then
           TJSArray(AObject).LengthWritable := W;
         raise;
@@ -2604,6 +2672,8 @@ end;
 
 // Общий путь Object.create(Object, props) и Object.defineProperties: все
 // собственные имена props, каждый descriptor обязан быть объектом.
+// EN: Common path for Object.create(Object, props) and Object.defineProperties:
+// EN: all own prop names, each descriptor must be an object.
 procedure TJSStdlib.DefinePropertiesFromObject(AObject, AProps: TJSObject);
 var
   I: Integer;
@@ -3015,6 +3085,9 @@ end;
 // ES5 ToUint32 для length array-like объектов (0..2^32-1).
 // ToLength для generic Array-методов: отрицательное/NaN -> 0, Infinity
 // ограничивается безопасным максимумом.
+// EN: ES5 ToUint32 for array-like length (0..2^32-1).
+// EN: ToLength for generic Array methods: negative/NaN -> 0, Infinity
+// EN: is clamped to a safe maximum.
 function ArrayLikeLength(AObject: TJSObject): Int64;
 var
   N, D: Double;
@@ -3032,6 +3105,8 @@ end;
 
 // Для разреженных array-like с огромным length итерация только по реально
 // существующим индексам сохраняет наблюдаемое поведение и не зависает.
+// EN: For sparse array-like with huge length, iterating only over actually existing
+// EN: indices preserves observable behavior and avoids hanging.
 function EffectiveArrayLikeLength(AObject: TJSObject; ALen: Int64): Int64;
 var
   I: Integer;
@@ -3225,6 +3300,7 @@ begin
         OutCount := 0;
         // concat раскрывает только настоящие Array; обычный объект
         // добавляется одним элементом.
+        // EN: concat expands only real Arrays; a plain object is added as one element.
         if Obj.IsArrayObject then
         begin
           for I := 0 to Len - 1 do
