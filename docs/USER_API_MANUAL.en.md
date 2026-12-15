@@ -1,6 +1,6 @@
 > English translation of the Russian original: [USER_API_MANUAL.md](USER_API_MANUAL.md).
 
-# JScript — API guide for user programs
+# PasJS — API guide for user programs
 
 The document describes the **public API** of the engine. The internal units `jscore`,
 `jsvm`, `jshost` and others are not a stable contract. The exception is

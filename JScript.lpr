@@ -1,7 +1,7 @@
 program JScript;
 {$mode objfpc}{$H+}
 
-{ JScript — CLI-обёртка над TJSEngine.
+{ PasJS — CLI-обёртка над TJSEngine.
   Назначение: запуск файла сценария, кода из -e, help и интерактивный REPL.
   Устройство: создаёт отдельный TJSEngine на запуск; REPL держит один движок на
   сессию, печатает completion value, поддерживает многострочный ввод по
