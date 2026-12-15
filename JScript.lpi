@@ -9,7 +9,7 @@
         <MainUnitHasScaledStatement Value="False"/>
       </Flags>
       <SessionStorage Value="InProjectDir"/>
-      <Title Value="JScript"/>
+      <Title Value="PasJS"/>
       <UseAppBundle Value="False"/>
       <ResourceType Value="res"/>
     </General>

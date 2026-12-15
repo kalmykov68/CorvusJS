@@ -1,6 +1,9 @@
 > English version. Russian original: [README.ru.md](README.ru.md).
 
-# JScript
+# PasJS
+
+The project is **PasJS**. For compatibility, the CLI binary and source file names
+remain `JScript` (`JScript.lpr`, `./JScript`); file names are intentionally unchanged.
 
 A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
 ES6 subset. Used as a CLI interpreter and as an embeddable engine

@@ -10,7 +10,7 @@
 
 ## Цель
 
-Найти реальные hotspots JScript и оценить, насколько движок пригоден для
+Найти реальные hotspots PasJS и оценить, насколько движок пригоден для
 реальной программы, а не получить точные абсолютные числа микробенчмарков.
 Практический ориентир — application-level сценарий (`bench/app_bench.js`) и
 отставание от BESEN; точные абсолютные значения микрозамеров не являются целью
@@ -283,7 +283,7 @@ Benchmark `bench/run_compare.py --runs 3`, median ops/s; сырой вывод �
 
 `tmp/profile/bin/JScript-fp` пересобран с `-OoSTACKFRAME`; полный
 `bench/bench.js` и категорийные `prof2_*` сняты в `perf3_*`. Kernel-символы
-недоступны (`kptr_restrict`), но пользовательские символы JScript разрешаются.
+недоступны (`kptr_restrict`), но пользовательские символы PasJS разрешаются.
 
 `perf stat` на полном benchmark, один запуск:
 
@@ -334,7 +334,7 @@ Benchmark `bench/run_compare.py --runs 3`, median ops/s; сырой вывод �
 `tests/cases/numeric_keys.js`: `-0`, `1.0`, `1.5`, `-1`, `4294967295`,
 `NaN`, `Infinity`, accessor на индексе.
 
-JScript-only benchmark, median ops/s; сырой вывод —
+PasJS-only benchmark, median ops/s; сырой вывод —
 `tmp/profile/bench_after_numeric_key.md`:
 
 | Категория | После кандидата 0 | После кандидата 1 | Прирост |
@@ -369,7 +369,7 @@ non-arrow функции, direct `eval`/`with` форсируют флаг. VM �
 `tests/cases/lazy_arguments.js`: direct eval, arrow capture, nested function,
 eval в arrow, присваивание, параметр `arguments`, with и `typeof`.
 
-JScript-only benchmark, median ops/s; сырой вывод —
+PasJS-only benchmark, median ops/s; сырой вывод —
 `tmp/profile/bench_after_lazy_arguments.md`:
 
 | Категория | После кандидата 1 | После кандидата 2 | Прирост |
@@ -400,7 +400,7 @@ JScript-only benchmark, median ops/s; сырой вывод —
 `DebugCheckInstruction` вызывается только при активном отладчике. Поведение
 debug hooks не изменилось; `debug_cli` и `debug_test` зелёные.
 
-JScript-only benchmark, median ops/s; сырой вывод —
+PasJS-only benchmark, median ops/s; сырой вывод —
 `tmp/profile/bench_after_debug_inline.md`:
 
 | Категория | После кандидата 2 | После inline DebugActive | Прирост |
@@ -441,7 +441,7 @@ Callgrind SEH снизился примерно с 10–13% до 5–8% inclusiv
 - `RunFrame` кэширует `Code.Memory`/`Code.Size` и читает опкод/операнд
   напрямую, не вызывая `ReadOp`/`ReadOperand` на каждой инструкции.
 
-JScript-only benchmark, median ops/s:
+PasJS-only benchmark, median ops/s:
 
 | Категория | После frame SEH | + прямой TList | + line lookup | + inline decode | + inline VM | + TJSValueStack | + FData/hint/inline stack |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -479,7 +479,7 @@ IPC 1.57→1.74, cache-misses 127.1M→26.1M (44.52%→12.50%).
 - `TJSArguments` принудительно sparse и переопределяет `GetIndex/PutIndex`.
 - `TraceChildren` трассирует dense-элементы, `Destroy` освобождает список.
 
-Benchmark JScript-only (`tmp/profile/bench_dense1_5.md`):
+Benchmark PasJS-only (`tmp/profile/bench_dense1_5.md`):
 
 | Категория | До dense | После dense | Прирост |
 |---|---:|---:|---:|
@@ -511,7 +511,7 @@ IPC 1.57→1.76, cache-misses 127.1M→19.5M (44.52%→10.49%).
 Dynamic scope, ToNumber/ToInt32, strict/global errors и `arguments`
 сохранены; проверено `tests/cases/superinstructions.js`.
 
-Benchmark JScript-only (`tmp/profile/bench_super1_5.md`):
+Benchmark PasJS-only (`tmp/profile/bench_super1_5.md`):
 
 | Категория | До super | После super | Прирост |
 |---|---:|---:|---:|
@@ -550,7 +550,7 @@ declarations, try/catch, for-in и destructuring локальные/параме
 - GC трассирует slots, debug-компиляция с включённым отладчиком
   консервативно отключает slots.
 
-Benchmark JScript-only (`tmp/profile/bench_slots1_5.md`):
+Benchmark PasJS-only (`tmp/profile/bench_slots1_5.md`):
 
 | Категория | До slots | После slots | Прирост |
 |---|---:|---:|---:|
@@ -582,7 +582,7 @@ cache-misses 127.1M→17.35M (44.52%→7.88%).
 использует slot-опкоды, когда правая или обе стороны — локальные слоты.
 Fallback остаётся для остальных выражений.
 
-Benchmark JScript-only (`tmp/profile/bench_slotfuse1_5.md`):
+Benchmark PasJS-only (`tmp/profile/bench_slotfuse1_5.md`):
 
 | Категория | До fused slot | После fused slot | Прирост |
 |---|---:|---:|---:|
