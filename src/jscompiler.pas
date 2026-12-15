@@ -3,7 +3,7 @@ unit jscompiler;
 
 { jscompiler — компилятор AST в байт-код. / Compiler from AST to bytecode.
   Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM.
-  EN: Walks TJSProgram/TJSNode and generates TJSFunctionProto for the VM.
+  EN: Purpose: walks TJSProgram/TJSNode and generates TJSFunctionProto for the VM.
   Устройство: эмитит инструкции через TJSChunk, интернирует имена в
   TJSHeap.Names и кладёт NameId в ckName; собирает hoisting var/function,
   патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
@@ -19,9 +19,20 @@ unit jscompiler;
   компилируют locals и params в frame slots (opLoadSlot/opStoreSlot).
   Флаг NeedsArguments выставляется при компиляции обращений к arguments;
   arrow-функции наследуют owner внешней non-arrow функции.
+  EN: Design: emits instructions via TJSChunk, interns names in TJSHeap.Names and stores NameId in ckName;
+  EN: collects var/function hoisting, patches forward/back jumps, compiles loops/switch/for-in/with/
+  EN: try/catch/finally (finally is inlined on return/break/continue paths); creates nested function protos,
+  EN: lexical scopes for let/const, class/arrow lowering, parameter prologue/pattern binding, unique private
+  EN: storage/brand keys and lexical private scope; exports private mapping for debug eval; wraps errors as EJSCompileError.
+  EN: Identifier assignment/update in functions without with/direct eval uses opLoadName/opStoreName or fused
+  EN: update opcodes; dynamic scope is detected by AST pre-scan. Bitwise literals on &/| right side use const opcodes.
+  EN: Simple functions without closures/dynamics compile locals/params to frame slots (opLoadSlot/opStoreSlot).
+  EN: NeedsArguments is set when compiling `arguments` access; arrows inherit outer non-arrow owner.
   Владение: CompileProgram/CompileFunctionNode возвращают owned-прототип;
   TJSChunk.AddFunction забирает владение вложенным прототипом.
-  Связи: использует jsast, jsopcode и jscore; результат исполняет jsvm. }
+  EN: Ownership: CompileProgram/CompileFunctionNode return an owned proto; TJSChunk.AddFunction takes ownership of nested proto.
+  Связи: использует jsast, jsopcode и jscore; результат исполняет jsvm.
+  EN: Links: uses jsast, jsopcode and jscore; result is executed by jsvm. }
 
 interface
 

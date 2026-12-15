@@ -12,6 +12,10 @@ unit jsparser;
   литералы при необходимости пересканируются лексером; ASI реализована через
   NewlineBefore и ExpectSemicolon.
   Связи: использует jslexer и jsast; результат — TJSProgram для jscompiler.
+  EN: Purpose: builds AST for ES5.1 grammar plus selected ES6 features.
+  EN: Design: one-token lookahead + FNext buffer; precedence parsing; strict-mode checks;
+  EN: regexp rescanning when needed; ASI via NewlineBefore/ExpectSemicolon.
+  EN: Links: uses jslexer/jsast; result is TJSProgram for jscompiler.
 
   EN: jsparser — recursive ECMAScript 5.1 + ES6-subset parser.
   Purpose: builds AST by ES5.1 grammar, including functions, object literals with

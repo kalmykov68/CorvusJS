@@ -9,6 +9,11 @@ program JScript;
   завершают сессию; prompts печатаются только для TTY.
   Связи: использует публичный jsengine и парсер для проверки незавершённого
   ввода.
+  EN: Purpose: run script file, -e code, help and interactive REPL.
+  EN: Design: separate TJSEngine per run; REPL keeps one engine per session,
+  EN: prints completion value, supports multiline input via trial parsing and
+  EN: .help/.exit/.quit/.clear. REPL errors do not terminate session; prompts only for TTY.
+  EN: Links: uses public jsengine and parser to detect incomplete input.
 
   EN: PasJS — CLI wrapper over TJSEngine.
   Purpose: run a script file, code from -e, help, and interactive REPL.

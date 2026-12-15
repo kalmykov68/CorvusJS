@@ -9,7 +9,9 @@ program debug_test;
   EN: Breakpoints, pause/resume/stepping, opCall accuracy, scope/eval, VM hooks and debug events.
   Назначение: line/function/conditional/temporary/ignore breakpoint-ы,
   pause/resume, step into/over/out, run-to-line, стек, locals/this, get/set,
-  DebugEvaluate и пауза по исключению. Тест использует только публичный API. }
+  DebugEvaluate и пауза по исключению. Тест использует только публичный API.
+  EN: Purpose: covers breakpoints/stepping/run-to-line/stack/locals-this/get-set/DebugEvaluate/exception pause.
+  EN: Uses only public API. }
 
 uses
   SysUtils, jscore, jsengine;

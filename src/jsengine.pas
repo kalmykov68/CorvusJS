@@ -17,8 +17,21 @@ unit jsengine;
   (`jsfs.pas`) включается EnableFileSystem и ставит sandboxed `fs`; по умолчанию
   выключено. Глобального изменяемого состояния нет, поэтому разные экземпляры
   изолированы и могут работать в разных потоках.
+  EN: The instance owns TJSHeap, global object, TJSEnv, TJSVM and built-in
+  libraries; Evaluate/ExecuteFile parse/compile/execute code and release
+  pending prototypes on the next boundary; RegisterFunction/GetGlobal/SetGlobal
+  provide host access. Protect/Unprotect retain host values, CollectGarbage
+  triggers manual collection, GC* properties expose stats. Debugger M14/M57 owns
+  TJSDebugger: breakpoints, stepping, frames/variables, call/return/throw/
+  uncaught events, private-aware debug eval and synchronous OnDebugPause;
+  Evaluate/ProcessDeferred/CollectGarbage are forbidden while paused. Optional
+  file extension M16 (`jsfs.pas`) is enabled by EnableFileSystem and sets a
+  sandboxed `fs`; disabled by default. No mutable global state, so instances are
+  isolated and can run in different threads.
   Связи: агрегирует jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
-  jsjson/jsdate/jsregex/jsdebug/jsfs; используется JScript.lpr. }
+  jsjson/jsdate/jsregex/jsdebug/jsfs; используется JScript.lpr.
+  EN: Aggregates jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/jsjson/
+  jsdate/jsregex/jsdebug/jsfs; used by JScript.lpr. }
 
 interface
 

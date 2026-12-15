@@ -7,7 +7,9 @@ program deferred_test;
 { deferred_test — проверка очереди отложенных вызовов (M13). / Deferred-call queue tests.
   EN: PostCall/PostMessage, timers, ClearDeferred, host-event integration, redelivery, nested-execution protection.
   Назначение: PostCall/PostMessage, timers, ClearDeferred, ProcessDeferred,
-  GC-корни записей, ошибки callback-ов и запрет реентерабельного pump. }
+  GC-корни записей, ошибки callback-ов и запрет реентерабельного pump.
+  EN: Purpose: covers PostCall/PostMessage, timers, ClearDeferred, ProcessDeferred,
+  EN: GC roots for entries, callback errors and reentrant-pump protection. }
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}

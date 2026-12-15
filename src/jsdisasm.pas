@@ -7,6 +7,9 @@ unit jsdisasm;
   Устройство: читает TJSChunk через ReadOp/ReadOperand и LineForPC; рекурсивно
   обходит константы-прототипы.
   Связи: зависит только от jsopcode/jscore; в основном пути VM не используется.
+  EN: Purpose: prints function protos/const pool/instructions/lines/nested functions for debugging.
+  EN: Design: reads TJSChunk via ReadOp/ReadOperand/LineForPC; walks nested proto constants recursively.
+  EN: Links: depends only on jsopcode/jscore; not used in main VM path.
 
   EN: jsdisasm — bytecode disassembler.
   Purpose: prints function prototypes, constant pool, instructions, line numbers,

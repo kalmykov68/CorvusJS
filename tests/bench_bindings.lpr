@@ -22,7 +22,10 @@ program bench_bindings;
   Benchmark не входит в run_tests.sh и не меняет движок. Запуск:
     ./tests/bench_bindings            — только синтетические замеры;
     ./tests/bench_bindings js         — старый JS-level baseline.
-  Вывод — TSV, пригодный для сохранения в tmp/ и последующего анализа. }
+  Вывод — TSV, пригодный для сохранения в tmp/ и последующего анализа.
+  EN: Purpose: separate binding-lookup cost from VM/GC and compare storage variants.
+  EN: Also measures current TJSBindingList/TJSEnv and environment-build cost.
+  EN: Not in run_tests.sh; outputs TSV for analysis. }
 
 uses
   SysUtils, Classes, jscore, jsengine;

@@ -10,6 +10,10 @@ unit jslexer;
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
   флаг NewlineBefore используется для ASI.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
+  EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
+  EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
+  EN: per-instance keyword table, regex rescanning via context, NewlineBefore for ASI.
+  EN: Links: consumed by jsparser; errors are EJSSyntaxError.
 
   EN: jslexer — ECMAScript 5.1 lexer.
   Purpose: turns UTF-16 source into a token stream (numbers, strings, identifiers,

@@ -10,6 +10,10 @@ unit jsregex;
   хранятся в фиксированном массиве TRegCaps (до 31 группы).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
   replace/split использует jsstdlib.
+  EN: Purpose: pattern parser, backtracking matcher, TJSRegExp with exec/test/toString/properties.
+  EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/backrefs/lookahead/
+  EN: anchors/greedy-lazy quantifiers and g/i/m flags; captures in fixed TRegCaps (up to 31 groups).
+  EN: Links: literals created by jsvm; string match/search/replace/split used by jsstdlib.
 
   EN: jsregex — ECMAScript 5 regular expressions.
   Purpose: pattern parsing, backtracking matcher, and TJSRegExp object with

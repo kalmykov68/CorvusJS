@@ -8,6 +8,11 @@ unit jsast;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
   Связи: создаётся jsparser, обходится jscompiler; сам AST не исполняется.
+  EN: Purpose: AST node classes for statements, expressions, functions, objects,
+  EN: arrays, classes, spread and binding patterns.
+  EN: Design: each node is a class with Kind/source position/flags; child lists are
+  EN: TJSNodeList; TJSProgram owns node arena and frees whole tree in Destroy.
+  EN: Links: created by jsparser, traversed by jscompiler; AST is not executed.
 
   EN: jsast — ES5.1 and ES6-subset syntax tree.
   Purpose: AST node classes for statements, expressions, functions, objects,

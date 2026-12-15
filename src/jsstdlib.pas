@@ -12,6 +12,10 @@ unit jsstdlib;
   используется TJSVM; bound-функции — обычные TJSFunction с трассируемыми
   Target/BoundThis/BoundArgs; regex-методы строк работают через jsregex.
   Связи: создаётся jsengine после jsvm; дополняет jsbuiltins.
+  EN: Purpose: extended ES5 stdlib (String/Number/Boolean/Math/Function/Object/Array extras/globals/URI/eval helpers).
+  EN: Design: native callbacks with op codes in UserData; TJSVM used for user callbacks/getters/eval;
+  EN: bound functions are traceable TJSFunction; string regex methods use jsregex.
+  EN: Links: created by jsengine after jsvm; extends jsbuiltins.
 
   EN: jsstdlib — extended ES5 standard library.
   Purpose: String, Number, Boolean, Math, Function.call/apply/bind,
