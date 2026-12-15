@@ -18,6 +18,11 @@ unit jsopcode;
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
   SlotNames для frame-slot locals и params.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
+  EN: Purpose: opcodes, packed instruction stream, const pool, line/column table, handlers, function proto.
+  EN: Design: 1-byte opcode + int32 operand in TMemoryStream; constants in TJSConstantList;
+  EN: proto owns chunk/handlers and traces constants for GC; line table keeps innermost PC mark.
+  EN: Instruction format stays 5 bytes; superinstructions are separate opcodes.
+  EN: Links: produced by jscompiler, read by jsvm/jsdebug/jsdisasm.
 
   EN: jsopcode — bytecode and function metadata.
   Purpose: opcodes, packed instruction stream, constant pool, line/column table,

@@ -9,7 +9,10 @@ program memory_test;
   EN: TJSEngine MemoryLimit/MemoryUsed/PeakMemory and predictable EJSMemoryLimitExceeded at safe loop boundary.
   Назначение: публичный TJSEngine, MemoryLimit/MemoryUsed/PeakMemory и
   EJSMemoryLimitExceeded; после исключения движок должен оставаться рабочим.
-  Связи: jsengine/jscore; запускается из tests/run_tests.sh. }
+  Связи: jsengine/jscore; запускается из tests/run_tests.sh.
+  EN: Purpose: TJSEngine MemoryLimit/MemoryUsed/PeakMemory and EJSMemoryLimitExceeded;
+  EN: engine must remain usable after the exception.
+  EN: Links: jsengine/jscore; run from tests/run_tests.sh. }
 
 uses
   SysUtils, jscore, jsengine;

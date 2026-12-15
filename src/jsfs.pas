@@ -10,6 +10,10 @@ unit jsfs;
   ставится в engine deferred-очередь через PostCallback. Текст на границе —
   UTF-8. Класс не использует глобального состояния и не зависит от jsengine.
   Связи: используется jsengine; значения создаются через TJSHeap.
+  EN: Purpose: per-engine sandbox root and `fs.*` for explicitly enabled host file access.
+  EN: Design: owns `fs` object/permissions/root; normalizes paths and blocks escapes/absolute/.. /symlink.
+  EN: Sync core with async callback forms posting results via deferred queue; UTF-8 at boundary.
+  EN: Links: used by jsengine; values created via TJSHeap.
 
   EN: jsfs — opt-in file-system extension (M16).
   Purpose: per-engine sandbox root and `fs.*` for host-explicitly-enabled file

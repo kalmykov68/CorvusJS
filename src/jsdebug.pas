@@ -10,6 +10,10 @@ unit jsdebug;
   TJSDebugBreakpointList/TJSDebugSourceList — TList-наследники. TJSDebugger
   владеет списками и callback-ом OnPause, не содержит глобального состояния.
   Связи: используется jsvm (hooks) и jsengine (публичные методы/свойства).
+  EN: Purpose: breakpoints/source registry/pause-step state/stop and call-return-throw events.
+  EN: Design: TJSDebugBreakpoint stores location/condition/flags/hit count/lazy condition proto;
+  EN: debugger owns lists and OnPause callback with no global state.
+  EN: Links: used by jsvm hooks and jsengine public API.
 
   EN: jsdebug — internal debugger state (M14/M57).
   Purpose: breakpoints, source registry, pause/step mode, current stop state, and

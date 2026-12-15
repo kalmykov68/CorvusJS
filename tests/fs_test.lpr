@@ -9,7 +9,9 @@ program fs_test;
   EN: Enable/DisableFileSystem, sandbox checks, read/write/append, UTF-8 bytes, rename/copy/delete, listFiles/listDirs, JSON/state helpers.
   Назначение: Enable/DisableFileSystem, sandbox/absolute/symlink, права,
   sync fs.*, UTF-8 и повторное включение после Disable. Работает только с
-  временными путями внутри tests/.fs_tmp. }
+  временными путями внутри tests/.fs_tmp.
+  EN: Purpose: covers Enable/DisableFileSystem, sandbox/absolute/symlink, permissions,
+  EN: sync fs.*, UTF-8 and re-enable after Disable. Uses only temp paths inside tests/.fs_tmp. }
 
 uses
   {$IFDEF UNIX}BaseUnix,{$ENDIF}

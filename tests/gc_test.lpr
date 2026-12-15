@@ -11,7 +11,10 @@ program gc_test;
   Назначение: публичный API TJSEngine, авто/ручная сборка, защита значений,
   выживание замыканий после освобождения прототипа, bound-функции, отложенная
   сборка в нативном callback и обработка неизвестного токена.
-  Связи: использует jsengine/jscore; запускается из tests/run_tests.sh. }
+  Связи: использует jsengine/jscore; запускается из tests/run_tests.sh.
+  EN: Purpose: public TJSEngine API, auto/manual GC, protected values, closure survival
+  EN: after proto release, bound functions, deferred GC in native callback, unknown token handling.
+  EN: Links: uses jsengine/jscore; run from tests/run_tests.sh. }
 
 uses
   SysUtils, jscore, jsengine;

@@ -9,7 +9,11 @@ unit jshost;
   свойства/методы — TJSHostFunction, которые трассируют owner-wrapper, поэтому
   извлечённый метод не оставляет висячий указатель. Движок не владеет
   Pascal-объектом; хосту нужно вызывать DetachObject перед его освобождением.
-  Связи: использует jscore/TypInfo; вызывается jsengine. }
+  Связи: использует jscore/TypInfo; вызывается jsengine.
+  EN: Purpose: wrap TObject as TJSObject with manual property/method registration and optional BindPublished.
+  EN: Design: TJSHostObject stores TObject and bindings; host functions trace owner wrapper.
+  EN: Engine does not own TObject; host must call DetachObject before freeing it.
+  EN: Links: uses jscore/TypInfo; called by jsengine. }
 
 interface
 

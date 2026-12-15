@@ -7,10 +7,10 @@ unit jscore;
   и VM. PropertyKey для канонического array index использует IntToStr вместо
   общего JSNumberToString. TJSArray хранит обычные индексы dense-списком и
   materialize-ит их в property map при descriptors/keys/for-in/freeze/seal.
-  EN: TJSValue/TJSObject/properties/prototypes/environments/arena and
-  ToPrimitive/ToString/ToNumber conversions; foundation for parser/compiler/VM.
-  PropertyKey uses IntToStr for canonical array indices. TJSArray stores normal
-  indices in a dense list and materializes them into property map on demand.
+  EN: Purpose: TJSValue/TJSObject/properties/prototypes/environments/arena and
+  EN: ToPrimitive/ToString/ToNumber conversions; foundation for parser/compiler/VM.
+  EN: PropertyKey uses IntToStr for canonical array indices. TJSArray stores normal
+  EN: indices in a dense list and materializes them into property map on demand.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSEnv разрешают имена динамически, а per-heap TJSNameTable выдаёт стабильные
@@ -18,7 +18,13 @@ unit jscore;
   (значения и окружения), ведёт free-list примитивов и Protect-корни. Прототипы
   TJSFunctionCode учитываются refcount-ом, который удерживают функции.
   Горячие accessors TList-наследников читают List^[i] без CheckIndex/Get.
-  Связи: используется всеми модулями движка; не зависит от CLI и VM. }
+  EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
+  EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
+  EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
+  EN: and Protect roots. TJSFunctionCode prototypes are refcounted and retained by functions.
+  EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
+  Связи: используется всеми модулями движка; не зависит от CLI и VM.
+  EN: Links: used by all engine modules; does not depend on CLI or VM. }
 
 interface
 

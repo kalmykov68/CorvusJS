@@ -8,6 +8,9 @@ unit jsdate;
   DateUtils (LocalTimeToUniversal, DateTimeToUnix, UnixToDateTime); строки
   форматируются FormatDateTime, ISO-разбор поддерживает базовый формат.
   Связи: TJSDateSupport регистрирует Date в jsengine; использует jscore.
+  EN: Purpose: Date object with epoch-ms time value, constructor/getters/formatting/parse helpers.
+  EN: Design: stores Double time value; local/UTC via DateUtils; formatting via FormatDateTime.
+  EN: Links: TJSDateSupport registers Date in jsengine; uses jscore.
 
   EN: jsdate — Date object and time conversions.
   Purpose: TJSDate with millisecond epoch time value, Date constructor,

@@ -7,7 +7,9 @@ program host_test;
 { host_test — проверка API Pascal-объектов (M12). / Pascal-object API tests.
   EN: Manual TObject property/method registration, native-object extraction, GC root behavior, per-engine isolation.
   Назначение: ручная регистрация свойств/методов TObject, извлечённый метод,
-  read-only/delete, DetachObject, BindPublished через RTTI и value factory. }
+  read-only/delete, DetachObject, BindPublished через RTTI и value factory.
+  EN: Purpose: manual TObject property/method registration, extracted method,
+  EN: read-only/delete, DetachObject, BindPublished via RTTI and value factory. }
 
 uses
   SysUtils, jscore, jsengine;

@@ -26,8 +26,14 @@ unit jsvm;
   line/function breakpoint-ы, call/return, step-режим, ручную паузу и
   throw/uncaught-policy; условия и DebugEvaluate исполняются в окружении кадра
   с подавлением hooks/GC и private mapping из прототипа.
+  EN: Design: TJSValueStack operand stack + TJSFrame stack; dynamic name resolution via TJSEnv/NameId,
+  EN: cached references; closures/lazy arguments/calls/constructors/with/for-in/lexical scopes/TDZ/
+  EN: classes/arrows/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
+  EN: GC roots from stack/frames/envs/protos; safe points at backjumps and call/construct entry.
+  EN: Debug hooks handle breakpoints/stepping/pause/throw policy; debug eval runs in frame context.
   Связи: использует jscore, jsopcode, jsregex, jsdebug; компиляцию для eval
-  выполняет через jsparser/jscompiler; создаётся jsengine. }
+  выполняет через jsparser/jscompiler; создаётся jsengine.
+  EN: Links: uses jscore/jsopcode/jsregex/jsdebug; eval compilation via jsparser/jscompiler; created by jsengine. }
 
 interface
 

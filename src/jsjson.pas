@@ -8,6 +8,9 @@ unit jsjson;
   проверкой JSON-грамматики; Stringify рекурсивно сериализует значения, следит
   за циклами через стек объектов, экранирует строки и форматирует отступы.
   Связи: регистрируется в jsengine через TJSJson.Setup; использует jscore/jsvm.
+  EN: Purpose: JSON.parse (optional reviver) and JSON.stringify (replacer/spacing/toJSON).
+  EN: Design: custom recursive JSON parser with grammar checks; stringify tracks cycles and escapes/formats.
+  EN: Links: registered via TJSJson.Setup; uses jscore/jsvm.
 
   EN: jsjson — JSON implementation for ES5.
   Purpose: JSON.parse with optional reviver and JSON.stringify with replacer

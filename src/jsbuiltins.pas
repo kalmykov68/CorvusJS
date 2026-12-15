@@ -9,6 +9,10 @@ unit jsbuiltins;
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
   чтобы все функции наследовали call/apply/toString.
   Связи: вызывается jsengine до jsstdlib/jsjson/jsdate/jsregex.
+  EN: Purpose: creates base prototypes/constructors and minimal methods.
+  EN: Design: TJSBuiltins receives heap/global/env and creates native closures;
+  EN: Function.prototype is created before Object methods so functions inherit them.
+  EN: Links: called by jsengine before jsstdlib/jsjson/jsdate/jsregex.
 
   EN: jsbuiltins — base built-in objects and prototypes.
   Purpose: creates Object.prototype, Function.prototype, Array.prototype,
