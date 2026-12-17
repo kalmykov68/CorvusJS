@@ -1,5 +1,7 @@
 > Русская версия. English version: [README.md](README.md).
 
+Обсуждение на форуме: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
+
 # PasJS
 
 Движок JavaScript на Free Pascal: база **ECMA-262 5.1** плюс реализованное

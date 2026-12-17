@@ -1,5 +1,7 @@
 > English version. Russian original: [README.ru.md](README.ru.md).
 
+Forum discussion: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
+
 # PasJS
 
 A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
