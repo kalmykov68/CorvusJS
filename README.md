@@ -26,7 +26,7 @@ Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 ## Requirements
 
 - Free Pascal 3.2.2+ in ObjFPC mode.
-- Linux for the current build configuration; the engine uses RTL/FCL without LCL. But no real limitation to compile to other platform ans OS
+- Linux for the current build configuration; the engine uses RTL/FCL without LCL. But no real limitation to compile to other platform and OS
 - No external libraries required.
 
 ## Build
