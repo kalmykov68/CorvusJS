@@ -6,6 +6,10 @@ unit jsparser;
   литералы с get/set, массивы, switch, try/catch/finally, with, метки и for-in;
   дополнительно let/const, class/extends/super, arrow functions, object/array
   spread, default/rest/pattern-параметры и destructuring declarations.
+  Дополнительно ES2019–ES2021: optional catch binding, `??` с запретом
+  смешивания с `||`/`&&`, логические присваивания и optional chaining
+  (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
+  присваивания/update.
   Устройство: один токен текущего просмотра плюс буфер FNext; выражения
   разбираются по приоритетам операторов; директивы "use strict" включают
   строгие проверки (octal, with, delete имени, дубли параметров); regexp-
@@ -22,6 +26,10 @@ unit jsparser;
   get/set, arrays, switch, try/catch/finally, with, labels, and for-in; plus
   let/const, class/extends/super, arrow functions, object/array spread,
   default/rest/pattern parameters, and destructuring declarations.
+  Also ES2019–ES2021: optional catch binding, `??` (mixing with `||`/`&&`
+  without parentheses is rejected), logical assignment and optional chaining
+  (`?.`/`?.[]`/`?.()`), including rejection of optional-chain assignment/
+  update targets.
   Design: one lookahead token plus FNext buffer; expressions are parsed by
   operator precedence; "use strict" directives enable strict checks (octal, with,
   delete identifier, duplicate params); regexp literals are rescanned by lexer
@@ -104,6 +112,7 @@ type
     function ParseExpression: TJSNode;
     function ParseAssignmentExpression: TJSNode;
     function ParseConditionalExpression: TJSNode;
+    function ParseShortCircuitExpression: TJSNode;
     function ParseLogicalOrExpression: TJSNode;
     function ParseLogicalAndExpression: TJSNode;
     function ParseBitwiseOrExpression: TJSNode;
@@ -686,7 +695,7 @@ begin
     nkIdentifier:
       Result := ANode;
     nkMember:
-      if AAllowMember then
+      if AAllowMember and (not JSHasOptionalChain(ANode)) then
         Result := ANode
       else
         ErrorAt('invalid binding pattern', ANode.Line, ANode.Column);
@@ -1428,17 +1437,22 @@ begin
   if IsKeyword('catch') then
   begin
     Advance;
-    ExpectPunct('(');
-    PL := FCurrent.Line;
-    PC := FCurrent.Column;
-    if IsPunct('[') or IsPunct('{') then
-      CatchTarget := ParseBindingPattern
-    else
+    // ES2019: catch binding необязателен: `catch {}`.
+    // EN: ES2019: the catch binding is optional: `catch {}`.
+    if IsPunct('(') then
     begin
-      ParamName := ParseIdentifier;
-      CheckStrictBindingName(ParamName, PL, PC);
+      Advance;
+      PL := FCurrent.Line;
+      PC := FCurrent.Column;
+      if IsPunct('[') or IsPunct('{') then
+        CatchTarget := ParseBindingPattern
+      else
+      begin
+        ParamName := ParseIdentifier;
+        CheckStrictBindingName(ParamName, PL, PC);
+      end;
+      ExpectPunct(')');
     end;
-    ExpectPunct(')');
     CatchBlock := ParseBlockStatement;
   end;
   if IsKeyword('finally') then
@@ -1500,7 +1514,7 @@ begin
     (AText = '*=') or (AText = '/=') or (AText = '%=') or (AText = '**=') or
     (AText = '<<=') or
     (AText = '>>=') or (AText = '>>>=') or (AText = '&=') or (AText = '|=') or
-    (AText = '^=');
+    (AText = '^=') or (AText = '&&=') or (AText = '||=') or (AText = '??=');
 end;
 
 // Цель присваивания — identifier или member expression; в strict нельзя
@@ -1511,6 +1525,12 @@ procedure TJSParser.CheckAssignmentTarget(ATarget: TJSNode);
 begin
   if not (ATarget.Kind in [nkIdentifier, nkMember, nkArrayLiteral,
     nkObjectLiteral]) then
+    ErrorAt('invalid assignment target', ATarget.Line, ATarget.Column);
+  // Optional chain нельзя использовать как цель присваивания/update,
+  // включая парентезированную форму `(a?.b) = ...`.
+  // EN: An optional chain cannot be an assignment/update target, including
+  // the parenthesized form `(a?.b) = ...`.
+  if JSHasOptionalChain(ATarget) then
     ErrorAt('invalid assignment target', ATarget.Line, ATarget.Column);
   if FStrictMode and (ATarget.Kind = nkIdentifier) then
   begin
@@ -1645,7 +1665,7 @@ var
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
-  Test := ParseLogicalOrExpression;
+  Test := ParseShortCircuitExpression;
   if not AcceptPunct('?') then
     Exit(Test);
   Consequent := ParseAssignmentExpression;
@@ -1653,6 +1673,38 @@ begin
   Alternate := ParseAssignmentExpression;
   Result := Track(TJSConditionalExpression.Create(L, C, Test, Consequent,
     Alternate));
+end;
+
+// ES2020: `??` живёт над `||`/`&&`, но смешивать их без скобок запрещено.
+// EN: ES2020: `??` sits above `||`/`&&`, but mixing them without parentheses
+// is a SyntaxError.
+function TJSParser.ParseShortCircuitExpression: TJSNode;
+var
+  L, C: Integer;
+  Left, Right: TJSNode;
+
+  function IsForbiddenMix(N: TJSNode): Boolean;
+  begin
+    Result := (N <> nil) and (N.Kind = nkLogical) and
+      (not N.Parenthesized) and
+      (TJSLogicalExpression(N).Op <> '??');
+  end;
+
+begin
+  Left := ParseLogicalOrExpression;
+  while IsPunct('??') do
+  begin
+    if IsForbiddenMix(Left) then
+      Error('cannot mix ?? with || or && without parentheses');
+    L := FCurrent.Line;
+    C := FCurrent.Column;
+    Advance;
+    Right := ParseLogicalOrExpression;
+    if IsForbiddenMix(Right) then
+      Error('cannot mix ?? with || or && without parentheses');
+    Left := Track(TJSLogicalExpression.Create(L, C, '??', Left, Right));
+  end;
+  Result := Left;
 end;
 
 function TJSParser.ParseLogicalOrExpression: TJSNode;
@@ -1963,7 +2015,40 @@ begin
     Expr := Self.ParsePrimaryExpression;
   while True do
   begin
-    if IsPunct('.') then
+    if IsPunct('?.') then
+    begin
+      if Expr.Kind = nkSuper then
+        Error('optional chain on super is not allowed');
+      L := FCurrent.Line;
+      C := FCurrent.Column;
+      Advance;
+      if IsPunct('[') then
+      begin
+        Advance;
+        Prop := ParseExpression;
+        ExpectPunct(']');
+        Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
+        TJSMemberExpression(Expr).Optional := True;
+      end
+      else if IsPunct('(') then
+      begin
+        Args := ParseArguments;
+        Expr := TJSCallExpression(Track(
+          TJSCallExpression.Create(L, C, Expr)));
+        TJSCallExpression(Expr).Arguments := Args;
+        TJSCallExpression(Expr).Optional := True;
+      end
+      else if FCurrent.Kind in [tkTemplateHead, tkNoSubTemplate] then
+        Error('tagged template on optional chain is not allowed')
+      else
+      begin
+        Name := ParseIdentifierName;
+        Prop := Track(TJSIdentifier.Create(L, C, Name));
+        Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, False));
+        TJSMemberExpression(Expr).Optional := True;
+      end;
+    end
+    else if IsPunct('.') then
     begin
       L := FCurrent.Line;
       C := FCurrent.Column;
@@ -1990,7 +2075,11 @@ begin
       TJSCallExpression(Expr).Arguments := Args;
     end
     else if FCurrent.Kind in [tkTemplateHead, tkNoSubTemplate] then
-      Expr := Self.ParseTemplateLiteral(Expr)
+    begin
+      if (not Expr.Parenthesized) and JSHasOptionalChain(Expr) then
+        Error('tagged template on optional chain is not allowed');
+      Expr := Self.ParseTemplateLiteral(Expr);
+    end
     else
       Break;
   end;
@@ -2014,6 +2103,10 @@ begin
     Exit(Track(TJSNewTargetExpression.Create(L, C)));
   end;
   Callee := Self.ParseMemberExpression;
+  // `new a?.b()` запрещён; `new (a?.b)()` допустим.
+  // EN: `new a?.b()` is forbidden; `new (a?.b)()` is allowed.
+  if (not Callee.Parenthesized) and JSHasOptionalChain(Callee) then
+    Error('optional chain is not allowed in a new callee');
   if IsPunct('(') then
     Args := ParseArguments
   else
@@ -2037,7 +2130,32 @@ begin
     Expr := Self.ParsePrimaryExpression;
   while True do
   begin
-    if IsPunct('.') then
+    if IsPunct('?.') then
+    begin
+      if Expr.Kind = nkSuper then
+        Error('optional chain on super is not allowed');
+      L := FCurrent.Line;
+      C := FCurrent.Column;
+      Advance;
+      if IsPunct('[') then
+      begin
+        Advance;
+        Prop := ParseExpression;
+        ExpectPunct(']');
+        Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
+        TJSMemberExpression(Expr).Optional := True;
+      end
+      else if IsPunct('(') then
+        Error('optional call is not allowed in a member expression')
+      else
+      begin
+        Name := ParseIdentifierName;
+        Prop := Track(TJSIdentifier.Create(L, C, Name));
+        Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, False));
+        TJSMemberExpression(Expr).Optional := True;
+      end;
+    end
+    else if IsPunct('.') then
     begin
       L := FCurrent.Line;
       C := FCurrent.Column;

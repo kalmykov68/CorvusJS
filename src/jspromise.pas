@@ -88,6 +88,17 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  // Состояние for finally(): onFinally и/или исходное value/reason.
+  // EN: finally() state: onFinally and/or the original value/reason.
+  TJSPromiseFinallyState = class(TJSObject)
+  public
+    OnFinally: TJSValue;
+    Value: TJSValue;
+    Rejected: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
   TJSPromiseClosure = class(TJSObject)
   public
     Owner: TJSPromiseSupport;
@@ -139,6 +150,28 @@ type
       AUserData: Pointer): TJSValue;
     function RaceRejected(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function FinallyCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function FinallyHandler(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function FinallyReturn(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AllSettledCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AllSettledFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AllSettledRejected(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AnyCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AnyFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AnyRejected(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function WithResolversCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function TryCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function QueueMicrotaskCallback(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     procedure DefineNative(AObject: TJSObject; const AName: AnsiString;
@@ -165,6 +198,7 @@ type
       out ACapability: TJSPromiseCapability): TJSValue;
     function CallCapability(const AFn, AValue: TJSValue): TJSValue;
     function CallCapability2(const AFn, AFirst, ASecond: TJSValue): TJSValue;
+    function MakeAggregateError(const AErrors: TJSValue): TJSValue;
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
     procedure Setup;
@@ -295,6 +329,24 @@ begin
     AHeap.MarkValue(Resolve);
   if Reject <> nil then
     AHeap.MarkValue(Reject);
+end;
+
+constructor TJSPromiseFinallyState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'PromiseFinallyState');
+  OnFinally := nil;
+  Value := nil;
+  Rejected := False;
+end;
+
+procedure TJSPromiseFinallyState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if OnFinally <> nil then
+    AHeap.MarkValue(OnFinally);
+  if Value <> nil then
+    AHeap.MarkValue(Value);
 end;
 
 constructor TJSPromiseClosure.Create(AHeap: TJSHeap;
@@ -639,6 +691,27 @@ begin
   end;
 end;
 
+// Создаёт AggregateError(errors, 'All promises were rejected') для Promise.any.
+// EN: Creates AggregateError(errors, 'All promises were rejected') for Promise.any.
+function TJSPromiseSupport.MakeAggregateError(
+  const AErrors: TJSValue): TJSValue;
+var
+  Ctor: TJSValue;
+  Args: TJSValueList;
+begin
+  Ctor := FGlobal.Get('AggregateError');
+  if not (Ctor is TJSFunction) then
+    Exit(FVM.MakeErrorValue('AggregateError'));
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(AErrors);
+    Args.AddValue(FHeap.NewString('All promises were rejected'));
+    Result := FVM.ConstructScriptFunction(TJSFunction(Ctor), Args);
+  finally
+    Args.Free;
+  end;
+end;
+
 function TJSPromiseSupport.PromiseConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -739,6 +812,97 @@ begin
   end;
 end;
 
+// ES2018 Promise.prototype.finally: вызывает onFinally и сохраняет исходный
+// value/reason (для callable-handler через промежуточный promise).
+// EN: ES2018 Promise.prototype.finally: calls onFinally and preserves the
+// original value/reason (for a callable handler via an intermediate promise).
+function TJSPromiseSupport.FinallyCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  OnFinally, ThenFn: TJSValue;
+  Recv: TJSObject;
+  Args: TJSValueList;
+  SF, SR: TJSPromiseFinallyState;
+  FnF, FnR: TJSFunction;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: Promise.prototype.finally on non-object',
+      nil, 0, 0);
+  Recv := TJSObject(AThis);
+  OnFinally := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  ThenFn := Recv.Get('then');
+  if not (ThenFn is TJSFunction) then
+    raise EJSThrow.Create('TypeError: then is not a function', nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    if not (OnFinally is TJSFunction) then
+    begin
+      Args.AddValue(OnFinally);
+      Args.AddValue(OnFinally);
+    end
+    else
+    begin
+      SF := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
+      SF.OnFinally := OnFinally;
+      FHeap.Register(SF);
+      SR := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
+      SR.OnFinally := OnFinally;
+      FHeap.Register(SR);
+      FnF := MakeClosure(8, 0, SF, @FinallyHandler, 1);
+      FnR := MakeClosure(9, 1, SR, @FinallyHandler, 1);
+      Args.AddValue(FnF);
+      Args.AddValue(FnR);
+    end;
+    Result := FVM.CallScript(TJSFunction(ThenFn), Recv, Args);
+  finally
+    Args.Free;
+  end;
+end;
+
+function TJSPromiseSupport.FinallyHandler(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S, ReturnState: TJSPromiseFinallyState;
+  V, R, ReturnFn: TJSValue;
+  Temp: TJSPromiseObject;
+  EmptyArgs: TJSValueList;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseFinallyState(C.StateObj);
+  V := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  EmptyArgs := TJSValueList.Create;
+  try
+    R := FVM.CallScript(TJSFunction(S.OnFinally), FHeap.Undefined, EmptyArgs);
+  finally
+    EmptyArgs.Free;
+  end;
+  Temp := ResolveValue(R);
+  ReturnState := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
+  ReturnState.Value := V;
+  ReturnState.Rejected := C.Index = 1;
+  FHeap.Register(ReturnState);
+  ReturnFn := MakeClosure(10, 0, ReturnState, @FinallyReturn, 1);
+  // Если onFinally вернул rejected promise, ошибка должна пройти наружу;
+  // ReturnFn применяется только к fulfilled-результату Temp.
+  // EN: If onFinally returned a rejected promise, the error must propagate;
+  // ReturnFn applies only to Temp's fulfilled result.
+  Result := ThenInternal(Temp, ReturnFn, FHeap.Undefined);
+end;
+
+function TJSPromiseSupport.FinallyReturn(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseFinallyState;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseFinallyState(C.StateObj);
+  if S.Rejected then
+    raise EJSThrow.Create('', S.Value, 0, 0);
+  Result := S.Value;
+end;
+
 function TJSPromiseSupport.ResolveCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -771,6 +935,66 @@ begin
       nil, 0, 0);
   P := NewCapability(AThis, Cap);
   CallCapability(Cap.Reject, PromiseArgAt(AArgs, 0, FHeap.Undefined));
+  Result := P;
+end;
+
+// ES2024 Promise.withResolvers(): { promise, resolve, reject }.
+// EN: ES2024 Promise.withResolvers(): { promise, resolve, reject }.
+function TJSPromiseSupport.WithResolversCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  P: TJSValue;
+  Cap: TJSPromiseCapability;
+  Obj: TJSObject;
+begin
+  if not (AThis is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: Promise.withResolvers receiver is not a constructor',
+      nil, 0, 0);
+  P := NewCapability(AThis, Cap);
+  Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  Obj.DefineDataProperty('promise', P, True, True, True);
+  Obj.DefineDataProperty('resolve', Cap.Resolve, True, True, True);
+  Obj.DefineDataProperty('reject', Cap.Reject, True, True, True);
+  Result := Obj;
+end;
+
+// ES2025 Promise.try(fn, ...args): синхронный вызов, результат через promise.
+// EN: ES2025 Promise.try(fn, ...args): synchronous call, result through a promise.
+function TJSPromiseSupport.TryCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  P, Fn, V: TJSValue;
+  Cap: TJSPromiseCapability;
+  CallArgs: TJSValueList;
+  I: Integer;
+begin
+  if not (AThis is TJSFunction) then
+    raise EJSThrow.Create('TypeError: Promise.try receiver is not a constructor',
+      nil, 0, 0);
+  P := NewCapability(AThis, Cap);
+  Fn := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  if not (Fn is TJSFunction) then
+    raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  CallArgs := TJSValueList.Create;
+  try
+    for I := 1 to AArgs.Count - 1 do
+      CallArgs.AddValue(AArgs.ValueAt(I));
+    try
+      V := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, CallArgs);
+      CallCapability(Cap.Resolve, V);
+    except
+      on E: EJSThrow do
+      begin
+        V := E.Value;
+        if V = nil then
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(Cap.Reject, V);
+      end;
+    end;
+  finally
+    CallArgs.Free;
+  end;
   Result := P;
 end;
 
@@ -871,6 +1095,81 @@ begin
   C := TJSPromiseClosure(AUserData);
   S := TJSPromiseAllState(C.StateObj);
   CallCapability(S.RejectFn, PromiseArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+function TJSPromiseSupport.AllSettledFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseAllState;
+  Arr: TJSArray;
+  Obj: TJSObject;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseAllState(C.StateObj);
+  Arr := TJSArray(S.Values);
+  Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  Obj.DefineDataProperty('status', FHeap.NewString('fulfilled'),
+    True, True, True);
+  Obj.DefineDataProperty('value', PromiseArgAt(AArgs, 0, FHeap.Undefined),
+    True, True, True);
+  Arr.Put(IntToStr(C.Index), Obj, False);
+  Dec(S.Remaining);
+  if S.Remaining = 0 then
+    CallCapability(S.ResolveFn, S.Values);
+  Result := FHeap.Undefined;
+end;
+
+function TJSPromiseSupport.AllSettledRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseAllState;
+  Arr: TJSArray;
+  Obj: TJSObject;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseAllState(C.StateObj);
+  Arr := TJSArray(S.Values);
+  Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  Obj.DefineDataProperty('status', FHeap.NewString('rejected'),
+    True, True, True);
+  Obj.DefineDataProperty('reason', PromiseArgAt(AArgs, 0, FHeap.Undefined),
+    True, True, True);
+  Arr.Put(IntToStr(C.Index), Obj, False);
+  Dec(S.Remaining);
+  if S.Remaining = 0 then
+    CallCapability(S.ResolveFn, S.Values);
+  Result := FHeap.Undefined;
+end;
+
+function TJSPromiseSupport.AnyFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseAllState;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseAllState(C.StateObj);
+  CallCapability(S.ResolveFn, PromiseArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+function TJSPromiseSupport.AnyRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseAllState;
+  Arr: TJSArray;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseAllState(C.StateObj);
+  Arr := TJSArray(S.Values);
+  Arr.Put(IntToStr(C.Index), PromiseArgAt(AArgs, 0, FHeap.Undefined), False);
+  Dec(S.Remaining);
+  if S.Remaining = 0 then
+    CallCapability(S.RejectFn, MakeAggregateError(S.Values));
   Result := FHeap.Undefined;
 end;
 
@@ -1048,6 +1347,250 @@ begin
   Result := P;
 end;
 
+function TJSPromiseSupport.AllSettledCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Items, Iter, Item, ResolveFn, NextPromise, ThenFn: TJSValue;
+  Done: Boolean;
+  Arr: TJSArray;
+  S: TJSPromiseAllState;
+  P: TJSValue;
+  Cap: TJSPromiseCapability;
+  OnOk, OnErr, V: TJSValue;
+  Index: Integer;
+  CallArgs, ThenArgs: TJSValueList;
+begin
+  Items := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  if not AThis.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: Promise.allSettled receiver is not an object', nil, 0, 0);
+  P := NewCapability(AThis, Cap);
+  Arr := FHeap.NewArray(FHeap.ArrayPrototype);
+  S := TJSPromiseAllState.Create(FHeap, FHeap.ObjectPrototype);
+  S.Values := Arr;
+  S.ResultPromise := P;
+  S.ResolveFn := Cap.Resolve;
+  S.RejectFn := Cap.Reject;
+  FHeap.Register(S);
+  try
+    ResolveFn := TJSObject(AThis).Get('resolve');
+    if not (ResolveFn is TJSFunction) then
+      raise EJSThrow.Create('TypeError: Promise.resolve is not a function',
+        nil, 0, 0);
+  except
+    on E: EJSThrow do
+    begin
+      V := E.Value;
+      if V = nil then
+        V := FVM.MakeErrorValue(E.Message);
+      CallCapability(Cap.Reject, V);
+      Exit(P);
+    end;
+  end;
+  try
+    Iter := FVM.GetIteratorValue(Items);
+  except
+    on E: EJSThrow do
+    begin
+      V := E.Value;
+      if V = nil then
+        V := FVM.MakeErrorValue(E.Message);
+      CallCapability(Cap.Reject, V);
+      Exit(P);
+    end;
+  end;
+  Index := 0;
+  S.Remaining := 1;
+  while True do
+  begin
+    try
+      Item := FVM.IteratorStepValue(Iter, Done);
+    except
+      on E: EJSThrow do
+      begin
+        V := E.Value;
+        if V = nil then
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(Cap.Reject, V);
+        Exit(P);
+      end;
+    end;
+    if Done then
+      Break;
+    CallArgs := TJSValueList.Create;
+    ThenArgs := TJSValueList.Create;
+    try
+      CallArgs.AddValue(Item);
+      try
+        NextPromise := FVM.CallScript(TJSFunction(ResolveFn), AThis, CallArgs);
+        if not NextPromise.IsObject then
+          raise EJSThrow.Create(
+            'TypeError: Promise.resolve did not return an object', nil, 0, 0);
+        ThenFn := TJSObject(NextPromise).Get('then');
+        if not (ThenFn is TJSFunction) then
+          raise EJSThrow.Create('TypeError: then is not a function', nil, 0, 0);
+        Inc(S.Remaining);
+        OnOk := MakeClosure(11, Index, S, @AllSettledFulfilled);
+        OnErr := MakeClosure(12, Index, S, @AllSettledRejected);
+        ThenArgs.AddValue(OnOk);
+        ThenArgs.AddValue(OnErr);
+        FVM.CallScript(TJSFunction(ThenFn), NextPromise, ThenArgs);
+      except
+        on E: EJSThrow do
+        begin
+          try
+            FVM.IteratorCloseValue(Iter);
+          except
+            on E2: EJSThrow do ;
+          end;
+          V := E.Value;
+          if V = nil then
+            V := FVM.MakeErrorValue(E.Message);
+          CallCapability(Cap.Reject, V);
+          Exit(P);
+        end;
+      end;
+    finally
+      ThenArgs.Free;
+      CallArgs.Free;
+    end;
+    Inc(Index);
+  end;
+  Arr.SetLengthValue(FHeap.NewNumber(Index));
+  Dec(S.Remaining);
+  if S.Remaining = 0 then
+  begin
+    try
+      CallCapability(Cap.Resolve, Arr);
+    except
+      on E: EJSThrow do
+      begin
+        V := E.Value;
+        if V = nil then
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(Cap.Reject, V);
+      end;
+    end;
+  end;
+  Result := P;
+end;
+
+function TJSPromiseSupport.AnyCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Items, Iter, Item, ResolveFn, NextPromise, ThenFn: TJSValue;
+  Done: Boolean;
+  Arr: TJSArray;
+  S: TJSPromiseAllState;
+  P: TJSValue;
+  Cap: TJSPromiseCapability;
+  OnOk, OnErr, V: TJSValue;
+  Index: Integer;
+  CallArgs, ThenArgs: TJSValueList;
+begin
+  Items := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: Promise.any receiver is not an object',
+      nil, 0, 0);
+  P := NewCapability(AThis, Cap);
+  Arr := FHeap.NewArray(FHeap.ArrayPrototype);
+  S := TJSPromiseAllState.Create(FHeap, FHeap.ObjectPrototype);
+  S.Values := Arr;
+  S.ResultPromise := P;
+  S.ResolveFn := Cap.Resolve;
+  S.RejectFn := Cap.Reject;
+  FHeap.Register(S);
+  try
+    ResolveFn := TJSObject(AThis).Get('resolve');
+    if not (ResolveFn is TJSFunction) then
+      raise EJSThrow.Create('TypeError: Promise.resolve is not a function',
+        nil, 0, 0);
+  except
+    on E: EJSThrow do
+    begin
+      V := E.Value;
+      if V = nil then
+        V := FVM.MakeErrorValue(E.Message);
+      CallCapability(Cap.Reject, V);
+      Exit(P);
+    end;
+  end;
+  try
+    Iter := FVM.GetIteratorValue(Items);
+  except
+    on E: EJSThrow do
+    begin
+      V := E.Value;
+      if V = nil then
+        V := FVM.MakeErrorValue(E.Message);
+      CallCapability(Cap.Reject, V);
+      Exit(P);
+    end;
+  end;
+  Index := 0;
+  S.Remaining := 1;
+  while True do
+  begin
+    try
+      Item := FVM.IteratorStepValue(Iter, Done);
+    except
+      on E: EJSThrow do
+      begin
+        V := E.Value;
+        if V = nil then
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(Cap.Reject, V);
+        Exit(P);
+      end;
+    end;
+    if Done then
+      Break;
+    CallArgs := TJSValueList.Create;
+    ThenArgs := TJSValueList.Create;
+    try
+      CallArgs.AddValue(Item);
+      try
+        NextPromise := FVM.CallScript(TJSFunction(ResolveFn), AThis, CallArgs);
+        if not NextPromise.IsObject then
+          raise EJSThrow.Create(
+            'TypeError: Promise.resolve did not return an object', nil, 0, 0);
+        ThenFn := TJSObject(NextPromise).Get('then');
+        if not (ThenFn is TJSFunction) then
+          raise EJSThrow.Create('TypeError: then is not a function', nil, 0, 0);
+        Inc(S.Remaining);
+        OnOk := MakeClosure(13, Index, S, @AnyFulfilled);
+        OnErr := MakeClosure(14, Index, S, @AnyRejected);
+        ThenArgs.AddValue(OnOk);
+        ThenArgs.AddValue(OnErr);
+        FVM.CallScript(TJSFunction(ThenFn), NextPromise, ThenArgs);
+      except
+        on E: EJSThrow do
+        begin
+          try
+            FVM.IteratorCloseValue(Iter);
+          except
+            on E2: EJSThrow do ;
+          end;
+          V := E.Value;
+          if V = nil then
+            V := FVM.MakeErrorValue(E.Message);
+          CallCapability(Cap.Reject, V);
+          Exit(P);
+        end;
+      end;
+    finally
+      ThenArgs.Free;
+      CallArgs.Free;
+    end;
+    Inc(Index);
+  end;
+  Arr.SetLengthValue(FHeap.NewNumber(Index));
+  Dec(S.Remaining);
+  if S.Remaining = 0 then
+    CallCapability(Cap.Reject, MakeAggregateError(Arr));
+  Result := P;
+end;
+
 function TJSPromiseSupport.RaceCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -1152,6 +1695,7 @@ begin
   FPromisePrototype := Proto;
   DefineNative(Proto, 'then', @ThenCallback, 2, nil);
   DefineNative(Proto, 'catch', @CatchCallback, 1, nil);
+  DefineNative(Proto, 'finally', @FinallyCallback, 1, nil);
   Proto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('Promise'), False, False, True);
   FCtor := NewConstructor('Promise', @PromiseConstructor, Proto, 1);
@@ -1160,6 +1704,10 @@ begin
   DefineNative(FCtor, 'reject', @RejectCallback, 1, nil);
   DefineNative(FCtor, 'all', @AllCallback, 1, nil);
   DefineNative(FCtor, 'race', @RaceCallback, 1, nil);
+  DefineNative(FCtor, 'allSettled', @AllSettledCallback, 1, nil);
+  DefineNative(FCtor, 'any', @AnyCallback, 1, nil);
+  DefineNative(FCtor, 'withResolvers', @WithResolversCallback, 0, nil);
+  DefineNative(FCtor, 'try', @TryCallback, 1, nil);
   FGlobal.DefineDataProperty('Promise', FCtor, True, False, True);
   FGlobal.DefineDataProperty('queueMicrotask',
     FHeap.NewNativeFunction('queueMicrotask', 1, @QueueMicrotaskCallback, nil),

@@ -1,0 +1,24 @@
+nullish a b 0  false
+prec 3 3
+short 1 0 3 1
+mix1 SyntaxError
+mix2 SyntaxError
+mix3 ok
+mix4 ok
+or 5
+or2 7
+and 6
+and2 0
+nullishassign 3
+nullishassign2 0
+eval 11
+with 12
+member 13 1 1
+computed 14 2 2
+private 16
+super 17
+rhs 18 1
+num 1000 16 2 8 10.01 10000000000 0.1 0
+numerr SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+catch
+catch2 7

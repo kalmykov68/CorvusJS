@@ -7,9 +7,11 @@
 **State:** a working ES5.1 engine plus an ES2015–ES2017 subset (let/const,
 classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`, template
 literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
-`Reflect`, `**`, RegExp `y`, and ES2015–ES2017 library statics) with bytecode,
-a stack VM and mark & sweep GC; build and tests are green. The public API is a
-single class `TJSEngine` (`src/jsengine.pas`).
+`Reflect`, `**`, RegExp `y`, and ES2015–ES2017 library statics) and selected
+ES2019–ES2021 syntax features (`?.`, `??`, logical assignment, numeric
+separators, optional catch binding, hashbang) with bytecode, a stack VM and
+mark & sweep GC; build and tests are green. The public API is a single class
+`TJSEngine` (`src/jsengine.pas`).
 
 **Verification:**
 ```
@@ -2271,6 +2273,84 @@ acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 arrays. New well-known symbols/registries are fields of `TJSHeap` and
 `TJSEngine`, with no global mutable state.
 
+### 15.56. ES2019–ES2021 syntax pack and optional chaining (implemented)
+
+First Roadmap package (levels 0/1): `??`, `||=`, `&&=`, `??=`, numeric
+separators, optional catch binding, hashbang and optional chaining. Only the
+lexer/parser/AST/compiler change; the VM execution model is unchanged.
+
+- **`??`** is parsed at the `ShortCircuitExpression` level above `||`/`&&`.
+  Mixing `??` with `||`/`&&` without parentheses is a `SyntaxError` (checked
+  via `TJSNode.Parenthesized`). Lowering uses existing opcodes:
+  `left; dup; load_null; eq; jump_if_false; pop; right`. `left == null`
+  matches only `null`/`undefined` and triggers no user conversions.
+- **Logical assignment** (`||=`, `&&=`, `??=`) reuses the compound-assignment
+  path: the LHS reference is evaluated once, then short-circuits on
+  truthiness/nullishness, and only then evaluates the RHS and stores. All LHS
+  forms are supported: identifier (slot/name/dynamic ref), member, computed
+  member, private `#x`, `super.x`/`super[x]`.
+- **Numeric separators**: `_` is allowed only between digits in
+  decimal/hex/binary/octal integers, fractions and exponents. `0_1`, `01_0`,
+  `1__0`, `1_`, `1._0`, `0x_1` are rejected. Values and legacy-octal detection
+  use cleaned text without `_`.
+- **Optional catch binding** (`catch {}`): the parser allows a missing
+  binding; the compiler does not create an empty catch environment and pops
+  the exception value at handler entry.
+- **Hashbang** (`#!...`) is skipped only at source position 0; BOM/whitespace
+  before `#!` is not allowed (matching Node).
+- **Optional chaining** uses `TJSMemberExpression.Optional` and
+  `TJSCallExpression.Optional`. `JSHasOptionalChain` follows only an
+  unparenthesized `ObjectExpr`/`Callee` spine, so `(a?.b).c` breaks the chain.
+  The compiler uses a chain context with shared end patches and
+  value/callee/delete modes. Parentheses create an isolated chain context;
+  `(a?.b)()` throws `TypeError` on nullish while `a?.b()` does not.
+  `super?.x`, `new a?.b()`, tagged templates on an optional chain, and
+  optional-chain assignment/update targets (`a?.b = c`, `a?.b++`) are
+  rejected.
+- **Tests**: `es2019_2021_syntax.js`, `optional_chaining.js`, `hashbang.js`;
+  negative forms are checked via `eval`/`SyntaxError`.
+
+### 15.57. ES2019–ES2026 library batch (implemented)
+
+Second Roadmap §11 package: core ES2019–ES2026 library methods without a major
+core refactor.
+
+- `globalThis`.
+- Array: `at`, `findLast`, `findLastIndex`, `flat`, `flatMap`, `toSorted`,
+  `toReversed`, `toSpliced`, `with`. New methods use ToLength and the generic
+  array-like path; `flat`/`flatMap` follow iterator/hole semantics, while
+  non-mutating copies preserve holes.
+- Object: `fromEntries`, `hasOwn`, `groupBy` (null-prototype result).
+  `Map.groupBy` returns a real `Map` of grouped arrays.
+- String: `trimStart`, `trimEnd`, `replaceAll` (a RegExp requires `g`),
+  `matchAll` (RegExp String Iterator, a regexp clone with copied `lastIndex`),
+  `isWellFormed`, `toWellFormed`.
+- Symbol: well-known `Symbol.matchAll`.
+- Iterator: global `Iterator`, `Iterator.from`, a shared
+  `%IteratorPrototype%` for Array/String/Map/Set/RegExp String iterators, and
+  helper methods `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`,
+  `toArray`, `forEach`, `some`, `every`, `find`.
+- RegExp: `RegExp.escape` (conservative syntax/control-character escaping).
+- Error: constructor `cause`, `Error.isError`, `AggregateError` with `errors`.
+- Math: `f16round` (binary16 round-to-nearest-even) and `sumPrecise`
+  (compensated summation with overflow rescaling).
+- Promise: `finally`, `allSettled`, `any` (with `AggregateError`),
+  `withResolvers`, `try`.
+- Set: `union`, `intersection`, `difference`, `symmetricDifference`,
+  `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`; Set-like objects with
+  `size`/`has`/`keys` are supported.
+- JSON: U+2028/U+2029 string literals and well-formed `stringify`
+  (lone surrogates are escaped as `\uXXXX`).
+- **Test**: `es2019_2026_library.js`.
+- **Deferred to the next package:** `Float16Array`, import attributes,
+  `using`/`await using`, RegExp `v`/modifiers,
+  `Atomics`/`SharedArrayBuffer`.
+- **Limitations:** `Math.sumPrecise` uses compensated floating-point
+  summation, not exact rational arithmetic; `Promise.finally` uses an internal
+  Promise to await a thenable `onFinally` result, so exotic species scenarios
+  may differ; `String.matchAll` does not call a custom `@@matchAll` and builds
+  the built-in RegExp String Iterator instead.
+
 ## 16. CLI
 
 ```
@@ -2360,6 +2440,13 @@ JScript -h | --help
 - `arguments.js`: mapped/strict `arguments`, delete/length/callee.
 - `es5_extras.js`: `Object.create` with a second argument,
   `defineProperties`, locale methods.
+- `es2019_2021_syntax.js`: `??`, `||=`/`&&=`/`??=`, numeric separators,
+  optional catch binding, negative forms through `eval`.
+- `optional_chaining.js`: member/computed/call/delete, private/super,
+  short-circuit, parentheses and forbidden assignment targets.
+- `hashbang.js`: `#!` on the first source line.
+- `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
+  Math/Promise/Set/JSON, `matchAll` and Iterator helpers from ES2019–ES2026.
 - `tests/repl_input.txt` + `repl.expected`: a REPL pipe session with a
   multi-line function, completion value, an error, and `.exit`.
 - `tests/debug_cli_input.txt` + `debug_cli.expected`: a CLI debugger pipe
@@ -2891,6 +2978,20 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   primitive, `Reflect.defineProperty` returning false instead of TypeError,
   Promise rejection for a throwing `then` getter/non-iterable all/race argument,
   `[object Symbol]`, and IteratorClose in `Array.from`.
+- 2026-12-18 — First Roadmap package implemented: `??`, `||=`/`&&=`/`??=`,
+  numeric separators, optional catch binding, hashbang and optional chaining
+  (`?.`/`?.[]`/`?.()`), including `delete`, private/super, short-circuit and
+  parenthesis boundaries. Added `es2019_2021_syntax.js`,
+  `optional_chaining.js`, `hashbang.js`; fixed `delete` on null/undefined
+  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 1586/1586.
+- 2026-12-18 — ES2019–ES2026 library package implemented: `globalThis`, Array
+  at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
+  fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
+  isWellFormed/toWellFormed, `RegExp.escape`, Error.cause/isError/AggregateError,
+  Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
+  Set methods, JSON superset/well-formed, `String.matchAll`/`Symbol.matchAll`,
+  Iterator helpers and the global `Iterator`. Added
+  `es2019_2026_library.js`.
 
 ## 22. Current implementation state (updated 2026-12-18)
 
@@ -2901,6 +3002,18 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`;
   verified by `es6_builtins_1.js`, `es6_builtins_2.js`, `collections_es6.js`,
   `promise_es6.js`, `gc_test`; see §15.55.
+- ES2019–ES2021 syntax pack: `??`, `||=`/`&&=`/`??=`, numeric separators,
+  optional catch binding, hashbang; verified by `es2019_2021_syntax.js`,
+  `hashbang.js`; see §15.56.
+- Optional chaining: member/computed/call/delete, private/super, short-circuit
+  and parenthesis boundaries; verified by `optional_chaining.js`; see §15.56.
+- ES2019–ES2026 library batch: `globalThis`, Array at/flat/flatMap/findLast/
+  toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
+  Map.groupBy, String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/
+  toWellFormed, `Symbol.matchAll`, Iterator helpers, `RegExp.escape`,
+  Error.cause/isError/AggregateError, Math.f16round/
+  sumPrecise, Promise finally/allSettled/any/withResolvers/try, Set methods,
+  JSON superset/well-formed; verified by `es2019_2026_library.js`; see §15.57.
 - Template literals: interpolation, raw/cooked, nested, tagged templates with
   `strings.raw` and frozen arrays; verified by `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: queue under a critical section,
@@ -2923,9 +3036,11 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   `EJSMemoryLimitExceeded`, per-engine approximate accounting of values/strings/env/
   bindings/properties/dense; verified by `memory_test`.
 - ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
-  current report `tests/test262/report-es5-round25.json`. No open failures;
-  further work — property lookup/global/with, call overhead and maintaining the
-  full Test262 run.
+  current report `tests/test262/report-es5-round26.json`. Curated ES2015–ES2017
+  slice: 1586/1586 files, 3136/3136 runs,
+  `tests/test262/report-es2015-round26.json`. No open failures; further work —
+  property lookup/global/with, call overhead and maintaining the full Test262
+  run.
 
 - Debugger M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
   stack/locals/this, get/set, `DebugEvaluate`, exception pause; disabled by
@@ -3194,7 +3309,7 @@ embedding, not by code volume.
   subset remain; verify combinations of MemoryLimit with deferred/worker.
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
   ES2015–ES2017 slice: **1586/1586 files, 3136/3136 runs** (sloppy/strict,
-  harness, `report-es2015.json`). Unsupported features (generators/async/
+  harness, `report-es2015-round26.json`). Unsupported features (generators/async/
   modules, typed arrays, Proxy, BigInt, Intl, full RegExp `u`, WeakRef;
   ES2020+ `Promise.allSettled/any` and symbols-as-weakmap-keys) are excluded
   during selection and reported, not treated as failures of the implemented

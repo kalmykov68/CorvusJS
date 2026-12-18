@@ -41,6 +41,16 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   `Object.is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
   getOwnPropertyDescriptors`, `String.includes/startsWith/endsWith/repeat/
   codePointAt/padStart/padEnd`, `String.raw`;
+- ES2019–ES2021 syntax: optional catch binding `catch {}`, numeric separators
+  (`1_000`), `??`, logical assignment `||=`/`&&=`/`??=`, hashbang `#!` on the
+  first line, optional chaining `?.`/`?.[]`/`?.()`;
+- ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
+  flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
+  hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
+  matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
+  `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
+  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods
+  and well-formed JSON;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
 The following are **not yet implemented**: `import/export`, generators,

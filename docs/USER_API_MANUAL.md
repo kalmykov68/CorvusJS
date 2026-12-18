@@ -39,6 +39,16 @@
   `Object.is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
   getOwnPropertyDescriptors`, `String.includes/startsWith/endsWith/repeat/
   codePointAt/padStart/padEnd`, `String.raw`;
+- ES2019–ES2021 синтаксис: optional catch binding `catch {}`, numeric
+  separators (`1_000`), `??`, логические присваивания `||=`/`&&=`/`??=`,
+  hashbang `#!` в первой строке, optional chaining `?.`/`?.[]`/`?.()`;
+- ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
+  flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
+  hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
+  matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
+  `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
+  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods
+  и well-formed JSON;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
 Пока **не реализованы**: `import/export`, генераторы, `async/await`,

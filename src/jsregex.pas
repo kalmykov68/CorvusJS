@@ -189,6 +189,12 @@ type
       AUserData: Pointer): TJSValue;
     function ProtoFlags(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function EscapeCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function RegExpStringIteratorNext(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function RegExpStringIteratorSelf(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer);
     procedure DefineAccessor(AObject: TJSObject; const AName: AnsiString;
@@ -201,6 +207,10 @@ type
 function CreateRegExp(AHeap: TJSHeap; const APattern, AFlags: UnicodeString): TJSRegExp;
 function RegExpExecArray(AHeap: TJSHeap; ARegExp: TJSRegExp;
   const S: UnicodeString; out AMatchStart, AMatchEnd: Integer): TJSArray;
+// ES2020 RegExp String Iterator для String.prototype.matchAll.
+// EN: ES2020 RegExp String Iterator for String.prototype.matchAll.
+function CreateRegExpStringIterator(AHeap: TJSHeap; ARegExp: TJSRegExp;
+  const S: UnicodeString): TJSValue;
 
 implementation
 
@@ -1803,7 +1813,7 @@ begin
     LI := ARegExp.Get('lastIndex').ToNumber;
     if (LI <> LI) or (LI <= 0) then
       I := 0
-    else if LI >= Length(S) then
+    else if LI > Length(S) then
       I := Length(S) + 1
     else
       I := Trunc(LI);
@@ -1835,6 +1845,91 @@ begin
   Arr.Put('index', AHeap.NewNumber(AMatchStart), False);
   Arr.Put('input', AHeap.NewString(S), False);
   Result := Arr;
+end;
+
+// Итератор matchAll: при каждом next() вызывает RegExpExec и обновляет
+// lastIndex; пустой матч сдвигает lastIndex на одну кодовую единицу.
+// EN: matchAll iterator: calls RegExpExec on each next() and updates
+// lastIndex; an empty match advances lastIndex by one code unit.
+type
+  TJSRegExpStringIterator = class(TJSObject)
+  public
+    RegExp: TJSRegExp;
+    S: UnicodeString;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      ARegExp: TJSRegExp; const AString: UnicodeString);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+constructor TJSRegExpStringIterator.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; ARegExp: TJSRegExp; const AString: UnicodeString);
+begin
+  inherited Create(AHeap, APrototype, 'RegExp String Iterator');
+  RegExp := ARegExp;
+  S := AString;
+  Done := False;
+end;
+
+procedure TJSRegExpStringIterator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if RegExp <> nil then
+    AHeap.MarkValue(RegExp);
+end;
+
+function TRegExpSupport.RegExpStringIteratorNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Iter: TJSRegExpStringIterator;
+  Match: TJSArray;
+  MS, ME: Integer;
+  Obj: TJSObject;
+begin
+  if not (AThis is TJSRegExpStringIterator) then
+    raise EJSThrow.Create('TypeError: matchAll next on incompatible receiver',
+      nil, 0, 0);
+  Iter := TJSRegExpStringIterator(AThis);
+  Obj := Iter.Heap.NewObject(Iter.Heap.ObjectPrototype);
+  if Iter.Done then
+  begin
+    Obj.DefineDataProperty('value', Iter.Heap.Undefined, True, True, True);
+    Obj.DefineDataProperty('done', Iter.Heap.TrueValue, True, True, True);
+    Exit(Obj);
+  end;
+  Match := RegExpExecArray(Iter.Heap, Iter.RegExp, Iter.S, MS, ME);
+  if Match = nil then
+  begin
+    Iter.Done := True;
+    Obj.DefineDataProperty('value', Iter.Heap.Undefined, True, True, True);
+    Obj.DefineDataProperty('done', Iter.Heap.TrueValue, True, True, True);
+    Exit(Obj);
+  end;
+  if ME = MS then
+  begin
+    Iter.RegExp.LastIndex := MS + 1;
+    Iter.RegExp.Put('lastIndex', Iter.Heap.NewNumber(MS + 1), False);
+  end;
+  Obj.DefineDataProperty('value', Match, True, True, True);
+  Obj.DefineDataProperty('done', Iter.Heap.FalseValue, True, True, True);
+  Result := Obj;
+end;
+
+function TRegExpSupport.RegExpStringIteratorSelf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
+function CreateRegExpStringIterator(AHeap: TJSHeap; ARegExp: TJSRegExp;
+  const S: UnicodeString): TJSValue;
+var
+  Iter: TJSRegExpStringIterator;
+begin
+  Iter := TJSRegExpStringIterator.Create(AHeap,
+    AHeap.RegExpStringIteratorPrototype, ARegExp, S);
+  AHeap.Register(Iter);
+  Result := Iter;
 end;
 
 function CreateRegExp(AHeap: TJSHeap; const APattern, AFlags: UnicodeString): TJSRegExp;
@@ -1976,6 +2071,20 @@ var
   Proto, Ctor: TJSObject;
   Fn: TJSFunction;
 begin
+  if FHeap.IteratorPrototype <> nil then
+    FHeap.RegExpStringIteratorPrototype := FHeap.NewObject(FHeap.IteratorPrototype)
+  else
+    FHeap.RegExpStringIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.RegExpStringIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('RegExp String Iterator'), False, False, True);
+  FHeap.RegExpStringIteratorPrototype.DefineDataProperty('next',
+    FHeap.NewNativeFunction('next', 0, @RegExpStringIteratorNext, nil),
+    True, False, True);
+  FHeap.RegExpStringIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.iterator]', 0,
+      @RegExpStringIteratorSelf, nil), True, False, True);
   Proto := FHeap.NewObject(FHeap.ObjectPrototype);
   FHeap.RegExpPrototype := Proto;
   DefineMethod(Proto, 'exec', @ExecCallback, 1);
@@ -1991,6 +2100,9 @@ begin
   Fn.IsConstructor := True;
   Fn.DefineDataProperty('prototype', Proto, False, False, False);
   Proto.DefineDataProperty('constructor', Fn, True, False, True);
+  Fn.DefineDataProperty('escape',
+    FHeap.NewNativeFunction('escape', 1, @EscapeCallback, nil),
+    True, False, True);
   FGlobal.DefineDataProperty('RegExp', Fn, True, False, True);
 end;
 
@@ -2014,6 +2126,37 @@ begin
   R := CreateRegExp(FHeap, Pat, Flags);
   FHeap.Register(R);
   Result := R;
+end;
+
+// ES2025 RegExp.escape: экранирует синтаксис шаблона и control-символы.
+// EN: ES2025 RegExp.escape: escapes pattern syntax and control characters.
+function TRegExpSupport.EscapeCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  S, Res: UnicodeString;
+  I: Integer;
+  C: WideChar;
+begin
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    S := AArgs.ValueAt(0).ToString
+  else
+    S := 'undefined';
+  Res := '';
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    case C of
+      '\', '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}',
+      '|', '/', '-':
+        Res := Res + '\' + C;
+    else
+      if Ord(C) < $20 then
+        Res := Res + '\x' + UnicodeString(IntToHex(Ord(C), 2))
+      else
+        Res := Res + C;
+    end;
+  end;
+  Result := FHeap.NewString(Res);
 end;
 
 function TRegExpSupport.ExecCallback(const AThis: TJSValue;
