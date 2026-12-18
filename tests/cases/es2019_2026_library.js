@@ -41,6 +41,14 @@ print('matchAll', Array.from('a1a2'.matchAll(/\d/g)).map(m => m[0]).join(','),
 try { 'aa'.matchAll(/a/); } catch (e) { print('matchAllErr', e.name); }
 
 print('escape', RegExp.escape('a.b*c(d)'), RegExp.escape('a-b'));
+print('regexpS', /a.b/s.test('a\nb'), /a.b/.test('a\nb'),
+  /a.b/s.dotAll, /a.b/s.flags);
+let nm = /(?<y>\d{4})-(?<m>\d{2})/d.exec('2026-12');
+print('named', nm.groups.y, nm.groups.m, nm.indices[1].join('-'),
+  nm.indices.groups.y.join('-'), Object.getPrototypeOf(nm.groups) === null);
+print('flagsD', /a/d.hasIndices, /a/d.flags, /a/.hasIndices);
+print('lookbehind', /(?<=a)b/.test('ab'), /(?<!a)b/.test('cb'),
+  /(?<=(?<x>a))b/.exec('ab').groups.x);
 
 let err = new Error('m', {cause: 42});
 print('errorCause', err.message, err.cause, Error.isError(err),

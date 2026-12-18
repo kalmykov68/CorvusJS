@@ -19,6 +19,10 @@ replaceAllErr TypeError
 matchAll 1,2 4 symbol
 matchAllErr TypeError
 escape a\.b\*c\(d\) a\-b
+regexpS true false true s
+named 2026 12 0-4 0-4 true
+flagsD true d false
+lookbehind true true a
 errorCause m 42 true false true
 aggregate AggregateError agg 1,2 3 true [object Error]
 aggregateErr TypeError

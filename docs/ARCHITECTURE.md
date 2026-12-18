@@ -96,6 +96,7 @@ compile.sh.orig            исходный скрипт сборки (не из
 compile.sh                 сборка CorvusJS
 JScript.lpi / JScript.lpr  проект Lazarus + CLI
 scripts/package_release.sh release-архив с датой, checksum и составом
+scripts/gen_unicode_regex.py генератор Unicode-таблиц из UCD
 AGENTS.md                  правила проекта
 docs/ARCHITECTURE.md       этот документ
 src/
@@ -111,7 +112,10 @@ src/
   jsdebug.pas              состояние отладчика, breakpoints, source registry
   jsfs.pas                 opt-in файловый I/O, sandbox-root и fs.* (M16)
   jsdisasm.pas             дизассемблер (тесты компилятора, отладка)
-  jsregex.pas              RegExp: шаблон, backtracking-матчер, exec/test
+  jsregex.pas              RegExp: шаблон, backtracking-матчер, exec/test,
+                           u/v и property escapes
+  jsunicode.pas            сгенерированные таблицы Unicode (GC/Script/SCX/
+                           binary properties) для RegExp
   jsbuiltins.pas           базовые Object/Function/Array/String/Error
   jsstdlib.pas             String/Number/Boolean/Math/Function/Object statics,
                            Array extras, Reflect, ES2015–ES2017 statics,
@@ -2345,6 +2349,53 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `String.matchAll` не вызывает пользовательский `@@matchAll`, а строит
   встроенный RegExp String Iterator.
 
+### 15.58. RegExp: dotAll, named groups и hasIndices (реализовано)
+
+Первый срез Wave 1 RegExp-конформанса.
+
+- Флаг `s` (`dotAll`): `.` матчит line terminators; добавлены
+  `RegExp.prototype.dotAll` и разбор флага в литералах/конструкторе.
+- Named groups `(?<name>...)`: имена хранятся по номеру capture; дубликаты
+  отклоняются; в результате `exec`/`match` появляется `groups`
+  (null-prototype объект), а без именованных групп `groups === undefined`.
+- Флаг `d` (`hasIndices`): `RegExp.prototype.hasIndices`, `indices`-массив
+  `[start,end]` для каждого capture и `indices.groups` для именованных групп.
+- Lookbehind `(?<=...)`/`(?<!...)`: проверка совпадения, заканчивающегося
+  в текущей позиции; captures внутри положительного lookbehind сохраняются.
+- Getter-ы `dotAll`/`hasIndices` возвращают `undefined` для не-RegExp объектов
+  (как существующие `global`/`sticky`), что сохраняет корректный
+  `RegExp.prototype.flags`.
+- **Тест**: `es2019_2026_library.js`.
+- Остальные Unicode/RegExp-возможности — §15.59.
+
+### 15.59. Unicode RegExp: u/v, property escapes, modifiers и Symbol dispatch
+
+- **`u`-режим:** атомы и классы работают с code points; литеральные astral
+  символы, `\u{...}` и пары `\uD800\uDC00` объединяются; `.` и квантификаторы
+  потребляют code point; `lastIndex`/captures остаются в code units.
+- **`\p{...}`/`\P{...}`:** General_Category (включая агрегаты `L`, `N`, …),
+  Script, Script_Extensions и code-point binary properties; также `Any`,
+  `Assigned`, `ASCII`. Имена и значения сопоставляются точными алиасами UCD
+  (loose matching не применяется). Данные — Unicode 15.1, сгенерированы в
+  `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py`.
+- **`v`-режим:** операции классов `&&` (intersection) и `--` (difference),
+  вложенные классы и `\q{...}`-альтернативы. `\q` с set-операциями и
+  negated-классом пока отклоняется.
+- **Duplicate named groups:** одинаковые имена разрешены (в альтернативах);
+  `groups` получает первую совпавшую группу. Полная статическая проверка
+  «duplicate только в разных альтернативах» не выполняется.
+- **Inline modifiers:** `(?ims-ims:...)` с scoped-флагами; применяются к
+  non-capturing группе.
+- **Symbol dispatch:** `String.prototype.match/search/replace/split/matchAll`
+  вызывают пользовательские `Symbol.match/search/replace/split/matchAll`.
+- **`String.fromCodePoint`** добавлен для Test262-harness.
+- **Тест:** `regexp_unicode.js`.
+- **Ограничения:** Unicode-данные 15.1 (Test262 генерирует часть тестов для
+  более новых версий); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …)
+  не входят в подмножество; `i` для property escapes делает BMP simple case
+  folding; тяжёлые generated property-тесты Test262 не входят в курируемый
+  прогон.
+
 ## 16. CLI
 
 ```
@@ -2435,6 +2486,8 @@ JScript -h | --help
 - `optional_chaining.js`: member/computed/call/delete, private/super,
   короткое замыкание, скобки и запрещённые цели присваивания.
 - `hashbang.js`: `#!` в первой строке источника.
+- `regexp_unicode.js`: `u`/`v`, property escapes, duplicate named groups,
+  inline modifiers и Symbol dispatch.
 - `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
   Math/Promise/Set/JSON, `matchAll` и Iterator helpers ES2019–ES2026.
 - `tests/repl_input.txt` + `repl.expected`: pipe-сессия REPL с многострочной
@@ -3012,6 +3065,8 @@ JScript -h | --help
   Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
   Set methods, JSON superset/well-formed; проверено
   `es2019_2026_library.js`; см. §15.57.
+- RegExp ES2018/ES2022 subset: `s`/dotAll, named groups/groups, `d`/
+  hasIndices/indices; проверено `es2019_2026_library.js`; см. §15.58.
 - Template literals: interpolation, raw/cooked, nested, tagged templates с
   `strings.raw` и замороженными массивами; проверено `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: очередь под критической секцией,

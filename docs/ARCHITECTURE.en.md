@@ -97,6 +97,7 @@ compile.sh.orig            original build script (do not modify)
 compile.sh                 build CorvusJS
 JScript.lpi / JScript.lpr  Lazarus project + CLI
 scripts/package_release.sh release archive with date, checksum and contents
+scripts/gen_unicode_regex.py Unicode table generator from UCD
 AGENTS.md                  project rules
 docs/ARCHITECTURE.md       this document
 src/
@@ -112,7 +113,10 @@ src/
   jsdebug.pas              debugger state, breakpoints, source registry
   jsfs.pas                 opt-in file I/O, sandbox-root and fs.* (M16)
   jsdisasm.pas             disassembler (compiler tests, debugging)
-  jsregex.pas              RegExp: pattern, backtracking matcher, exec/test
+  jsregex.pas              RegExp: pattern, backtracking matcher, exec/test,
+                           u/v and property escapes
+  jsunicode.pas            generated Unicode tables (GC/Script/SCX/binary)
+                           for RegExp
   jsbuiltins.pas           base Object/Function/Array/String/Error
   jsstdlib.pas             String/Number/Boolean/Math/Function/Object statics,
                            Array extras, Reflect, ES2015–ES2017 statics,
@@ -2351,6 +2355,51 @@ core refactor.
   may differ; `String.matchAll` does not call a custom `@@matchAll` and builds
   the built-in RegExp String Iterator instead.
 
+### 15.58. RegExp: dotAll, named groups and hasIndices (implemented)
+
+First slice of Wave 1 RegExp conformance.
+
+- `s` flag (`dotAll`): `.` matches line terminators;
+  `RegExp.prototype.dotAll` and literal/constructor flag parsing added.
+- Named groups `(?<name>...)`: names are stored per capture number;
+  duplicates are rejected; `exec`/`match` results get a `groups`
+  (null-prototype object), and `groups === undefined` without named groups.
+- `d` flag (`hasIndices`): `RegExp.prototype.hasIndices`, an `indices` array
+  of `[start,end]` per capture, and `indices.groups` for named groups.
+- Lookbehind `(?<=...)`/`(?<!...)`: checks a match ending at the current
+  position; captures inside a positive lookbehind are preserved.
+- `dotAll`/`hasIndices` getters return `undefined` for non-RegExp objects (like
+  the existing `global`/`sticky` getters), preserving `RegExp.prototype.flags`.
+- **Test**: `es2019_2026_library.js`.
+- Further Unicode/RegExp features are covered in §15.59.
+
+### 15.59. Unicode RegExp: u/v, property escapes, modifiers and Symbol dispatch
+
+- **`u` mode:** atoms and classes use code points; literal astral characters,
+  `\u{...}` and `\uD800\uDC00` pairs are combined; `.` and quantifiers consume
+  a code point; `lastIndex`/captures stay in code units.
+- **`\p{...}`/`\P{...}`:** General_Category (including aggregates `L`, `N`, …),
+  Script, Script_Extensions and code-point binary properties; also `Any`,
+  `Assigned`, `ASCII`. Names/values use exact UCD aliases (no loose matching).
+  Data is Unicode 15.1, generated into `src/jsunicode.pas` by
+  `scripts/gen_unicode_regex.py`.
+- **`v` mode:** class `&&` (intersection) and `--` (difference), nested classes
+  and `\q{...}` alternatives. `\q` with set operations and negated classes is
+  rejected.
+- **Duplicate named groups:** duplicate names are allowed (for alternatives);
+  `groups` receives the first matched group. Full static validation (duplicates
+  only in disjoint alternatives) is not performed.
+- **Inline modifiers:** `(?ims-ims:...)` with scoped flags on a non-capturing
+  group.
+- **Symbol dispatch:** `String.prototype.match/search/replace/split/matchAll`
+  call custom `Symbol.match/search/replace/split/matchAll` methods.
+- **`String.fromCodePoint`** added for the Test262 harness.
+- **Test:** `regexp_unicode.js`.
+- **Limitations:** Unicode 15.1 data (some Test262 generated tests target newer
+  versions); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …) are out of
+  scope; `i` for property escapes uses BMP simple case folding; heavy generated
+  property tests are not part of the curated run.
+
 ## 16. CLI
 
 ```
@@ -2445,6 +2494,8 @@ JScript -h | --help
 - `optional_chaining.js`: member/computed/call/delete, private/super,
   short-circuit, parentheses and forbidden assignment targets.
 - `hashbang.js`: `#!` on the first source line.
+- `regexp_unicode.js`: `u`/`v`, property escapes, duplicate named groups,
+  inline modifiers and Symbol dispatch.
 - `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
   Math/Promise/Set/JSON, `matchAll` and Iterator helpers from ES2019–ES2026.
 - `tests/repl_input.txt` + `repl.expected`: a REPL pipe session with a
@@ -3014,6 +3065,13 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   Error.cause/isError/AggregateError, Math.f16round/
   sumPrecise, Promise finally/allSettled/any/withResolvers/try, Set methods,
   JSON superset/well-formed; verified by `es2019_2026_library.js`; see §15.57.
+- RegExp ES2018/ES2022 subset: `s`/dotAll, named groups/groups,
+  `d`/hasIndices/indices, lookbehind; verified by `es2019_2026_library.js`;
+  see §15.58.
+- Unicode RegExp: `u`/`v`, astral/code-point matching, `\p{...}`/`\P{...}`
+  (GC/Script/SCX/binary, Unicode 15.1), `v` set operations and `\q`,
+  duplicate named groups, inline modifiers, Symbol dispatch and
+  `String.fromCodePoint`; verified by `regexp_unicode.js`; see §15.59.
 - Template literals: interpolation, raw/cooked, nested, tagged templates with
   `strings.raw` and frozen arrays; verified by `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: queue under a critical section,

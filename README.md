@@ -30,7 +30,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
   `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
   `AggregateError`, Math.f16round/sumPrecise, Promise
-  finally/allSettled/any/withResolvers/try, Set methods.
+  finally/allSettled/any/withResolvers/try, Set methods, RegExp
+  `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
+  and Symbol dispatch.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
 - Not yet available: `import/export`, generators, `async/await`, typed arrays,
