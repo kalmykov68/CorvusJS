@@ -17,11 +17,16 @@ unit jscore;
   NameId для быстрого сравнения bindings. TJSHeap выполняет точный mark & sweep
   (значения и окружения), ведёт free-list примитивов и Protect-корни. Прототипы
   TJSFunctionCode учитываются refcount-ом, который удерживают функции.
-  Горячие accessors TList-наследников читают List^[i] без CheckIndex/Get.
+  Установка [[Prototype]] проверяет цепочку и отклоняет цикл, иначе поиск
+  отсутствующего свойства зацикливался бы. Горячие accessors TList-наследников
+  читают List^[i] без CheckIndex/Get.
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
-  EN: and Protect roots. TJSFunctionCode prototypes are refcounted and retained by functions.
+  EN: and Protect roots, stores well-known symbols, the Symbol.for registry and the microtask queue;
+  EN: weak collections are pruned via PruneWeakEntries after the mark phase. TJSFunctionCode prototypes
+  EN: are refcounted and retained by functions. [[Prototype]] assignment validates the chain and
+  EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
   Связи: используется всеми модулями движка; не зависит от CLI и VM.
   EN: Links: used by all engine modules; does not depend on CLI or VM. }
@@ -62,6 +67,7 @@ type
     FNumberValue: Double;
     FStringValue: UnicodeString;
     FSymbolDesc: UnicodeString;
+    FHasSymbolDesc: Boolean;
     FMark: Boolean;
     FAlive: Boolean;
   public
@@ -75,6 +81,9 @@ type
     function IsString: Boolean; inline;
     function IsSymbol: Boolean; inline;
     function IsObject: Boolean; inline;
+    // Результат последней mark-фазы GC; используется weak-коллекциями.
+    // EN: Result of the last GC mark phase; used by weak collections.
+    function IsMarked: Boolean; inline;
     function AsObject: TJSObject;
     function ToBoolean: Boolean; virtual;
     function ToNumber: Double; virtual;
@@ -86,6 +95,10 @@ type
     property BoolValue: Boolean read FBoolValue;
     property NumberValue: Double read FNumberValue;
     property StringValue: UnicodeString read FStringValue;
+    property SymbolDescription: UnicodeString read FSymbolDesc;
+    // Отличает Symbol()/Symbol(undefined) от Symbol("") для .description.
+    // EN: Distinguishes Symbol()/Symbol(undefined) from Symbol("") for .description.
+    property HasSymbolDescription: Boolean read FHasSymbolDesc;
   end;
 
   TJSValueList = class(TList)
@@ -197,9 +210,22 @@ type
     procedure PropertyDefined(const AName: UnicodeString;
       const AValue: TJSValue; AIsAccessor: Boolean); virtual;
     procedure TraceChildren(AHeap: TJSHeap); override;
+    // Удаляет записи weak-коллекции с непомеченными ключами. Вызывается GC
+    // после mark-фазы; для обычных объектов — no-op.
+    // EN: Drops weak-collection entries whose keys were not marked. Called by
+    // EN: GC after the mark phase; a no-op for ordinary objects.
+    procedure PruneWeakEntries; virtual;
+    // Пытается установить [[Prototype]]: false для non-extensible/цикла,
+    // true для no-op (тот же prototype). Reflect возвращает это значение,
+    // Object.setPrototypeOf превращает false в TypeError.
+    // EN: Attempts to set [[Prototype]]: false for non-extensible/cycle,
+    // EN: true for a no-op (same prototype). Reflect returns this value;
+    // EN: Object.setPrototypeOf turns false into TypeError.
+    function TrySetPrototype(APrototype: TJSObject): Boolean;
+    procedure SetPrototype(APrototype: TJSObject);
     function GetProperties: TJSPropertyMap; virtual;
     property Heap: TJSHeap read FHeap;
-    property Prototype: TJSObject read FPrototype write FPrototype;
+    property Prototype: TJSObject read FPrototype write SetPrototype;
     property ClassName: UnicodeString read FClassName;
     property Properties: TJSPropertyMap read GetProperties;
     property Extensible: Boolean read FExtensible write FExtensible;
@@ -232,6 +258,17 @@ type
     function ToBoolean: Boolean; override;
     function DefaultValue(AHint: TJSValueKind): TJSValue; override;
     property Value: Boolean read FValue;
+  end;
+
+  // Object(Symbol) / ToObject(Symbol): обёртка примитива Symbol.
+  // EN: Object(Symbol) / ToObject(Symbol): primitive Symbol wrapper.
+  TJSymbolObject = class(TJSObject)
+  private
+    FValue: TJSValue;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AValue: TJSValue);
+    property Value: TJSValue read FValue;
   end;
 
   TJSFunctionCode = class(TObject)
@@ -270,6 +307,7 @@ type
     FIsConstructor: Boolean;
     FIsClassConstructor: Boolean;
     FIsMethod: Boolean;
+    FDeferPrototypeLookup: Boolean;
     FIsDefaultDerived: Boolean;
     FIsDerivedConstructor: Boolean;
     FFieldInitializer: TJSFunction;
@@ -303,6 +341,12 @@ type
     property IsClassConstructor: Boolean read FIsClassConstructor
       write FIsClassConstructor;
     property IsMethod: Boolean read FIsMethod write FIsMethod;
+    // Встроенный конструктор сам создаёт объект (Promise) и хочет проверить
+    // аргументы до Get(newTarget.prototype).
+    // EN: A built-in constructor creates the object itself (Promise) and wants
+    // EN: to validate arguments before Get(newTarget.prototype).
+    property DeferPrototypeLookup: Boolean read FDeferPrototypeLookup
+      write FDeferPrototypeLookup;
     property IsDefaultDerived: Boolean read FIsDefaultDerived
       write FIsDefaultDerived;
     property IsDerivedConstructor: Boolean read FIsDerivedConstructor
@@ -313,6 +357,11 @@ type
     property ArrowNewTarget: TJSValue read FArrowNewTarget
       write FArrowNewTarget;
     property HomeObject: TJSObject read FHomeObject write FHomeObject;
+    // Сырой payload нативного callback; для замыканий, которые должны
+    // переживать GC, владелец хранит traced-объект в скрытом свойстве функции.
+    // EN: Raw native callback payload; for closures that must survive GC the
+    // EN: owner stores a traced object in a hidden function property.
+    property UserData: Pointer read FUserData write FUserData;
   end;
 
   TJSFunctionHost = class
@@ -363,12 +412,17 @@ type
     property DenseStorage: Boolean read FDense;
   end;
 
+  TJSArrayIterationKind = (aikValues, aikKeys, aikEntries);
+
   TJSArrayIterator = class(TJSObject)
   public
     Target: TJSValue;
     Index: Int64;
     Done: Boolean;
-    constructor Create(AHeap: TJSHeap; const ATarget: TJSValue);
+    IterKind: TJSArrayIterationKind;
+    StringCodePoints: Boolean;
+    constructor Create(AHeap: TJSHeap; const ATarget: TJSValue;
+      AKind: TJSArrayIterationKind = aikValues);
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -520,6 +574,45 @@ type
     procedure RemoveEntry(AEntry: TJSProtection);
   end;
 
+  // Микрозадача (Promise reaction / queueMicrotask). Значения задачи —
+  // GC-корни; выполняет их движок в конце Evaluate/после deferred-callback.
+  // EN: Microtask (Promise reaction / queueMicrotask). Task values are GC
+  // EN: roots; the engine runs them at the end of Evaluate / after a deferred callback.
+  TJSJob = class
+  public
+    Callback: TJSValue;
+    ThisValue: TJSValue;
+    Args: TJSValueList;
+    constructor Create(const ACallback, AThis: TJSValue;
+      AArgs: TJSValueList);
+    destructor Destroy; override;
+  end;
+
+  TJSJobList = class(TList)
+  public
+    function JobAt(AIndex: Integer): TJSJob;
+    procedure AddJob(AJob: TJSJob);
+    function TakeFirst: TJSJob;
+  end;
+
+  // Per-heap реестр Symbol.for: description -> Symbol. Реестр является
+  // GC-корнем, но не использует глобального состояния.
+  // EN: Per-heap Symbol.for registry: description -> Symbol. The registry is a
+  // EN: GC root but uses no global state.
+  TJSGlobalSymbolEntry = class
+  public
+    Name: UnicodeString;
+    Value: TJSValue;
+    constructor Create(const AName: UnicodeString; const AValue: TJSValue);
+  end;
+
+  TJSGlobalSymbolList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): TJSGlobalSymbolEntry;
+    function Find(const AName: UnicodeString): TJSValue;
+    procedure AddEntry(AEntry: TJSGlobalSymbolEntry);
+  end;
+
   TJSHeap = class
   private
     FValues: TJSValueList;
@@ -540,6 +633,10 @@ type
     FFunctionPrototype: TJSObject;
     FArrayPrototype: TJSObject;
     FStringPrototype: TJSObject;
+    FArrayIteratorPrototype: TJSObject;
+    FStringIteratorPrototype: TJSObject;
+    FMapIteratorPrototype: TJSObject;
+    FSetIteratorPrototype: TJSObject;
     FNumberPrototype: TJSObject;
     FBooleanPrototype: TJSObject;
     FRegExpPrototype: TJSObject;
@@ -547,7 +644,21 @@ type
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
     FSymbolIterator: TJSValue;
+    FSymbolToPrimitive: TJSValue;
+    FSymbolToStringTag: TJSValue;
+    FSymbolHasInstance: TJSValue;
+    FSymbolMatch: TJSValue;
+    FSymbolReplace: TJSValue;
+    FSymbolSearch: TJSValue;
+    FSymbolSplit: TJSValue;
+    FSymbolSpecies: TJSValue;
+    FSymbolIsConcatSpreadable: TJSValue;
+    FSymbolUnscopables: TJSValue;
+    FSymbolPrototype: TJSObject;
+    FGlobalSymbols: TJSGlobalSymbolList;
+    FMicrotasks: TJSJobList;
     FNativeConstructing: Boolean;
+    FNativeNewTarget: TJSValue;
     FAllocSinceGC: Int64;
     FGCThreshold: Integer;
     FGCMinThreshold: Integer;
@@ -580,16 +691,32 @@ type
     function NewBoolean(AValue: Boolean): TJSValue;
     function NewNumber(const AValue: Double): TJSValue;
     function NewString(const AValue: UnicodeString): TJSValue;
-    function NewSymbol(const ADescription: UnicodeString): TJSValue;
+    function NewSymbol(const ADescription: UnicodeString;
+      AHasDescription: Boolean = True): TJSValue;
+    function SymbolByKey(const AKey: UnicodeString): TJSValue;
+    function SymbolFor(const ADescription: UnicodeString): TJSValue;
+    function GlobalSymbolName(const AValue: TJSValue): UnicodeString;
+    procedure EnqueueMicrotask(const ACallback, AThis: TJSValue;
+      AArgs: TJSValueList);
+    function HasMicrotasks: Boolean;
+    function TakeMicrotask: TJSJob;
     function NewObject(APrototype: TJSObject): TJSObject;
     function NewObjectWithClass(APrototype: TJSObject;
       const AClassName: UnicodeString): TJSObject;
     function NewStringObject(const AValue: UnicodeString): TJSStringObject;
     function NewNumberObject(const AValue: Double): TJSNumberObject;
     function NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
+    function NewSymbolObject(const AValue: TJSValue): TJSymbolObject;
     function NewArray(APrototype: TJSObject): TJSArray;
     function NewArrayIterator(const ATarget: TJSValue): TJSObject;
+    procedure EnsureArrayIteratorPrototypes;
+    function NewArrayIteratorEx(const ATarget: TJSValue;
+      AKind: TJSArrayIterationKind;
+      AStringCodePoints: Boolean = False): TJSObject;
+    function NewStringIterator(const ATarget: TJSValue): TJSObject;
     function ArrayIteratorMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function StringIteratorMethod(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArrayIteratorNext(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
@@ -620,6 +747,8 @@ type
     property NativeDepth: Integer read FNativeDepth;
     property NativeConstructing: Boolean read FNativeConstructing
       write FNativeConstructing;
+    property NativeNewTarget: TJSValue read FNativeNewTarget
+      write FNativeNewTarget;
     property GCThreshold: Integer read FGCThreshold write SetGCThreshold;
     property GCRequested: Boolean read FGCRequested;
     property Collecting: Boolean read FCollecting;
@@ -627,6 +756,18 @@ type
 
     property Names: TJSNameTable read FNames;
     property SymbolIterator: TJSValue read FSymbolIterator;
+    property SymbolToPrimitive: TJSValue read FSymbolToPrimitive;
+    property SymbolToStringTag: TJSValue read FSymbolToStringTag;
+    property SymbolHasInstance: TJSValue read FSymbolHasInstance;
+    property SymbolMatch: TJSValue read FSymbolMatch;
+    property SymbolReplace: TJSValue read FSymbolReplace;
+    property SymbolSearch: TJSValue read FSymbolSearch;
+    property SymbolSplit: TJSValue read FSymbolSplit;
+    property SymbolSpecies: TJSValue read FSymbolSpecies;
+    property SymbolIsConcatSpreadable: TJSValue read FSymbolIsConcatSpreadable;
+    property SymbolUnscopables: TJSValue read FSymbolUnscopables;
+    property SymbolPrototype: TJSObject read FSymbolPrototype
+      write FSymbolPrototype;
     property Undefined: TJSValue read FUndefined;
     property Null: TJSValue read FNull;
     property TrueValue: TJSValue read FTrue;
@@ -636,6 +777,10 @@ type
     property FunctionPrototype: TJSObject read FFunctionPrototype write FFunctionPrototype;
     property ArrayPrototype: TJSObject read FArrayPrototype write FArrayPrototype;
     property StringPrototype: TJSObject read FStringPrototype write FStringPrototype;
+    property MapIteratorPrototype: TJSObject read FMapIteratorPrototype
+      write FMapIteratorPrototype;
+    property SetIteratorPrototype: TJSObject read FSetIteratorPrototype
+      write FSetIteratorPrototype;
     property NumberPrototype: TJSObject read FNumberPrototype write FNumberPrototype;
     property BooleanPrototype: TJSObject read FBooleanPrototype write FBooleanPrototype;
     property RegExpPrototype: TJSObject read FRegExpPrototype write FRegExpPrototype;
@@ -645,6 +790,11 @@ function JSIsWhitespaceChar(C: WideChar): Boolean;
 function JSTrim(const S: UnicodeString): UnicodeString;
 function JSNumberToString(const N: Double): UnicodeString;
 function JSStringToNumber(const S: UnicodeString): Double;
+// ES2016 `**`/Math.pow: FPC Power не совпадает со спецификацией на ±0,
+// ±Infinity, NaN и отрицательном основании с дробной степенью.
+// EN: ES2016 `**`/Math.pow: FPC Power differs from the spec for ±0,
+// EN: ±Infinity, NaN and a negative base with a fractional exponent.
+function JSPower(const ABase, AExponent: Double): Double;
 function JSArrayIndex(const AName: UnicodeString; out AIndex: Int64): Boolean;
 function JSIsSymbolKey(const AName: UnicodeString): Boolean;
 function JSHasOwnFunction(const AObject: TJSObject;
@@ -919,6 +1069,67 @@ end;
 // Пустая строка даёт 0, некорректный текст — NaN.
 // EN: ToNumber for strings: trim, Infinity, hex literal, and decimal notation with dot. Empty
 // EN: string gives 0, invalid text gives NaN.
+function JSPower(const ABase, AExponent: Double): Double;
+var
+  YInt: Int64;
+  IsOdd, BaseNegZero, BaseNegInf: Boolean;
+begin
+  if IsNaN(AExponent) then
+    Exit(NaN);
+  if AExponent = 0 then
+    Exit(1);
+  if IsNaN(ABase) then
+    Exit(NaN);
+  BaseNegZero := (ABase = 0) and ((1 / ABase) < 0);
+  BaseNegInf := IsInfinite(ABase) and (ABase < 0);
+  if IsInfinite(AExponent) then
+  begin
+    if Abs(ABase) = 1 then
+      Exit(NaN);
+    if AExponent > 0 then
+    begin
+      if Abs(ABase) > 1 then Exit(Infinity) else Exit(0);
+    end
+    else
+    begin
+      if Abs(ABase) > 1 then Exit(0) else Exit(Infinity);
+    end;
+  end;
+  // Для больших |Y| >= 2^53 все представимые целые чётны.
+  IsOdd := False;
+  if (Abs(AExponent) < 9007199254740992.0) and
+    (Frac(AExponent) = 0) then
+  begin
+    YInt := Trunc(AExponent);
+    IsOdd := (YInt and 1) <> 0;
+  end;
+  if IsInfinite(ABase) then
+  begin
+    if AExponent > 0 then
+    begin
+      if BaseNegInf and IsOdd then Exit(-Infinity) else Exit(Infinity);
+    end
+    else
+    begin
+      if BaseNegInf and IsOdd then Exit(-1.0 / Infinity) else Exit(0);
+    end;
+  end;
+  if ABase = 0 then
+  begin
+    if AExponent > 0 then
+    begin
+      if BaseNegZero and IsOdd then Exit(-1.0 / Infinity) else Exit(0);
+    end
+    else
+    begin
+      if BaseNegZero and IsOdd then Exit(-Infinity) else Exit(Infinity);
+    end;
+  end;
+  if (ABase < 0) and (Frac(AExponent) <> 0) then
+    Exit(NaN);
+  Result := Power(ABase, AExponent);
+end;
+
 function JSStringToNumber(const S: UnicodeString): Double;
 var
   T: UnicodeString;
@@ -1198,6 +1409,11 @@ end;
 function TJSValue.IsObject: Boolean;
 begin
   Result := FKind = jvkObject;
+end;
+
+function TJSValue.IsMarked: Boolean;
+begin
+  Result := FMark;
 end;
 
 function TJSValue.AsObject: TJSObject;
@@ -1631,6 +1847,43 @@ begin
   inherited Destroy;
 end;
 
+// Обход текущей prototype-цепочки нового прототипа: если в ней встречается
+// сам объект, установка создала бы цикл. Проверка идёт по FPrototype, а не по
+// VisiblePrototype, потому что скрытые прототипы (arguments) не участвуют в
+// реальном поиске свойств.
+// EN: Walk the prospective prototype chain: if it contains the object itself,
+// EN: assigning it would create a cycle. The check uses FPrototype rather than
+// EN: VisiblePrototype because hidden prototypes (arguments) are not part of
+// EN: real property lookup.
+function TJSObject.TrySetPrototype(APrototype: TJSObject): Boolean;
+var
+  C: TJSObject;
+begin
+  // OrdinarySetPrototypeOf: SameValue(V, current) succeeds до проверки
+  // расширяемости и цикла.
+  // EN: OrdinarySetPrototypeOf: SameValue(V, current) succeeds before the
+  // EN: extensibility and cycle checks.
+  if APrototype = FPrototype then
+    Exit(True);
+  if not FExtensible then
+    Exit(False);
+  C := APrototype;
+  while C <> nil do
+  begin
+    if C = Self then
+      Exit(False);
+    C := C.FPrototype;
+  end;
+  FPrototype := APrototype;
+  Result := True;
+end;
+
+procedure TJSObject.SetPrototype(APrototype: TJSObject);
+begin
+  if not TrySetPrototype(APrototype) then
+    raise EJSThrow.Create('TypeError: cannot set prototype', nil, 0, 0);
+end;
+
 // GC обходит прототип и все значения/аксессоры свойств.
 // EN: GC traverses prototype and all property values/accessors.
 procedure TJSObject.TraceChildren(AHeap: TJSHeap);
@@ -1655,6 +1908,10 @@ end;
 function TJSObject.GetOwnProperty(const AName: UnicodeString): TJSProperty;
 begin
   Result := FProperties.Find(AName);
+end;
+
+procedure TJSObject.PruneWeakEntries;
+begin
 end;
 
 // Базовый объект не имеет отдельного dense-хранилища. TJSArray
@@ -1754,7 +2011,7 @@ end;
 // EN: property calls getter with original object as this.
 function TJSObject.Get(const AName: UnicodeString): TJSValue;
 var
-  P: TJSProperty;
+  P, Existing: TJSProperty;
   C: TJSObject;
   V: TJSValue;
 begin
@@ -1856,7 +2113,7 @@ end;
 function TJSObject.GetWithReceiver(const AName: UnicodeString;
   const AReceiver: TJSValue): TJSValue;
 var
-  P: TJSProperty;
+  P, Existing: TJSProperty;
   C: TJSObject;
   V: TJSValue;
 begin
@@ -1886,7 +2143,7 @@ end;
 function TJSObject.SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
   const AReceiver: TJSValue; AThrow: Boolean): Boolean;
 var
-  P: TJSProperty;
+  P, Existing: TJSProperty;
   C: TJSObject;
   V: TJSValue;
 begin
@@ -1924,6 +2181,18 @@ begin
     if AThrow then
       raise EJSThrow.Create('TypeError: invalid assignment receiver', nil, 0, 0);
     Exit(False);
+  end;
+  // OrdinarySetWithOwnDescriptor: существующее свойство receiver-а должно быть
+  // data и writable; accessor-дескриптор запрещает запись через target.
+  // EN: OrdinarySetWithOwnDescriptor: the receiver's existing property must be
+  // EN: data and writable; an accessor descriptor forbids the target write.
+  Existing := TJSObject(AReceiver).GetOwnProperty(AName);
+  if Existing <> nil then
+  begin
+    if Existing.Kind = jpkAccessor then
+      Exit(False);
+    if not Existing.Writable then
+      Exit(False);
   end;
   TJSObject(AReceiver).Put(AName, AValue, AThrow);
   Result := True;
@@ -1976,7 +2245,35 @@ function TJSObject.DefaultValue(AHint: TJSValueKind): TJSValue;
 var
   Method: TJSValue;
   Order: Integer;
+  HintText: UnicodeString;
+  Prim: TJSValue;
 begin
+  // ES2015 Symbol.toPrimitive имеет приоритет над valueOf/toString.
+  // Если метод найден, он обязан вернуть примитив, иначе TypeError —
+  // обычного fallback на valueOf/toString нет.
+  // EN: ES2015 Symbol.toPrimitive takes priority over valueOf/toString. If the
+  // EN: method exists it must return a primitive, otherwise TypeError; there is
+  // EN: no fallback to valueOf/toString.
+  if (FHeap <> nil) and (FHeap.SymbolToPrimitive <> nil) then
+  begin
+    Method := Get(FHeap.SymbolToPrimitive.StringValue);
+    if Method is TJSFunction then
+    begin
+      if AHint = jvkString then
+        HintText := 'string'
+      else if AHint = jvkNumber then
+        HintText := 'number'
+      else
+        HintText := 'default';
+      Prim := CallJSFunction(Method, Self,
+        FHeap.NewString(HintText), True);
+      if Prim.IsObject then
+        raise EJSThrow.Create(
+          'TypeError: Symbol.toPrimitive did not return a primitive',
+          nil, 0, 0);
+      Exit(Prim);
+    end;
+  end;
   for Order := 0 to 1 do
   begin
     if AHint = jvkString then
@@ -2124,8 +2421,9 @@ begin
   FBoundThis := nil;
   FBoundArgs := nil;
   DefineDataProperty('length', AHeap.NewNumber(ALength), False, False, True);
-  if AName <> '' then
-    DefineDataProperty('name', AHeap.NewString(AName), False, False, True);
+  // Даже анонимная built-in функция имеет собственное name = "".
+  // EN: Even an anonymous built-in function has an own name = "".
+  DefineDataProperty('name', AHeap.NewString(AName), False, False, True);
 end;
 
 // Script-функция удерживает прототип refcount-ом и получает собственный
@@ -2166,9 +2464,10 @@ begin
   begin
     DefineDataProperty('length', AHeap.NewNumber(AProto.ParamCount), False,
       False, True);
-    if AProto.Name <> '' then
-      DefineDataProperty('name', AHeap.NewString(AProto.Name), False, False,
-        True);
+    // Анонимные функции тоже имеют собственное name (пусть и пустое).
+    // EN: Anonymous functions also have an own name (possibly empty).
+    DefineDataProperty('name', AHeap.NewString(AProto.Name), False, False,
+      True);
   end;
   if (not AIsArrow) and (not AIsMethod) then
   begin
@@ -2435,12 +2734,15 @@ begin
   FDense := False;
 end;
 
-constructor TJSArrayIterator.Create(AHeap: TJSHeap; const ATarget: TJSValue);
+constructor TJSArrayIterator.Create(AHeap: TJSHeap; const ATarget: TJSValue;
+  AKind: TJSArrayIterationKind);
 begin
   inherited Create(AHeap, AHeap.ObjectPrototype, 'Array Iterator');
   Target := ATarget;
   Index := 0;
   Done := False;
+  IterKind := AKind;
+  StringCodePoints := False;
 end;
 
 procedure TJSArrayIterator.TraceChildren(AHeap: TJSHeap);
@@ -2453,17 +2755,49 @@ end;
 // Возвращает iterator для Array/String/array-like по внутреннему Symbol.iterator.
 // EN: Returns iterator for Array/String/array-like by internal Symbol.iterator.
 function TJSHeap.NewArrayIterator(const ATarget: TJSValue): TJSObject;
+begin
+  Result := NewArrayIteratorEx(ATarget, aikValues);
+end;
+
+procedure TJSHeap.EnsureArrayIteratorPrototypes;
+begin
+  // Создаются лениво: NewNativeFunction требует уже готовый
+  // Function.prototype, которого нет в момент TJSHeap.Create.
+  // EN: Created lazily: NewNativeFunction needs Function.prototype, which is
+  // EN: not available during TJSHeap.Create.
+  if FArrayIteratorPrototype <> nil then
+    Exit;
+  FArrayIteratorPrototype := NewObject(FObjectPrototype);
+  FArrayIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
+    NewString('Array Iterator'), False, False, True);
+  FArrayIteratorPrototype.DefineDataProperty('next',
+    NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
+  FArrayIteratorPrototype.DefineDataProperty(FSymbolIterator.StringValue,
+    NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
+    True, False, True);
+  FStringIteratorPrototype := NewObject(FObjectPrototype);
+  FStringIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
+    NewString('String Iterator'), False, False, True);
+  FStringIteratorPrototype.DefineDataProperty('next',
+    NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
+  FStringIteratorPrototype.DefineDataProperty(FSymbolIterator.StringValue,
+    NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
+    True, False, True);
+end;
+
+function TJSHeap.NewArrayIteratorEx(const ATarget: TJSValue;
+  AKind: TJSArrayIterationKind; AStringCodePoints: Boolean): TJSObject;
 var
   Iter: TJSArrayIterator;
-  Fn: TJSFunction;
 begin
-  Iter := TJSArrayIterator.Create(Self, ATarget);
+  EnsureArrayIteratorPrototypes;
+  Iter := TJSArrayIterator.Create(Self, ATarget, AKind);
+  Iter.StringCodePoints := AStringCodePoints;
+  if AStringCodePoints then
+    Iter.Prototype := FStringIteratorPrototype
+  else
+    Iter.Prototype := FArrayIteratorPrototype;
   Register(Iter);
-  Fn := NewNativeFunction('next', 0, @ArrayIteratorNext, Iter);
-  Iter.DefineDataProperty('next', Fn, True, False, True);
-  if FSymbolIterator <> nil then
-    Iter.DefineDataProperty(FSymbolIterator.StringValue,
-      NewNativeFunction('', 0, @ArrayIteratorSelf, Iter), True, False, True);
   Result := Iter;
 end;
 
@@ -2473,6 +2807,23 @@ begin
   if AThis.IsUndefined or AThis.IsNull then
     raise EJSThrow.Create('TypeError: cannot iterate null/undefined', nil, 0, 0);
   Result := NewArrayIterator(AThis);
+end;
+
+// String.prototype[Symbol.iterator] выдаёт code points, а не code units;
+// Array.prototype[Symbol.iterator]/values остаются generic по индексам.
+// EN: String.prototype[Symbol.iterator] yields code points, not code units;
+// EN: Array.prototype[Symbol.iterator]/values remain generic by index.
+function TJSHeap.NewStringIterator(const ATarget: TJSValue): TJSObject;
+begin
+  Result := NewArrayIteratorEx(ATarget, aikValues, True);
+end;
+
+function TJSHeap.StringIteratorMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if AThis.IsUndefined or AThis.IsNull then
+    raise EJSThrow.Create('TypeError: cannot iterate null/undefined', nil, 0, 0);
+  Result := NewStringIterator(AThis);
 end;
 
 function TJSHeap.ArrayIteratorSelf(const AThis: TJSValue;
@@ -2485,15 +2836,23 @@ function TJSHeap.ArrayIteratorNext(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Iter: TJSArrayIterator;
-  V: TJSValue;
+  V, Key: TJSValue;
   N: Double;
-  Len: Int64;
+  Len, Cur: Int64;
   Res: TJSObject;
+  Pair: TJSArray;
+  Step: Integer;
 begin
-  Iter := TJSArrayIterator(AUserData);
+  if not (AThis is TJSArrayIterator) then
+    raise EJSThrow.Create('TypeError: Array Iterator next on incompatible receiver',
+      nil, 0, 0);
+  Iter := TJSArrayIterator(AThis);
   V := Undefined;
   if not Iter.Done then
   begin
+    // Индекс читается до Get(length): getter может рекурсивно вызвать next.
+    // EN: The index is read before Get(length): the getter may re-enter next.
+    Cur := Iter.Index;
     Len := 0;
     if Iter.Target.IsString then
       Len := Length(Iter.Target.StringValue)
@@ -2503,35 +2862,54 @@ begin
       if (not IsNaN(N)) and (not IsInfinite(N)) and (N > 0) then
         Len := Trunc(N);
     end;
-    if Iter.Index >= Len then
+    if Cur >= Len then
       Iter.Done := True
     else
     begin
-      if Iter.Target.IsString then
+      Step := 1;
+      if Iter.IterKind = aikKeys then
+        V := NewNumber(Cur)
+      else if Iter.IterKind = aikEntries then
+      begin
+        Key := NewNumber(Cur);
+        if Iter.Target.IsString then
+          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1))
+        else if TJSObject(Iter.Target).HasProperty(IntToStr(Cur)) then
+          V := TJSObject(Iter.Target).Get(IntToStr(Cur));
+        Pair := NewArray(ArrayPrototype);
+        Pair.Put('0', Key, False);
+        Pair.Put('1', V, False);
+        Pair.SetLengthValue(NewNumber(2));
+        V := Pair;
+      end
+      else if Iter.Target.IsString and Iter.StringCodePoints then
       begin
         // String iterator выдаёт code points, а не отдельные UTF-16 units.
         // EN: String iterator yields code points, not individual UTF-16 units.
-        if (Iter.Index + 1 < Len) and
-          (Ord(Iter.Target.StringValue[Iter.Index + 1]) >= $D800) and
-          (Ord(Iter.Target.StringValue[Iter.Index + 1]) <= $DBFF) and
-          (Ord(Iter.Target.StringValue[Iter.Index + 2]) >= $DC00) and
-          (Ord(Iter.Target.StringValue[Iter.Index + 2]) <= $DFFF) then
+        if (Cur + 1 < Len) and
+          (Ord(Iter.Target.StringValue[Cur + 1]) >= $D800) and
+          (Ord(Iter.Target.StringValue[Cur + 1]) <= $DBFF) and
+          (Ord(Iter.Target.StringValue[Cur + 2]) >= $DC00) and
+          (Ord(Iter.Target.StringValue[Cur + 2]) <= $DFFF) then
         begin
-          V := NewString(Copy(Iter.Target.StringValue, Iter.Index + 1, 2));
-          Inc(Iter.Index, 2);
+          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 2));
+          Step := 2;
         end
         else
-        begin
-          V := NewString(Copy(Iter.Target.StringValue, Iter.Index + 1, 1));
-          Inc(Iter.Index);
-        end;
+          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1));
+      end
+      else if Iter.Target.IsString then
+      begin
+        // Generic Array values/iterator по строке: code units, не code points.
+        // EN: Generic Array values/iterator over a string: code units, not code points.
+        V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1));
       end
       else
       begin
-        if TJSObject(Iter.Target).HasProperty(IntToStr(Iter.Index)) then
-          V := TJSObject(Iter.Target).Get(IntToStr(Iter.Index));
-        Inc(Iter.Index);
+        if TJSObject(Iter.Target).HasProperty(IntToStr(Cur)) then
+          V := TJSObject(Iter.Target).Get(IntToStr(Cur));
       end;
+      Iter.Index := Cur + Step;
     end;
   end;
   Res := NewObject(ObjectPrototype);
@@ -3461,6 +3839,72 @@ begin
     Delete(I);
 end;
 
+constructor TJSJob.Create(const ACallback, AThis: TJSValue;
+  AArgs: TJSValueList);
+var
+  I: Integer;
+begin
+  inherited Create;
+  Callback := ACallback;
+  ThisValue := AThis;
+  Args := TJSValueList.Create;
+  if AArgs <> nil then
+    for I := 0 to AArgs.Count - 1 do
+      Args.AddValue(AArgs.ValueAt(I));
+end;
+
+destructor TJSJob.Destroy;
+begin
+  Args.Free;
+  inherited Destroy;
+end;
+
+function TJSJobList.JobAt(AIndex: Integer): TJSJob;
+begin
+  Result := TJSJob(Items[AIndex]);
+end;
+
+procedure TJSJobList.AddJob(AJob: TJSJob);
+begin
+  inherited Add(Pointer(AJob));
+end;
+
+function TJSJobList.TakeFirst: TJSJob;
+begin
+  if Count = 0 then
+    Exit(nil);
+  Result := TJSJob(Items[0]);
+  Delete(0);
+end;
+
+constructor TJSGlobalSymbolEntry.Create(const AName: UnicodeString;
+  const AValue: TJSValue);
+begin
+  inherited Create;
+  Name := AName;
+  Value := AValue;
+end;
+
+function TJSGlobalSymbolList.EntryAt(AIndex: Integer): TJSGlobalSymbolEntry;
+begin
+  Result := TJSGlobalSymbolEntry(Items[AIndex]);
+end;
+
+function TJSGlobalSymbolList.Find(const AName: UnicodeString): TJSValue;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if EntryAt(I).Name = AName then
+      Exit(EntryAt(I).Value);
+  Result := nil;
+end;
+
+procedure TJSGlobalSymbolList.AddEntry(AEntry: TJSGlobalSymbolEntry);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
 constructor TJSHeap.Create;
 begin
   inherited Create;
@@ -3488,6 +3932,10 @@ begin
   FFunctionPrototype := nil;
   FArrayPrototype := nil;
   FStringPrototype := nil;
+  FArrayIteratorPrototype := nil;
+  FStringIteratorPrototype := nil;
+  FMapIteratorPrototype := nil;
+  FSetIteratorPrototype := nil;
   FNumberPrototype := nil;
   FBooleanPrototype := nil;
   FRegExpPrototype := nil;
@@ -3495,7 +3943,21 @@ begin
   FNextPrivateId := 0;
   FNextSymbolId := 0;
   FSymbolIterator := nil;
+  FSymbolToPrimitive := nil;
+  FSymbolToStringTag := nil;
+  FSymbolHasInstance := nil;
+  FSymbolMatch := nil;
+  FSymbolReplace := nil;
+  FSymbolSearch := nil;
+  FSymbolSplit := nil;
+  FSymbolSpecies := nil;
+  FSymbolIsConcatSpreadable := nil;
+  FSymbolUnscopables := nil;
+  FSymbolPrototype := nil;
+  FGlobalSymbols := TJSGlobalSymbolList.Create;
+  FMicrotasks := TJSJobList.Create;
   FNativeConstructing := False;
+  FNativeNewTarget := nil;
   FAllocSinceGC := 0;
   FGCThreshold := 100000;
   FGCMinThreshold := 10000;
@@ -3510,6 +3972,16 @@ begin
   FUsedMemory := 0;
   FPeakMemory := 0;
   FSymbolIterator := NewSymbol('Symbol.iterator');
+  FSymbolToPrimitive := NewSymbol('Symbol.toPrimitive');
+  FSymbolToStringTag := NewSymbol('Symbol.toStringTag');
+  FSymbolHasInstance := NewSymbol('Symbol.hasInstance');
+  FSymbolMatch := NewSymbol('Symbol.match');
+  FSymbolReplace := NewSymbol('Symbol.replace');
+  FSymbolSearch := NewSymbol('Symbol.search');
+  FSymbolSplit := NewSymbol('Symbol.split');
+  FSymbolSpecies := NewSymbol('Symbol.species');
+  FSymbolIsConcatSpreadable := NewSymbol('Symbol.isConcatSpreadable');
+  FSymbolUnscopables := NewSymbol('Symbol.unscopables');
 end;
 
 // Уникальный идентификатор private-класса в пределах heap: нужен для
@@ -3543,6 +4015,12 @@ begin
   for I := 0 to FQuarantine.Count - 1 do
     FQuarantine.ValueAt(I).Free;
   FQuarantine.Free;
+  for I := 0 to FGlobalSymbols.Count - 1 do
+    FGlobalSymbols.EntryAt(I).Free;
+  FGlobalSymbols.Free;
+  while FMicrotasks.Count > 0 do
+    FMicrotasks.TakeFirst.Free;
+  FMicrotasks.Free;
   FNames.Free;
   inherited Destroy;
 end;
@@ -3709,14 +4187,74 @@ begin
   Register(Result);
 end;
 
-function TJSHeap.NewSymbol(const ADescription: UnicodeString): TJSValue;
+function TJSHeap.NewSymbol(const ADescription: UnicodeString;
+  AHasDescription: Boolean): TJSValue;
 begin
   Inc(FNextSymbolId);
   Result := TJSValue.Create(jvkSymbol);
   Result.FStringValue := '@@symbol:' + IntToStr(FNextSymbolId);
   Result.FNumberValue := FNextSymbolId;
   Result.FSymbolDesc := ADescription;
+  Result.FHasSymbolDesc := AHasDescription;
   Register(Result);
+end;
+
+// Обратный поиск symbol-значения по внутреннему ключу свойства. Нужен для
+// Object.getOwnPropertySymbols/Reflect.ownKeys: property map хранит только
+// строковый ключ, а наружу нужно вернуть primitive Symbol.
+// EN: Reverse lookup of a symbol value by its internal property key. Needed by
+// EN: Object.getOwnPropertySymbols/Reflect.ownKeys: the property map stores only
+// EN: the string key, but the API must return the primitive Symbol.
+function TJSHeap.SymbolByKey(const AKey: UnicodeString): TJSValue;
+var
+  I: Integer;
+  V: TJSValue;
+begin
+  for I := 0 to FValues.Count - 1 do
+  begin
+    V := FValues.ValueAt(I);
+    if (V.FKind = jvkSymbol) and (V.FStringValue = AKey) then
+      Exit(V);
+  end;
+  Result := nil;
+end;
+
+// Symbol.for: per-heap реестр description -> Symbol.
+// EN: Symbol.for: per-heap registry description -> Symbol.
+function TJSHeap.SymbolFor(const ADescription: UnicodeString): TJSValue;
+begin
+  Result := FGlobalSymbols.Find(ADescription);
+  if Result = nil then
+  begin
+    Result := NewSymbol(ADescription);
+    FGlobalSymbols.AddEntry(TJSGlobalSymbolEntry.Create(ADescription, Result));
+  end;
+end;
+
+function TJSHeap.GlobalSymbolName(const AValue: TJSValue): UnicodeString;
+var
+  I: Integer;
+begin
+  for I := 0 to FGlobalSymbols.Count - 1 do
+    if FGlobalSymbols.EntryAt(I).Value = AValue then
+      Exit(FGlobalSymbols.EntryAt(I).Name);
+  Result := '';
+end;
+
+procedure TJSHeap.EnqueueMicrotask(const ACallback, AThis: TJSValue;
+  AArgs: TJSValueList);
+begin
+  FMicrotasks.AddJob(TJSJob.Create(ACallback, AThis, AArgs));
+end;
+
+function TJSHeap.HasMicrotasks: Boolean;
+begin
+  Result := FMicrotasks.Count > 0;
+end;
+
+function TJSHeap.TakeMicrotask: TJSJob;
+begin
+  Result := FMicrotasks.TakeFirst;
 end;
 
 function TJSHeap.NewObject(APrototype: TJSObject): TJSObject;
@@ -3763,6 +4301,19 @@ begin
   Register(Result);
 end;
 
+constructor TJSymbolObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AValue: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'Symbol');
+  FValue := AValue;
+end;
+
+function TJSHeap.NewSymbolObject(const AValue: TJSValue): TJSymbolObject;
+begin
+  Result := TJSymbolObject.Create(Self, FSymbolPrototype, AValue);
+  Register(Result);
+end;
+
 function TJSHeap.NewNativeFunction(const AName: UnicodeString;
   ALength: Integer; ACallback: TJSFunctionCallback;
   AUserData: Pointer): TJSFunction;
@@ -3803,7 +4354,8 @@ end;
 // EN: Fixed heap roots and values protected by host via Protect.
 procedure TJSHeap.MarkFixedRoots;
 var
-  I: Integer;
+  I, J: Integer;
+  Job: TJSJob;
 begin
   MarkValue(FUndefined);
   MarkValue(FNull);
@@ -3814,12 +4366,46 @@ begin
   MarkValue(FFunctionPrototype);
   MarkValue(FArrayPrototype);
   MarkValue(FStringPrototype);
+  MarkValue(FArrayIteratorPrototype);
+  MarkValue(FStringIteratorPrototype);
+  MarkValue(FMapIteratorPrototype);
+  MarkValue(FSetIteratorPrototype);
   MarkValue(FNumberPrototype);
   MarkValue(FBooleanPrototype);
   MarkValue(FRegExpPrototype);
   MarkValue(FSymbolIterator);
+  MarkValue(FSymbolToPrimitive);
+  MarkValue(FSymbolToStringTag);
+  MarkValue(FSymbolHasInstance);
+  MarkValue(FSymbolMatch);
+  MarkValue(FSymbolReplace);
+  MarkValue(FSymbolSearch);
+  MarkValue(FSymbolSplit);
+  MarkValue(FSymbolSpecies);
+  MarkValue(FSymbolIsConcatSpreadable);
+  MarkValue(FSymbolUnscopables);
+  MarkValue(FSymbolPrototype);
+  for I := 0 to FGlobalSymbols.Count - 1 do
+    MarkValue(FGlobalSymbols.EntryAt(I).Value);
+  // Symbol-значения не собираются: property map хранит только внутренний
+  // строковый ключ, поэтому иначе getOwnPropertySymbols терял бы identity.
+  // EN: Symbol values are never collected: the property map stores only the
+  // EN: internal string key, so otherwise getOwnPropertySymbols would lose identity.
+  for I := 0 to FValues.Count - 1 do
+    if FValues.ValueAt(I).FKind = jvkSymbol then
+      MarkValue(FValues.ValueAt(I));
   for I := 0 to FProtected.Count - 1 do
     MarkValue(FProtected.EntryAt(I).Value);
+  // Микрозадачи — сильные корни до выполнения.
+  // EN: Microtasks are strong roots until executed.
+  for I := 0 to FMicrotasks.Count - 1 do
+  begin
+    Job := FMicrotasks.JobAt(I);
+    MarkValue(Job.Callback);
+    MarkValue(Job.ThisValue);
+    for J := 0 to Job.Args.Count - 1 do
+      MarkValue(Job.Args.ValueAt(J));
+  end;
   if FDebugLifetime then
     for I := 0 to FQuarantine.Count - 1 do
       MarkValue(FQuarantine.ValueAt(I));
@@ -3979,6 +4565,7 @@ end;
 function TJSHeap.CollectGarbage: Int64;
 var
   Live, I: Integer;
+  V: TJSValue;
 begin
   if FCollecting or (FNativeDepth > 0) then
     Exit(0);
@@ -4000,6 +4587,18 @@ begin
     if Assigned(FOnMarkRoots) then
       FOnMarkRoots(Self);
     ProcessMarkWork;
+    // WeakMap/WeakSet: до sweep удаляем записи, ключи которых не помечены.
+    // Значения WeakMap трассируются, пока жива сама коллекция (упрощение
+    // ephemeron-семантики, см. docs/ARCHITECTURE.md §15.55).
+    // EN: WeakMap/WeakSet: before sweep drop entries whose keys were not marked.
+    // EN: WeakMap values are traced while the collection itself is alive
+    // EN: (simplified ephemeron semantics, see docs/ARCHITECTURE.md §15.55).
+    for I := 0 to FValues.Count - 1 do
+    begin
+      V := FValues.ValueAt(I);
+      if V.FMark and (V.FKind = jvkObject) then
+        TJSObject(V).PruneWeakEntries;
+    end;
     Result := Sweep;
     FAllocSinceGC := 0;
     FGCRequested := False;

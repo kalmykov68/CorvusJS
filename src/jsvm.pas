@@ -21,7 +21,10 @@ unit jsvm;
   Code.Memory, а DebugActive проверяется inline; opGetPropDyn/opPutPropDyn
   используют числовой GetIndex/PutIndex для dense-TJSArray. Fused
   update/bitwise-const opcodes сокращают dispatch; простые функции хранят
-  locals/params в TJSFrame.Slots без локального env. Внутри нативных вызовов, при паузе отладчика и при
+  locals/params в TJSFrame.Slots без локального env; opPow реализует **,
+  opInstanceOf учитывает Symbol.hasInstance, а публичные GetIteratorValue/
+  IteratorStepValue/IteratorCloseValue переиспользуются Array.from/Map/Set/
+  Promise. Внутри нативных вызовов, при паузе отладчика и при
   активном исключении сборка откладывается. Debug-hooks M14/M57 проверяют
   line/function breakpoint-ы, call/return, step-режим, ручную паузу и
   throw/uncaught-policy; условия и DebugEvaluate исполняются в окружении кадра
@@ -30,6 +33,9 @@ unit jsvm;
   EN: cached references; closures/lazy arguments/calls/constructors/with/for-in/lexical scopes/TDZ/
   EN: classes/arrows/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
   EN: GC roots from stack/frames/envs/protos; safe points at backjumps and call/construct entry.
+  EN: opPow implements **, opInstanceOf honors Symbol.hasInstance, and public
+  EN: GetIteratorValue/IteratorStepValue/IteratorCloseValue are reused by
+  EN: Array.from/Map/Set/Promise.
   EN: Debug hooks handle breakpoints/stepping/pause/throw policy; debug eval runs in frame context.
   Связи: использует jscore, jsopcode, jsregex, jsdebug; компиляцию для eval
   выполняет через jsparser/jscompiler; создаётся jsengine.
@@ -170,7 +176,7 @@ type
       AArgs: TJSValueList; AConstructing: Boolean = False;
       const ANewTarget: TJSValue = nil): TJSValue;
     function ConstructFunction(AFunction: TJSFunction;
-      AArgs: TJSValueList): TJSValue;
+      AArgs: TJSValueList; const ANewTarget: TJSValue = nil): TJSValue;
     function MakeArguments(AArgs: TJSValueList; AFunction: TJSFunction;
       AEnv: TJSEnv; AProto: TJSFunctionProto): TJSArray;
     function ArgumentsCalleeGetter(const AThis: TJSValue;
@@ -219,6 +225,27 @@ type
       AArgs: TJSValueList): TJSValue; override;
     function ConstructScriptFunction(AFunction: TJSFunction;
       AArgs: TJSValueList): TJSValue; override;
+    // Reflect.construct(target, args, newTarget): newTarget определяет
+    // prototype и передаётся конструктору; не-конструктор — TypeError.
+    // EN: Reflect.construct(target, args, newTarget): newTarget selects the
+    // EN: prototype and is passed to the constructor; non-constructor is TypeError.
+    function ConstructScriptFunctionEx(AFunction: TJSFunction;
+      AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
+    // Публичные обёртки iterator protocol для встроенных коллекций/Array.from.
+    // EN: Public iterator-protocol wrappers for built-in collections/Array.from.
+    // Создаёт JS-объект ошибки по сообщению вида "TypeError: ..." для
+    // отклонения promise без активного EJSThrow.Value.
+    // EN: Builds a JS error object from a "TypeError: ..." message for
+    // EN: rejecting a promise when EJSThrow.Value is absent.
+    function MakeErrorValue(const AMessage: AnsiString): TJSValue;
+    function GetIteratorValue(const AValue: TJSValue): TJSValue;
+    function IteratorStepValue(const AIterator: TJSValue;
+      out ADone: Boolean): TJSValue;
+    // Вызывает iterator.return() и проверяет, что он вернул объект.
+    // Исходное исключение при этом сохраняет вызывающий код.
+    // EN: Calls iterator.return() and validates that it returned an object.
+    // EN: The caller remains responsible for preserving the original exception.
+    function IteratorCloseValue(const AIterator: TJSValue): TJSValue;
     function EvalInCurrentEnv(const ASource: UnicodeString): TJSValue;
     function EvalIndirect(const ASource: UnicodeString): TJSValue;
     function DirectEval(AArgs: TJSValueList): TJSValue;
@@ -1888,6 +1915,13 @@ begin
   begin
     if FHeap.BooleanPrototype <> nil then
       Exit(FHeap.BooleanPrototype.GetWithReceiver(AName, AObject));
+  end
+  else if AObject.IsSymbol then
+  begin
+    // Symbol — примитив; методы и description живут на Symbol.prototype.
+    // EN: Symbol is a primitive; methods and description live on Symbol.prototype.
+    if FHeap.SymbolPrototype <> nil then
+      Exit(FHeap.SymbolPrototype.GetWithReceiver(AName, AObject));
   end;
   Result := FHeap.Undefined;
 end;
@@ -2023,6 +2057,7 @@ var
   ArgsObj: TJSArray;
   ThisValue, EffectiveNewTarget: TJSValue;
   OldConstructing, HasArgumentsParam: Boolean;
+  OldNewTarget: TJSValue;
 begin
   if AFunction.IsClassConstructor and (not AConstructing) then
     ThrowError('TypeError: class constructor cannot be invoked without new',
@@ -2048,12 +2083,20 @@ begin
   if AFunction.FunctionKind in [jfkNative, jfkBound] then
   begin
     OldConstructing := FHeap.NativeConstructing;
+    OldNewTarget := FHeap.NativeNewTarget;
     if AConstructing then
+    begin
       FHeap.NativeConstructing := True;
+      if ANewTarget <> nil then
+        FHeap.NativeNewTarget := ANewTarget
+      else
+        FHeap.NativeNewTarget := AFunction;
+    end;
     try
       Result := AFunction.Call(AThis, AArgs);
     finally
       FHeap.NativeConstructing := OldConstructing;
+      FHeap.NativeNewTarget := OldNewTarget;
     end;
     Exit;
   end;
@@ -2131,11 +2174,12 @@ end;
 // EN: new: creates object with function prototype and calls function as constructor; bound delegates
 // EN: to target constructor.
 function TJSVM.ConstructFunction(AFunction: TJSFunction;
-  AArgs: TJSValueList): TJSValue;
+  AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
 var
   ProtoVal: TJSValue;
   Obj: TJSObject;
   R: TJSValue;
+  NT: TJSFunction;
 begin
   if not AFunction.IsConstructor then
     ThrowError('TypeError: value is not a constructor', 0, 0);
@@ -2143,18 +2187,40 @@ begin
     ThrowError('TypeError: arrow function is not a constructor', 0, 0);
   if AFunction.IsMethod then
     ThrowError('TypeError: method is not a constructor', 0, 0);
+  if ANewTarget = nil then
+    NT := AFunction
+  else
+  begin
+    if not (ANewTarget is TJSFunction) then
+      ThrowError('TypeError: newTarget is not a constructor', 0, 0);
+    NT := TJSFunction(ANewTarget);
+    if (not NT.IsConstructor) or NT.IsArrow or NT.IsMethod then
+      ThrowError('TypeError: newTarget is not a constructor', 0, 0);
+  end;
   if AFunction.FunctionKind = jfkBound then
     Exit(AFunction.Construct(AArgs));
-  ProtoVal := AFunction.Get('prototype');
-  if ProtoVal.IsObject then
-    Obj := FHeap.NewObject(TJSObject(ProtoVal))
+  if AFunction.DeferPrototypeLookup then
+  begin
+    // Встроенный конструктор проверит аргументы и создаст объект сам.
+    // EN: The built-in constructor validates arguments and creates the object.
+    Obj := nil;
+    R := CallFunction(AFunction, FHeap.Undefined, AArgs, True, NT);
+  end
   else
-    Obj := FHeap.NewObject(FHeap.ObjectPrototype);
-  R := CallFunction(AFunction, Obj, AArgs, True, AFunction);
+  begin
+    ProtoVal := NT.Get('prototype');
+    if ProtoVal.IsObject then
+      Obj := FHeap.NewObject(TJSObject(ProtoVal))
+    else
+      Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+    R := CallFunction(AFunction, Obj, AArgs, True, NT);
+  end;
   if R.IsObject then
     Result := R
+  else if Obj <> nil then
+    Result := Obj
   else
-    Result := Obj;
+    Result := FHeap.Undefined;
 end;
 
 function TJSVM.Execute(AProto: TJSFunctionProto; AEnv: TJSEnv;
@@ -2198,6 +2264,68 @@ begin
     FExceptionActive := False;
     FHeap.LeaveNative;
   end;
+end;
+
+function TJSVM.ConstructScriptFunctionEx(AFunction: TJSFunction;
+  AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
+begin
+  FHeap.EnterNative;
+  try
+    Result := ConstructFunction(AFunction, AArgs, ANewTarget);
+  finally
+    FExceptionActive := False;
+    FHeap.LeaveNative;
+  end;
+end;
+
+// Публичные обёртки над внутренними GetIterator/IteratorStep: нужны нативным
+// встроенным объектам (Array.from, Map/Set, Promise.all/race), которые не
+// входят в TJSVM и не должны дублировать iterator protocol.
+// EN: Public wrappers over internal GetIterator/IteratorStep for native
+// EN: built-ins (Array.from, Map/Set, Promise.all/race) that live outside
+// EN: TJSVM and must not duplicate the iterator protocol.
+function TJSVM.MakeErrorValue(const AMessage: AnsiString): TJSValue;
+begin
+  Result := ErrorValueForMessage(AMessage);
+end;
+
+function TJSVM.GetIteratorValue(const AValue: TJSValue): TJSValue;
+begin
+  Result := GetIterator(AValue);
+end;
+
+function TJSVM.IteratorStepValue(const AIterator: TJSValue;
+  out ADone: Boolean): TJSValue;
+begin
+  Result := IteratorStep(AIterator, ADone);
+end;
+
+// IteratorClose (ES2015 7.4.6) в упрощённом виде: GetMethod("return"),
+// отсутствие метода — нормальное завершение; результат обязан быть объектом.
+// EN: Simplified IteratorClose (ES2015 7.4.6): GetMethod("return"); a missing
+// EN: method is a normal completion; the result must be an object.
+function TJSVM.IteratorCloseValue(const AIterator: TJSValue): TJSValue;
+var
+  M, R: TJSValue;
+  Args: TJSValueList;
+begin
+  Result := FHeap.Undefined;
+  if not AIterator.IsObject then
+    Exit;
+  M := TJSObject(AIterator).Get('return');
+  if M.IsUndefined or M.IsNull then
+    Exit;
+  if not (M is TJSFunction) then
+    ThrowError('TypeError: iterator.return is not a function', 0, 0);
+  Args := TJSValueList.Create;
+  try
+    R := CallFunction(TJSFunction(M), AIterator, Args, False);
+  finally
+    Args.Free;
+  end;
+  if not R.IsObject then
+    ThrowError('TypeError: iterator.return did not return an object', 0, 0);
+  Result := R;
 end;
 
 procedure TJSVM.DebugPause;
@@ -2647,6 +2775,7 @@ var
   Len, J: Integer;
   ArrIdx: Int64;
   N1, N2: Double;
+  ThisVal: TJSValue;
   CodeMem: PByte;
   CodeSize: Integer;
 begin
@@ -2657,6 +2786,7 @@ begin
   FCurrentEnv := Env;
   Frame := TJSFrame.Create(AProto, AFunction, Env, AThis, ANewTarget, Base,
     AArgs);
+  ThisVal := AThis;
   FFrames.AddFrame(Frame);
   // Байт-код неизменен во время исполнения: читаем опкод/операнд напрямую,
   // не вызывая TJSChunk.ReadOp/ReadOperand на каждой инструкции.
@@ -2743,7 +2873,7 @@ begin
         opLoadFalse:
           Push(FHeap.FalseValue);
         opLoadThis:
-          Push(AThis);
+          Push(ThisVal);
         opLoadArgument:
           begin
             if (A >= 0) and (A < Frame.Arguments.Count) then
@@ -2768,7 +2898,7 @@ begin
               Push(FHeap.Undefined)
             else
               Push(Frame.FunctionValue.HomeObject.Prototype.GetWithReceiver(
-                AProto.Chunk.Constants.ConstantAt(A).Name, AThis));
+                AProto.Chunk.Constants.ConstantAt(A).Name, ThisVal));
           end;
         opLoadSuperPropDyn:
           begin
@@ -2780,7 +2910,7 @@ begin
               Push(FHeap.Undefined)
             else
               Push(Frame.FunctionValue.HomeObject.Prototype.GetWithReceiver(
-                Key, AThis));
+                Key, ThisVal));
           end;
         opPutSuperProp:
           begin
@@ -2790,7 +2920,7 @@ begin
               (Frame.FunctionValue.HomeObject.Prototype = nil) then
               ThrowError('TypeError: invalid super reference', Line, Col);
             Frame.FunctionValue.HomeObject.Prototype.SetWithReceiver(
-              AProto.Chunk.Constants.ConstantAt(A).Name, V, AThis,
+              AProto.Chunk.Constants.ConstantAt(A).Name, V, ThisVal,
               AProto.IsStrict);
             Push(V);
           end;
@@ -2803,7 +2933,7 @@ begin
               (Frame.FunctionValue.HomeObject.Prototype = nil) then
               ThrowError('TypeError: invalid super reference', Line, Col);
             Frame.FunctionValue.HomeObject.Prototype.SetWithReceiver(Key, V,
-              AThis, AProto.IsStrict);
+              ThisVal, AProto.IsStrict);
             Push(V);
           end;
         opLoadNewTarget:
@@ -3231,7 +3361,7 @@ begin
               Fn.HomeObject := Frame.FunctionValue.HomeObject;
             if Fn.IsArrow then
             begin
-              Fn.ArrowThis := AThis;
+              Fn.ArrowThis := ThisVal;
               Fn.ArrowNewTarget := Frame.NewTarget;
             end;
             FHeap.Register(Fn);
@@ -3596,19 +3726,25 @@ begin
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(V2.ToNumber - V.ToNumber));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(N1 - N2));
           end;
         opMul:
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(V2.ToNumber * V.ToNumber));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(N1 * N2));
           end;
         opDiv:
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(V2.ToNumber / V.ToNumber));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(N1 / N2));
           end;
         opMod:
           begin
@@ -3616,17 +3752,34 @@ begin
             V2 := Pop;
             Push(FHeap.NewNumber(ModuloValues(V2, V)));
           end;
+        // ES2016: ** эквивалентен Math.pow, включая NaN/±Infinity и знак нуля.
+        // EN: ES2016: ** is equivalent to Math.pow, including NaN/±Infinity and
+        // EN: signed zero.
+        opPow:
+          begin
+            V := Pop;
+            V2 := Pop;
+            // ToNumber в порядке left -> right (важно для valueOf side effects).
+            // EN: ToNumber in left-to-right order (important for valueOf side effects).
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(JSPower(N1, N2)));
+          end;
         opBitAnd:
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(ToInt32(V2.ToNumber) and ToInt32(V.ToNumber)));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(ToInt32(N1) and ToInt32(N2)));
           end;
         opBitOr:
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(ToInt32(V2.ToNumber) or ToInt32(V.ToNumber)));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(ToInt32(N1) or ToInt32(N2)));
           end;
         opBitAndConst:
           begin
@@ -3666,14 +3819,18 @@ begin
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(ToInt32(V2.ToNumber) xor ToInt32(V.ToNumber)));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(ToInt32(N1) xor ToInt32(N2)));
           end;
         opShl:
           begin
             V := Pop;
             V2 := Pop;
-            Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(V2.ToNumber)) shl
-              (ToUint32(V.ToNumber) and 31))));
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(N1)) shl
+              (ToUint32(N2) and 31))));
           end;
         opShr:
           begin
@@ -3688,7 +3845,9 @@ begin
           begin
             V := Pop;
             V2 := Pop;
-            U := ToUint32(V2.ToNumber) shr (ToUint32(V.ToNumber) and 31);
+            N1 := V2.ToNumber;
+            N2 := V.ToNumber;
+            U := ToUint32(N1) shr (ToUint32(N2) and 31);
             Push(FHeap.NewNumber(U));
           end;
         opNeg:
@@ -3779,6 +3938,13 @@ begin
             else
               Push(FHeap.NewString(TypeOfValue(E.BindingObject.Get(C.Name))));
           end;
+        opToString:
+          begin
+            V := Pop;
+            if V.IsSymbol then
+              ThrowError('TypeError: cannot convert Symbol to string', Line, Col);
+            Push(FHeap.NewString(V.ToString));
+          end;
         opVoid:
           begin
             Pop;
@@ -3847,6 +4013,29 @@ begin
           begin
             V := Pop;
             V2 := Pop;
+            Handled := False;
+            // ES2015 Symbol.hasInstance: если у правого операнда есть
+            // метод @@hasInstance, вызываем его вместо обхода прототипов.
+            // EN: ES2015 Symbol.hasInstance: if the right operand has an
+            // EN: @@hasInstance method, call it instead of walking prototypes.
+            if V.IsObject and (FHeap.SymbolHasInstance <> nil) then
+            begin
+              V3 := TJSObject(V).Get(FHeap.SymbolHasInstance.StringValue);
+              if V3 is TJSFunction then
+              begin
+                Args := TJSValueList.Create;
+                try
+                  Args.AddValue(V2);
+                  Push(FHeap.NewBoolean(
+                    CallFunction(TJSFunction(V3), V, Args, False).ToBoolean));
+                finally
+                  Args.Free;
+                end;
+                Handled := True;
+              end;
+            end;
+            if not Handled then
+            begin
             if not (V is TJSFunction) then
               ThrowError('TypeError: right operand of instanceof is not a function',
                 Line, Col);
@@ -3868,6 +4057,7 @@ begin
               end;
             end;
             Push(FHeap.NewBoolean(Found));
+            end;
           end;
         opJump:
           begin
@@ -3972,14 +4162,26 @@ begin
                 (Frame.FunctionValue.HomeObject = nil) or
                 (not (Frame.FunctionValue.HomeObject.Prototype is TJSFunction)) then
                 ThrowError('TypeError: invalid super constructor', Line, Col);
-              CallFunction(TJSFunction(Frame.FunctionValue.HomeObject.Prototype),
-                AThis, Args, True, Frame.NewTarget);
+              V3 := CallFunction(
+                TJSFunction(Frame.FunctionValue.HomeObject.Prototype),
+                ThisVal, Args, True, Frame.NewTarget);
+              // Derived constructor: объект, возвращённый родителем (например,
+              // встроенным Promise), становится this. Без этого super() для
+              // built-in конструкторов терял внутренние слоты.
+              // EN: Derived constructor: an object returned by the parent
+              // EN: (e.g. built-in Promise) becomes this. Without this,
+              // EN: super() lost internal slots for built-in constructors.
+              if V3.IsObject then
+              begin
+                ThisVal := V3;
+                Frame.ThisValue := V3;
+              end;
               if not Frame.FieldsInitialized then
               begin
-                RunFieldInitializer(Frame.FunctionValue, AThis);
+                RunFieldInitializer(Frame.FunctionValue, ThisVal);
                 Frame.FieldsInitialized := True;
               end;
-              Push(AThis);
+              Push(ThisVal);
             finally
               Args.Free;
             end;

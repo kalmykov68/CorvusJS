@@ -6,8 +6,10 @@ unit jsengine;
   пользовательским программам на Lazarus/FPC.
   EN: Single public TJSEngine class for embedding in Lazarus/FPC applications.
   Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
-  встроенными библиотеками; Evaluate/ExecuteFile разбирают и компилируют код,
-  исполняют программу и освобождают pending-прототипы на следующей границе;
+  встроенными библиотеками (включая jscollections/jspromise); Evaluate/
+  ExecuteFile разбирают и компилируют код, исполняют программу, опустошают
+  очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
+  на следующей границе;
   RegisterFunction/GetGlobal/SetGlobal дают хост-доступ. Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
   свойства GC* отдают статистику. Отладчик M14/M57 владеет TJSDebugger:
@@ -29,16 +31,18 @@ unit jsengine;
   sandboxed `fs`; disabled by default. No mutable global state, so instances are
   isolated and can run in different threads.
   Связи: агрегирует jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
-  jsjson/jsdate/jsregex/jsdebug/jsfs; используется JScript.lpr.
-  EN: Aggregates jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/jsjson/
-  jsdate/jsregex/jsdebug/jsfs; used by JScript.lpr. }
+  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs; используется
+  JScript.lpr.
+  EN: Aggregates jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
+  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs; used by
+  JScript.lpr. }
 
 interface
 
 uses
   SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
-  jsvm, jsbuiltins, jsstdlib, jsjson, jsdate, jsregex, jshost, jsdefer,
-  jsdebug, jsfs;
+  jsvm, jsbuiltins, jsstdlib, jscollections, jspromise, jsjson, jsdate,
+  jsregex, jshost, jsdefer, jsdebug, jsfs;
 
 type
   TJSEventHandler = class
@@ -92,6 +96,8 @@ type
     FVM: TJSVM;
     FBuiltins: TJSBuiltins;
     FStdlib: TJSStdlib;
+    FCollections: TJSCollections;
+    FPromise: TJSPromiseSupport;
     FJson: TJSJson;
     FDate: TJSDateSupport;
     FRegExp: TRegExpSupport;
@@ -101,6 +107,7 @@ type
     FCurrentDeferred: TJSDeferredEntry;
     FNextDeferredToken: Int64;
     FDeferredErrors: Int64;
+    FMicrotaskDepth: Integer;
     FEventHandlers: TJSEventHandlerList;
     FNextEventToken: Int64;
     FEventCallbacks: TJSValueList;
@@ -143,6 +150,9 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     procedure MarkExtraRoots(AHeap: TJSHeap);
     procedure ReleasePendingProtos;
+    // Выполняет очередь микрозадач (Promise/queueMicrotask) до опустошения.
+    // EN: Runs the microtask queue (Promise/queueMicrotask) until empty.
+    procedure DrainMicrotasks;
     procedure MarkDeferredRoots(AHeap: TJSHeap);
     function GetDeferredCount: Integer;
     function GetDeferredErrorCount: Int64;
@@ -778,6 +788,7 @@ begin
   FCurrentDeferred := nil;
   FNextDeferredToken := 0;
   FDeferredErrors := 0;
+  FMicrotaskDepth := 0;
   FEventHandlers := TJSEventHandlerList.Create;
   FNextEventToken := 0;
   FEventCallbacks := nil;
@@ -795,6 +806,10 @@ begin
   FVM := TJSVM.Create(FHeap, FGlobalEnv, FDebugger);
   FStdlib := TJSStdlib.Create(FHeap, FGlobalEnv, FGlobal, FVM);
   FStdlib.Setup;
+  FCollections := TJSCollections.Create(FHeap, FGlobal, FVM);
+  FCollections.Setup;
+  FPromise := TJSPromiseSupport.Create(FHeap, FGlobal, FVM);
+  FPromise.Setup;
   FJson := TJSJson.Create(FHeap, FVM, FGlobal);
   FJson.Setup;
   FDate := TJSDateSupport.Create(FHeap, FGlobal);
@@ -824,6 +839,8 @@ begin
   FRegExp.Free;
   FDate.Free;
   FJson.Free;
+  FPromise.Free;
+  FCollections.Free;
   FStdlib.Free;
   FBuiltins.Free;
   FVM.Free;
@@ -1024,11 +1041,61 @@ begin
   end;
 end;
 
+// Микрозадачи выполняются на idle-границе после Evaluate/ExecuteFile и после
+// каждого callback-а ProcessDeferred. Ошибка одной задачи не ломает очередь:
+// она пишется в LastError, остальные задачи продолжают выполняться.
+// EN: Microtasks run at idle boundaries after Evaluate/ExecuteFile and after
+// EN: each ProcessDeferred callback. An error in one task does not break the
+// EN: queue: it is stored in LastError and remaining tasks still run.
+procedure TJSEngine.DrainMicrotasks;
+var
+  Job: TJSJob;
+begin
+  if FMicrotaskDepth > 0 then
+    Exit;
+  if FDebugger.Paused or (not FVM.CanCollect) then
+    Exit;
+  Inc(FMicrotaskDepth);
+  try
+    while FHeap.HasMicrotasks do
+    begin
+      Job := FHeap.TakeMicrotask;
+      if Job = nil then
+        Break;
+      try
+        try
+          if Job.Callback is TJSFunction then
+            FVM.CallScript(TJSFunction(Job.Callback), Job.ThisValue, Job.Args);
+        except
+          on E: EJSBudgetExceeded do
+            raise;
+          on E: EJSThrow do
+          begin
+            if E.Value <> nil then
+              SetLastError(E.Value.ToString)
+            else
+              SetLastError(UnicodeString(E.Message));
+            FVM.ExceptionActive := False;
+          end;
+          on E: Exception do
+          begin
+            SetLastError(UnicodeString(E.Message));
+            FVM.ExceptionActive := False;
+          end;
+        end;
+      finally
+        Job.Free;
+      end;
+    end;
+  finally
+    Dec(FMicrotaskDepth);
+  end;
+end;
+
 function TJSEngine.GetDebugValueLifetime: Boolean;
 begin
   Result := FHeap.DebugValueLifetime;
 end;
-
 procedure TJSEngine.SetDebugValueLifetime(AValue: Boolean);
 begin
   FHeap.DebugValueLifetime := AValue;
@@ -1375,6 +1442,11 @@ begin
     end;
     Inc(Processed);
   end;
+  // Promise/queueMicrotask, запланированные таймерами, выполняются после
+  // готовых deferred-записей.
+  // EN: Promise/queueMicrotask jobs scheduled by timers run after ready
+  // EN: deferred entries.
+  DrainMicrotasks;
   Result := Processed;
 end;
 
@@ -1406,6 +1478,7 @@ begin
       FVM.BeginExecutionBudget;
       try
         Result := FVM.Execute(Proto, FGlobalEnv, FGlobal);
+        DrainMicrotasks;
       finally
         FVM.EndExecutionBudget;
       end;

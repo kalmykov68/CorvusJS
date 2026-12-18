@@ -1,0 +1,39 @@
+symbol desc
+symbol2 Symbol(desc) Symbol(desc) true
+wellknown symbol symbol symbol symbol symbol symbol symbol
+math 0 0 0 1 0 0
+math2 1.316958 0.881374 0.549306
+reflect true 2
+reflectdesc 2 true true true
+reflectext true true false
+reflectdel true false
+reflectproto false false undefined
+reflectproto2 true true 1
+mapclear 0
+weakctor true true
+arrayfrom-close map-stop 1
+mapmut foo 1
+setmut 1,2,3
+entriesgetter 2
+arraykeys 0,1
+arrayvalues 10
+arrayentries 0:10,1:20
+ownkeys 1,2,b,Symbol(z)
+arrayownkeys 0,1,length
+arrayfrom-limit true
+repeat true
+strends true true undefined
+numbers false true false
+symbolkeyfor undefined
+pow-unary true
+binary true
+regexpy-flag true
+regexpy ,, a bb -1
+regexpy2 true 2
+letclosure 1
+templatehint T
+tempsym true
+sync-end
+thenable 7
+allreject no
+racereject r

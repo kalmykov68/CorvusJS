@@ -70,9 +70,9 @@ type
     opDefineMethodDyn, opDefineGetterDyn, opDefineSetterDyn,
     opArrayAppend, opArrayHole, opArraySpread, opSpreadObject,
     opArrayRest, opObjectRest,
-    opAdd, opSub, opMul, opDiv, opMod,
+    opAdd, opSub, opMul, opDiv, opMod, opPow,
     opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr,
-    opNeg, opPos, opBitNot, opNot, opTypeOf, opTypeOfName, opVoid, opInc, opDec,
+    opNeg, opPos, opBitNot, opNot, opTypeOf, opTypeOfName, opToString, opVoid, opInc, opDec,
     opPreIncName, opPreDecName, opPostIncName, opPostDecName,
     opPreIncSlot, opPreDecSlot, opPostIncSlot, opPostDecSlot,
     opBitAndConst, opBitOrConst,
@@ -309,6 +309,7 @@ begin
     opMul: Result := 'mul';
     opDiv: Result := 'div';
     opMod: Result := 'mod';
+    opPow: Result := 'pow';
     opBitAnd: Result := 'bit_and';
     opBitOr: Result := 'bit_or';
     opBitXor: Result := 'bit_xor';
@@ -321,6 +322,7 @@ begin
     opNot: Result := 'not';
     opTypeOf: Result := 'typeof';
     opTypeOfName: Result := 'typeof_name';
+    opToString: Result := 'to_string';
     opVoid: Result := 'void';
     opInc: Result := 'inc';
     opDec: Result := 'dec';

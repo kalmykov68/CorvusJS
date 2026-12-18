@@ -1,0 +1,29 @@
+mapctor0 0 0 0
+map 2 1 undefined true true false 1
+mapset 3 4 3
+maporder y,x
+mapsvz n z true 2
+mapforeach 9 true
+mapkeys b false
+mapvalues 2
+mapentries b 2
+mapext b
+mapiter true 3
+mapclear 0
+mapbad true
+set 2 true true false 1
+setadd true 3
+setorder 2,1
+setforeach acd
+setkeys a,c,d a,c,d
+setentries 1 1
+setext 5
+setclear 0
+setok true
+weakmap 1 true false true false undefined
+weakmapset true 2 undefined
+weakset true false true false undefined
+weaksetadd true true
+weakerrors undefined false false true false true false
+tags [object WeakMap] [object WeakSet]
+weakctorbad true true

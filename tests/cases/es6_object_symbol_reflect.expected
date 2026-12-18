@@ -1,0 +1,32 @@
+is true false true true false
+assign true 1 2 4 3
+assign-null true
+values 1,2
+entries 2 a 1 b 2
+valuesyms 2 1
+descs true undefined 2 true
+descsarr 1 true 1
+syms 2 true 0
+symdescs 1 true true
+setproto-prim true
+setproto-null true
+setproto-bad true
+symdesc x true true
+symtostr true
+symfor true true k
+keyforbad true
+hints string NaN default
+badprim true
+tagbad [object Object]
+tagnative [object Promise] [object Symbol]
+rget 1
+rset true 1 5
+rdesc-missing undefined
+rdefine true 2
+rdel-nonconf false
+rapply true
+rconstruct false true
+rctor true
+rext true
+rfail false 1 false false 1 undefined
+rprim true true true true true true true true true true true

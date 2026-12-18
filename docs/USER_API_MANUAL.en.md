@@ -23,11 +23,31 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   ToUint32 length/apply/split, exact `toFixed/toPrecision`, sort/Date
   validation;
 - `Symbol`/iterator protocol, `for...of`, template literals (including tagged
-  templates and `strings.raw`).
+  templates and `strings.raw`), well-known symbols (`toPrimitive`, `toStringTag`,
+  `hasInstance`, `match/replace/search/split`, `species`, ...);
+- `Map`/`Set`/`WeakMap`/`WeakSet` (weak keys are pruned by GC; the
+  constructor calls `set`/`add` and closes the iterator on their error;
+  `WeakMap/WeakSet get/has/delete` return `undefined`/`false` for non-objects,
+  while `set/add` require an object);
+- `Promise`/`queueMicrotask` (`then/catch`, `resolve/reject/all/race`,
+  thenable assimilation; `all/race` close the iterator when
+  `constructor.resolve`/`then` fail);
+- `Object.setPrototypeOf`/`Reflect.setPrototypeOf` reject a cyclic prototype
+  chain (`TypeError`);
+- `Reflect` (`get/set/has/ownKeys/defineProperty/apply/construct`, etc.);
+- ES2015–ES2017 statics and methods: `Number.isFinite/isNaN/isInteger/
+  isSafeInteger/parseInt/parseFloat`, `Math.trunc/sign/cbrt/...`, `Array.from/
+  of/find/findIndex/fill/copyWithin/entries/keys/values/includes`,
+  `Object.is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
+  getOwnPropertyDescriptors`, `String.includes/startsWith/endsWith/repeat/
+  codePointAt/padStart/padEnd`, `String.raw`;
+- `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import/export`, generators, `async/await`,
-`Promise`, `Map`/`Set`/`WeakMap`/`WeakSet`, typed arrays, `Proxy`/`Reflect`,
-`BigInt`, `Intl`, full-fledged modules and worker threads.
+The following are **not yet implemented**: `import/export`, generators,
+`async/await`, typed arrays, `Proxy`, `BigInt`, `Intl`,
+`String.prototype.normalize`, full Unicode RegExp `u` mode,
+`WeakRef`/`FinalizationRegistry`, full-fledged modules and worker threads.
+The backlog for large stages is in `docs/FUTURE_ES_FEATURES.md`.
 
 ### Quick start
 

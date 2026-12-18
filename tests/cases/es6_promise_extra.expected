@@ -1,0 +1,23 @@
+resolveid true
+ctor true
+execbad true
+raceempty-sync false
+sync
+thennonfn object
+thengetter getter
+exec exec
+twice 1
+self true
+allnoniter true
+racenoniter true
+order1 1
+order2
+order3 2
+resolveundef true
+rejectundef true
+pass 1
+passrej r
+thenable 8
+all 1,2,3
+allbad bad
+race first

@@ -1,0 +1,15 @@
+map 2 1 true undefined
+mapdel true 1
+mapforeach 2
+mapkeys b
+mapentries b:2
+mapctor 2 2
+mapfrom x
+set 4 true false
+setiter 1,2,3,4
+setnan 1
+setzero 1
+weakmap 5 false true
+weakset true false
+weakprim true
+tags [object Map] [object Set]
