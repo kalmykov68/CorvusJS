@@ -49,8 +49,9 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
-  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods
-  and well-formed JSON;
+  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
+  well-formed JSON and RegExp `s`/named groups/lookbehind/`d`, `u`/`v`,
+  `\p{...}`/`\P{...}`, duplicate named groups, inline modifiers and Symbol dispatch;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
 The following are **not yet implemented**: `import/export`, generators,

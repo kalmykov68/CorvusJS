@@ -121,6 +121,8 @@ type
       AUserData: Pointer): TJSValue;
     function StringFromRaw(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function StringFromCodePoint(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function SymbolProtoCallback(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function SymbolStaticCallback(const AThis: TJSValue;
@@ -1345,6 +1347,9 @@ begin
   StrCtor.DefineDataProperty('raw',
     FHeap.NewNativeFunction('raw', 1, @StringFromRaw, nil),
     True, False, True);
+  StrCtor.DefineDataProperty('fromCodePoint',
+    FHeap.NewNativeFunction('fromCodePoint', 1, @StringFromCodePoint, nil),
+    True, False, True);
   DefineGlobal('String', StrCtor);
   SymCtor := FHeap.NewNativeFunction('Symbol', 0, @SymbolFunction, nil);
   // Symbol имеет [[Construct]], но вызов new/Super с ним запрещён в самом
@@ -2261,6 +2266,7 @@ var
   Arr, Temp: TJSArray;
   R: TJSRegExp;
   SearchVal, ReplVal, V: TJSValue;
+  CallArgs: TJSValueList;
   N, D: Double;
   IsRe, LastEmpty: Boolean;
   Pad, RepeatText: UnicodeString;
@@ -2477,6 +2483,25 @@ begin
       end;
     soSplit:
       begin
+        SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
+        if SearchVal.IsObject then
+        begin
+          V := TJSObject(SearchVal).Get(FHeap.SymbolSplit.StringValue);
+          if V is TJSFunction then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(FHeap.NewString(S));
+              if AArgs.Count > 1 then
+                CallArgs.AddValue(AArgs.ValueAt(1))
+              else
+                CallArgs.AddValue(FHeap.Undefined);
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
         Arr := FHeap.NewArray(FHeap.ArrayPrototype);
         if (AArgs.Count > 0) and (AArgs.ValueAt(0) is TJSRegExp) then
         begin
@@ -2601,6 +2626,20 @@ begin
     soMatch:
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
+        if SearchVal.IsObject then
+        begin
+          V := TJSObject(SearchVal).Get(FHeap.SymbolMatch.StringValue);
+          if V is TJSFunction then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(FHeap.NewString(S));
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
         if SearchVal is TJSRegExp then
           R := TJSRegExp(SearchVal)
         else
@@ -2636,6 +2675,20 @@ begin
     soSearch:
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
+        if SearchVal.IsObject then
+        begin
+          V := TJSObject(SearchVal).Get(FHeap.SymbolSearch.StringValue);
+          if V is TJSFunction then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(FHeap.NewString(S));
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
         if SearchVal is TJSRegExp then
           R := TJSRegExp(SearchVal)
         else
@@ -2656,6 +2709,21 @@ begin
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
         ReplVal := ArgAt(AArgs, 1, FHeap.Undefined);
+        if SearchVal.IsObject then
+        begin
+          V := TJSObject(SearchVal).Get(FHeap.SymbolReplace.StringValue);
+          if V is TJSFunction then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(ReplVal);
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
         IsRe := SearchVal is TJSRegExp;
         if IsRe then
           R := TJSRegExp(SearchVal)
@@ -2770,6 +2838,20 @@ begin
     soMatchAll:
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
+        if SearchVal.IsObject then
+        begin
+          V := TJSObject(SearchVal).Get(FHeap.SymbolMatchAll.StringValue);
+          if V is TJSFunction then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(FHeap.NewString(S));
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
         if SearchVal is TJSRegExp then
         begin
           R := TJSRegExp(SearchVal);
@@ -2972,6 +3054,37 @@ begin
   end;
   Result := FHeap.NewString(S);
 end;
+
+// ES2015 String.fromCodePoint: code points -> UTF-16 строка.
+// EN: ES2015 String.fromCodePoint: code points -> UTF-16 string.
+function TJSStdlib.StringFromCodePoint(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  I, N: Integer;
+  D: Double;
+  Res: UnicodeString;
+  CP: LongWord;
+begin
+  Res := '';
+  for I := 0 to AArgs.Count - 1 do
+  begin
+    D := AArgs.ValueAt(I).ToNumber;
+    if IsNaN(D) or IsInfinite(D) or (D <> Floor(D)) or (D < 0) or
+      (D > 1114111) then
+      raise EJSThrow.Create('RangeError: invalid code point', nil, 0, 0);
+    CP := LongWord(Trunc(D));
+    if CP <= $FFFF then
+      Res := Res + WideChar(CP)
+    else
+    begin
+      Dec(CP, $10000);
+      Res := Res + WideChar($D800 + (CP shr 10));
+      Res := Res + WideChar($DC00 + (CP and $3FF));
+    end;
+  end;
+  Result := FHeap.NewString(Res);
+end;
+
 
 // Symbol.prototype.toString/valueOf/description.
 // EN: Symbol.prototype.toString/valueOf/description.

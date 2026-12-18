@@ -31,7 +31,9 @@ ES6-подмножество. Используется как CLI-интерпр
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
   `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
   `AggregateError`, Math.f16round/sumPrecise, Promise
-  finally/allSettled/any/withResolvers/try, Set methods.
+  finally/allSettled/any/withResolvers/try, Set methods, RegExp
+  `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
+  и Symbol dispatch.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap).
 - Пока нет `import/export`, генераторов, `async/await`, typed arrays,

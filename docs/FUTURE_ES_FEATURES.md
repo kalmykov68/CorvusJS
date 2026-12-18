@@ -264,7 +264,11 @@ trimStart/trimEnd/replaceAll/isWellFormed/toWellFormed, `RegExp.escape`,
 `Error.cause/isError`, `AggregateError`, `Math.f16round/sumPrecise`, Promise
 finally/allSettled/any/withResolvers/try, Set methods, JSON superset и
 well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
-и глобальный `Iterator` — см. §15.57 и `es2019_2026_library.js`.
+и глобальный `Iterator` — см. §15.57 и `es2019_2026_library.js`. Из Wave 1 выполнены `RE-1` (dotAll), `RE-2` (named groups), `RE-3`
+(lookbehind), `RE-4` (`\p{...}`), `RE-5` (`u`), `RE-6` (hasIndices),
+`RE-7` (`v`), `RE-8` (duplicate named groups), `RE-9` (inline modifiers) и
+`RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
+string properties.
 
 ### 1. Принципы планирования
 
@@ -290,14 +294,14 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 | ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, полный RegExp `u`, proper tail calls; частичная диспетчеризация `Symbol.match/replace/search/split/species` |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | частично | `async/await`, `SharedArrayBuffer`/`Atomics` |
-| ES2018 | частично (`Promise.finally`) | async iteration, RegExp `s`/named groups/lookbehind/`\p{...}` |
+| ES2018 | частично (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`) | async iteration |
 | ES2019 | частично (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, JSON superset, well-formed `stringify`) | stable sort |
 | ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
 | ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
-| ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`) | RegExp `d`, top-level await |
+| ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`) | top-level await |
 | ES2023 | частично (hashbang, `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`) | symbols as WeakMap keys |
-| ES2024 | частично (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round) | RegExp `v`, resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Float16Array` |
-| ES2025/2026 | частично (Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, `Error.isError`, `Math.sumPrecise`) | import attributes, `Float16Array`, duplicate named groups, `using`/`await using`, base64/hex `Uint8Array`, RegExp modifiers |
+| ES2024 | частично (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp `v`) | resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Float16Array` |
+| ES2025/2026 | частично (Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, `Error.isError`, `Math.sumPrecise`, duplicate named groups, RegExp modifiers) | import attributes, `Float16Array`, `using`/`await using`, base64/hex `Uint8Array` |
 | вне ES | — | `Temporal` (Stage 3), decorators (Stage 3), `Array.fromAsync`, source phase imports; включать только после стандартизации |
 
 ### 3. Волна 0 — дешёвый syntax/library-слой (S/M)
@@ -358,6 +362,10 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 
 Затрагивает `jsregex.pas`, `jslexer.pas`, `jsstdlib.pas`; частично зависит от
 `u`-режима (RE-5).
+
+**Статус:** `RE-1…RE-10` реализованы в практическом объёме Unicode 15.1
+(см. `ARCHITECTURE.md` §15.58–15.59); emoji string properties и полный
+Test262-набор Unicode 17 не входят.
 
 | ID | Возможность | Версия | Зависит | Объём |
 |---|---|---|---|---|

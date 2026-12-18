@@ -47,8 +47,9 @@
   hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
-  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods
-  и well-formed JSON;
+  sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
+  well-formed JSON и RegExp `s`/named groups/lookbehind/`d`, `u`/`v`,
+  `\p{...}`/`\P{...}`, duplicate named groups, inline modifiers и Symbol dispatch;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
 Пока **не реализованы**: `import/export`, генераторы, `async/await`,

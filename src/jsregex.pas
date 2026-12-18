@@ -30,23 +30,24 @@ interface
 
 uses
   {$IFDEF UNIX}cwstring,{$ENDIF}
-  SysUtils, Classes, jscore;
+  SysUtils, Classes, jscore, jsunicode;
 
 type
   TRegRange = class
   public
-    Lo, Hi: WideChar;
-    constructor Create(ALo, AHi: WideChar);
+    Lo, Hi: LongWord;
+    constructor Create(ALo, AHi: LongWord);
   end;
 
   TRegRangeList = class(TList)
   public
     function RangeAt(AIndex: Integer): TRegRange;
-    procedure AddRange(ALo, AHi: WideChar);
+    procedure AddRange(ALo, AHi: LongWord);
   end;
 
   TRegNodeKind = (rnEmpty, rnChar, rnAny, rnClass, rnStart, rnEnd,
-    rnWordBoundary, rnNotWordBoundary, rnGroup, rnBackref, rnLookahead);
+    rnWordBoundary, rnNotWordBoundary, rnGroup, rnBackref, rnLookahead,
+    rnLookbehind, rnProperty);
 
   TRegNode = class;
   TRegTerm = class;
@@ -56,12 +57,15 @@ type
   TRegNode = class
   public
     Kind: TRegNodeKind;
-    Ch: WideChar;
+    Code: LongWord;
     Negated: Boolean;
+    SetId: Integer;
     Ranges: TRegRangeList;
+    Strings: TJSStringList;
     GroupIndex: Integer;
     Child: TRegAlternation;
     LookNegative: Boolean;
+    ModAdd, ModRemove: Byte;
     constructor Create(AKind: TRegNodeKind);
     destructor Destroy; override;
   end;
@@ -117,7 +121,12 @@ type
     FIgnoreCase: Boolean;
     FMultiline: Boolean;
     FSticky: Boolean;
+    FDotAll: Boolean;
+    FHasIndices: Boolean;
+    FUnicode: Boolean;
+    FUnicodeSets: Boolean;
     FLastIndex: Integer;
+    FGroupNames: TStringList;
     FSubject: UnicodeString;
     FCaps: TRegCaps;
     procedure ResetCaps;
@@ -141,9 +150,15 @@ type
     procedure ClearCapsInSeq(ASeq: TRegSequence);
     procedure ClearCapsInNode(ANode: TRegNode);
     function CharEq(A, B: WideChar): Boolean;
+    function CodeCharEq(A, B: LongWord): Boolean;
+    function SubjectAt(APos: Integer; out ACode: LongWord;
+      out AUnits: Integer): Boolean;
     function IsWordChar(C: WideChar): Boolean;
     function IsLineTerm(C: WideChar): Boolean;
-    function CharInClass(ANode: TRegNode; C: WideChar): Boolean;
+    function CharInClass(ANode: TRegNode; C: LongWord): Boolean;
+    function MatchClass(ANode: TRegNode; APos: Integer;
+      out AEndPos: Integer): Boolean;
+    function PropertyMatch(ANode: TRegNode; C: LongWord): Boolean;
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       const APattern, AFlags: UnicodeString);
@@ -162,7 +177,13 @@ type
     property IgnoreCase: Boolean read FIgnoreCase;
     property Multiline: Boolean read FMultiline;
     property Sticky: Boolean read FSticky;
+    property DotAll: Boolean read FDotAll;
+    property HasIndices: Boolean read FHasIndices;
+    property Unicode: Boolean read FUnicode;
+    property UnicodeSets: Boolean read FUnicodeSets;
     property LastIndex: Integer read FLastIndex write FLastIndex;
+    function GroupName(AGroup: Integer): UnicodeString;
+    function HasNamedGroups: Boolean;
   end;
 
   TRegExpSupport = class
@@ -186,6 +207,14 @@ type
     function ProtoMultiline(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ProtoSticky(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoDotAll(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoHasIndices(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoUnicode(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoUnicodeSets(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ProtoFlags(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -214,7 +243,7 @@ function CreateRegExpStringIterator(AHeap: TJSHeap; ARegExp: TJSRegExp;
 
 implementation
 
-constructor TRegRange.Create(ALo, AHi: WideChar);
+constructor TRegRange.Create(ALo, AHi: LongWord);
 begin
   inherited Create;
   Lo := ALo;
@@ -226,7 +255,7 @@ begin
   Result := TRegRange(Items[AIndex]);
 end;
 
-procedure TRegRangeList.AddRange(ALo, AHi: WideChar);
+procedure TRegRangeList.AddRange(ALo, AHi: LongWord);
 begin
   inherited Add(Pointer(TRegRange.Create(ALo, AHi)));
 end;
@@ -235,12 +264,16 @@ constructor TRegNode.Create(AKind: TRegNodeKind);
 begin
   inherited Create;
   Kind := AKind;
-  Ch := #0;
+  Code := 0;
+  SetId := -1;
   Negated := False;
   Ranges := nil;
+  Strings := nil;
   GroupIndex := 0;
   Child := nil;
   LookNegative := False;
+  ModAdd := 0;
+  ModRemove := 0;
 end;
 
 destructor TRegNode.Destroy;
@@ -253,6 +286,8 @@ begin
       Ranges.RangeAt(I).Free;
     Ranges.Free;
   end;
+  if Strings <> nil then
+    Strings.Free;
   if Child <> nil then
     Child.Free;
   inherited Destroy;
@@ -319,6 +354,9 @@ type
     FIndex: Integer;
     FGroupCount: Integer;
     FTotalGroups: Integer;
+    FGroupNames: TStringList;
+    FUnicode: Boolean;
+    FUnicodeSets: Boolean;
     function Peek: WideChar;
     function PeekAt(AOffset: Integer): WideChar;
     procedure Advance;
@@ -328,12 +366,16 @@ type
     function ParseTerm: TRegTerm;
     function ParseAtom: TRegNode;
     function ParseClass: TRegNode;
+    function ParseClassV: TRegNode;
     function ParseEscape(AInClass: Boolean): TRegNode;
     procedure ParseQ(ATerm: TRegTerm);
     function ReadHex(ACount: Integer): WideChar;
+    function ReadHexValue(ACount: Integer): LongWord;
   public
-    constructor Create(const APattern: UnicodeString);
+    constructor Create(const APattern: UnicodeString; AUnicode, AUnicodeSets: Boolean);
+    destructor Destroy; override;
     property GroupCount: Integer read FGroupCount;
+    property GroupNames: TStringList read FGroupNames;
   end;
 
 // Предварительный подсчёт capturing groups: нужен, чтобы отличить
@@ -375,6 +417,12 @@ begin
     begin
       if (I < Length(APattern)) and (APattern[I + 1] = '?') then
       begin
+        // `(?<name>` — capturing, `(?<=`/`(?<!` — lookbehind (not a group).
+        // EN: `(?<name>` is capturing; `(?<=`/`(?<!` is lookbehind (not a group).
+        if (I + 2 <= Length(APattern)) and (APattern[I + 2] = '<') and
+          ((I + 3 > Length(APattern)) or
+           ((APattern[I + 3] <> '=') and (APattern[I + 3] <> '!'))) then
+          Inc(Result);
         Inc(I, 2);
         Continue;
       end;
@@ -535,13 +583,23 @@ begin
   Result := Outer.Run(StartPos);
 end;
 
-constructor TRegParser.Create(const APattern: UnicodeString);
+constructor TRegParser.Create(const APattern: UnicodeString; AUnicode,
+  AUnicodeSets: Boolean);
 begin
   inherited Create;
   FPattern := APattern;
   FIndex := 1;
+  FUnicode := AUnicode;
+  FUnicodeSets := AUnicodeSets;
   FGroupCount := 0;
   FTotalGroups := CountCapturingGroups(APattern);
+  FGroupNames := TStringList.Create;
+end;
+
+destructor TRegParser.Destroy;
+begin
+  FGroupNames.Free;
+  inherited Destroy;
 end;
 
 function TRegParser.Peek: WideChar;
@@ -577,7 +635,31 @@ begin
     ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F'));
 end;
 
-function TRegParser.ReadHex(ACount: Integer): WideChar;
+function IsHighSurrogate(C: WideChar): Boolean;
+begin
+  Result := (Ord(C) >= $D800) and (Ord(C) <= $DBFF);
+end;
+
+function IsLowSurrogate(C: WideChar): Boolean;
+begin
+  Result := (Ord(C) >= $DC00) and (Ord(C) <= $DFFF);
+end;
+
+function UnicodeCodePoint(C, Next: WideChar; out AUnits: Integer): LongWord;
+begin
+  if IsHighSurrogate(C) and IsLowSurrogate(Next) then
+  begin
+    AUnits := 2;
+    Result := $10000 + ((Ord(C) - $D800) shl 10) + (Ord(Next) - $DC00);
+  end
+  else
+  begin
+    AUnits := 1;
+    Result := Ord(C);
+  end;
+end;
+
+function TRegParser.ReadHexValue(ACount: Integer): LongWord;
 var
   I, V, D: Integer;
   C: WideChar;
@@ -593,7 +675,12 @@ begin
     V := V * 16 + D;
     Advance;
   end;
-  Result := WideChar(V);
+  Result := LongWord(V);
+end;
+
+function TRegParser.ReadHex(ACount: Integer): WideChar;
+begin
+  Result := WideChar(ReadHexValue(ACount));
 end;
 
 // alternation := sequence ('|' sequence)*; порядок ветвей важен для backtracking.
@@ -714,7 +801,9 @@ function TRegParser.ParseAtom: TRegNode;
 var
   C: WideChar;
   Child: TRegAlternation;
-  GroupIndex: Integer;
+  GroupIndex, AddFlags, RemFlags, D: Integer;
+  GroupName: UnicodeString;
+  NegFlags: Boolean;
 begin
   C := Peek;
   if C = '(' then
@@ -733,6 +822,65 @@ begin
         Result.LookNegative := False
       else if C = '!' then
         Result.LookNegative := True
+      else if (C = 'i') or (C = 'm') or (C = 's') or (C = '-') then
+      begin
+        AddFlags := 0;
+        RemFlags := 0;
+        NegFlags := False;
+        while True do
+        begin
+          if C = '-' then
+            NegFlags := True
+          else if (C = 'i') or (C = 'm') or (C = 's') then
+          begin
+            if C = 'i' then D := 1
+            else if C = 'm' then D := 2
+            else D := 4;
+            if NegFlags then
+              RemFlags := RemFlags or D
+            else
+              AddFlags := AddFlags or D;
+          end
+          else if C = ':' then
+            Break
+          else
+            Error('invalid group');
+          C := Peek;
+          Advance;
+        end;
+        Result.ModAdd := Byte(AddFlags);
+        Result.ModRemove := Byte(RemFlags);
+        GroupIndex := 0;
+      end
+      else if C = '<' then
+      begin
+        if (Peek = '=') or (Peek = '!') then
+        begin
+          Result.Kind := rnLookbehind;
+          Result.LookNegative := Peek = '!';
+          Advance;
+          GroupIndex := 0;
+        end
+        else
+        begin
+        GroupName := '';
+        while (Peek <> #0) and (Peek <> '>') do
+        begin
+          GroupName := GroupName + Peek;
+          Advance;
+        end;
+        if (GroupName = '') or (Peek <> '>') then
+          Error('invalid named group');
+        Advance;
+        Inc(FGroupCount);
+        GroupIndex := FGroupCount;
+        if GroupIndex > 200 then
+          Error('too many groups');
+        while FGroupNames.Count < GroupIndex do
+          FGroupNames.Add('');
+        FGroupNames[GroupIndex - 1] := GroupName;
+        end;
+      end
       else
         Error('invalid group');
       if (C = '=') or (C = '!') then
@@ -746,6 +894,8 @@ begin
       GroupIndex := FGroupCount;
       if GroupIndex > 200 then
         Error('too many groups');
+      while FGroupNames.Count < GroupIndex do
+        FGroupNames.Add('');
     end;
     Child := ParseAlternation;
     if Peek <> ')' then
@@ -757,7 +907,12 @@ begin
     Exit;
   end;
   if C = '[' then
-    Exit(ParseClass);
+  begin
+    if FUnicodeSets then
+      Exit(ParseClassV)
+    else
+      Exit(ParseClass);
+  end;
   if C = '.' then
   begin
     Advance;
@@ -781,7 +936,14 @@ begin
     Error('unexpected end of pattern');
   Advance;
   Result := TRegNode.Create(rnChar);
-  Result.Ch := C;
+  if FUnicode and IsHighSurrogate(C) and IsLowSurrogate(PeekAt(0)) then
+  begin
+    Result.Code := $10000 + ((Ord(C) - $D800) shl 10) +
+      (Ord(PeekAt(0)) - $DC00);
+    Advance;
+  end
+  else
+    Result.Code := Ord(C);
 end;
 
 // Escape-последовательности: \d\w\s, backreferences, hex/unicode, управляющие
@@ -791,7 +953,9 @@ end;
 function TRegParser.ParseEscape(AInClass: Boolean): TRegNode;
 var
   C: WideChar;
-  N, Count, Digits, SaveIndex: Integer;
+  N, N2, Count, Digits, SaveIndex, Id, D: Integer;
+  Prop, Val: UnicodeString;
+  InValue: Boolean;
 begin
   Advance;
   if FIndex > Length(FPattern) then
@@ -805,12 +969,12 @@ begin
         Result.Ranges := TRegRangeList.Create;
         if AInClass and (C = 'D') then
         begin
-          Result.Ranges.AddRange(#0, WideChar(Ord('0') - 1));
-          Result.Ranges.AddRange(WideChar(Ord('9') + 1), #$FFFF);
+          Result.Ranges.AddRange(0, Ord('0') - 1);
+          Result.Ranges.AddRange(Ord('9') + 1, $10FFFF);
         end
         else
         begin
-          Result.Ranges.AddRange('0', '9');
+          Result.Ranges.AddRange(Ord('0'), Ord('9'));
           Result.Negated := C = 'D';
         end;
       end;
@@ -820,18 +984,18 @@ begin
         Result.Ranges := TRegRangeList.Create;
         if AInClass and (C = 'W') then
         begin
-          Result.Ranges.AddRange(#0, WideChar(Ord('0') - 1));
-          Result.Ranges.AddRange(WideChar(Ord('9') + 1), WideChar(Ord('A') - 1));
-          Result.Ranges.AddRange(WideChar(Ord('Z') + 1), WideChar(Ord('_') - 1));
-          Result.Ranges.AddRange(WideChar(Ord('_') + 1), WideChar(Ord('a') - 1));
-          Result.Ranges.AddRange(WideChar(Ord('z') + 1), #$FFFF);
+          Result.Ranges.AddRange(0, Ord('0') - 1);
+          Result.Ranges.AddRange(Ord('9') + 1, Ord('A') - 1);
+          Result.Ranges.AddRange(Ord('Z') + 1, Ord('_') - 1);
+          Result.Ranges.AddRange(Ord('_') + 1, Ord('a') - 1);
+          Result.Ranges.AddRange(Ord('z') + 1, $10FFFF);
         end
         else
         begin
-          Result.Ranges.AddRange('a', 'z');
-          Result.Ranges.AddRange('A', 'Z');
-          Result.Ranges.AddRange('0', '9');
-          Result.Ranges.AddRange('_', '_');
+          Result.Ranges.AddRange(Ord('a'), Ord('z'));
+          Result.Ranges.AddRange(Ord('A'), Ord('Z'));
+          Result.Ranges.AddRange(Ord('0'), Ord('9'));
+          Result.Ranges.AddRange(Ord('_'), Ord('_'));
           Result.Negated := C = 'W';
         end;
       end;
@@ -841,30 +1005,30 @@ begin
         Result.Ranges := TRegRangeList.Create;
         if AInClass and (C = 'S') then
         begin
-          Result.Ranges.AddRange(#0, WideChar(Ord(#9) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#13) + 1), WideChar(Ord(' ') - 1));
-          Result.Ranges.AddRange(WideChar(Ord(' ') + 1), WideChar(Ord(#$00A0) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$00A0) + 1), WideChar(Ord(#$1680) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$1680) + 1), WideChar(Ord(#$2000) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$200A) + 1), WideChar(Ord(#$2028) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$2029) + 1), WideChar(Ord(#$202F) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$202F) + 1), WideChar(Ord(#$205F) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$205F) + 1), WideChar(Ord(#$3000) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$3000) + 1), WideChar(Ord(#$FEFF) - 1));
-          Result.Ranges.AddRange(WideChar(Ord(#$FEFF) + 1), #$FFFF);
+          Result.Ranges.AddRange(0, 8);
+          Result.Ranges.AddRange(14, 31);
+          Result.Ranges.AddRange(33, $00A0 - 1);
+          Result.Ranges.AddRange($00A0 + 1, $1680 - 1);
+          Result.Ranges.AddRange($1680 + 1, $2000 - 1);
+          Result.Ranges.AddRange($200A + 1, $2028 - 1);
+          Result.Ranges.AddRange($2029 + 1, $202F - 1);
+          Result.Ranges.AddRange($202F + 1, $205F - 1);
+          Result.Ranges.AddRange($205F + 1, $3000 - 1);
+          Result.Ranges.AddRange($3000 + 1, $FEFF - 1);
+          Result.Ranges.AddRange($FEFF + 1, $10FFFF);
         end
         else
         begin
-          Result.Ranges.AddRange(#9, #13);
-          Result.Ranges.AddRange(' ', ' ');
-          Result.Ranges.AddRange(#$00A0, #$00A0);
-          Result.Ranges.AddRange(#$1680, #$1680);
-          Result.Ranges.AddRange(#$2000, #$200A);
-          Result.Ranges.AddRange(#$2028, #$2029);
-          Result.Ranges.AddRange(#$202F, #$202F);
-          Result.Ranges.AddRange(#$205F, #$205F);
-          Result.Ranges.AddRange(#$3000, #$3000);
-          Result.Ranges.AddRange(#$FEFF, #$FEFF);
+          Result.Ranges.AddRange(9, 13);
+          Result.Ranges.AddRange(Ord(' '), Ord(' '));
+          Result.Ranges.AddRange($00A0, $00A0);
+          Result.Ranges.AddRange($1680, $1680);
+          Result.Ranges.AddRange($2000, $200A);
+          Result.Ranges.AddRange($2028, $2029);
+          Result.Ranges.AddRange($202F, $202F);
+          Result.Ranges.AddRange($205F, $205F);
+          Result.Ranges.AddRange($3000, $3000);
+          Result.Ranges.AddRange($FEFF, $FEFF);
           Result.Negated := C = 'S';
         end;
       end;
@@ -873,7 +1037,7 @@ begin
         if AInClass then
         begin
           Result := TRegNode.Create(rnChar);
-          Result.Ch := #8;
+          Result.Code := 8;
         end
         else
           Result := TRegNode.Create(rnWordBoundary);
@@ -883,25 +1047,25 @@ begin
         if AInClass then
         begin
           Result := TRegNode.Create(rnChar);
-          Result.Ch := 'B';
+          Result.Code := Ord('B');
         end
         else
           Result := TRegNode.Create(rnNotWordBoundary);
       end;
     'n':
-      begin Result := TRegNode.Create(rnChar); Result.Ch := #10; end;
+      begin Result := TRegNode.Create(rnChar); Result.Code := 10; end;
     'r':
-      begin Result := TRegNode.Create(rnChar); Result.Ch := #13; end;
+      begin Result := TRegNode.Create(rnChar); Result.Code := 13; end;
     't':
-      begin Result := TRegNode.Create(rnChar); Result.Ch := #9; end;
+      begin Result := TRegNode.Create(rnChar); Result.Code := 9; end;
     'f':
-      begin Result := TRegNode.Create(rnChar); Result.Ch := #12; end;
+      begin Result := TRegNode.Create(rnChar); Result.Code := 12; end;
     'v':
-      begin Result := TRegNode.Create(rnChar); Result.Ch := #11; end;
+      begin Result := TRegNode.Create(rnChar); Result.Code := 11; end;
     '0':
       begin
         Result := TRegNode.Create(rnChar);
-        Result.Ch := #0;
+        Result.Code := 0;
         N := 0;
         Count := 1;
         while (Count < 3) and (Peek >= '0') and (Peek <= '7') do
@@ -911,26 +1075,74 @@ begin
           Inc(Count);
         end;
         if Count > 1 then
-          Result.Ch := WideChar(N);
+          Result.Code := N;
       end;
     'x':
       begin
         Result := TRegNode.Create(rnChar);
         if (FIndex + 1 <= Length(FPattern)) and IsHexChar(FPattern[FIndex]) and
           IsHexChar(FPattern[FIndex + 1]) then
-          Result.Ch := ReadHex(2)
+          Result.Code := Ord(ReadHex(2))
         else
-          Result.Ch := 'x';
+          Result.Code := Ord('x');
       end;
     'u':
       begin
         Result := TRegNode.Create(rnChar);
-        if (FIndex + 3 <= Length(FPattern)) and IsHexChar(FPattern[FIndex]) and
+        if FUnicode and (Peek = '{') then
+        begin
+          Advance;
+          N := 0;
+          Count := 0;
+          while (FIndex <= Length(FPattern)) and (Peek <> '}') do
+          begin
+            if not IsHexChar(Peek) then
+              Error('invalid unicode escape');
+            if Peek <= '9' then
+              D := Ord(Peek) - Ord('0')
+            else if Peek <= 'F' then
+              D := Ord(Peek) - Ord('A') + 10
+            else
+              D := Ord(Peek) - Ord('a') + 10;
+            N := N * 16 + D;
+            if N > $10FFFF then
+              Error('invalid unicode escape');
+            Inc(Count);
+            Advance;
+          end;
+          if (Peek <> '}') or (Count = 0) then
+            Error('invalid unicode escape');
+          Advance;
+          Result.Code := LongWord(N);
+        end
+        else if (FIndex + 3 <= Length(FPattern)) and IsHexChar(FPattern[FIndex]) and
           IsHexChar(FPattern[FIndex + 1]) and IsHexChar(FPattern[FIndex + 2]) and
           IsHexChar(FPattern[FIndex + 3]) then
-          Result.Ch := ReadHex(4)
+        begin
+          SaveIndex := FIndex;
+          N := Integer(ReadHexValue(4));
+          if FUnicode and (N >= $D800) and (N <= $DBFF) and
+            (Peek = '\') and (PeekAt(1) = 'u') and
+            IsHexChar(PeekAt(2)) and IsHexChar(PeekAt(3)) and
+            IsHexChar(PeekAt(4)) and IsHexChar(PeekAt(5)) then
+          begin
+            Advance;
+            Advance;
+            N2 := Integer(ReadHexValue(4));
+            if (N2 >= $DC00) and (N2 <= $DFFF) then
+              Result.Code := LongWord($10000 + ((N - $D800) shl 10) +
+                (N2 - $DC00))
+            else
+            begin
+              FIndex := SaveIndex;
+              Result.Code := LongWord(N);
+            end;
+          end
+          else
+            Result.Code := LongWord(N);
+        end
         else
-          Result.Ch := 'u';
+          Result.Code := Ord('u');
       end;
     'c':
       begin
@@ -939,13 +1151,59 @@ begin
         begin
           Advance;
           Result := TRegNode.Create(rnChar);
-          Result.Ch := WideChar(Ord(C) and 31);
+          Result.Code := Ord(C) and 31;
         end
         else
         begin
           Result := TRegNode.Create(rnChar);
-          Result.Ch := '\';
+          Result.Code := Ord('\');
         end;
+      end;
+    'p', 'P':
+      begin
+        if not FUnicode then
+        begin
+          Result := TRegNode.Create(rnChar);
+          Result.Code := Ord(C);
+          Exit;
+        end;
+        if Peek <> '{' then
+          Error('invalid property escape');
+        Advance;
+        Prop := '';
+        Val := '';
+        InValue := False;
+        while (FIndex <= Length(FPattern)) and (Peek <> '}') do
+        begin
+          if Peek = '=' then
+          begin
+            if InValue or (Prop = '') then
+              Error('invalid property escape');
+            InValue := True;
+          end
+          else if InValue then
+            Val := Val + Peek
+          else
+            Prop := Prop + Peek;
+          Advance;
+        end;
+        if (Peek <> '}') or (Prop = '') then
+          Error('invalid property escape');
+        Advance;
+        if InValue then
+        begin
+          if not JSUnicodeResolveProperty(Prop, Val, Id) then
+            Error('invalid property escape');
+        end
+        else
+        begin
+          Val := Prop;
+          if not JSUnicodeResolveProperty('', Val, Id) then
+            Error('invalid property escape');
+        end;
+        Result := TRegNode.Create(rnProperty);
+        Result.SetId := Id;
+        Result.Negated := C = 'P';
       end;
     '1'..'9':
       begin
@@ -962,10 +1220,10 @@ begin
               Advance;
               Inc(Count);
             end;
-            Result.Ch := WideChar(N);
+            Result.Code := N;
           end
           else
-            Result.Ch := C;
+            Result.Code := Ord(C);
         end
         else
         begin
@@ -1000,21 +1258,386 @@ begin
               Advance;
               Inc(Count);
             end;
-            Result.Ch := WideChar(N);
+            Result.Code := N;
           end
           else
-            Result.Ch := C;
+            Result.Code := Ord(C);
         end;
       end;
   else
     Result := TRegNode.Create(rnChar);
-    Result.Ch := C;
+    Result.Code := Ord(C);
   end;
+end;
+
+function CompareUnicodeRange(Item1, Item2: Pointer): Integer;
+var
+  A, B: TRegRange;
+begin
+  A := TRegRange(Item1);
+  B := TRegRange(Item2);
+  if A.Lo < B.Lo then
+    Result := -1
+  else if A.Lo > B.Lo then
+    Result := 1
+  else if A.Hi < B.Hi then
+    Result := -1
+  else if A.Hi > B.Hi then
+    Result := 1
+  else
+    Result := 0;
+end;
+
+procedure FreeRangeObjects(AList: TRegRangeList);
+var
+  I: Integer;
+begin
+  if AList = nil then
+    Exit;
+  for I := 0 to AList.Count - 1 do
+    AList.RangeAt(I).Free;
+  AList.Free;
+end;
+
+function NormalizeRanges(AList: TRegRangeList): TRegRangeList;
+var
+  I: Integer;
+  R, Last: TRegRange;
+begin
+  Result := TRegRangeList.Create;
+  if AList = nil then
+    Exit;
+  AList.Sort(@CompareUnicodeRange);
+  for I := 0 to AList.Count - 1 do
+  begin
+    R := AList.RangeAt(I);
+    if Result.Count = 0 then
+      Result.AddRange(R.Lo, R.Hi)
+    else
+    begin
+      Last := Result.RangeAt(Result.Count - 1);
+      if R.Lo <= Last.Hi + 1 then
+      begin
+        if R.Hi > Last.Hi then
+          Last.Hi := R.Hi;
+      end
+      else
+        Result.AddRange(R.Lo, R.Hi);
+    end;
+  end;
+  FreeRangeObjects(AList);
+end;
+
+function IntersectRanges(A, B: TRegRangeList): TRegRangeList;
+var
+  I, J: Integer;
+  RA, RB: TRegRange;
+  Lo, Hi: LongWord;
+begin
+  Result := TRegRangeList.Create;
+  I := 0;
+  J := 0;
+  while (I < A.Count) and (J < B.Count) do
+  begin
+    RA := A.RangeAt(I);
+    RB := B.RangeAt(J);
+    Lo := RA.Lo;
+    if RB.Lo > Lo then
+      Lo := RB.Lo;
+    Hi := RA.Hi;
+    if RB.Hi < Hi then
+      Hi := RB.Hi;
+    if Lo <= Hi then
+      Result.AddRange(Lo, Hi);
+    if RA.Hi < RB.Hi then
+      Inc(I)
+    else
+      Inc(J);
+  end;
+end;
+
+function SubtractRanges(A, B: TRegRangeList): TRegRangeList;
+var
+  I, J: Integer;
+  RA, RB: TRegRange;
+  Cur, Hi: LongWord;
+begin
+  Result := TRegRangeList.Create;
+  for I := 0 to A.Count - 1 do
+  begin
+    RA := A.RangeAt(I);
+    Cur := RA.Lo;
+    Hi := RA.Hi;
+    for J := 0 to B.Count - 1 do
+    begin
+      RB := B.RangeAt(J);
+      if RB.Hi < Cur then
+        Continue;
+      if RB.Lo > Hi then
+        Break;
+      if RB.Lo > Cur then
+        Result.AddRange(Cur, RB.Lo - 1);
+      if RB.Hi >= Hi then
+      begin
+        Cur := Hi + 1;
+        Break;
+      end;
+      Cur := RB.Hi + 1;
+    end;
+    if Cur <= Hi then
+      Result.AddRange(Cur, Hi);
+  end;
+end;
+
+function ComplementRanges(A: TRegRangeList): TRegRangeList;
+var
+  Full: TRegRangeList;
+begin
+  Full := TRegRangeList.Create;
+  Full.AddRange(0, $10FFFF);
+  Result := SubtractRanges(Full, A);
+  FreeRangeObjects(Full);
+end;
+
+procedure AddUnicodeSetRanges(ARanges: TRegRangeList; ASetId: Integer;
+  ANegated: Boolean);
+var
+  I, Cnt: Integer;
+  Lo, Hi, Prev: LongWord;
+begin
+  Cnt := JSUnicodeSetRangeCount(ASetId);
+  if not ANegated then
+  begin
+    for I := 0 to Cnt - 1 do
+      ARanges.AddRange(JSUnicodeSetRangeLo(ASetId, I),
+        JSUnicodeSetRangeHi(ASetId, I));
+    Exit;
+  end;
+  Prev := 0;
+  for I := 0 to Cnt - 1 do
+  begin
+    Lo := JSUnicodeSetRangeLo(ASetId, I);
+    Hi := JSUnicodeSetRangeHi(ASetId, I);
+    if Prev < Lo then
+      ARanges.AddRange(Prev, Lo - 1);
+    if Hi >= $10FFFF then
+    begin
+      Prev := $10FFFF + 1;
+      Break;
+    end;
+    Prev := Hi + 1;
+  end;
+  if Prev <= $10FFFF then
+    ARanges.AddRange(Prev, $10FFFF);
+end;
+
+function TRegParser.ParseClassV: TRegNode;
+var
+  Ranges, R, R2: TRegRangeList;
+  LStrings: TJSStringList;
+  Negated: Boolean;
+  N: TRegNode;
+  I: Integer;
+
+  procedure AddStrings(const AFrom: TJSStringList);
+  var
+    K: Integer;
+  begin
+    if AFrom <> nil then
+      for K := 0 to AFrom.Count - 1 do
+        LStrings.AddName(AFrom.NameAt(K));
+  end;
+
+  procedure ParseQString;
+  var
+    Cur: UnicodeString;
+    Ch: WideChar;
+  begin
+    if Peek <> '{' then
+      Error('invalid \q');
+    Advance;
+    Cur := '';
+    while (FIndex <= Length(FPattern)) and (Peek <> '}') do
+    begin
+      Ch := Peek;
+      if Ch = '|' then
+      begin
+        LStrings.AddName(Cur);
+        Cur := '';
+        Advance;
+      end
+      else if Ch = '\' then
+      begin
+        Advance;
+        if FIndex > Length(FPattern) then
+          Error('invalid \q');
+        Cur := Cur + Peek;
+        Advance;
+      end
+      else
+      begin
+        Cur := Cur + Ch;
+        Advance;
+      end;
+    end;
+    if Peek <> '}' then
+      Error('unterminated \q');
+    Advance;
+    LStrings.AddName(Cur);
+  end;
+
+  procedure ParseAtomInto(ARanges: TRegRangeList);
+  var
+    Esc: TRegNode;
+    Lo, Hi: LongWord;
+    J: Integer;
+  begin
+    if Peek = '\' then
+    begin
+      if (PeekAt(1) = 'q') and (PeekAt(2) = '{') then
+      begin
+        Advance;
+        Advance;
+        ParseQString;
+        Exit;
+      end;
+      Esc := ParseEscape(True);
+      if Esc.Kind = rnClass then
+        for J := 0 to Esc.Ranges.Count - 1 do
+          ARanges.AddRange(Esc.Ranges.RangeAt(J).Lo, Esc.Ranges.RangeAt(J).Hi)
+      else if Esc.Kind = rnProperty then
+        AddUnicodeSetRanges(ARanges, Esc.SetId, Esc.Negated)
+      else
+        ARanges.AddRange(Esc.Code, Esc.Code);
+      Esc.Free;
+      Exit;
+    end;
+    if Peek = '[' then
+    begin
+      N := Self.ParseClassV;
+      for J := 0 to N.Ranges.Count - 1 do
+        ARanges.AddRange(N.Ranges.RangeAt(J).Lo, N.Ranges.RangeAt(J).Hi);
+      AddStrings(N.Strings);
+      N.Free;
+      Exit;
+    end;
+    if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
+    begin
+      Lo := $10000 + ((Ord(Peek) - $D800) shl 10) +
+        (Ord(PeekAt(1)) - $DC00);
+      Advance;
+      Advance;
+    end
+    else
+    begin
+      Lo := Ord(Peek);
+      Advance;
+    end;
+    if (Peek = '-') and (PeekAt(1) <> ']') and (PeekAt(1) <> '-') then
+    begin
+      Advance;
+      if Peek = '\' then
+      begin
+        Esc := ParseEscape(True);
+        if Esc.Kind <> rnChar then
+        begin
+          Esc.Free;
+          Error('invalid character class range');
+        end;
+        Hi := Esc.Code;
+        Esc.Free;
+      end
+      else if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
+      begin
+        Hi := $10000 + ((Ord(Peek) - $D800) shl 10) +
+          (Ord(PeekAt(1)) - $DC00);
+        Advance;
+        Advance;
+      end
+      else
+      begin
+        Hi := Ord(Peek);
+        Advance;
+      end;
+      if Lo > Hi then
+        Error('invalid character class range');
+      ARanges.AddRange(Lo, Hi);
+    end
+    else
+      ARanges.AddRange(Lo, Lo);
+  end;
+
+  function ParseUnion: TRegRangeList;
+  begin
+    Result := TRegRangeList.Create;
+    while (FIndex <= Length(FPattern)) and (Peek <> ']') and
+      (not ((Peek = '&') and (PeekAt(1) = '&'))) and
+      (not ((Peek = '-') and (PeekAt(1) = '-'))) do
+      ParseAtomInto(Result);
+  end;
+
+begin
+  Advance;
+  Negated := False;
+  if Peek = '^' then
+  begin
+    Negated := True;
+    Advance;
+  end;
+  LStrings := TJSStringList.Create;
+  Ranges := ParseUnion;
+  while (FIndex <= Length(FPattern)) and
+    (((Peek = '&') and (PeekAt(1) = '&')) or
+     ((Peek = '-') and (PeekAt(1) = '-'))) do
+  begin
+    if LStrings.Count > 0 then
+      Error('set operations with \q are not supported');
+    if (Peek = '&') then
+    begin
+      Advance;
+      Advance;
+      R2 := ParseUnion;
+      Ranges := NormalizeRanges(Ranges);
+      R := IntersectRanges(Ranges, R2);
+      FreeRangeObjects(Ranges);
+      FreeRangeObjects(R2);
+      Ranges := R;
+    end
+    else
+    begin
+      Advance;
+      Advance;
+      R2 := ParseUnion;
+      Ranges := NormalizeRanges(Ranges);
+      R2 := NormalizeRanges(R2);
+      R := SubtractRanges(Ranges, R2);
+      FreeRangeObjects(Ranges);
+      FreeRangeObjects(R2);
+      Ranges := R;
+    end;
+  end;
+  if Peek <> ']' then
+    Error('unterminated character class');
+  Advance;
+  Ranges := NormalizeRanges(Ranges);
+  if Negated then
+  begin
+    if LStrings.Count > 0 then
+      Error('negated class with \q is not supported');
+    R := ComplementRanges(Ranges);
+    FreeRangeObjects(Ranges);
+    Ranges := R;
+  end;
+  Result := TRegNode.Create(rnClass);
+  Result.Ranges := Ranges;
+  Result.Strings := LStrings;
+  Result.Negated := Negated and (LStrings.Count = 0);
 end;
 
 function TRegParser.ParseClass: TRegNode;
 var
-  C, Lo, Hi: WideChar;
+  C: WideChar;
+  Lo, Hi: LongWord;
   Esc: TRegNode;
   Ranges: TRegRangeList;
   Negated: Boolean;
@@ -1039,27 +1662,54 @@ begin
           Ranges.AddRange(Esc.Ranges.RangeAt(I).Lo, Esc.Ranges.RangeAt(I).Hi);
         Esc.Free;
       end
+      else if Esc.Kind = rnProperty then
+      begin
+        AddUnicodeSetRanges(Ranges, Esc.SetId, Esc.Negated);
+        Esc.Free;
+      end
       else
       begin
-        Ranges.AddRange(Esc.Ch, Esc.Ch);
+        Ranges.AddRange(Esc.Code, Esc.Code);
         Esc.Free;
       end;
       Continue;
     end;
-    Lo := Peek;
-    Advance;
+    if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
+    begin
+      Lo := $10000 + ((Ord(Peek) - $D800) shl 10) +
+        (Ord(PeekAt(1)) - $DC00);
+      Advance;
+      Advance;
+    end
+    else
+    begin
+      Lo := Ord(Peek);
+      Advance;
+    end;
     if (Peek = '-') and (PeekAt(1) <> ']') then
     begin
       Advance;
       if Peek = '\' then
       begin
         Esc := ParseEscape(True);
-        Hi := Esc.Ch;
+        if Esc.Kind <> rnChar then
+        begin
+          Esc.Free;
+          Error('invalid character class range');
+        end;
+        Hi := Esc.Code;
         Esc.Free;
+      end
+      else if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
+      begin
+        Hi := $10000 + ((Ord(Peek) - $D800) shl 10) +
+          (Ord(PeekAt(1)) - $DC00);
+        Advance;
+        Advance;
       end
       else
       begin
-        Hi := Peek;
+        Hi := Ord(Peek);
         Advance;
       end;
       if Lo > Hi then
@@ -1077,6 +1727,7 @@ begin
   Result.Negated := Negated;
 end;
 
+
 constructor TJSRegExp.Create(AHeap: TJSHeap; APrototype: TJSObject;
   const APattern, AFlags: UnicodeString);
 var
@@ -1089,6 +1740,11 @@ begin
   FIgnoreCase := False;
   FMultiline := False;
   FSticky := False;
+  FDotAll := False;
+  FHasIndices := False;
+  FUnicode := False;
+  FUnicodeSets := False;
+  FGroupNames := nil;
   for I := 1 to Length(AFlags) do
   begin
     C := AFlags[I];
@@ -1117,6 +1773,31 @@ begin
             raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
           FSticky := True;
         end;
+      's':
+        begin
+          if FDotAll then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FDotAll := True;
+        end;
+      'd':
+        begin
+          if FHasIndices then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FHasIndices := True;
+        end;
+      'u':
+        begin
+          if FUnicode then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FUnicode := True;
+        end;
+      'v':
+        begin
+          if FUnicodeSets then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FUnicodeSets := True;
+          FUnicode := True;
+        end;
     else
       raise EJSThrow.Create('SyntaxError: invalid flag', nil, 0, 0);
     end;
@@ -1124,12 +1805,15 @@ begin
   FSource := APattern;
   FFlags := AFlags;
   FLastIndex := 0;
-  Parser := TRegParser.Create(APattern);
+  Parser := TRegParser.Create(APattern, FUnicode, FUnicodeSets);
   try
     FAlt := Parser.ParseAlternation;
     if Parser.FIndex <= Length(APattern) then
       raise EJSThrow.Create('SyntaxError: invalid regular expression', nil, 0, 0);
     FGroupCount := Parser.GroupCount;
+    FGroupNames := TStringList.Create;
+    for I := 0 to Parser.GroupNames.Count - 1 do
+      FGroupNames.Add(Parser.GroupNames[I]);
   finally
     Parser.Free;
   end;
@@ -1144,7 +1828,29 @@ destructor TJSRegExp.Destroy;
 begin
   if FAlt <> nil then
     FAlt.Free;
+  if FGroupNames <> nil then
+    FGroupNames.Free;
   inherited Destroy;
+end;
+
+function TJSRegExp.GroupName(AGroup: Integer): UnicodeString;
+begin
+  if (FGroupNames <> nil) and (AGroup >= 1) and
+    (AGroup <= FGroupNames.Count) then
+    Result := FGroupNames[AGroup - 1]
+  else
+    Result := '';
+end;
+
+function TJSRegExp.HasNamedGroups: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if FGroupNames <> nil then
+    for I := 0 to FGroupNames.Count - 1 do
+      if FGroupNames[I] <> '' then
+        Exit(True);
 end;
 
 function TJSRegExp.Get(const AName: UnicodeString): TJSValue;
@@ -1161,6 +1867,14 @@ begin
     Exit(Heap.NewBoolean(FMultiline));
   if AName = 'sticky' then
     Exit(Heap.NewBoolean(FSticky));
+  if AName = 'dotAll' then
+    Exit(Heap.NewBoolean(FDotAll));
+  if AName = 'hasIndices' then
+    Exit(Heap.NewBoolean(FHasIndices));
+  if AName = 'unicode' then
+    Exit(Heap.NewBoolean(FUnicode));
+  if AName = 'unicodeSets' then
+    Exit(Heap.NewBoolean(FUnicodeSets));
   if AName = 'flags' then
     Exit(Heap.NewString(Flags));
   Result := inherited Get(AName);
@@ -1204,6 +1918,42 @@ begin
     Result := False;
 end;
 
+function TJSRegExp.CodeCharEq(A, B: LongWord): Boolean;
+begin
+  if A = B then
+    Exit(True);
+  if not FIgnoreCase then
+    Exit(False);
+  if (A <= $FFFF) and (B <= $FFFF) then
+    Exit(CharEq(WideChar(A), WideChar(B)));
+  Result := False;
+end;
+
+function TJSRegExp.SubjectAt(APos: Integer; out ACode: LongWord;
+  out AUnits: Integer): Boolean;
+var
+  C: WideChar;
+begin
+  ACode := 0;
+  AUnits := 0;
+  if (APos < 0) or (APos >= Length(FSubject)) then
+    Exit(False);
+  C := FSubject[APos + 1];
+  if FUnicode and IsHighSurrogate(C) and (APos + 1 < Length(FSubject)) and
+    IsLowSurrogate(FSubject[APos + 2]) then
+  begin
+    ACode := $10000 + ((Ord(C) - $D800) shl 10) +
+      (Ord(FSubject[APos + 2]) - $DC00);
+    AUnits := 2;
+  end
+  else
+  begin
+    ACode := Ord(C);
+    AUnits := 1;
+  end;
+  Result := True;
+end;
+
 function TJSRegExp.IsWordChar(C: WideChar): Boolean;
 begin
   Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
@@ -1218,23 +1968,85 @@ end;
 // Проверка символа в классе [...] с negated и ignoreCase; диапазоны хранятся
 // в TRegRangeList.
 // EN: Character check in [...] class with negated and ignoreCase; ranges are stored in TRegRangeList.
-function TJSRegExp.CharInClass(ANode: TRegNode; C: WideChar): Boolean;
+function TJSRegExp.MatchClass(ANode: TRegNode; APos: Integer;
+  out AEndPos: Integer): Boolean;
+var
+  I, Units: Integer;
+  Code: LongWord;
+  S: UnicodeString;
+begin
+  AEndPos := APos;
+  if ANode.Strings <> nil then
+  begin
+    for I := 0 to ANode.Strings.Count - 1 do
+    begin
+      S := ANode.Strings.NameAt(I);
+      if (APos + Length(S) <= Length(FSubject)) and
+        (Copy(FSubject, APos + 1, Length(S)) = S) then
+      begin
+        AEndPos := APos + Length(S);
+        if ANode.Negated then
+          Exit(False);
+        Exit(True);
+      end;
+    end;
+    if ANode.Negated then
+      Exit(True);
+  end;
+  if not SubjectAt(APos, Code, Units) then
+    Exit(False);
+  if CharInClass(ANode, Code) then
+  begin
+    AEndPos := APos + Units;
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TJSRegExp.PropertyMatch(ANode: TRegNode; C: LongWord): Boolean;
+var
+  L, U: LongWord;
+  S: UnicodeString;
+begin
+  if ANode.Negated then
+    Exit(not JSUnicodeSetHas(ANode.SetId, C));
+  Result := JSUnicodeSetHas(ANode.SetId, C);
+  if FIgnoreCase and (not Result) and (C <= $FFFF) then
+  begin
+    S := UnicodeLowerCase(WideChar(C));
+    if Length(S) > 0 then
+    begin
+      L := Ord(S[1]);
+      if JSUnicodeSetHas(ANode.SetId, L) then
+        Exit(True);
+    end;
+    S := UnicodeUpperCase(WideChar(C));
+    if Length(S) > 0 then
+    begin
+      U := Ord(S[1]);
+      if JSUnicodeSetHas(ANode.SetId, U) then
+        Exit(True);
+    end;
+  end;
+end;
+
+function TJSRegExp.CharInClass(ANode: TRegNode; C: LongWord): Boolean;
 var
   I: Integer;
   InSet: Boolean;
   R: TRegRange;
-  LC, UC: WideChar;
+  LC, UC: LongWord;
   LTxt, UTxt: UnicodeString;
 begin
   InSet := False;
   LC := C;
   UC := C;
-  if FIgnoreCase then
+  if FIgnoreCase and (C <= $FFFF) then
   begin
-    LTxt := UnicodeLowerCase(C);
-    UTxt := UnicodeUpperCase(C);
-    if Length(LTxt) > 0 then LC := LTxt[1];
-    if Length(UTxt) > 0 then UC := UTxt[1];
+    LTxt := UnicodeLowerCase(WideChar(C));
+    UTxt := UnicodeUpperCase(WideChar(C));
+    if Length(LTxt) > 0 then LC := Ord(LTxt[1]);
+    if Length(UTxt) > 0 then UC := Ord(UTxt[1]);
   end;
   for I := 0 to ANode.Ranges.Count - 1 do
   begin
@@ -1264,34 +2076,45 @@ var
   I, J: Integer;
   Saved: TRegCaps;
   Dummy: Integer;
+  Code: LongWord;
+  Units: Integer;
+  OldI, OldM, OldS: Boolean;
   OK: Boolean;
 begin
   AEndPos := APos;
   case ANode.Kind of
     rnChar:
       begin
-        if (APos < Length(FSubject)) and CharEq(FSubject[APos + 1], ANode.Ch) then
+        if SubjectAt(APos, Code, Units) and CodeCharEq(Code, ANode.Code) then
         begin
-          AEndPos := APos + 1;
+          AEndPos := APos + Units;
           Exit(True);
         end;
         Exit(False);
       end;
     rnAny:
       begin
-        if (APos < Length(FSubject)) and (not IsLineTerm(FSubject[APos + 1])) then
+        if SubjectAt(APos, Code, Units) and
+          (FDotAll or (Code > $FFFF) or
+           (not IsLineTerm(WideChar(Code)))) then
         begin
-          AEndPos := APos + 1;
+          AEndPos := APos + Units;
           Exit(True);
         end;
         Exit(False);
       end;
     rnClass:
       begin
-        if (APos < Length(FSubject)) and
-          CharInClass(ANode, FSubject[APos + 1]) then
+        if MatchClass(ANode, APos, AEndPos) then
+          Exit(True);
+        Exit(False);
+      end;
+    rnProperty:
+      begin
+        if SubjectAt(APos, Code, Units) and
+          PropertyMatch(ANode, Code) then
         begin
-          AEndPos := APos + 1;
+          AEndPos := APos + Units;
           Exit(True);
         end;
         Exit(False);
@@ -1323,6 +2146,16 @@ begin
     rnGroup:
       begin
         Saved := FCaps;
+        OldI := FIgnoreCase;
+        OldM := FMultiline;
+        OldS := FDotAll;
+        if (ANode.ModAdd and 1) <> 0 then FIgnoreCase := True;
+        if (ANode.ModRemove and 1) <> 0 then FIgnoreCase := False;
+        if (ANode.ModAdd and 2) <> 0 then FMultiline := True;
+        if (ANode.ModRemove and 2) <> 0 then FMultiline := False;
+        if (ANode.ModAdd and 4) <> 0 then FDotAll := True;
+        if (ANode.ModRemove and 4) <> 0 then FDotAll := False;
+        try
         if MatchAlt(ANode.Child, APos, AEndPos) then
         begin
           if ANode.GroupIndex > 0 then
@@ -1332,6 +2165,11 @@ begin
             FCaps[ANode.GroupIndex].EndPos := AEndPos;
           end;
           Exit(True);
+        end;
+        finally
+          FIgnoreCase := OldI;
+          FMultiline := OldM;
+          FDotAll := OldS;
         end;
         FCaps := Saved;
         AEndPos := APos;
@@ -1354,6 +2192,25 @@ begin
         end;
         AEndPos := APos;
         Exit(True);
+      end;
+    rnLookbehind:
+      begin
+        Saved := FCaps;
+        OK := False;
+        for I := 0 to APos do
+          if MatchAlt(ANode.Child, I, Dummy) and (Dummy = APos) then
+          begin
+            OK := True;
+            Break;
+          end;
+        if ANode.LookNegative then
+        begin
+          FCaps := Saved;
+          Exit(not OK);
+        end;
+        if not OK then
+          FCaps := Saved;
+        Exit(OK);
       end;
     rnLookahead:
       begin
@@ -1577,7 +2434,9 @@ var
   LookCont: TRegLookCont;
   Accept: TRegAcceptCont;
   C, C2: WideChar;
-  I, J, P: Integer;
+  I, J, P, Dummy, Units: Integer;
+  Code: LongWord;
+  OldI, OldM, OldS: Boolean;
   OK: Boolean;
 begin
   case ANode.Kind of
@@ -1585,23 +2444,32 @@ begin
       Result := ACont.Run(APos);
     rnChar:
       begin
-        if (APos < Length(FSubject)) and CharEq(FSubject[APos + 1], ANode.Ch) then
-          Result := ACont.Run(APos + 1)
+        if SubjectAt(APos, Code, Units) and CodeCharEq(Code, ANode.Code) then
+          Result := ACont.Run(APos + Units)
         else
           Result := False;
       end;
     rnAny:
       begin
-        if (APos < Length(FSubject)) and (not IsLineTerm(FSubject[APos + 1])) then
-          Result := ACont.Run(APos + 1)
+        if SubjectAt(APos, Code, Units) and
+          (FDotAll or (Code > $FFFF) or
+           (not IsLineTerm(WideChar(Code)))) then
+          Result := ACont.Run(APos + Units)
         else
           Result := False;
       end;
     rnClass:
       begin
-        if (APos < Length(FSubject)) and
-          CharInClass(ANode, FSubject[APos + 1]) then
-          Result := ACont.Run(APos + 1)
+        if MatchClass(ANode, APos, P) then
+          Result := ACont.Run(P)
+        else
+          Result := False;
+      end;
+    rnProperty:
+      begin
+        if SubjectAt(APos, Code, Units) and
+          PropertyMatch(ANode, Code) then
+          Result := ACont.Run(APos + Units)
         else
           Result := False;
       end;
@@ -1637,11 +2505,23 @@ begin
     rnGroup:
       begin
         Saved := FCaps;
+        OldI := FIgnoreCase;
+        OldM := FMultiline;
+        OldS := FDotAll;
+        if (ANode.ModAdd and 1) <> 0 then FIgnoreCase := True;
+        if (ANode.ModRemove and 1) <> 0 then FIgnoreCase := False;
+        if (ANode.ModAdd and 2) <> 0 then FMultiline := True;
+        if (ANode.ModRemove and 2) <> 0 then FMultiline := False;
+        if (ANode.ModAdd and 4) <> 0 then FDotAll := True;
+        if (ANode.ModRemove and 4) <> 0 then FDotAll := False;
         ChildCont := TRegGroupCont.Create(Self, ANode.GroupIndex, APos, ACont);
         try
           Result := MatchAltCont(ANode.Child, APos, ChildCont);
         finally
           ChildCont.Free;
+          FIgnoreCase := OldI;
+          FMultiline := OldM;
+          FDotAll := OldS;
         end;
         if not Result then
           FCaps := Saved;
@@ -1664,6 +2544,34 @@ begin
           Inc(P);
         end;
         Result := ACont.Run(P);
+      end;
+    rnLookbehind:
+      begin
+        Saved := FCaps;
+        OK := False;
+        for I := 0 to APos do
+          if MatchAlt(ANode.Child, I, Dummy) and (Dummy = APos) then
+          begin
+            OK := True;
+            Break;
+          end;
+        if ANode.LookNegative then
+        begin
+          FCaps := Saved;
+          if OK then
+            Result := False
+          else
+            Result := ACont.Run(APos);
+        end
+        else
+        begin
+          if not OK then
+            FCaps := Saved;
+          if OK then
+            Result := ACont.Run(APos)
+          else
+            Result := False;
+        end;
       end;
     rnLookahead:
       begin
@@ -1805,6 +2713,9 @@ var
   I, GS, GE: Integer;
   LI: Double;
   Arr: TJSArray;
+  GroupsObj, IndicesGroups: TJSObject;
+  IndicesArr, Pair: TJSArray;
+  Key: UnicodeString;
 begin
   Arr := nil;
   I := 0;
@@ -1844,6 +2755,59 @@ begin
   end;
   Arr.Put('index', AHeap.NewNumber(AMatchStart), False);
   Arr.Put('input', AHeap.NewString(S), False);
+  // ES2018 named groups: groups — null-prototype объект; без именованных
+  // групп значение undefined, но свойство присутствует.
+  // EN: ES2018 named groups: groups is a null-prototype object; without named
+  // groups the value is undefined but the property is present.
+  if ARegExp.HasNamedGroups then
+  begin
+    GroupsObj := AHeap.NewObject(nil);
+    for I := 1 to ARegExp.GroupCount do
+    begin
+      Key := ARegExp.GroupName(I);
+      if Key = '' then
+        Continue;
+      GS := ARegExp.GroupStart(I);
+      GE := ARegExp.GroupEnd(I);
+      if (GroupsObj.GetOwnProperty(Key) = nil) and (GS >= 0) then
+        GroupsObj.DefineDataProperty(Key, AHeap.NewString(Copy(S, GS + 1,
+          GE - GS)), True, True, True);
+    end;
+    Arr.DefineDataProperty('groups', GroupsObj, True, True, True);
+  end
+  else
+    Arr.DefineDataProperty('groups', AHeap.Undefined, True, True, True);
+  // ES2022 d flag: indices с [start,end] для каждого capture и groups.
+  // EN: ES2022 d flag: indices with [start,end] per capture and groups.
+  if ARegExp.HasIndices then
+  begin
+    IndicesArr := AHeap.NewArray(AHeap.ArrayPrototype);
+    IndicesGroups := AHeap.NewObject(nil);
+    for I := 0 to ARegExp.GroupCount do
+    begin
+      GS := ARegExp.GroupStart(I);
+      GE := ARegExp.GroupEnd(I);
+      if GS < 0 then
+        IndicesArr.Put(IntToStr(I), AHeap.Undefined, False)
+      else
+      begin
+        Pair := AHeap.NewArray(AHeap.ArrayPrototype);
+        Pair.Put('0', AHeap.NewNumber(GS), False);
+        Pair.Put('1', AHeap.NewNumber(GE), False);
+        Pair.SetLengthValue(AHeap.NewNumber(2));
+        IndicesArr.Put(IntToStr(I), Pair, False);
+        Key := ARegExp.GroupName(I);
+        if (Key <> '') and (IndicesGroups.GetOwnProperty(Key) = nil) then
+          IndicesGroups.DefineDataProperty(Key, Pair, True, True, True);
+      end;
+    end;
+    IndicesArr.SetLengthValue(AHeap.NewNumber(ARegExp.GroupCount + 1));
+    if ARegExp.HasNamedGroups then
+      IndicesArr.DefineDataProperty('groups', IndicesGroups, True, True, True)
+    else
+      IndicesArr.DefineDataProperty('groups', AHeap.Undefined, True, True, True);
+    Arr.DefineDataProperty('indices', IndicesArr, True, True, True);
+  end;
   Result := Arr;
 end;
 
@@ -2023,6 +2987,54 @@ end;
 
 // RegExp.prototype.flags: строка флагов в каноническом порядке gimsuy.
 // EN: RegExp.prototype.flags: flag string in canonical gimsuy order.
+function TRegExpSupport.ProtoDotAll(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.dotAll on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).DotAll)
+  else
+    Result := FHeap.Undefined;
+end;
+
+function TRegExpSupport.ProtoHasIndices(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.hasIndices on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).HasIndices)
+  else
+    Result := FHeap.Undefined;
+end;
+
+function TRegExpSupport.ProtoUnicode(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.unicode on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).Unicode)
+  else
+    Result := FHeap.Undefined;
+end;
+
+function TRegExpSupport.ProtoUnicodeSets(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: RegExp.prototype.unicodeSets on non-object',
+      nil, 0, 0);
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).UnicodeSets)
+  else
+    Result := FHeap.Undefined;
+end;
+
 function TRegExpSupport.ProtoFlags(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -2095,6 +3107,10 @@ begin
   DefineAccessor(Proto, 'ignoreCase', @ProtoIgnoreCase);
   DefineAccessor(Proto, 'multiline', @ProtoMultiline);
   DefineAccessor(Proto, 'sticky', @ProtoSticky);
+  DefineAccessor(Proto, 'dotAll', @ProtoDotAll);
+  DefineAccessor(Proto, 'hasIndices', @ProtoHasIndices);
+  DefineAccessor(Proto, 'unicode', @ProtoUnicode);
+  DefineAccessor(Proto, 'unicodeSets', @ProtoUnicodeSets);
   DefineAccessor(Proto, 'flags', @ProtoFlags);
   Fn := FHeap.NewNativeFunction('RegExp', 2, @RegExpConstructor, nil);
   Fn.IsConstructor := True;

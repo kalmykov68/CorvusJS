@@ -1008,16 +1008,16 @@ end;
 // Regex-литерал сканируется как текст: учитываются escapes и классы [...],
 // чтобы '/' внутри класса не закрывал литерал. Флаги только g/i/m.
 // EN: Regex literal is scanned as text: escapes and [...] classes are handled so '/' inside
-// EN: class does not close the literal. Flags only g/i/m.
+// EN: class does not close the literal. Flags g/i/m/s/y.
 // EN: Regex literal is scanned as text: escapes and [...] classes are handled so '/' inside
-// EN: class does not close the literal. Flags only g/i/m.
+// EN: class does not close the literal. Flags g/i/m/s/y.
 procedure TJSLexer.ScanRegExp(AToken: TToken);
 var
   Pattern, Flags: UnicodeString;
   C: WideChar;
   InClass: Boolean;
   I: Integer;
-  SeenG, SeenI, SeenM, SeenY: Boolean;
+  SeenG, SeenI, SeenM, SeenY, SeenS, SeenD, SeenU, SeenV: Boolean;
 begin
   AdvanceChar;
   Pattern := '';
@@ -1057,7 +1057,7 @@ begin
   while (FIndex <= FLength) and JSIsIdentifierPart(PeekChar(0)) do
   begin
     C := PeekChar(0);
-    if not (C in ['g', 'i', 'm', 'y']) then
+    if not (C in ['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']) then
       Error('invalid regular expression flag');
     Flags := Flags + C;
     AdvanceChar;
@@ -1066,6 +1066,10 @@ begin
   SeenI := False;
   SeenM := False;
   SeenY := False;
+  SeenS := False;
+  SeenD := False;
+  SeenU := False;
+  SeenV := False;
   for I := 1 to Length(Flags) do
   begin
     case Flags[I] of
@@ -1093,8 +1097,34 @@ begin
             Error('duplicate regular expression flag');
           SeenY := True;
         end;
+      's':
+        begin
+          if SeenS then
+            Error('duplicate regular expression flag');
+          SeenS := True;
+        end;
+      'd':
+        begin
+          if SeenD then
+            Error('duplicate regular expression flag');
+          SeenD := True;
+        end;
+      'u':
+        begin
+          if SeenU then
+            Error('duplicate regular expression flag');
+          SeenU := True;
+        end;
+      'v':
+        begin
+          if SeenV then
+            Error('duplicate regular expression flag');
+          SeenV := True;
+        end;
     end;
   end;
+  if SeenU and SeenV then
+    Error('invalid regular expression flags');
   AToken.Kind := tkRegExp;
   AToken.RegExpPattern := Pattern;
   AToken.RegExpFlags := Flags;
