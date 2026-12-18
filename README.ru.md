@@ -29,17 +29,18 @@ ES6-подмножество. Используется как CLI-интерпр
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
-  `AggregateError`, Math.f16round/sumPrecise, Promise
+  `Symbol.matchAll`, Iterator helpers, `String.fromCodePoint`, `RegExp.escape`,
+  `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
   finally/allSettled/any/withResolvers/try, Set methods, RegExp
   `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
   и Symbol dispatch.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap).
 - Пока нет `import/export`, генераторов, `async/await`, typed arrays,
-  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, полного RegExp `u`,
-  `WeakRef`, worker-потоков и более поздних ES2020+-расширений вроде
-  `Promise.allSettled/any` и символов в качестве weak-ключей. Backlog
+  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`,
+  worker-потоков и символов в качестве weak-ключей. Unicode RegExp
+  реализован в практическом объёме (UCD 15.1, без emoji string properties);
+  continuation-матчер может переполнять стек на очень длинных строках. Backlog
   крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и

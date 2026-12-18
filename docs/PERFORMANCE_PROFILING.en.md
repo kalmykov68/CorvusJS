@@ -738,3 +738,11 @@ memory leaks by a script.
   EJSMemoryLimitExceeded; accounting for values/strings/env/bindings/properties/dense.
   The allocation-heavy benchmark slowed by 4…6%, but a script can no longer
   grow the JS-heap indefinitely. memory_test, run_tests, and Test262 green.
+- 2026-12-18: the major optimization stage is frozen until the roadmap is
+  complete (Waves 0/1 are done; the next stage is generators/async,
+  `ARCHITECTURE.md` §24). Known RegExp robustness debt: the continuation
+  matcher is recursive and can overflow the stack on a subject with millions
+  of code units (`+`/`*`); heavy generated Test262 property tests
+  (`Any`/`Assigned`/`Script_*`) are therefore not part of the curated run.
+  An iterative matcher/depth limit is deferred until after the plans; current
+  benchmark numbers are unchanged.

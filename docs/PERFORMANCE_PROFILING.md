@@ -735,3 +735,10 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   EJSMemoryLimitExceeded; учёт values/strings/env/bindings/свойств/dense.
   Allocation-heavy benchmark замедлился на 4…6%, но скрипт больше не может
   бесконечно наращивать JS-heap. memory_test, run_tests и Test262 зелёные.
+- 2026-12-18: этап крупных оптимизаций заморожен до завершения roadmap
+  (Waves 0/1 закрыты, следующий — генераторы/async, `ARCHITECTURE.md` §24).
+  Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
+  subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
+  generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) поэтому не
+  входят в курируемый прогон. Итеративный matcher/лимит глубины — после
+  завершения планов; текущие benchmark-числа не менялись.
