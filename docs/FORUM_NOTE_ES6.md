@@ -1,0 +1,175 @@
+# PasJS: реализованные возможности ES2015–ES2017
+
+## Русский
+
+В PasJS завершён этап M59–M61: движок закрыл практические возможности
+ES2015–ES2017, которые не требуют крупного рефакторинга VM/компилятора.
+База по-прежнему ECMA-262 5.1; ES5.1-срез Test262 полностью зелёный
+(8087/8087 файлов, 15269/15269 запусков).
+
+### Что добавлено
+
+- **Синтаксис:** `0b1010`/`0o755`, оператор `**` и `**=`, RegExp-флаг `y`.
+- **Symbol:** `Symbol.for/keyFor`, `description`, `Symbol.prototype`,
+  well-known символы (`toPrimitive`, `toStringTag`, `hasInstance`, `match`,
+  `replace`, `search`, `split`, `species`, `isConcatSpreadable`,
+  `unscopables`).
+- **Коллекции:** `Map`, `Set`, `WeakMap`, `WeakSet` с итераторами, `size`,
+  `forEach`, `SameValueZero`; weak-ключи очищаются GC.
+- **Promise:** конструктор, `then/catch`, `Promise.resolve/reject/all/race`,
+  ассимиляция thenable, `queueMicrotask`. Микрозадачи выполняются движком
+  автоматически в конце `Evaluate`/`ExecuteFile` и после callback-ов
+  `ProcessDeferred`.
+- **Reflect:** `get/set/has/ownKeys/deleteProperty/defineProperty/
+  getOwnPropertyDescriptor/getPrototypeOf/setPrototypeOf/isExtensible/
+  preventExtensions/apply/construct`.
+- **Number/Math:** `isFinite/isNaN/isInteger/isSafeInteger/parseInt/parseFloat`,
+  `MAX/MIN_SAFE_INTEGER`, `trunc/sign/cbrt/clz32/fround/imul/hypot/expm1/
+  log1p/log2/log10/acosh/asinh/atanh/cosh/sinh/tanh`.
+- **String:** `includes/startsWith/endsWith/repeat/codePointAt`,
+  `padStart/padEnd`, `String.raw`.
+- **Array:** `from/of`, `find/findIndex/fill/copyWithin/entries/keys/values/
+  includes`.
+- **Object:** `is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
+  getOwnPropertyDescriptors`.
+
+### Пример
+
+```js
+const m = new Map([["a", 1], ["b", 2]]);
+m.set("c", 3);
+for (const [k, v] of m) print(k, v);
+
+const s = new Set([1, 2, 2, 3]);
+print(s.size); // 3
+
+Promise.resolve(2)
+  .then(x => x ** 10)
+  .then(v => print("value", v)); // value 1024
+
+const target = { x: 1 };
+Reflect.set(target, "x", 2);
+print(Reflect.get(target, "x")); // 2
+
+print(0b1010, 0o755); // 10 493
+```
+
+### Ограничения
+
+- `WeakMap`/`WeakSet` используют упрощённую ephemeron-семантику: значения
+  `WeakMap` живут, пока жива коллекция, а не только ключ.
+- Symbol-значения не собираются GC (иначе терялась бы identity в
+  `getOwnPropertySymbols`/`Reflect.ownKeys`).
+- Promise не ведёт полноценную диагностику unhandled rejection; последняя
+  ошибка доступна через `LastError`.
+- Таймеры по-прежнему прокручивает host через `ProcessDeferred`; CLI/REPL
+  их не крутят.
+- Пока нет генераторов, `async/await`, модулей, `Proxy`, typed arrays,
+  `BigInt`, `Intl`, `String.prototype.normalize`, полного RegExp `u`,
+  `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
+
+### Проверка
+
+```sh
+./compile.sh
+./tests/run_tests.sh
+```
+
+Курируемый ES2015–ES2017-срез Test262 зелёный: **1586/1586 файлов,
+3136/3136 запусков** (поддерживаемое подмножество; неподдерживаемые
+возможности исключены). ES5.1-срез: 8087/8087 файлов, 15269/15269 запусков.
+Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
+`es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
+`collections_es6`, `es6_collections_extra`, `promise_es6`,
+`es6_promise_extra`, `es6_coverage`, `es6_robustness`; `gc_test` проверяет
+weak-pruning. Документация: `docs/USER_API_MANUAL.md`,
+`docs/ARCHITECTURE.md`. Обсуждение:
+https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
+
+---
+
+## English
+
+The M59–M61 milestone is complete: PasJS now covers practical ES2015–ES2017
+features that do not require a large VM/compiler refactoring. The base is still
+ECMA-262 5.1; the ES5.1 Test262 slice is fully green (8087/8087 files,
+15269/15269 runs).
+
+### What was added
+
+- **Syntax:** `0b1010`/`0o755` literals, `**` and `**=` operators, RegExp `y`.
+- **Symbol:** `Symbol.for/keyFor`, `description`, `Symbol.prototype`,
+  well-known symbols (`toPrimitive`, `toStringTag`, `hasInstance`, `match`,
+  `replace`, `search`, `split`, `species`, `isConcatSpreadable`,
+  `unscopables`).
+- **Collections:** `Map`, `Set`, `WeakMap`, `WeakSet` with iterators, `size`,
+  `forEach`, `SameValueZero`; weak keys are pruned by GC.
+- **Promise:** constructor, `then/catch`, `Promise.resolve/reject/all/race`,
+  thenable assimilation, `queueMicrotask`. The engine drains microtasks
+  automatically at the end of `Evaluate`/`ExecuteFile` and after
+  `ProcessDeferred` callbacks.
+- **Reflect:** `get/set/has/ownKeys/deleteProperty/defineProperty/
+  getOwnPropertyDescriptor/getPrototypeOf/setPrototypeOf/isExtensible/
+  preventExtensions/apply/construct`.
+- **Number/Math:** `isFinite/isNaN/isInteger/isSafeInteger/parseInt/parseFloat`,
+  `MAX/MIN_SAFE_INTEGER`, `trunc/sign/cbrt/clz32/fround/imul/hypot/expm1/
+  log1p/log2/log10/acosh/asinh/atanh/cosh/sinh/tanh`.
+- **String:** `includes/startsWith/endsWith/repeat/codePointAt`,
+  `padStart/padEnd`, `String.raw`.
+- **Array:** `from/of`, `find/findIndex/fill/copyWithin/entries/keys/values/
+  includes`.
+- **Object:** `is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
+  getOwnPropertyDescriptors`.
+
+### Example
+
+```js
+const m = new Map([["a", 1], ["b", 2]]);
+m.set("c", 3);
+for (const [k, v] of m) print(k, v);
+
+const s = new Set([1, 2, 2, 3]);
+print(s.size); // 3
+
+Promise.resolve(2)
+  .then(x => x ** 10)
+  .then(v => print("value", v)); // value 1024
+
+const target = { x: 1 };
+Reflect.set(target, "x", 2);
+print(Reflect.get(target, "x")); // 2
+
+print(0b1010, 0o755); // 10 493
+```
+
+### Limitations
+
+- `WeakMap`/`WeakSet` use simplified ephemeron semantics: WeakMap values live
+  while the collection itself lives, not only while the key lives.
+- Symbol values are never collected (otherwise identity would be lost in
+  `getOwnPropertySymbols`/`Reflect.ownKeys`).
+- Promise has minimal unhandled-rejection diagnostics; the last error is
+  available through `LastError`.
+- Timers are still pumped by the host through `ProcessDeferred`; CLI/REPL do
+  not pump them.
+- Generators, `async/await`, modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
+  `String.prototype.normalize`, full RegExp `u` and `WeakRef` are not
+  implemented yet. Plans — `docs/FUTURE_ES_FEATURES.md`.
+
+### Verification
+
+```sh
+./compile.sh
+./tests/run_tests.sh
+```
+
+The curated ES2015–ES2017 Test262 slice is green: **1586/1586 files,
+3136/3136 runs** (supported subset; unsupported features are excluded). The
+ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
+`es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
+`es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
+`collections_es6`, `es6_collections_extra`, `promise_es6`,
+`es6_promise_extra`, `es6_coverage`, `es6_robustness`; `gc_test` covers weak
+pruning. Documentation: `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
+Discussion:
+https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html

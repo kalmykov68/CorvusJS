@@ -1,0 +1,11 @@
+includes true false true true false
+starts true true true true true
+ends true true false true true
+repeat  ababab 0
+repeat-neg true
+repeat-inf true
+cp 128512 56832 undefined 65 undefined
+padstart   5 005 abab5 abc 5 xyxabc
+padend 5   500 5abab abc 5 abcxyx
+raw a\n1b x9y m7n
+raw-bad true

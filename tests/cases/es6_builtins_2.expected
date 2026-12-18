@@ -1,0 +1,29 @@
+pow 1024 512 64
+powassign 9
+arrincl true false
+find 2 1
+fill 1,0,0
+copywithin 3,4,3,4
+keys 0,1
+entries 0:10,1:20
+from a,b 2,4
+of 1,2,3 0
+values [1,2]
+entriesobj [["a",1]]
+descs 1 true true true
+assign 1 2
+is true false true
+setproto 2
+symbolkey 7 true
+symbolfor shared true
+tostrtag [object Custom]
+hasinstance true false
+toprimitive S 1
+sticky true 2
+stickyfail false 0
+flags gy false
+reflect 1 true 2 true
+reflectkeys a
+reflectproto true
+reflectapply 5
+reflectconstruct 9

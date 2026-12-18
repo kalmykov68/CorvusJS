@@ -6,13 +6,14 @@ unit jsregex;
   exec/test/toString, свойствами source/global/ignoreCase/multiline/lastIndex.
   Устройство: шаблон компилируется в дерево alternation/sequence/term/node;
   матчер рекурсивно перебирает варианты, поддерживает классы, группы, backrefs,
-  lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m; захваты
-  хранятся в фиксированном массиве TRegCaps (до 31 группы).
+  lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m/y (sticky);
+  захваты хранятся в фиксированном массиве TRegCaps (до 31 группы).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
   replace/split использует jsstdlib.
   EN: Purpose: pattern parser, backtracking matcher, TJSRegExp with exec/test/toString/properties.
   EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/backrefs/lookahead/
-  EN: anchors/greedy-lazy quantifiers and g/i/m flags; captures in fixed TRegCaps (up to 31 groups).
+  EN: anchors/greedy-lazy quantifiers and g/i/m/y (sticky) flags; captures in
+  EN: fixed TRegCaps (up to 31 groups).
   EN: Links: literals created by jsvm; string match/search/replace/split used by jsstdlib.
 
   EN: jsregex — ECMAScript 5 regular expressions.
@@ -115,6 +116,7 @@ type
     FGlobal: Boolean;
     FIgnoreCase: Boolean;
     FMultiline: Boolean;
+    FSticky: Boolean;
     FLastIndex: Integer;
     FSubject: UnicodeString;
     FCaps: TRegCaps;
@@ -159,6 +161,7 @@ type
     property Global: Boolean read FGlobal;
     property IgnoreCase: Boolean read FIgnoreCase;
     property Multiline: Boolean read FMultiline;
+    property Sticky: Boolean read FSticky;
     property LastIndex: Integer read FLastIndex write FLastIndex;
   end;
 
@@ -181,6 +184,10 @@ type
     function ProtoIgnoreCase(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ProtoMultiline(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoSticky(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ProtoFlags(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer);
@@ -1071,6 +1078,7 @@ begin
   FGlobal := False;
   FIgnoreCase := False;
   FMultiline := False;
+  FSticky := False;
   for I := 1 to Length(AFlags) do
   begin
     C := AFlags[I];
@@ -1093,6 +1101,12 @@ begin
             raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
           FMultiline := True;
         end;
+      'y':
+        begin
+          if FSticky then
+            raise EJSThrow.Create('SyntaxError: duplicate flag', nil, 0, 0);
+          FSticky := True;
+        end;
     else
       raise EJSThrow.Create('SyntaxError: invalid flag', nil, 0, 0);
     end;
@@ -1109,16 +1123,10 @@ begin
   finally
     Parser.Free;
   end;
-  // ES5 15.10.7: source/global/ignoreCase/multiline/lastIndex — собственные
-  // свойства экземпляра, а не только виртуальные значения.
-  // EN: ES5 15.10.7: source/global/ignoreCase/multiline/lastIndex are own instance properties, not just
-  // EN: virtual values.
-  DefineDataProperty('source', AHeap.NewString(FSource), False, False, False);
-  DefineDataProperty('global', AHeap.NewBoolean(FGlobal), False, False, False);
-  DefineDataProperty('ignoreCase', AHeap.NewBoolean(FIgnoreCase),
-    False, False, False);
-  DefineDataProperty('multiline', AHeap.NewBoolean(FMultiline),
-    False, False, False);
+  // ES2015: source/global/ignoreCase/multiline/sticky — accessor-свойства
+  // RegExp.prototype; own остаётся только lastIndex. Get переопределён ниже.
+  // EN: ES2015: source/global/ignoreCase/multiline/sticky are accessors on
+  // EN: RegExp.prototype; only lastIndex is own. Get is overridden below.
   DefineDataProperty('lastIndex', AHeap.NewNumber(0), True, False, False);
 end;
 
@@ -1141,6 +1149,10 @@ begin
     Exit(Heap.NewBoolean(FIgnoreCase));
   if AName = 'multiline' then
     Exit(Heap.NewBoolean(FMultiline));
+  if AName = 'sticky' then
+    Exit(Heap.NewBoolean(FSticky));
+  if AName = 'flags' then
+    Exit(Heap.NewString(Flags));
   Result := inherited Get(AName);
 end;
 
@@ -1716,6 +1728,34 @@ var
 begin
   FSubject := S;
   if AStart < 0 then AStart := 0;
+  // Sticky-режим (ES2015 `y`) не перебирает стартовые позиции: совпадение
+  // допускается только ровно с lastIndex.
+  // EN: Sticky mode (ES2015 `y`) does not iterate start positions: a match is
+  // EN: allowed only exactly at lastIndex.
+  if FSticky then
+  begin
+    if AStart <= Length(S) then
+    begin
+      ResetCaps;
+      Final := TRegFinalCont.Create(Self);
+      try
+        if MatchAltCont(FAlt, AStart, Final) then
+        begin
+          AMatchStart := AStart;
+          AMatchEnd := Final.EndPos;
+          FCaps[0].Valid := True;
+          FCaps[0].StartPos := AStart;
+          FCaps[0].EndPos := Final.EndPos;
+          Exit(True);
+        end;
+      finally
+        Final.Free;
+      end;
+    end;
+    AMatchStart := -1;
+    AMatchEnd := -1;
+    Exit(False);
+  end;
   for StartPos := AStart to Length(S) do
   begin
     ResetCaps;
@@ -1758,7 +1798,7 @@ var
 begin
   Arr := nil;
   I := 0;
-  if ARegExp.Global then
+  if ARegExp.Global or ARegExp.Sticky then
   begin
     LI := ARegExp.Get('lastIndex').ToNumber;
     if (LI <> LI) or (LI <= 0) then
@@ -1770,14 +1810,14 @@ begin
   end;
   if not ARegExp.ExecAt(S, I, AMatchStart, AMatchEnd) then
   begin
-    if ARegExp.Global then
+    if ARegExp.Global or ARegExp.Sticky then
     begin
       ARegExp.Put('lastIndex', AHeap.NewNumber(0), False);
       ARegExp.LastIndex := 0;
     end;
     Exit(nil);
   end;
-  if ARegExp.Global then
+  if ARegExp.Global or ARegExp.Sticky then
   begin
     ARegExp.Put('lastIndex', AHeap.NewNumber(AMatchEnd), False);
     ARegExp.LastIndex := AMatchEnd;
@@ -1869,6 +1909,57 @@ begin
     Result := FHeap.Undefined;
 end;
 
+function TRegExpSupport.ProtoSticky(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  // RegExp.prototype без [[OriginalFlags]] даёт undefined, прочие
+  // не-RegExp объекты — TypeError.
+  // EN: RegExp.prototype without [[OriginalFlags]] yields undefined; other
+  // EN: non-RegExp objects throw TypeError.
+  if AThis is TJSRegExp then
+    Result := FHeap.NewBoolean(TJSRegExp(AThis).Sticky)
+  else if (FHeap.RegExpPrototype <> nil) and
+    (AThis = FHeap.RegExpPrototype) then
+    Result := FHeap.Undefined
+  else
+    raise EJSThrow.Create(
+      'TypeError: RegExp.prototype.sticky on incompatible receiver', nil, 0, 0);
+end;
+
+// RegExp.prototype.flags: строка флагов в каноническом порядке gimsuy.
+// EN: RegExp.prototype.flags: flag string in canonical gimsuy order.
+function TRegExpSupport.ProtoFlags(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  O: TJSObject;
+  S: UnicodeString;
+
+  function FlagOn(const AName: UnicodeString): Boolean;
+  begin
+    Result := O.Get(AName).ToBoolean;
+  end;
+
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: RegExp.prototype.flags on non-object', nil, 0, 0);
+  O := TJSObject(AThis);
+  // Спецификация читает свойства через Get (учитывая getter-ы/переопределения)
+  // и приводит их ToBoolean, а не внутренние флаги.
+  // EN: The spec reads properties via Get (honoring getters/overrides) and
+  // EN: applies ToBoolean instead of using internal flags.
+  S := '';
+  if FlagOn('hasIndices') then S := S + 'd';
+  if FlagOn('global') then S := S + 'g';
+  if FlagOn('ignoreCase') then S := S + 'i';
+  if FlagOn('multiline') then S := S + 'm';
+  if FlagOn('dotAll') then S := S + 's';
+  if FlagOn('unicode') then S := S + 'u';
+  if FlagOn('unicodeSets') then S := S + 'v';
+  if FlagOn('sticky') then S := S + 'y';
+  Result := FHeap.NewString(S);
+end;
+
 procedure TRegExpSupport.DefineAccessor(AObject: TJSObject;
   const AName: AnsiString; AGetter: TJSFunctionCallback);
 var
@@ -1894,6 +1985,8 @@ begin
   DefineAccessor(Proto, 'global', @ProtoGlobal);
   DefineAccessor(Proto, 'ignoreCase', @ProtoIgnoreCase);
   DefineAccessor(Proto, 'multiline', @ProtoMultiline);
+  DefineAccessor(Proto, 'sticky', @ProtoSticky);
+  DefineAccessor(Proto, 'flags', @ProtoFlags);
   Fn := FHeap.NewNativeFunction('RegExp', 2, @RegExpConstructor, nil);
   Fn.IsConstructor := True;
   Fn.DefineDataProperty('prototype', Proto, False, False, False);

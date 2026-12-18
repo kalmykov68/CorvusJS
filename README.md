@@ -11,14 +11,25 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
+- Curated ES2015–ES2017 Test262 slice: **1586/1586 files, 3136/3136 runs**
+  (supported subset; unsupported features are excluded and listed in
+  `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
-- ES6 subset: `let/const`, classes (`extends/super`, fields, private
+- ES2015–ES2017 subset: `let/const`, classes (`extends/super`, fields, private
   `#names`, static blocks), arrow functions, spread, destructuring,
-  default/rest parameters, `Symbol`/iterators/`for...of`, template literals.
+  default/rest parameters, object literals with computed keys/accessors,
+  `Symbol`/well-known symbols (including wrappers and `description`),
+  iterators with their standard prototypes and `for...of`, template literals,
+  `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
+  `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
+  many ES2015–2017 library statics/methods.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
-- Not yet available: `Map`/`Set`, `Promise`/`async/await`, generators, modules,
-  typed arrays, `Proxy`/`Reflect`, `BigInt` and worker threads.
+- Not yet available: `import/export`, generators, `async/await`, typed arrays,
+  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, full RegExp `u`,
+  `WeakRef`, worker threads, and later ES2020+ extensions such as
+  `Promise.allSettled/any` and symbols as weak keys.
+  Large-stage backlog: `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.
@@ -94,11 +105,16 @@ end;
 ./tests/run_tests.sh
 ```
 
-ES5.1 Test262 runs separately (requires an external Test262 checkout):
+Test262 runs separately (requires an external Test262 checkout):
 
 ```sh
 python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000
+python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 ```
+
+`run_es2015.py` covers the curated ES2015–ES2017 subset, writes
+`tests/test262/report-es2015.json`, and explicitly excludes unsupported
+features instead of counting them as failures.
 
 ## Benchmarks
 

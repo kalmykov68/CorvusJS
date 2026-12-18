@@ -193,6 +193,24 @@ begin
     E.GCAutoEnabled := True;
     E.CollectGarbage;
 
+    // WeakMap не удерживает ключи: после потери внешних ссылок GC должен
+    // удалить записи и освободить ключевые объекты.
+    // EN: WeakMap does not retain keys: after external references are dropped
+    // EN: GC must remove entries and free key objects.
+    E.Evaluate('var weakMap = new WeakMap(); ' +
+      'for (var wi=0; wi<1000; wi++){ weakMap.set({id:wi}, wi); } 1;',
+      'weak-init');
+    Before := E.GCLiveValueCount;
+    E.CollectGarbage;
+    Check(E.GCLiveValueCount < Before, 'weak keys collected');
+
+    E.Evaluate('var weakSet = new WeakSet(); ' +
+      'for (var wi=0; wi<1000; wi++){ weakSet.add({id:wi}); } 1;',
+      'weakset-init');
+    Before := E.GCLiveValueCount;
+    E.CollectGarbage;
+    Check(E.GCLiveValueCount < Before, 'weak set values collected');
+
     Before := E.GCLiveValueCount;
     for I := 1 to 20 do
       E.Evaluate('(function(){return 1;})', 'many-evaluate');

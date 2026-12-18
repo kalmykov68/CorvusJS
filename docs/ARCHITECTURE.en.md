@@ -4,10 +4,12 @@
 
 ## 0. Quick orientation for a new chat
 
-**State:** a working ES5.1 engine plus an ES6 subset (let/const, classes,
-arrows, spread, default/rest/pattern parameters and destructuring) with bytecode,
-a stack VM and mark & sweep GC; build and tests are green. The public API is a single
-class `TJSEngine` (`src/jsengine.pas`).
+**State:** a working ES5.1 engine plus an ES2015–ES2017 subset (let/const,
+classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`, template
+literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
+`Reflect`, `**`, RegExp `y`, and ES2015–ES2017 library statics) with bytecode,
+a stack VM and mark & sweep GC; build and tests are green. The public API is a
+single class `TJSEngine` (`src/jsengine.pas`).
 
 **Verification:**
 ```
@@ -30,15 +32,18 @@ exact absolute microbenchmark numbers are not a goal of the project.
 2. `src/jsengine.pas` — entry point and ownership of subsystems.
 3. `src/jscore.pas` — values, objects, properties, environments, arena.
 4. `src/jslexer.pas` → `jsparser.pas` → `jscompiler.pas` → `jsvm.pas` — the pipeline.
-5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jsjson.pas` / `jsdate.pas` /
-   `jsregex.pas` — built-in objects.
+5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jscollections.pas` /
+   `jspromise.pas` / `jsjson.pas` / `jsdate.pas` / `jsregex.pas` — built-in
+   objects.
 
 **Immediate tasks:** the major optimization milestone is complete; consolidation,
 final documentation and maintenance are underway. A per-engine `MemoryLimit` has been added
 (§15.54). Bindings/Array/VM-hot-path are optimized, ES5.1 Test262 is fully
-green (8087/8087 files, 15269/15269 runs). M10–M58 and the REPL are complete;
-remote/DAP/profiler and modules/async/generators remain outside the current
-subset. New major optimizations — only based on a real profile
+green (8087/8087 files, 15269/15269 runs). M10–M61 and the REPL are complete
+(M59–M61 — ES2015–ES2017 without major refactoring, §15.55);
+remote/DAP/profiler, modules/async/generators, `Proxy` and typed arrays remain
+outside the current subset (`docs/FUTURE_ES_FEATURES.md`). New major
+optimizations — only based on a real profile
 of an FPC application. For details — §15.48–§15.54 and §22.
 
 **Order of work on a task:** update the decision/plan in this document → implement
@@ -108,7 +113,10 @@ src/
   jsregex.pas              RegExp: pattern, backtracking matcher, exec/test
   jsbuiltins.pas           base Object/Function/Array/String/Error
   jsstdlib.pas             String/Number/Boolean/Math/Function/Object statics,
-                           Array extras, global functions
+                           Array extras, Reflect, ES2015–ES2017 statics,
+                           global functions
+  jscollections.pas        Map/Set/WeakMap/WeakSet and their iterators
+  jspromise.pas            Promise, queueMicrotask, reactions via microtasks
   jsjson.pas               JSON.parse / JSON.stringify
   jsdate.pas               Date
   jsengine.pas             public embedding API (TJSEngine)
@@ -334,7 +342,8 @@ digits). Remaining edge cases — §22.
   negative `\D/\W/\S`, octal inside a class and legacy fallback outside it),
   groups and captures, single/multi-digit backreferences, `^`, `$`, `\b`, `\B`,
   quantifiers (greedy/lazy), alternation, lookahead `(?=...)` / `(?!...)`;
-- flags `g`, `i`, `m`;
+- flags `g`, `i`, `m`, `y` (sticky); `flags`/`sticky` and sticky exec with
+  exact `lastIndex`; the full `u` mode remains outside the subset;
 - backtracking matcher over UTF-16 code units;
 - `exec`/`test`, `lastIndex`, capture arrays, `index`, `input`;
 - `\s/\S` cover the full ES5 WhiteSpace, class ignoreCase compares
@@ -371,7 +380,9 @@ Mandatory for ES5.1:
 
 Object: `defineProperty`, `defineProperties`, `create`, `getPrototypeOf`,
 `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `keys`, `seal`, `freeze`,
-`preventExtensions`, `isSealed`, `isFrozen`, `isExtensible`.
+`preventExtensions`, `isSealed`, `isFrozen`, `isExtensible`; ES2015–ES2017:
+`is`, `assign`, `setPrototypeOf`, `getOwnPropertySymbols`, `values`, `entries`,
+`getOwnPropertyDescriptors`.
 Object.prototype: `toString`, `toLocaleString`, `valueOf`, `hasOwnProperty`,
 `isPrototypeOf`, `propertyIsEnumerable`.
 
@@ -384,8 +395,17 @@ String: `fromCharCode`; prototype — see §10.
 Number: constants; prototype: `toString`, `valueOf`, `toFixed`,
 `toExponential`, `toPrecision`.
 Boolean.prototype: `toString`, `valueOf`.
-Math: ES5 constants and functions.
+Math: ES5 constants and functions plus ES2015 `trunc/sign/cbrt/clz32/fround/imul/
+hypot/expm1/log1p/log2/log10/acosh/asinh/atanh/cosh/sinh/tanh`.
 JSON: `parse`, `stringify` (reviver/replacer, `toJSON`).
+ES2015 collections: `Map`, `Set`, `WeakMap`, `WeakSet` (weak pruning in GC).
+`Promise`, `queueMicrotask` (microtasks run at idle boundaries).
+`Reflect` (get/set/has/ownKeys/defineProperty/apply/construct, etc.).
+`Symbol.for/keyFor`, `Symbol.prototype`, well-known symbols; `Array.from/of`,
+`find/findIndex/fill/copyWithin/entries/keys/values`; `String.includes/
+startsWith/endsWith/repeat/codePointAt/padStart/padEnd`, `String.raw`;
+`Number.isFinite/isNaN/isInteger/isSafeInteger/parseInt/parseFloat` and
+`MAX/MIN_SAFE_INTEGER`; `**`/`**=` operators.
 
 `Object.create` applies the second argument through a common path with
 `Object.defineProperties`; with M18 the preservation of attributes, validation and transitions
@@ -2067,6 +2087,190 @@ exact toFixed, ToUint32 length, sort/split, Date validation) and full
 - The cost of always-on accounting is a few percent on allocation-heavy
   benchmarks; this is a deliberate trade-off to protect the host process.
 
+### 15.55. ES2015–ES2017 without major refactoring (M59–M61, implemented)
+
+This milestone closes practical ES6 gaps that do not require changes to the
+execution model (VM/compiler) and introduce no global state. M59 (syntax and
+library statics), M60 (`Map`/`Set`/weak collections) and M61
+(`Promise`/`queueMicrotask`) are implemented. Generators, `async/await`,
+modules, `Proxy`, `String.prototype.normalize`, typed arrays, tail calls and
+the full `u` RegExp mode remain outside the current subset (they require a
+separate large milestone). Their backlog — dependencies, affected modules and
+acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
+
+**M59. Syntax and static/prototype methods (package A).**
+
+- Lexer: binary/octal literals `0b…`/`0o…` (`jslexer.pas`, `ScanNumber`),
+  modeled after `0x`; strict checks are unchanged.
+- `Number`: `isFinite`, `isNaN`, `isInteger`, `isSafeInteger`, `parseInt`,
+  `parseFloat`, `MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER` (`EPSILON` already existed).
+- `Math`: `trunc`, `sign`, `cbrt`, `clz32`, `fround`, `imul`, `hypot`,
+  `expm1`, `log1p`, `log2`, `log10`, `acosh`, `asinh`, `atanh`, `cosh`,
+  `sinh`, `tanh`; the existing `TMathOp`/`MathCallback` is used.
+- `String`: `includes`, `startsWith`, `endsWith`, `repeat`, `codePointAt`,
+  static `String.raw`, `padStart`/`padEnd`; `TStringOp`/`StringCallback`.
+- `Array`: static `from`/`of`; prototype `find`, `findIndex`, `fill`,
+  `copyWithin`, `entries`, `keys`, `values`, `includes`. `TJSArrayIterator`
+  gained an iteration kind; `from` uses the shared iterator protocol via
+  public `TJSVM` wrappers.
+- `Object`: `is`, `assign`, `setPrototypeOf`, `getOwnPropertySymbols`,
+  `values`, `entries`, `getOwnPropertyDescriptors`. Symbol identity uses a
+  per-heap reverse lookup `internal key -> TJSValue`; `getOwnPropertyNames`
+  already filters `@@symbol:`.
+- `Symbol`: `for`, `keyFor`, `description`, `Symbol.prototype.toString/valueOf`,
+  well-known symbols (`iterator` already existed): `toPrimitive`, `toStringTag`,
+  `hasInstance`, `match`, `replace`, `search`, `split`, `species`,
+  `isConcatSpreadable`, `unscopables`. `Symbol.for` uses a per-heap `TList`
+  registry that is a GC root.
+- `Reflect`: `get`, `set`, `has`, `ownKeys`, `deleteProperty`, `defineProperty`,
+  `getOwnPropertyDescriptor`, `getPrototypeOf`, `setPrototypeOf`,
+  `isExtensible`, `preventExtensions`, `apply`, `construct`, implemented on top
+  of existing object operations; `construct` uses
+  `TJSVM.ConstructScriptFunction`.
+- RegExp: `y` (`sticky`) and `flags`/`sticky`; `exec` in sticky mode starts
+  exactly at `lastIndex` without scanning. Full `u` mode is outside the milestone.
+- Well-known symbol integration: `Symbol.toPrimitive` in
+  `TJSObject.DefaultValue`, `Symbol.toStringTag` in `Object.prototype.toString`,
+  `Symbol.hasInstance` in `opInstanceOf`.
+- ES2016/2017 without major refactoring: `**`/`**=` (lexer, parser, new `opPow`,
+  VM), `Array.prototype.includes`, `Object.values`/`Object.entries`/
+  `Object.getOwnPropertyDescriptors`, `String.prototype.padStart`/`padEnd`.
+
+**M60. `Map`/`Set`/`WeakMap`/`WeakSet`.**
+
+- New internal unit `jscollections.pas`; `Map`/`Set` are native
+  `TJSObject` descendants with a `TList` entry list, `SameValueZero`, `size`,
+  `forEach` and iterators on top of `Symbol.iterator`.
+- `WeakMap`/`WeakSet` keep keys untraced; after the mark phase GC calls
+  `PruneWeakEntries` on live objects and drops entries with unmarked keys.
+  This approximates ephemeron semantics: WeakMap values live while the
+  collection itself lives; documented as a limitation.
+- Iterators and entries are ordinary GC-traced objects; there is no global state.
+
+**M61. `Promise` and `queueMicrotask`.**
+
+- `TJSHeap` owns a microtask queue (`TJSJob`/`TJSJobList`); queued values are
+  GC roots. `TJSEngine` drains it at the end of `Evaluate`/`ExecuteFile` and
+  after `ProcessDeferred` callbacks.
+- New internal unit `jspromise.pas`: constructor, `then`, `catch`,
+  `Promise.resolve/reject/all/race`, pending/fulfilled/rejected states,
+  reactions via microtasks, thenable assimilation. `queueMicrotask` enqueues
+  into the same queue.
+- Unhandled-rejection diagnostics are minimal (last error in `LastError`);
+  no background threads and no VM model changes.
+
+**Implemented and covered by tests.**
+
+- `tests/cases/es6_builtins_1.js`, `es6_builtins_2.js`: `0b/0o`, `**`/`**=`,
+  Number/Math/String/Array/Object/Reflect/Symbol statics, well-known symbols,
+  RegExp `y`, ES2016/2017 methods.
+- `tests/cases/collections_es6.js`: `Map`/`Set`/`WeakMap`/`WeakSet`, iterators,
+  SameValueZero, `size`/`forEach`, `Symbol.toStringTag`.
+- `tests/cases/promise_es6.js`: `then/catch`, constructor, `all/race`, chains,
+  `queueMicrotask`, recovery after a throw.
+- `tests/cases/es6_robustness.js`: IteratorClose on adder errors in
+  `Map`/`Set` and `constructor.resolve` errors in `Promise.all/race`, plus
+  cyclic-prototype rejection.
+- `tests/cases/es6_coverage.js`: combined ES2015–ES2017 checks for
+  Symbol/Math/Reflect/Map.clear/weak constructors/Array.from close,
+  forEach mutation, Object.entries with a deleting getter, ownKeys order,
+  `y` RegExp and Promise thenable/reject.
+- `tests/cases/es6_number_math.js`: all Number statics and Math
+  trunc/sign/cbrt/clz32/fround/imul/hypot/expm1/log1p/log2/log10/acosh/
+  asinh/atanh/cosh/sinh/tanh, including NaN/Infinity/±0.
+- `tests/cases/es6_string_es2015.js`: includes/startsWith/endsWith with
+  positions, repeat 0/errors, codePointAt surrogate/negative,
+  padStart/padEnd and String.raw (tagged/array-like/error).
+- `tests/cases/es6_array_es2015.js`: includes NaN/fromIndex, find/findIndex
+  with thisArg/holes, fill/copyWithin negative indices, from
+  array-like/iterator/map/thisArg, of, keys/values/entries and extracted next.
+- `tests/cases/es6_object_symbol_reflect.js`: Object is/assign/symbols/
+  values/entries/descriptors/setPrototypeOf (primitive/cycle), Symbol
+  description/toString/valueOf/keyFor/well-known and all Reflect methods.
+- `tests/cases/es6_collections_extra.js`: Map/Set constructors, clear,
+  order, SameValueZero, forEach/iterators, WeakMap/WeakSet constructors,
+  primitive-key errors and toStringTag.
+- `tests/cases/es6_promise_extra.js`: thenable/getter/executor throw,
+  self-cycle, all/race reject/non-iterable, then pass-through and microtask
+  ordering.
+- `tests/cases/es6_syntax_regexp.js`: 0b/0o, `\u{...}`, identifier
+  `\u0061`, `**`/`**=`, RegExp `y`/flags/sticky/exec and syntax errors.
+- `tests/gc_test.lpr`: weak pruning — WeakMap keys and WeakSet values are
+  freed after external references are dropped.
+
+**Limitations.**
+
+- `WeakMap`/`WeakSet` use simplified ephemeron semantics: WeakMap values are
+  retained while the collection itself is alive, not only while the key is.
+- Symbol values are never collected: the property map stores only the internal
+  string key, otherwise `getOwnPropertySymbols`/`Reflect.ownKeys` would lose
+  identity. The `Symbol.for` registry is also a GC root.
+- Promise/`queueMicrotask` microtasks run at engine idle boundaries: at the end
+  of `Evaluate`/`ExecuteFile` and after `ProcessDeferred` callbacks. Timers are
+  still pumped by the host; the CLI/REPL do not pump them.
+- `Promise` supports thenable/internal-promise assimilation, but
+  unhandled-rejection diagnostics are minimal (last error in `LastError`).
+- `Symbol.toPrimitive` receives `string`/`number`/`default` hints;
+  `Symbol.hasInstance` and `Symbol.toStringTag` are honored by built-in paths.
+- `Symbol.match/replace/search/split/species/isConcatSpreadable/unscopables`
+  are exposed as well-known symbols, but String/Array do not yet invoke the
+  corresponding methods through them; tests cover existence/identity.
+- `String.prototype.normalize` and the full Unicode RegExp `u` mode are not included.
+
+**Robustness after the ES2015 Test262 run (2026-12-18).**
+
+- `Map`/`Set`/`WeakMap`/`WeakSet` constructors call the prototype `set`/`add`;
+  on an abrupt adder completion they close the iterator via
+  `TJSVM.IteratorCloseValue` and re-raise the original error. Without this an
+  infinite iterable with an overridden adder spun until OOM.
+- `Promise.all`/`race` invoke `constructor.resolve` and `then` (including
+  overrides), and close the iterator plus reject the result promise on error
+  instead of looping forever on `next`.
+- `TJSObject.SetPrototype` validates the chain and rejects cycles; otherwise any
+  lookup of a missing property (including uncaught-error printing) hung.
+- Collection `forEach` tolerates entry deletion/addition by the callback;
+  `Object.values/entries/getOwnPropertyDescriptors` snapshot keys and re-check
+  the descriptor, so a getter may delete a not-yet-read property safely.
+- `Array.from` computes array-like length via ES2015 ToLength and rejects
+  `> 2^32-1` with RangeError before a multi-billion iteration loop.
+
+**Conformance run and fixes (2026-12-18).**
+
+- Curated ES2015–ES2017 Test262 slice is green: 1586/1586 files, 3136/3136
+  runs; the ES5.1 slice stays 8087/8087.
+- Iterators now have real `%ArrayIteratorPrototype%`,
+  `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
+  `%SetIteratorPrototype%` with `next`, `@@iterator`, `Symbol.toStringTag`;
+  `next` validates internal slots through `this`.
+- `Map`/`Set`/`WeakMap`/`WeakSet`: prototype `Symbol.toStringTag`, Set
+  `keys === values`, `@@iterator` is the same function object as
+  `entries`/`values`; weak `get/has/delete` return `undefined`/`false` for
+  non-objects; the adder validates weak keys; forEach is correct under
+  delete/re-add.
+- Promise: `NewPromiseCapability`, `constructor.resolve`, species-constructor
+  in `then`, capability resolve/reject, correct built-in names/lengths,
+  `catch` via `Invoke(this, "then")`, rejection for a throwing `then` getter,
+  `all/race` without spurious IteratorClose.
+- Parser/compiler/VM: `get()`/`set()` as ordinary method names, computed
+  accessors in object literals; hoisted function declarations capture
+  top-level/block `let/const`; `super()` returns the parent object (including
+  built-in Promise); template substitution uses abstract ToString (string
+  hint) and throws TypeError for Symbol.
+- RegExp: `source/global/ignoreCase/multiline/sticky` are prototype accessors;
+  only `lastIndex` is own; `flags` reads properties via Get/ToBoolean;
+  `sticky` distinguishes RegExp.prototype from foreign objects.
+- Math/exponentiation/Array: IEEE `±0/±Infinity/NaN`, JS-compatible `**`/
+  `Math.pow`, ToLength/ArrayCreate, generic Array methods on primitives,
+  fill/copyWithin with undefined end and holes, Array.from/of with a custom
+  constructor and IteratorClose.
+- Symbol: `Object(Symbol)` wrapper, `description/toString/valueOf`,
+  `Symbol.prototype[@@toPrimitive]`, `isConstructor`, ToString(Symbol) throws
+  TypeError in string contexts.
+
+**Rules.** All new collections are `TList` descendants; no generics or dynamic
+arrays. New well-known symbols/registries are fields of `TJSHeap` and
+`TJSEngine`, with no global mutable state.
+
 ## 16. CLI
 
 ```
@@ -2287,6 +2491,11 @@ JScript -h | --help
 - [x] Bindings performance: per-heap `TJSNameTable`/`NameId`, sorted-index,
   `ResolveBindingEx`, Reference cache, `ParamNameIds`; benchmark
   `bench_bindings`, see §15.48. ES5.1 Test262 remains green (round25).
+- [x] M59. ES2015–ES2017 static/prototype methods, `0b/0o`, RegExp `y`,
+  `Symbol.toPrimitive/toStringTag/hasInstance`, `**`, `Object.values/entries`,
+  `padStart/padEnd`, `includes`; see §15.55.
+- [x] M60. `Map`/`Set`/`WeakMap`/`WeakSet` and weak pruning in GC; see §15.55.
+- [x] M61. `Promise`/`queueMicrotask` and the microtask queue; see §15.55.
 
 Completion criterion for each milestone: `./compile.sh` without errors and `./tests/run_tests.sh` green.
 
@@ -2665,10 +2874,33 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   binary `JScript` (`JScript.lpr`, `./JScript`) were kept for compatibility,
   and the documentation was updated without renaming artifacts.
 
-## 22. Current implementation state (updated 2026-12-14)
+- 2026-12-18 — M59–M61 implemented (ES2015–ES2017 without major
+  refactoring): `0b/0o`, `**`/`**=`, Number/Math/String/Array/Object/Symbol/
+  Reflect statics, well-known symbols, RegExp `y`, `Map`/`Set`/`WeakMap`/
+  `WeakSet` with weak pruning, `Promise`/`queueMicrotask` with a per-engine
+  microtask queue. Added `jscollections.pas`, `jspromise.pas`, tests
+  `es6_builtins_1/2`, `collections_es6`, `promise_es6`; `gc_test` covers weak
+  pruning. `./compile.sh`, `./tests/run_tests.sh` and ES5.1 Test262 are green
+  (8087/8087, 15269/15269). The backlog of large features is in
+  `docs/FUTURE_ES_FEATURES.md`; the RU/EN forum note is
+  `docs/FORUM_NOTE_ES6.md`.
+- 2026-12-18 — Complete own-test coverage of implemented M59–M61: Number/Math,
+  String, Array, Object/Symbol/Reflect, collections, Promise, syntax/RegExp,
+  plus robustness/coverage and GC weak pruning for WeakMap/WeakSet. Fixed along
+  the way: `Symbol().description` (undefined), `Object.setPrototypeOf` on a
+  primitive, `Reflect.defineProperty` returning false instead of TypeError,
+  Promise rejection for a throwing `then` getter/non-iterable all/race argument,
+  `[object Symbol]`, and IteratorClose in `Array.from`.
+
+## 22. Current implementation state (updated 2026-12-18)
 
 Implemented and covered by tests (`tests/run_tests.sh`):
 
+- ES2015–ES2017 without major refactoring (M59–M61): `0b/0o`, `**`/`**=`,
+  Number/Math/String/Array/Object/Reflect/Symbol statics, well-known symbols,
+  RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`;
+  verified by `es6_builtins_1.js`, `es6_builtins_2.js`, `collections_es6.js`,
+  `promise_es6.js`, `gc_test`; see §15.55.
 - Template literals: interpolation, raw/cooked, nested, tagged templates with
   `strings.raw` and frozen arrays; verified by `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: queue under a critical section,
@@ -2817,6 +3049,15 @@ Known limitations:
   and freed at `Evaluate`/GC boundaries; bound functions are traced.
 - Primitive memory is reused via a limited free-list; large
   strings are freed when they enter the free-list.
+- `WeakMap`/`WeakSet` use simplified ephemeron semantics: WeakMap values are
+  retained while the collection itself is alive, not only while the key is.
+- Symbol values are never collected: the property map stores the internal
+  string key, otherwise identity would be lost in
+  `getOwnPropertySymbols`/`Reflect.ownKeys`. The `Symbol.for` registry is also
+  a GC root.
+- Promise/`queueMicrotask` microtasks run at the end of
+  `Evaluate`/`ExecuteFile` and after `ProcessDeferred` callbacks; timers still
+  require `ProcessDeferred`. Unhandled-rejection diagnostics are minimal.
 - Binding performance has been optimized: `NameId`, incremental
   sorted-index, unified lookup and Reference cache (see
   `docs/BINDING_LOOKUP_PERFORMANCE.md`). Direct binding stores (§15.48),
@@ -2951,15 +3192,22 @@ embedding, not by code volume.
   implemented (§15.54), but interruption of catastrophic RegExp by
   budget, fuzzing and differential tests against Node for the supported
   subset remain; verify combinations of MemoryLimit with deferred/worker.
-- **[ ] 5. ES6 conformance.** Run the supported ES2015 subset
-  through Test262, not only through own tests; record the
-  list of exceptions and do not consider it full ES2015.
+- **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
+  ES2015–ES2017 slice: **1586/1586 files, 3136/3136 runs** (sloppy/strict,
+  harness, `report-es2015.json`). Unsupported features (generators/async/
+  modules, typed arrays, Proxy, BigInt, Intl, full RegExp `u`, WeakRef;
+  ES2020+ `Promise.allSettled/any` and symbols-as-weakmap-keys) are excluded
+  during selection and reported, not treated as failures of the implemented
+  subset. M59–M61 regressions are covered by `es6_builtins_1/2`,
+  `collections_es6`, `promise_es6`, `es6_coverage`, `es6_robustness`,
+  `gc_test`.
 - **[ ] 6. Tooling.** DAP/remote debugging, source maps, profiler,
   heap snapshot, `console`; without this the engine is inconvenient for application
   developers.
-- **[ ] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet`,
-  `Promise`/`queueMicrotask`, then modules/generators — only with
-  confirmed need. Do not try to catch up with all of ES2020.
+- **[x] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet` and
+  `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55). Modules/
+  generators, `async/await` and `Proxy` remain a separate large stage; do not
+  try to catch up with all of ES2020.
 
 Rule for this section: an item is moved to `[x]` only after
 verification in a clean environment and updating README/manual.

@@ -117,6 +117,8 @@ type
     function ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
     function FunctionParamLength(AFunction: TJSFunctionNode): Integer;
     procedure EmitPrologue(ABody: TJSNodeList);
+    procedure EmitVarDeclarations(ABody: TJSNodeList);
+    procedure EmitFunctionHoists(ABody: TJSNodeList);
     procedure CompileStatements(ABody: TJSNodeList);
     procedure CompileStatement(ANode: TJSNode);
     procedure CollectLexicalDecls(ABody: TJSNodeList; ANames: TJSNameList);
@@ -1250,7 +1252,30 @@ end;
 // EN: declarations; order follows ES5.
 // EN: Hoisting prologue: first declares all vars (undefined), then creates and stores function
 // EN: declarations; order follows ES5.
-procedure TJSCompiler.EmitPrologue(ABody: TJSNodeList);
+procedure TJSCompiler.EmitVarDeclarations(ABody: TJSNodeList);
+var
+  Names: TJSNameList;
+  Funcs: TList;
+  I: Integer;
+begin
+  if FProto.UseLocalSlots then
+    Exit;
+  Names := TJSNameList.Create;
+  Funcs := TList.Create;
+  try
+    for I := 0 to ABody.Count - 1 do
+      Self.CollectHoists(ABody.NodeAt(I), Names, Funcs);
+    for I := 0 to Names.Count - 1 do
+      Emit(opDeclareVar, AddName(Names.NameAt(I)));
+  finally
+    for I := 0 to Names.Count - 1 do
+      TJSNameEntry(Names[I]).Free;
+    Names.Free;
+    Funcs.Free;
+  end;
+end;
+
+procedure TJSCompiler.EmitFunctionHoists(ABody: TJSNodeList);
 var
   Names: TJSNameList;
   Funcs: TList;
@@ -1265,8 +1290,10 @@ begin
   try
     for I := 0 to ABody.Count - 1 do
       Self.CollectHoists(ABody.NodeAt(I), Names, Funcs);
-    for I := 0 to Names.Count - 1 do
-      Emit(opDeclareVar, AddName(Names.NameAt(I)));
+    // Hoisted closures создаются уже внутри lexical scope, чтобы захватить
+    // top-level/block let/const.
+    // EN: Hoisted closures are created inside the lexical scope to capture
+    // EN: top-level/block let/const.
     for I := 0 to Funcs.Count - 1 do
     begin
       Fn := TJSFunctionNode(Funcs[I]);
@@ -1282,6 +1309,12 @@ begin
     Names.Free;
     Funcs.Free;
   end;
+end;
+
+procedure TJSCompiler.EmitPrologue(ABody: TJSNodeList);
+begin
+  EmitVarDeclarations(ABody);
+  EmitFunctionHoists(ABody);
 end;
 
 // Компилирует программу в верхнеуровневый прототип; completion value —
@@ -1302,8 +1335,9 @@ begin
   FHeap.NoteAllocation;
   FProto.SourceName := FSourceName;
   FProto.Chunk.MarkLine(0, 1, 1);
-  Self.EmitPrologue(AProgram.Body);
+  Self.EmitVarDeclarations(AProgram.Body);
   UsedScope := Self.BeginLexicalScope(AProgram.Body);
+  Self.EmitFunctionHoists(AProgram.Body);
   if (AProgram.Body.Count > 0) and
     (AProgram.Body.NodeAt(AProgram.Body.Count - 1).Kind = nkExpressionStatement) then
   begin
@@ -1436,8 +1470,9 @@ begin
     end;
     if not Simple then
       C.EmitParameterInitializers(AFunction);
-    C.EmitPrologue(Body.Body);
+    C.EmitVarDeclarations(Body.Body);
     UsedScope := C.BeginLexicalScope(Body.Body);
+    C.EmitFunctionHoists(Body.Body);
     C.CompileStatements(Body.Body);
     C.Emit(opLoadUndefined);
     C.EndLexicalScope(UsedScope);
@@ -2018,6 +2053,7 @@ begin
   else if AOp = '*' then Result := opMul
   else if AOp = '/' then Result := opDiv
   else if AOp = '%' then Result := opMod
+  else if AOp = '**' then Result := opPow
   else if AOp = '&' then Result := opBitAnd
   else if AOp = '|' then Result := opBitOr
   else if AOp = '^' then Result := opBitXor
@@ -2045,6 +2081,7 @@ begin
   else if AOp = '*=' then Result := opMul
   else if AOp = '/=' then Result := opDiv
   else if AOp = '%=' then Result := opMod
+  else if AOp = '**=' then Result := opPow
   else if AOp = '&=' then Result := opBitAnd
   else if AOp = '|=' then Result := opBitOr
   else if AOp = '^=' then Result := opBitXor
@@ -2123,11 +2160,12 @@ begin
         Emit(opLoadConst, AddValue(FHeap.NewString(Tpl.Quasis.PartAt(0).Text)));
         for I := 0 to Tpl.Expressions.Count - 1 do
         begin
-          // (acc + (expr + quasi)) гарантирует ToString для каждого значения.
-          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
-          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
-          // EN: (acc + (expr + quasi)) guarantees ToString for each value.
+          // Template substitution использует абстрактный ToString (hint string),
+          // а не ToPrimitive(default) обычного `+`.
+          // EN: Template substitution uses abstract ToString (string hint), not
+          // EN: the ToPrimitive(default) of ordinary `+`.
           Self.CompileExpression(Tpl.Expressions.NodeAt(I));
+          Emit(opToString);
           Emit(opLoadConst, AddValue(FHeap.NewString(
             Tpl.Quasis.PartAt(I + 1).Text)));
           Emit(opAdd);
@@ -2248,11 +2286,20 @@ begin
             Emit(opInitPropDyn);
             Emit(opPop);
           end
+          else if P.KeyExpr <> nil then
+          begin
+            // Computed accessor: [Obj, Key, Fn] -> define_getter_dyn/setter_dyn.
+            // EN: Computed accessor: [Obj, Key, Fn] -> define_getter_dyn/setter_dyn.
+            Emit(opDup);
+            Self.CompileExpression(P.KeyExpr);
+            Self.CompileExpression(P.Value);
+            if P.ObjKind = opkGet then
+              Emit(opDefineGetterDyn)
+            else
+              Emit(opDefineSetterDyn);
+          end
           else
           begin
-            if P.KeyExpr <> nil then
-              raise EJSCompileError.Create('computed accessors are not supported',
-                P.Line, P.Column);
             Emit(opDup);
             Self.CompileExpression(P.Value);
             if P.ObjKind = opkGet then

@@ -4,7 +4,8 @@ unit jsbuiltins;
 { jsbuiltins — базовые встроенные объекты и прототипы.
   Назначение: создаёт Object.prototype, Function.prototype, Array.prototype,
   конструкторы Object/Array/Function/Error и минимальные методы (toString,
-  valueOf, hasOwnProperty, generic push/pop/join, isArray, print).
+  valueOf, hasOwnProperty, generic push/pop/join, isArray, print);
+  Object.prototype.toString учитывает Symbol.toStringTag.
   Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
   чтобы все функции наследовали call/apply/toString.
@@ -17,7 +18,8 @@ unit jsbuiltins;
   EN: jsbuiltins — base built-in objects and prototypes.
   Purpose: creates Object.prototype, Function.prototype, Array.prototype,
   Object/Array/Function/Error constructors and minimal methods (toString,
-  valueOf, hasOwnProperty, generic push/pop/join, isArray, print).
+  valueOf, hasOwnProperty, generic push/pop/join, isArray, print);
+  Object.prototype.toString honors Symbol.toStringTag.
   Design: TJSBuiltins receives heap/global/env and creates native closure
   functions; order matters: Function.prototype is created before Object methods so
   all functions inherit call/apply/toString.
@@ -259,6 +261,8 @@ begin
     Exit(FHeap.NewNumberObject(AValue.NumberValue));
   if AValue.IsBoolean then
     Exit(FHeap.NewBooleanObject(AValue.BoolValue));
+  if AValue.IsSymbol then
+    Exit(FHeap.NewSymbolObject(AValue));
   raise EJSThrow.Create('TypeError: cannot convert null or undefined to object',
     nil, 0, 0);
 end;
@@ -279,14 +283,26 @@ begin
     Exit(FHeap.NewNumberObject(V.NumberValue));
   if V.IsBoolean then
     Exit(FHeap.NewBooleanObject(V.BoolValue));
+  if V.IsSymbol then
+    Exit(FHeap.NewSymbolObject(V));
   Result := FHeap.NewObject(FHeap.ObjectPrototype);
 end;
 
 function TJSBuiltins.ObjectToString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Tag: TJSValue;
 begin
   if AThis.IsObject then
-    Result := FHeap.NewString('[object ' + TJSObject(AThis).ClassName + ']')
+  begin
+    // ES2015 Symbol.toStringTag переопределяет класс объекта для тега.
+    // EN: ES2015 Symbol.toStringTag overrides the object class in the tag.
+    Tag := TJSObject(AThis).Get(FHeap.SymbolToStringTag.StringValue);
+    if Tag.IsString then
+      Result := FHeap.NewString('[object ' + Tag.StringValue + ']')
+    else
+      Result := FHeap.NewString('[object ' + TJSObject(AThis).ClassName + ']');
+  end
   else if AThis.IsNull then
     Result := FHeap.NewString('[object Null]')
   else if AThis.IsUndefined then
@@ -297,6 +313,8 @@ begin
     Result := FHeap.NewString('[object String]')
   else if AThis.IsBoolean then
     Result := FHeap.NewString('[object Boolean]')
+  else if AThis.IsSymbol then
+    Result := FHeap.NewString('[object Symbol]')
   else
     Result := FHeap.NewString('[object Object]');
 end;
@@ -314,18 +332,20 @@ function TJSBuiltins.HasOwnProperty(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Obj: TJSObject;
+  Key: UnicodeString;
 begin
   Obj := ToObjectValue(AThis);
   if AArgs.Count > 0 then
   begin
+    // PropertyKey сохраняет identity Symbol-ключей.
+    // EN: PropertyKey preserves Symbol key identity.
+    Key := AArgs.ValueAt(0).PropertyKey;
     // length массива — собственное экзотическое свойство, не хранится в карте.
     // EN: Array length is an own exotic property, not stored in the property map.
-    if (Obj is TJSArray) and Obj.IsArrayObject and
-      (AArgs.ValueAt(0).ToString = 'length') then
+    if (Obj is TJSArray) and Obj.IsArrayObject and (Key = 'length') then
       Result := FHeap.TrueValue
     else
-      Result := FHeap.NewBoolean(Obj.GetOwnProperty(
-        AArgs.ValueAt(0).ToString) <> nil);
+      Result := FHeap.NewBoolean(Obj.GetOwnProperty(Key) <> nil);
   end
   else
     Result := FHeap.FalseValue;
@@ -358,7 +378,7 @@ begin
   Obj := ToObjectValue(AThis);
   if AArgs.Count > 0 then
   begin
-    P := Obj.GetOwnProperty(AArgs.ValueAt(0).ToString);
+    P := Obj.GetOwnProperty(AArgs.ValueAt(0).PropertyKey);
     Result := FHeap.NewBoolean((P <> nil) and P.Enumerable);
   end
   else

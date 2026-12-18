@@ -1,0 +1,21 @@
+bin 10 15 15 8
+cpesc 2 A 2
+ident 7
+cpiter 😀|a|
+pow 512 64 0.5 4 1 0 1.4142135623730951
+powassign 8
+unary true
+badpow true
+binbad true
+octbad true
+exec a! ! 3
+execfail null 0
+globalexec 1 2
+gyfail true 2
+gyok true 1
+flags gy yg
+props true false false a /a/y
+dup true
+nonregex false i
+flagsprim true
+stickyprim true

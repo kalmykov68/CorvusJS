@@ -114,6 +114,7 @@ type
     function ParseShiftExpression: TJSNode;
     function ParseAdditiveExpression: TJSNode;
     function ParseMultiplicativeExpression: TJSNode;
+    function ParseExponentiationExpression: TJSNode;
     function ParseUnaryExpression: TJSNode;
     function ParsePostfixExpression: TJSNode;
     function ParseLeftHandSideExpression: TJSNode;
@@ -1496,7 +1497,8 @@ end;
 function TJSParser.IsAssignmentOperator(const AText: UnicodeString): Boolean;
 begin
   Result := (AText = '=') or (AText = '+=') or (AText = '-=') or
-    (AText = '*=') or (AText = '/=') or (AText = '%=') or (AText = '<<=') or
+    (AText = '*=') or (AText = '/=') or (AText = '%=') or (AText = '**=') or
+    (AText = '<<=') or
     (AText = '>>=') or (AText = '>>>=') or (AText = '&=') or (AText = '|=') or
     (AText = '^=');
 end;
@@ -1841,7 +1843,7 @@ var
   Left, Right: TJSNode;
   Op: UnicodeString;
 begin
-  Left := ParseUnaryExpression;
+  Left := ParseExponentiationExpression;
   while (FCurrent.Kind = tkPunctuator) and
     ((FCurrent.Text = '*') or (FCurrent.Text = '/') or
      (FCurrent.Text = '%')) do
@@ -1850,10 +1852,42 @@ begin
     C := FCurrent.Column;
     Op := FCurrent.Text;
     Advance;
-    Right := ParseUnaryExpression;
+    Right := ParseExponentiationExpression;
     Left := Track(TJSBinaryExpression.Create(L, C, Op, Left, Right));
   end;
   Result := Left;
+end;
+
+// ES2016 `**` право-ассоциативен и связывает сильнее умножения. Унарный
+// оператор слева (`-2 ** 2`) по спецификации является SyntaxError; справа
+// (`2 ** -2`) допустим.
+// EN: ES2016 `**` is right-associative and binds tighter than multiplication.
+// EN: A unary operator on the left (`-2 ** 2`) is a SyntaxError per spec;
+// EN: on the right (`2 ** -2`) it is allowed.
+function TJSParser.ParseExponentiationExpression: TJSNode;
+var
+  L, C: Integer;
+  Left, Right: TJSNode;
+  U: TJSUnaryExpression;
+begin
+  L := FCurrent.Line;
+  C := FCurrent.Column;
+  Left := ParseUnaryExpression;
+  if (FCurrent.Kind = tkPunctuator) and (FCurrent.Text = '**') then
+  begin
+    if (Left is TJSUnaryExpression) and (not Left.Parenthesized) then
+    begin
+      U := TJSUnaryExpression(Left);
+      if (U.Op = '+') or (U.Op = '-') or (U.Op = '~') or (U.Op = '!') or
+        (U.Op = 'delete') or (U.Op = 'void') or (U.Op = 'typeof') then
+        ErrorAt('unary operator is not allowed on the left of **', L, C);
+    end;
+    Advance;
+    Right := Self.ParseExponentiationExpression;
+    Result := Track(TJSBinaryExpression.Create(L, C, '**', Left, Right));
+  end
+  else
+    Result := Left;
 end;
 
 function TJSParser.ParseUnaryExpression: TJSNode;
@@ -2349,7 +2383,8 @@ begin
     begin
       Peek := PeekToken;
       if not ((Peek.Kind = tkPunctuator) and
-        ((Peek.Text = ':') or (Peek.Text = ',') or (Peek.Text = '}'))) then
+        ((Peek.Text = ':') or (Peek.Text = ',') or (Peek.Text = '}') or
+         (Peek.Text = '('))) then
       begin
         IsAccessor := True;
         AccessorKind := FCurrent.Text;
@@ -2358,9 +2393,16 @@ begin
     if IsAccessor then
     begin
       Advance;
+      KeyExpr := nil;
       if IsPunct('[') then
-        Error('computed accessors are not supported');
-      KeyName := ParsePropertyName;
+      begin
+        Advance;
+        KeyExpr := ParseExpression;
+        ExpectPunct(']');
+        KeyName := '';
+      end
+      else
+        KeyName := ParsePropertyName;
       Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(KL, KC, '',
         False)));
       ExpectPunct('(');
@@ -2381,10 +2423,10 @@ begin
       ParseFunctionBody(Fn);
       if AccessorKind = 'get' then
         Prop := TJSPropertyNode(Track(TJSPropertyNode.Create(KL, KC, KeyName,
-          opkGet, Fn)))
+          opkGet, Fn, KeyExpr)))
       else
         Prop := TJSPropertyNode(Track(TJSPropertyNode.Create(KL, KC, KeyName,
-          opkSet, Fn)));
+          opkSet, Fn, KeyExpr)));
     end
     else
     begin

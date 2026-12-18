@@ -161,6 +161,13 @@ begin
     Check(E.ProcessDeferred = 1, 'queued callback survives GC');
     Check(E.GetGlobal('seq').ToString = 'abcig', 'GC root sequence');
 
+    E.Evaluate('var mseq=""; function defMicro(){ mseq += "d";' +
+      ' queueMicrotask(function(){ mseq += "m"; }); }', 'micro-deferred');
+    PostOne(E, E.GetGlobal('defMicro'), Undef, '');
+    E.ProcessDeferred;
+    Check(E.GetGlobal('mseq').ToString = 'dm',
+      'microtasks drained after ProcessDeferred callback');
+
     E.RegisterFunction('deferredError', @Probe.ErrorCallback, nil);
     PostOne(E, E.GetGlobal('deferredError'), Undef, 'e');
     Check(E.ProcessDeferred = 1, 'error callback processed');

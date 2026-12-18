@@ -1,0 +1,15 @@
+incl true false true true false true false
+find undefined -1 0
+findthis 2
+fill1 0,0,0 1,0,0 1,0,0 0,0,3 1,2,3
+copy 3,4,3,4 1,3,4,4 1,2,1,2 2,3,3,4
+from a,,c 1,2 1 😀
+fromthis 5
+of 0 1 1,2,3
+from-null true
+from-map true
+iter1 10 20 true
+iter2 0 1 true
+iter3 0 10 true
+iter4 1
+itersym true

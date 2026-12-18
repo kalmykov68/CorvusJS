@@ -8,7 +8,8 @@ unit jslexer;
   и Unicode-пробелов; таблица ключевых слов создаётся на экземпляр лексера
   (нет глобального изменяемого состояния); regexp-литерал распознаётся по
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
-  флаг NewlineBefore используется для ASI.
+  флаг NewlineBefore используется для ASI. Поддерживаются ES2015-литералы
+  0b/0o, code point escapes \u{...} и пунктуатор **.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
@@ -579,6 +580,7 @@ end;
 procedure TJSLexer.ScanNumber(AToken: TToken);
 var
   Start, IntStart, D, P, E, Dot, First, Exp10: Integer;
+  Base, Digit: Integer;
   C: WideChar;
   Mant, ExpText, Sig: UnicodeString;
   Value: Double;
@@ -605,6 +607,44 @@ begin
     end;
     if not HasDigits then
       Error('invalid hexadecimal literal');
+    if JSIsIdentifierPart(PeekChar(0)) then
+      Error('invalid character after number');
+    AToken.Kind := tkNumber;
+    AToken.NumberValue := Value;
+    AToken.Text := Copy(FSource, Start, FIndex - Start);
+    Exit;
+  end;
+  // ES2015 binary/octal integer literals: 0b1010 / 0o755. Дробная часть и
+  // экспонента для них запрещены, как и для 0x.
+  // EN: ES2015 binary/octal integer literals: 0b1010 / 0o755. Fractions and
+  // EN: exponents are not allowed, same as for 0x.
+  if (PeekChar(0) = '0') and
+    ((PeekChar(1) = 'b') or (PeekChar(1) = 'B') or
+     (PeekChar(1) = 'o') or (PeekChar(1) = 'O')) then
+  begin
+    if (PeekChar(1) = 'b') or (PeekChar(1) = 'B') then
+      Base := 2
+    else
+      Base := 8;
+    AdvanceChar;
+    AdvanceChar;
+    Value := 0;
+    HasDigits := False;
+    while FIndex <= FLength do
+    begin
+      C := PeekChar(0);
+      if (C >= '0') and (C <= '9') then
+        Digit := Ord(C) - Ord('0')
+      else
+        Break;
+      if Digit >= Base then
+        Break;
+      Value := Value * Base + Digit;
+      HasDigits := True;
+      AdvanceChar;
+    end;
+    if not HasDigits then
+      Error('invalid binary/octal literal');
     if JSIsIdentifierPart(PeekChar(0)) then
       Error('invalid character after number');
     AToken.Kind := tkNumber;
@@ -872,7 +912,7 @@ var
   C: WideChar;
   InClass: Boolean;
   I: Integer;
-  SeenG, SeenI, SeenM: Boolean;
+  SeenG, SeenI, SeenM, SeenY: Boolean;
 begin
   AdvanceChar;
   Pattern := '';
@@ -912,7 +952,7 @@ begin
   while (FIndex <= FLength) and JSIsIdentifierPart(PeekChar(0)) do
   begin
     C := PeekChar(0);
-    if not (C in ['g', 'i', 'm']) then
+    if not (C in ['g', 'i', 'm', 'y']) then
       Error('invalid regular expression flag');
     Flags := Flags + C;
     AdvanceChar;
@@ -920,6 +960,7 @@ begin
   SeenG := False;
   SeenI := False;
   SeenM := False;
+  SeenY := False;
   for I := 1 to Length(Flags) do
   begin
     case Flags[I] of
@@ -940,6 +981,12 @@ begin
           if SeenM then
             Error('duplicate regular expression flag');
           SeenM := True;
+        end;
+      'y':
+        begin
+          if SeenY then
+            Error('duplicate regular expression flag');
+          SeenY := True;
         end;
     end;
   end;
@@ -1255,7 +1302,11 @@ begin
       else
         TakeOne;
     '*':
-      if N = '=' then
+      if (N = '*') and (N2 = '=') then
+        TakeThree
+      else if N = '*' then
+        TakeTwo
+      else if N = '=' then
         TakeTwo
       else
         TakeOne;

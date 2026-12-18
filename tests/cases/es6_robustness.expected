@@ -1,0 +1,5 @@
+map map-stop 1
+set set-stop 1
+all 1
+race 1
+cycle true

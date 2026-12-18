@@ -1,0 +1,11 @@
+bin 10 oct 493
+num true false true false
+int true false true false
+consts 9007199254740991 -9007199254740991
+parse 16 1.5
+math -1 -1 3 31 8 5
+math2 3 2 0 0 1
+str true true true abab
+cp 128512 65
+pad 005 500
+raw a\n1b

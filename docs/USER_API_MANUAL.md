@@ -21,11 +21,30 @@
   ToUint32 length/apply/split, точные `toFixed/toPrecision`, sort/Date
   validation;
 - `Symbol`/iterator protocol, `for...of`, template literals (включая tagged
-  templates и `strings.raw`).
+  templates и `strings.raw`), well-known символы (`toPrimitive`, `toStringTag`,
+  `hasInstance`, `match/replace/search/split`, `species`, ...);
+- `Map`/`Set`/`WeakMap`/`WeakSet` (weak-ключи чистятся GC; конструктор
+  вызывает `set`/`add` и закрывает итератор при их ошибке; `WeakMap/WeakSet
+  get/has/delete` для не-объектов дают `undefined`/`false`, а `set/add`
+  требуют объект);
+- `Promise`/`queueMicrotask` (then/catch, `resolve/reject/all/race`,
+  thenable-ассимиляция; `all/race` закрывают итератор при ошибке
+  `constructor.resolve`/`then`);
+- `Object.setPrototypeOf`/`Reflect.setPrototypeOf` отклоняют циклическую
+  prototype-цепочку (`TypeError`);
+- `Reflect` (`get/set/has/ownKeys/defineProperty/apply/construct` и др.);
+- ES2015–ES2017 statics и методы: `Number.isFinite/isNaN/isInteger/
+  isSafeInteger/parseInt/parseFloat`, `Math.trunc/sign/cbrt/...`, `Array.from/
+  of/find/findIndex/fill/copyWithin/entries/keys/values/includes`,
+  `Object.is/assign/setPrototypeOf/getOwnPropertySymbols/values/entries/
+  getOwnPropertyDescriptors`, `String.includes/startsWith/endsWith/repeat/
+  codePointAt/padStart/padEnd`, `String.raw`;
+- `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
 Пока **не реализованы**: `import/export`, генераторы, `async/await`,
-`Promise`, `Map`/`Set`/`WeakMap`/`WeakSet`, typed arrays, `Proxy`/`Reflect`,
-`BigInt`, `Intl`, полноценные модули и worker-потоки.
+typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, полный
+Unicode-режим RegExp `u`, `WeakRef`/`FinalizationRegistry`, полноценные
+модули и worker-потоки. Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Быстрый старт
 
@@ -467,6 +486,11 @@ property DeferredErrorCount: Int64;
 - Установлены глобальные JS-функции `setTimeout(callback, delay, ...args)`,
   `setInterval(...)`, `clearTimeout(token)`, `clearInterval(token)`; token —
   число. Как и Pascal API, они срабатывают только через `ProcessDeferred`.
+- `Promise`/`queueMicrotask` используют отдельную per-engine очередь
+  микрозадач. Движок опустошает её автоматически в конце
+  `Evaluate`/`ExecuteFile` и после callback-ов `ProcessDeferred`; host не
+  обязан её прокручивать. Таймеры при этом по-прежнему требуют
+  `ProcessDeferred`.
 - `ProcessDeferred` нельзя вызывать при активных фреймах/нативном вызове или
   исключении: будет `EInvalidOp`.
 - `PostMessage(callback, data)` эквивалентен отложенному вызову с одним
@@ -1365,3 +1389,15 @@ symlink-проверка не реализована. Глобальных `requ
   ограничения; дробный `Number.toString` для radix ≠ 10 является
   implementation-defined и ограничен 32 разрядами; `Date.parse` не принимает
   расширенные/сокращённые non-ES5 ISO-формы.
+- `WeakMap`/`WeakSet` используют упрощённую ephemeron-семантику: значения
+  `WeakMap` удерживаются, пока жива сама коллекция, а не только ключ.
+- Symbol-значения не собираются GC: property map хранит внутренний строковый
+  ключ, поэтому иначе терялась бы identity в `getOwnPropertySymbols`/
+  `Reflect.ownKeys`. `Symbol.for`-реестр также является GC-корнем.
+- `Symbol.match/replace/search/split/species/isConcatSpreadable/unscopables`
+  доступны как well-known символы, но `String`/`Array` пока не вызывают через
+  них соответствующие методы (проверяется наличие/identity).
+- `Promise` не ведёт полноценную диагностику unhandled rejection: последняя
+  ошибка доступна через `LastError`. Генераторы, `async/await`, модули,
+  `Proxy`, `normalize`, typed arrays и полный RegExp `u` остаются вне
+  текущего подмножества.
