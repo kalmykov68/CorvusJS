@@ -6,7 +6,7 @@ Status: **thirteenth measurement** (after direct stores, `PropertyKey`, lazy
 `arguments`, frame-level SEH, direct `TList`, inline decoding,
 `TJSValueStack`, line hint, dense Array, superinstructions, frame slots and
 fused slot opcodes), not a full comparative benchmark suite.
-The PasJS row was updated after the memory limit; external engines are from
+The CorvusJS row was updated after the memory limit; external engines are from
 the last stable full run (the machine throttled noticeably during repeats).
 The absolute numbers here are indicative: the practical reference point is the
 application-level scenario and the gap to BESEN, not the precision of
@@ -15,7 +15,7 @@ micro-benchmarks.
 ## Environment
 
 - Linux Mint 22.1 (Ubuntu 24.04 base), x86_64.
-- FPC 3.2.2, PasJS built via `./compile.sh` (`-O1`, debug info).
+- FPC 3.2.2, CorvusJS built via `./compile.sh` (`-O1`, debug info).
 - Node.js 20.20.2 (V8, JIT) — upper bound, not an honest comparison with
   interpreters.
 - QuickJS 2021.03.27 (`qjs`, Ubuntu package).
@@ -51,7 +51,7 @@ for memory, GC pauses, startup and JIT warm-up.
 
 | Engine | loop | call | bindings | property | array | regexp |
 |---|---:|---:|---:|---:|---:|---:|
-| PasJS (FPC, O1) | 806 299 | 417 631 | 113 328 | 364 269 | 422 603 | 37 560 |
+| CorvusJS (FPC, O1) | 806 299 | 417 631 | 113 328 | 364 269 | 422 603 | 37 560 |
 | QuickJS 2021 | 40 468 480 | 21 250 048 | 2 308 096 | 9 699 328 | 20 086 784 | 681 984 |
 | Duktape 2.7 | 9 502 720 | 5 193 728 | 2 097 152 | 1 982 464 | 2 957 312 | 241 664 |
 | MuJS 1.3.3 | 6 373 376 | 5 292 032 | 800 768 | 1 703 936 | 3 022 848 | 232 542 |
@@ -62,7 +62,7 @@ BESEN is launched with the relative path `bench/bench.js`: it treats an
 absolute path as a REPL command rather than a file. The runner now always
 passes a path relative to the project root.
 
-A separate smoke check of PasJS built with `-O2` without debug info produced
+A separate smoke check of CorvusJS built with `-O2` without debug info produced
 close values (within ~10% on these micro-benchmarks), so the gap is not
 explained by build flags alone.
 
@@ -83,29 +83,29 @@ Raw output: `tmp/profile/app_bench_system.md`.
 
 | Engine | application, ticks/s |
 |---|---:|
-| PasJS (FPC, O1) | 26.1 |
+| CorvusJS (FPC, O1) | 26.1 |
 | QuickJS 2021 | 614.6 |
 | Duktape 2.7 | 207.2 |
 | MuJS 1.3.3 | 204.6 |
 | BESEN (JIT) | 87.1 |
 | Node.js 20 (V8) | 13 316.7 |
 
-Here PasJS is about 3.3× slower than BESEN, 7.9× slower than Duktape and
+Here CorvusJS is about 3.3× slower than BESEN, 7.9× slower than Duktape and
 23.6× slower than QuickJS; Node JIT is expectedly orders of magnitude faster.
 This is closer to a real load than the micro-benchmarks, but still synthetic:
 there is no file I/O, startup, large strings, network or real GC pressure.
 
 ## Interpretation
 
-- PasJS is still slower than all interpreters on basic operations:
+- CorvusJS is still slower than all interpreters on basic operations:
   approximately 5.4–18.5× relative to Duktape (worst on `bindings`, best on
   `property`).
 - The optimizations have noticeably narrowed the gap: relative to the first
-  measurement PasJS became 11.10× faster on `loop`, 13.97× on `call`, 9.78×
+  measurement CorvusJS became 11.10× faster on `loop`, 13.97× on `call`, 9.78×
   on `bindings`, 9.07× on `property`, 11.56× on `array` and 1.66× on `regexp`.
 - BESEN (also Object Pascal, with an x86-64 JIT) is about 3.5× faster than
-  PasJS on `loop`, 2.7× on `call`, 8.1× on `bindings`, 2.4× on `property`,
-  2.6× on `array`; on `regexp` PasJS is already faster.
+  CorvusJS on `loop`, 2.7× on `call`, 8.1× on `bindings`, 2.4× on `property`,
+  2.6× on `array`; on `regexp` CorvusJS is already faster.
   The presence of a JIT does not by itself guarantee a high result: BESEN is
   slower than Duktape/MuJS almost everywhere.
 - After the optimizations, the main limitations are `RunFrame`, GC/allocator,
@@ -119,7 +119,7 @@ there is no file I/O, startup, large strings, network or real GC pressure.
 - The old stable versions of QuickJS/Duktape/MuJS were chosen deliberately for
   the first slice; in subsequent measurements the versions must be pinned
   separately.
-- BESEN is a third-party LGPL project; its sources are not part of the PasJS
+- BESEN is a third-party LGPL project; its sources are not part of the CorvusJS
   release, for the benchmark it is built locally in `tmp/engines/besen`.
 
 ## Next steps

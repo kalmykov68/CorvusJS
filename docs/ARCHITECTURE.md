@@ -1,4 +1,4 @@
-# PasJS — архитектура и план
+# CorvusJS — архитектура и план
 
 ## 0. Быстрый ориентир для нового чата
 
@@ -90,7 +90,7 @@ LICENSE                    MIT
 .gitignore                 сборочные артефакты и временные каталоги
 .github/workflows/ci.yml   GitHub Actions: сборка + run_tests + smoke benchmark
 compile.sh.orig            исходный скрипт сборки (не изменять)
-compile.sh                 сборка PasJS
+compile.sh                 сборка CorvusJS
 JScript.lpi / JScript.lpr  проект Lazarus + CLI
 scripts/package_release.sh release-архив с датой, checksum и составом
 AGENTS.md                  правила проекта
@@ -139,7 +139,7 @@ tests/
 bench/
   bench.js                  ES5.1-набор: loop/call/bindings/property/array/regexp
   app_bench.js              application-level сценарий (формулы/циклы/вызовы)
-  run_compare.py            запуск на PasJS/QuickJS/Duktape/MuJS/BESEN/Node
+  run_compare.py            запуск на CorvusJS/QuickJS/Duktape/MuJS/BESEN/Node
   op_profile_report.py      анализ JS_OP_PROFILE
 docs/
   ARCHITECTURE.md           архитектура и план
@@ -2768,7 +2768,7 @@ JScript -h | --help
   Проверены `./compile.sh`, `./tests/run_tests.sh` и release-архив
   `dist/jscript-2026.12.13-linux-x86_64.tar.gz`. Добавлен кросс-движковый
   benchmark `bench/bench.js` + `bench/run_compare.py` (loop/call/bindings/
-  property/array/regexp, `ops/sec`, median по запускам); проверен на PasJS
+  property/array/regexp, `ops/sec`, median по запускам); проверен на CorvusJS
   и Node, внешние движки подхватываются при наличии. Node используется как
   JIT-верхняя граница, а не как честное сравнение с интерпретаторами.
 - 2026-12-13 — Профилирование: обнаружено загрязнение первых категорийных
@@ -2850,7 +2850,7 @@ JScript -h | --help
   `undefined` без раскрытия `TJSHeap`; README разделён на английский `README.md`
   и русский `README.ru.md`, добавлены английские копии документов `*.en.md`.
   `host_test`, `run_tests.sh` и Test262 зелёные.
-- 2026-12-14 — Проект переименован в **PasJS**; имена файлов и CLI-бинарника
+- 2026-12-18 — Проект переименован в **CorvusJS**; имена файлов и CLI-бинарника
   `JScript` (`JScript.lpr`, `./JScript`) сохранены для совместимости, документация
   обновлена без переименования артефактов.
 
@@ -3120,16 +3120,16 @@ JScript -h | --help
   проверены.
 - **[x] 2. Кросс-движковые бенчмарки.** Добавлены ES5.1-совместимый
   `bench/bench.js` и `bench/run_compare.py`: loop, call, bindings,
-  property, array, regexp; runner сам находит PasJS/QuickJS/Duktape/
+  property, array, regexp; runner сам находит CorvusJS/QuickJS/Duktape/
   MuJS/BESEN/JerryScript/Node, печатает Markdown-таблицу median-ов
   (`ops/sec`) и `--verbose` фиксирует команду и пути движков. Первый срез
-  выполнен на PasJS, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
+  выполнен на CorvusJS, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
   BESEN (commit `a9985c9`, локальная сборка FPC `-O2`, JIT) и Node
   20.20.2; отчёт, методика и ограничения —
   `docs/CROSS_ENGINE_BENCHMARKS.md`, сырой вывод —
   `tmp/bench_compare_system.md`. Node помечен как JIT-верхняя граница,
-  а не честное сравнение с интерпретаторами. PasJS ожидаемо медленнее
-  всех интерпретаторов на базовых операциях; BESEN быстрее PasJS на
+  а не честное сравнение с интерпретаторами. CorvusJS ожидаемо медленнее
+  всех интерпретаторов на базовых операциях; BESEN быстрее CorvusJS на
   `loop`/`call`/`bindings`/`property`/`array`/`regexp`, но медленнее
   Duktape/MuJS на большинстве замеров. Главные кандидаты — property
   lookup, разреженные массивы и call overhead.

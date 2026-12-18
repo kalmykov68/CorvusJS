@@ -2,7 +2,7 @@
 
 Forum discussion: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
 
-# PasJS
+# CorvusJS
 
 A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
 ES6 subset. Used as a CLI interpreter and as an embeddable engine

@@ -2,7 +2,7 @@
 
 Обсуждение на форуме: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
 
-# PasJS
+# CorvusJS
 
 Движок JavaScript на Free Pascal: база **ECMA-262 5.1** плюс реализованное
 ES6-подмножество. Используется как CLI-интерпретатор и как встраиваемый движок

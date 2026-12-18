@@ -1,8 +1,8 @@
-# PasJS: реализованные возможности ES2015–ES2017
+# CorvusJS: реализованные возможности ES2015–ES2017
 
 ## Русский
 
-В PasJS завершён этап M59–M61: движок закрыл практические возможности
+В CorvusJS завершён этап M59–M61: движок закрыл практические возможности
 ES2015–ES2017, которые не требуют крупного рефакторинга VM/компилятора.
 База по-прежнему ECMA-262 5.1; ES5.1-срез Test262 полностью зелёный
 (8087/8087 файлов, 15269/15269 запусков).
@@ -90,7 +90,7 @@ https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
 
 ## English
 
-The M59–M61 milestone is complete: PasJS now covers practical ES2015–ES2017
+The M59–M61 milestone is complete: CorvusJS now covers practical ES2015–ES2017
 features that do not require a large VM/compiler refactoring. The base is still
 ECMA-262 5.1; the ES5.1 Test262 slice is fully green (8087/8087 files,
 15269/15269 runs).

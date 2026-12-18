@@ -1,6 +1,6 @@
 > English translation of the Russian original: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-# PasJS — architecture and plan
+# CorvusJS — architecture and plan
 
 ## 0. Quick orientation for a new chat
 
@@ -92,7 +92,7 @@ LICENSE                    MIT
 .gitignore                 build artifacts and temporary directories
 .github/workflows/ci.yml   GitHub Actions: build + run_tests + smoke benchmark
 compile.sh.orig            original build script (do not modify)
-compile.sh                 build PasJS
+compile.sh                 build CorvusJS
 JScript.lpi / JScript.lpr  Lazarus project + CLI
 scripts/package_release.sh release archive with date, checksum and contents
 AGENTS.md                  project rules
@@ -141,7 +141,7 @@ tests/
 bench/
   bench.js                  ES5.1 set: loop/call/bindings/property/array/regexp
   app_bench.js              application-level scenario (formulas/loops/calls)
-  run_compare.py            run on PasJS/QuickJS/Duktape/MuJS/BESEN/Node
+  run_compare.py            run on CorvusJS/QuickJS/Duktape/MuJS/BESEN/Node
   op_profile_report.py      analysis of JS_OP_PROFILE
 docs/
   ARCHITECTURE.md           architecture and plan
@@ -2788,7 +2788,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   Verified `./compile.sh`, `./tests/run_tests.sh`, and the release archive
   `dist/jscript-2026.12.13-linux-x86_64.tar.gz`. Added a cross-engine
   benchmark `bench/bench.js` + `bench/run_compare.py` (loop/call/bindings/
-  property/array/regexp, `ops/sec`, median across runs); verified on PasJS
+  property/array/regexp, `ops/sec`, median across runs); verified on CorvusJS
   and Node, external engines are picked up if present. Node is used as the
   JIT upper bound, not as an honest comparison with interpreters.
 - 2026-12-13 — Profiling: contamination of the first category scripts by the shared
@@ -2870,7 +2870,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   `undefined` without exposing `TJSHeap`; the README is split into English
   `README.md` and Russian `README.ru.md`, and English `*.en.md` documentation
   copies were added. `host_test`, `run_tests.sh`, and Test262 are green.
-- 2026-12-14 — The project was renamed to **PasJS**; file names and the CLI
+- 2026-12-18 — The project was renamed to **CorvusJS**; file names and the CLI
   binary `JScript` (`JScript.lpr`, `./JScript`) were kept for compatibility,
   and the documentation was updated without renaming artifacts.
 
@@ -3139,16 +3139,16 @@ embedding, not by code volume.
   verified.
 - **[x] 2. Cross-engine benchmarks.** Added ES5.1-compatible
   `bench/bench.js` and `bench/run_compare.py`: loop, call, bindings,
-  property, array, regexp; the runner itself finds PasJS/QuickJS/Duktape/
+  property, array, regexp; the runner itself finds CorvusJS/QuickJS/Duktape/
   MuJS/BESEN/JerryScript/Node, prints a Markdown table of medians
   (`ops/sec`) and `--verbose` records the command and engine paths. The first slice
-  was performed on PasJS, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
+  was performed on CorvusJS, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
   BESEN (commit `a9985c9`, local FPC `-O2` build, JIT) and Node
   20.20.2; report, methodology and limitations —
   `docs/CROSS_ENGINE_BENCHMARKS.md`, raw output —
   `tmp/bench_compare_system.md`. Node is marked as a JIT upper bound,
-  not an honest comparison with interpreters. PasJS is expectedly slower than
-  all interpreters on basic operations; BESEN is faster than PasJS on
+  not an honest comparison with interpreters. CorvusJS is expectedly slower than
+  all interpreters on basic operations; BESEN is faster than CorvusJS on
   `loop`/`call`/`bindings`/`property`/`array`/`regexp`, but slower than
   Duktape/MuJS on most measurements. The main candidates are property
   lookup, sparse arrays and call overhead.
