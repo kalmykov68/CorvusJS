@@ -2,15 +2,16 @@ program gc_test;
 {$mode objfpc
   EN: gc_test — GC, Protect/Unprotect, and prototype lifetime stress check.
   Purpose: public TJSEngine API, auto/manual collection, value protection,
-  closure survival after prototype release, bound functions, deferred
-  collection in native callback, and unknown token handling.
+  closure survival after prototype release, bound functions, suspended generator
+  frames, deferred collection in native callback, and unknown token handling.
   Links: uses jsengine/jscore; run from tests/run_tests.sh.}{$H+}
 
 { gc_test — стресс-проверка GC, Protect/Unprotect и времени жизни прототипов. / GC stress tests.
   EN: Public TJSEngine API, automatic mark-sweep safe points, GCThreshold, object/function lifetime including prototype chains.
   Назначение: публичный API TJSEngine, авто/ручная сборка, защита значений,
-  выживание замыканий после освобождения прототипа, bound-функции, отложенная
-  сборка в нативном callback и обработка неизвестного токена.
+  выживание замыканий после освобождения прототипа, bound-функции,
+  приостановленные generator-кадры, отложенная сборка в нативном callback и
+  обработка неизвестного токена.
   Связи: использует jsengine/jscore; запускается из tests/run_tests.sh.
   EN: Purpose: public TJSEngine API, auto/manual GC, protected values, closure survival
   EN: after proto release, bound functions, deferred GC in native callback, unknown token handling.
@@ -192,6 +193,23 @@ begin
     Check(E.GCCollectionCount = BeforeCollections, 'auto GC disabled');
     E.GCAutoEnabled := True;
     E.CollectGarbage;
+
+    // Приостановленный генератор удерживает кадр, локальные значения и
+    // окружения; GC обязан трассировать их через объект-генератор.
+    // EN: A suspended generator retains its frame, locals and environments;
+    // GC must trace them through the generator object.
+    E.Evaluate('var genKeep; ' +
+      'function* genG(){ var o={x:42}; yield o; yield o.x; } ' +
+      'genKeep=genG(); genKeep.next(); 1;', 'generator-suspend');
+    E.Evaluate(
+      'var genJunk=[]; for (var gi=0; gi<3000; gi++){ genJunk.push({z:gi}); } 1;',
+      'generator-junk');
+    E.CollectGarbage;
+    V := E.Evaluate('var gr=genKeep.next(); gr.value;', 'generator-resume');
+    Check(V.IsNumber and (V.NumberValue = 42), 'suspended frame survived GC');
+    E.Evaluate('genKeep=null; genJunk=null;', 'generator-drop');
+    E.CollectGarbage;
+    Check(E.GCLastCollectedCount > 0, 'generator frame collected');
 
     // WeakMap не удерживает ключи: после потери внешних ссылок GC должен
     // удалить записи и освободить ключевые объекты.

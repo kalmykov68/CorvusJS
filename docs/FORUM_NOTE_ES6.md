@@ -66,10 +66,14 @@ print(0b1010, 0o755); // 10 493
   их не крутят.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
   добавлен позже в практическом объёме (UCD 15.1, без emoji string
-  properties); см. `ARCHITECTURE.md` §15.58–15.59.
-- Пока нет генераторов, `async/await`, модулей, `Proxy`, typed arrays,
-  `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`. Планы —
-  `docs/FUTURE_ES_FEATURES.md`.
+  properties); см. `ARCHITECTURE.md` §15.58–15.59. Переработка R-1 (stack
+  overflow на длинных subject) отложена и требует анализа вариантов/выбора
+  быстродействующей правки без ошибок (§24.5).
+- Генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
+  methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка и
+  debugger-resume) реализованы; см. `ARCHITECTURE.md` §15.60.
+- Пока нет `async/await`, модулей, `Proxy`, typed arrays, `BigInt`, `Intl`,
+  `String.prototype.normalize`, `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -78,8 +82,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-Курируемый ES2015–ES2017-срез Test262 зелёный: **1586/1586 файлов,
-3136/3136 запусков** (поддерживаемое подмножество; неподдерживаемые
+Курируемый ES2015–ES2017-срез Test262 зелёный: **1902/1902 файлов,
+3725/3725 запусков** (поддерживаемое подмножество; неподдерживаемые
 возможности исключены). ES5.1-срез: 8087/8087 файлов, 15269/15269 запусков.
 Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
@@ -157,8 +161,13 @@ print(0b1010, 0o755); // 10 493
   not pump them.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
   was added later in the practical scope (UCD 15.1, no emoji string
-  properties); see `ARCHITECTURE.md` §15.58–15.59.
-- Generators, `async/await`, modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
+  properties); see `ARCHITECTURE.md` §15.58–15.59. Rework R-1 (stack overflow
+  on long subjects) is deferred and requires an analysis of options and a
+  choice of a fast, error-free fix (§24.5).
+- Generators (`function*`, `yield`/`yield*`, `next/return/throw`, generator
+  methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC tracing and
+  debugger resume) are implemented; see `ARCHITECTURE.md` §15.60.
+- `async/await`, modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
   `String.prototype.normalize` and `WeakRef` are not implemented yet. Plans —
   `docs/FUTURE_ES_FEATURES.md`.
 
@@ -169,13 +178,13 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-The curated ES2015–ES2017 Test262 slice is green: **1586/1586 files,
-3136/3136 runs** (supported subset; unsupported features are excluded). The
+The curated ES2015–ES2017 Test262 slice is green: **1902/1902 files,
+3725/3725 runs** (supported subset; unsupported features are excluded). The
 ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
 `collections_es6`, `es6_collections_extra`, `promise_es6`,
-`es6_promise_extra`, `es6_coverage`, `es6_robustness`; `gc_test` covers weak
-pruning. Documentation: `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
+`es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`;
+`gc_test` covers weak pruning and suspended generator frames. Documentation: `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
 Discussion:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html

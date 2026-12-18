@@ -9,7 +9,8 @@ unit jscompiler;
   патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
   try/catch/finally (finally дублируется инлайн на путях return/break/continue);
   создаёт вложенные прототипы функций, lexical scopes для let/const, lowering
-  классов и arrows, parameter prologue/pattern-binding, уникальные private
+  классов/arrows/генераторов (`opGeneratorStart`/`opYield`/`opYieldStar`,
+  return-путь через активные finally), parameter prologue/pattern-binding, уникальные private
   storage/brand-ключи и lexical private-scope; экспортирует private mapping в
   прототип для debug eval; проксирует ошибки через EJSCompileError.
   Identifier-assignment/update в функциях без with/direct eval компилируются
@@ -139,6 +140,7 @@ type
       AKeyPrefix: Integer): TJSFunctionProto;
     function CompileStaticBlock(AElement: TJSClassElement): TJSFunctionProto;
     procedure CompileExpression(ANode: TJSNode);
+    procedure CompileYield(ANode: TJSYieldExpression);
     procedure CompileBinary(ANode: TJSBinaryExpression);
     procedure CompileLogical(ANode: TJSLogicalExpression);
     procedure CompileAssignment(ANode: TJSAssignmentExpression);
@@ -719,6 +721,8 @@ begin
       Result := Self.NodeHasDynamicScope(
         TJSTaggedTemplateExpression(ANode).Tag) or
         Self.NodeHasDynamicScope(TJSTaggedTemplateExpression(ANode).Template);
+    nkYield:
+      Result := Self.NodeHasDynamicScope(TJSYieldExpression(ANode).Argument);
   else
     // Листовые узлы (identifier/literal/this/super/new.target, break,
     // continue, debugger) и empty expressions не содержат окружений.
@@ -904,6 +908,8 @@ begin
       Result := Self.NodeAllowsLocalSlots(
         TJSTaggedTemplateExpression(ANode).Tag) and
         Self.NodeAllowsLocalSlots(TJSTaggedTemplateExpression(ANode).Template);
+    nkYield:
+      Result := Self.NodeAllowsLocalSlots(TJSYieldExpression(ANode).Argument);
   else
     Result := True;
   end;
@@ -1401,6 +1407,7 @@ begin
     C.FProto := TJSFunctionProto.Create(AFunction.Name,
       FunctionParamLength(AFunction), AFunction.IsStrict);
     C.FProto.IsArrow := AFunction.IsArrow;
+    C.FProto.IsGenerator := AFunction.IsGenerator;
     C.FProto.HasComplexParams := not Simple;
     C.FProto.HasDynamicScope :=
       C.ListHasDynamicScope(AFunction.Params) or
@@ -1489,6 +1496,12 @@ begin
     C.EmitVarDeclarations(Body.Body);
     UsedScope := C.BeginLexicalScope(Body.Body);
     C.EmitFunctionHoists(Body.Body);
+    // Граница генератора: параметры/hoisting уже выполнены при вызове,
+    // тело начнёт исполняться только с первого next().
+    // EN: Generator boundary: parameters/hoisting already ran at call time,
+    // the body starts only on the first next().
+    if C.FProto.IsGenerator then
+      C.Emit(opGeneratorStart);
     C.CompileStatements(Body.Body);
     C.Emit(opLoadUndefined);
     C.EndLexicalScope(UsedScope);
@@ -2423,10 +2436,61 @@ begin
         Self.CompileChainValue(ANode)
       else
         Self.CompileMemberGet(TJSMemberExpression(ANode));
+    nkYield:
+      Self.CompileYield(TJSYieldExpression(ANode));
   else
     raise EJSCompileError.Create('unsupported expression', ANode.Line,
       ANode.Column);
   end;
+end;
+
+// yield/yield*: при normal-resume операндный стек получает значение из
+// next(arg); при return() управление уходит на сгенерированный путь,
+// который выполняет активные finally/iterator-close и возвращает значение;
+// throw() вводится VM прямо в точке yield и ловится обычными try/catch.
+// EN: yield/yield*: on normal resume the operand stack receives next(arg);
+// return() jumps to a generated path that runs active finally/iterator-close
+// and returns the value; throw() is injected by the VM at the yield point and
+// is caught by ordinary try/catch.
+procedure TJSCompiler.CompileYield(ANode: TJSYieldExpression);
+var
+  RetPatch, NormalJump, RetTarget, SavedDepth: Integer;
+  Hidden: UnicodeString;
+begin
+  if not FProto.IsGenerator then
+    raise EJSCompileError.Create('yield outside of generator', ANode.Line,
+      ANode.Column);
+  if ANode.Argument <> nil then
+    Self.CompileExpression(ANode.Argument)
+  else
+    Emit(opLoadUndefined);
+  if ANode.Delegate then
+    RetPatch := Self.EmitJump(opYieldStar)
+  else
+  begin
+    Emit(opYield);
+    RetPatch := Self.EmitJump(opYieldCheckReturn);
+  end;
+  NormalJump := Self.EmitJump(opJump);
+  RetTarget := Here;
+  Patch(RetPatch, RetTarget);
+  // Значение return() лежит на стеке; фиксируем его в скрытой привязке,
+  // чтобы finally мог свободно использовать стек и сам содержать yield.
+  // EN: The return() value is on the stack; store it in a hidden binding so
+  // finally can use the stack freely and may itself contain yield.
+  Inc(FTempCounter);
+  Hidden := UnicodeString('$yield') + UnicodeString(IntToStr(FTempCounter));
+  Emit(opDeclareVar, AddName(Hidden));
+  Emit(opStoreName, AddName(Hidden));
+  Emit(opPop);
+  Self.EmitActiveFinallys(0);
+  Self.EmitIteratorExit(nil, False);
+  Emit(opLoadName, AddName(Hidden));
+  SavedDepth := FScopeDepth;
+  Self.EmitPopScopes(0);
+  Emit(opReturn);
+  FScopeDepth := SavedDepth;
+  Patch(NormalJump, Here);
 end;
 
 procedure TJSCompiler.CompileBinary(ANode: TJSBinaryExpression);

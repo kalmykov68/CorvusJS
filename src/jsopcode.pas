@@ -84,6 +84,7 @@ type
     opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
     opClearCompletion,
     opLoadCompletion,
+    opGeneratorStart, opYield, opYieldStar, opYieldCheckReturn,
     opReturn, opThrow
   );
 
@@ -367,6 +368,10 @@ begin
     opResetCompletion: Result := 'reset_completion';
     opClearCompletion: Result := 'clear_completion';
     opLoadCompletion: Result := 'load_completion';
+    opGeneratorStart: Result := 'generator_start';
+    opYield: Result := 'yield';
+    opYieldStar: Result := 'yield_star';
+    opYieldCheckReturn: Result := 'yield_check_return';
     opReturn: Result := 'return';
     opThrow: Result := 'throw';
   else

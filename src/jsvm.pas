@@ -11,7 +11,8 @@ unit jsvm;
   (создаются только при использовании функцией) с mapped-параметрами
   (non-strict) и poison callee (strict), вызовы/конструкторы, with,
   for-in, lexical scopes/TDZ, классы и arrows, default/rest/pattern-параметры,
-  destructuring через pattern-opcodes, private brand-checks, обработчики
+  destructuring через pattern-opcodes, private brand-checks, генераторы
+  (resumable RunFrameCore, TJSGenerator, SuspendedStack), обработчики
   исключений (один frame-level try на серию инструкций),
   script-функции
   через TJSFunctionHost, eval и Function constructor; при ошибках поднимает
@@ -31,7 +32,7 @@ unit jsvm;
   с подавлением hooks/GC и private mapping из прототипа.
   EN: Design: TJSValueStack operand stack + TJSFrame stack; dynamic name resolution via TJSEnv/NameId,
   EN: cached references; closures/lazy arguments/calls/constructors/with/for-in/lexical scopes/TDZ/
-  EN: classes/arrows/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
+  EN: classes/arrows/generators/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
   EN: GC roots from stack/frames/envs/protos; safe points at backjumps and call/construct entry.
   EN: opPow implements **, opInstanceOf honors Symbol.hasInstance, and public
   EN: GetIteratorValue/IteratorStepValue/IteratorCloseValue are reused by
@@ -83,6 +84,16 @@ type
     procedure Truncate(ANewLength: Integer); inline;
   end;
 
+  // Причина, по которой кадр покинул ExecuteFrameLoop без завершения.
+  // EN: Why a frame left ExecuteFrameLoop without completing.
+  TJSFrameSuspendKind = (fskNone, fskGeneratorStart, fskYield, fskYieldStar);
+  // Значение, переданное в next()/return()/throw() при возобновлении.
+  // EN: Value passed to next()/return()/throw() on resume.
+  TJSGeneratorResumeKind = (grkNext, grkReturn, grkThrow);
+  TJSGeneratorState = (gsSuspendedStart, gsSuspendedYield, gsExecuting,
+    gsCompleted);
+  TJSYieldStarResult = (ysrContinue, ysrReturn, ysrSuspend);
+
   TJSFrame = class
   public
     Proto: TJSFunctionProto;
@@ -105,10 +116,32 @@ type
     LineCacheEnd: Integer;
     LineCacheLine: Integer;
     LineCacheCol: Integer;
+    // Состояние приостановленного генератора. SuspendedStack хранит сегмент
+    // FStack, снятый при suspend; YieldPC нужен для throw() в точку yield.
+    // EN: Suspended generator state. SuspendedStack keeps the FStack segment
+    // removed on suspend; YieldPC is needed to throw() at the yield point.
+    SuspendKind: TJSFrameSuspendKind;
+    SuspendPC: Integer;
+    SuspendNextPC: Integer;
+    YieldPC: Integer;
+    ResumeKind: TJSGeneratorResumeKind;
+    ResumeValue: TJSValue;
+    SuspendValue: TJSValue;
+    SuspendIsResult: Boolean;
+    ReturnResume: Boolean;
+    Suspended: Boolean;
+    EntryChecked: Boolean;
+    SuspendedStack: TJSValueList;
+    YieldStarIterator: TJSValue;
+    YieldStarNext: TJSValue;
+    // Владелец кадра; держит generator-объект корнем, пока кадр активен.
+    // EN: Frame owner; keeps the generator object rooted while the frame is active.
+    GeneratorObject: TJSValue;
     constructor Create(AProto: TJSFunctionProto; AFunction: TJSFunction;
       AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
       AArgs: TJSValueList);
     destructor Destroy; override;
+    procedure Trace(AHeap: TJSHeap);
   end;
 
   TJSFrameList = class(TList)
@@ -117,6 +150,21 @@ type
     function LastFrame: TJSFrame;
     procedure AddFrame(AFrame: TJSFrame);
     procedure RemoveLast;
+    procedure RemoveFrame(AFrame: TJSFrame);
+  end;
+
+  // Объект-генератор: владеет приостановленным кадром между вызовами
+  // next/return/throw. Кадр трассируется как GC-корень, пока объект жив.
+  // EN: Generator object: owns the suspended frame between next/return/throw
+  // calls. The frame is a GC root while the object is alive.
+  TJSGenerator = class(TJSObject)
+  public
+    Frame: TJSFrame;
+    State: TJSGeneratorState;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      AFrame: TJSFrame);
+    destructor Destroy; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
   TJSVM = class(TJSFunctionHost)
@@ -126,6 +174,9 @@ type
     FStack: TJSValueStack;
     FCurrentEnv: TJSEnv;
     FFrames: TJSFrameList;
+    FGeneratorPrototype: TJSObject;
+    FGeneratorFunctionPrototype: TJSObject;
+    FGeneratorFunction: TJSFunction;
     FHelperCounter: Integer;
     FExceptionActive: Boolean;
     FDebugger: TJSDebugger;
@@ -187,6 +238,32 @@ type
       const AThis: TJSValue; AFunction: TJSFunction = nil;
       const ANewTarget: TJSValue = nil;
       AArgs: TJSValueList = nil): TJSValue;
+    function RunFrameCore(AFrame: TJSFrame;
+      AStopAtGeneratorStart: Boolean): TJSValue;
+    procedure SuspendFrame(AFrame: TJSFrame; AKind: TJSFrameSuspendKind;
+      APC: Integer);
+    procedure RestoreFrameStack(AFrame: TJSFrame);
+    procedure EnsureGeneratorPrototype;
+    function CreateGeneratorFromSource(const AParams,
+      ABody: UnicodeString): TJSValue;
+    function CreateGenerator(AFunction: TJSFunction; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function GeneratorFunctionConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ResumeGenerator(AGenerator: TJSGenerator;
+      AKind: TJSGeneratorResumeKind; const AValue: TJSValue): TJSValue;
+    function MakeGeneratorResult(const AValue: TJSValue;
+      ADone: Boolean): TJSValue;
+    function YieldStarStep(AFrame: TJSFrame;
+      out AValue: TJSValue): TJSYieldStarResult;
+    function GeneratorNext(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function GeneratorReturn(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function GeneratorThrow(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function GeneratorSelf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function EvalInEnvEx(const ASource: UnicodeString; AEnv: TJSEnv;
       const ASourceName: UnicodeString; const AThis: TJSValue;
       AStrict: Boolean = False;
@@ -848,6 +925,21 @@ begin
   LineCacheEnd := -1;
   LineCacheLine := 0;
   LineCacheCol := 0;
+  SuspendKind := fskNone;
+  SuspendPC := -1;
+  SuspendNextPC := -1;
+  YieldPC := -1;
+  ResumeKind := grkNext;
+  ResumeValue := nil;
+  SuspendValue := nil;
+  SuspendIsResult := False;
+  ReturnResume := False;
+  Suspended := False;
+  EntryChecked := False;
+  SuspendedStack := TJSValueList.Create;
+  YieldStarIterator := nil;
+  YieldStarNext := nil;
+  GeneratorObject := nil;
 end;
 
 destructor TJSFrame.Destroy;
@@ -856,9 +948,50 @@ begin
   Slots.Free;
   EnvStack.Free;
   TryDepths.Free;
+  SuspendedStack.Free;
   if Proto <> nil then
     Proto.Release;
   inherited Destroy;
+end;
+
+// Корни кадра: одинаково нужны активному кадру и кадру, приостановленному
+// внутри объекта-генератора.
+// EN: Frame roots: needed equally by an active frame and a frame suspended in
+// a generator object.
+procedure TJSFrame.Trace(AHeap: TJSHeap);
+var
+  I: Integer;
+begin
+  AHeap.MarkValue(ThisValue);
+  if NewTarget <> nil then
+    AHeap.MarkValue(NewTarget);
+  for I := 0 to Arguments.Count - 1 do
+    AHeap.MarkValue(Arguments.ValueAt(I));
+  if Slots <> nil then
+    for I := 0 to Slots.Count - 1 do
+      if Slots.ValueAt(I) <> nil then
+        AHeap.MarkValue(Slots.ValueAt(I));
+  if FunctionValue <> nil then
+    AHeap.MarkValue(FunctionValue);
+  if Completion <> nil then
+    AHeap.MarkValue(Completion);
+  if ResumeValue <> nil then
+    AHeap.MarkValue(ResumeValue);
+  if SuspendValue <> nil then
+    AHeap.MarkValue(SuspendValue);
+  if YieldStarIterator <> nil then
+    AHeap.MarkValue(YieldStarIterator);
+  if YieldStarNext <> nil then
+    AHeap.MarkValue(YieldStarNext);
+  if GeneratorObject <> nil then
+    AHeap.MarkValue(GeneratorObject);
+  for I := 0 to SuspendedStack.Count - 1 do
+    AHeap.MarkValue(SuspendedStack.ValueAt(I));
+  AHeap.MarkEnv(Env);
+  for I := 0 to EnvStack.Count - 1 do
+    AHeap.MarkEnv(EnvStack.EnvAt(I));
+  if Proto <> nil then
+    Proto.Trace(AHeap);
 end;
 
 function TJSTryDepthList.DepthAt(AIndex: Integer): Integer;
@@ -960,6 +1093,39 @@ begin
     Delete(Count - 1);
 end;
 
+procedure TJSFrameList.RemoveFrame(AFrame: TJSFrame);
+var
+  I: Integer;
+begin
+  for I := Count - 1 downto 0 do
+    if Items[I] = Pointer(AFrame) then
+    begin
+      Delete(I);
+      Exit;
+    end;
+end;
+
+constructor TJSGenerator.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  AFrame: TJSFrame);
+begin
+  inherited Create(AHeap, APrototype, 'Generator');
+  Frame := AFrame;
+  State := gsSuspendedStart;
+end;
+
+destructor TJSGenerator.Destroy;
+begin
+  Frame.Free;
+  inherited Destroy;
+end;
+
+procedure TJSGenerator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Frame <> nil then
+    Frame.Trace(AHeap);
+end;
+
 constructor TJSVM.Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv;
   ADebugger: TJSDebugger);
 begin
@@ -969,6 +1135,9 @@ begin
   FCurrentEnv := AGlobalEnv;
   FStack := TJSValueStack.Create;
   FFrames := TJSFrameList.Create;
+  FGeneratorPrototype := nil;
+  FGeneratorFunctionPrototype := nil;
+  FGeneratorFunction := nil;
   FHelperCounter := 0;
   FExceptionActive := False;
   FDebugger := ADebugger;
@@ -1107,8 +1276,7 @@ end;
 // EN: prototype).
 procedure TJSVM.MarkRoots;
 var
-  I, J: Integer;
-  F: TJSFrame;
+  I: Integer;
 begin
   if FGlobalEnv <> nil then
     FHeap.MarkEnv(FGlobalEnv);
@@ -1117,27 +1285,13 @@ begin
   for I := 0 to FStack.Length - 1 do
     FHeap.MarkValue(FStack.ValueAt(I));
   for I := 0 to FFrames.Count - 1 do
-  begin
-    F := FFrames.FrameAt(I);
-    FHeap.MarkValue(F.ThisValue);
-    if F.NewTarget <> nil then
-      FHeap.MarkValue(F.NewTarget);
-    for J := 0 to F.Arguments.Count - 1 do
-      FHeap.MarkValue(F.Arguments.ValueAt(J));
-    if F.Slots <> nil then
-      for J := 0 to F.Slots.Count - 1 do
-        if F.Slots.ValueAt(J) <> nil then
-          FHeap.MarkValue(F.Slots.ValueAt(J));
-    if F.FunctionValue <> nil then
-      FHeap.MarkValue(F.FunctionValue);
-    if F.Completion <> nil then
-      FHeap.MarkValue(F.Completion);
-    FHeap.MarkEnv(F.Env);
-    for J := 0 to F.EnvStack.Count - 1 do
-      FHeap.MarkEnv(F.EnvStack.EnvAt(J));
-    if F.Proto <> nil then
-      F.Proto.Trace(FHeap);
-  end;
+    FFrames.FrameAt(I).Trace(FHeap);
+  if FGeneratorPrototype <> nil then
+    FHeap.MarkValue(FGeneratorPrototype);
+  if FGeneratorFunctionPrototype <> nil then
+    FHeap.MarkValue(FGeneratorFunctionPrototype);
+  if FGeneratorFunction <> nil then
+    FHeap.MarkValue(FGeneratorFunction);
 end;
 
 // Компилирует и исполняет код в заданном окружении и с заданным this
@@ -2011,6 +2165,8 @@ procedure TJSVM.ExpandArgs(const AValue: TJSValue; AArgs: TJSValueList);
 var
   I, Len: Integer;
   O: TJSObject;
+  M, Item, Iter: TJSValue;
+  Done: Boolean;
 begin
   if AValue is TJSArray then
   begin
@@ -2028,12 +2184,27 @@ begin
   else if AValue.IsObject then
   begin
     O := TJSObject(AValue);
-    Len := Trunc(O.Get('length').ToNumber);
-    for I := 0 to Len - 1 do
-      if O.HasProperty(IntToStr(I)) then
-        AArgs.AddValue(O.Get(IntToStr(I)))
-      else
-        AArgs.AddValue(FHeap.Undefined);
+    M := O.Get(FHeap.SymbolIterator.StringValue);
+    if M is TJSFunction then
+    begin
+      Iter := Self.GetIterator(AValue);
+      while True do
+      begin
+        Item := Self.IteratorStep(Iter, Done);
+        if Done then
+          Break;
+        AArgs.AddValue(Item);
+      end;
+    end
+    else
+    begin
+      Len := Trunc(O.Get('length').ToNumber);
+      for I := 0 to Len - 1 do
+        if O.HasProperty(IntToStr(I)) then
+          AArgs.AddValue(O.Get(IntToStr(I)))
+        else
+          AArgs.AddValue(FHeap.Undefined);
+    end;
   end
   else
     ThrowError('TypeError: value is not iterable', 0, 0);
@@ -2103,6 +2274,8 @@ begin
   Proto := TJSFunctionProto(AFunction.Proto);
   if Proto = nil then
     ThrowError('TypeError: function has no code', 0, 0);
+  if Proto.IsGenerator then
+    Exit(CreateGenerator(AFunction, AThis, AArgs));
   if Proto.UseLocalSlots then
     // Locals/params уже лежат в TJSFrame.Slots; локальный env не нужен.
 // EN: Locals/params already live in TJSFrame.Slots; local env is not needed.
@@ -2742,10 +2915,52 @@ begin
   end;
 end;
 
-function TJSVM.RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
-  const AThis: TJSValue; AFunction: TJSFunction;
-  const ANewTarget: TJSValue; AArgs: TJSValueList): TJSValue;
+// Снимает сегмент операндного стека кадра в собственный буфер и убирает кадр
+// из активного стека. Вызывается только из RunFrameCore в точках
+// generator-start/yield/yield*.
+// EN: Copies the frame operand-stack segment into its own buffer and removes
+// the frame from the active stack. Called only from ExecuteFrameLoop at
+// generator-start/yield/yield* points.
+procedure TJSVM.SuspendFrame(AFrame: TJSFrame;
+  AKind: TJSFrameSuspendKind; APC: Integer);
 var
+  I: Integer;
+begin
+  AFrame.SuspendedStack.Clear;
+  for I := AFrame.Base to FStack.Length - 1 do
+    AFrame.SuspendedStack.AddValue(FStack.ValueAt(I));
+  FStack.Truncate(AFrame.Base);
+  AFrame.SuspendKind := AKind;
+  AFrame.SuspendPC := APC;
+  AFrame.Suspended := True;
+  FFrames.RemoveFrame(AFrame);
+end;
+
+// Восстанавливает стек приостановленного кадра на текущей вершине FStack.
+// Абсолютные TryDepths сдвигаются на разницу Base.
+// EN: Restores a suspended frame stack at the current FStack top. Absolute
+// TryDepths are shifted by the Base delta.
+procedure TJSVM.RestoreFrameStack(AFrame: TJSFrame);
+var
+  I, Delta, NewBase: Integer;
+begin
+  NewBase := FStack.Length;
+  Delta := NewBase - AFrame.Base;
+  for I := 0 to AFrame.TryDepths.Count - 1 do
+    AFrame.TryDepths.SetDepth(I, AFrame.TryDepths.DepthAt(I) + Delta);
+  for I := 0 to AFrame.SuspendedStack.Count - 1 do
+    FStack.PushValue(AFrame.SuspendedStack.ValueAt(I));
+  AFrame.SuspendedStack.Clear;
+  AFrame.Base := NewBase;
+end;
+
+function TJSVM.RunFrameCore(AFrame: TJSFrame;
+  AStopAtGeneratorStart: Boolean): TJSValue;
+var
+  AProto: TJSFunctionProto;
+  AEnv: TJSEnv;
+  AThis, ANewTarget: TJSValue;
+  AFunction: TJSFunction;
   Base, PC, NextPC, A, Argc, I, Line, Col, Cmp, TryDepth: Integer;
   Op: TJSOPCode;
   V, V2, V3: TJSValue;
@@ -2778,16 +2993,34 @@ var
   ThisVal: TJSValue;
   CodeMem: PByte;
   CodeSize: Integer;
+  Suspended: Boolean;
+  PendingThrow: TJSValue;
+  PendingThrowActive: Boolean;
 begin
-  Base := FStack.Length;
+  Frame := AFrame;
+  AProto := Frame.Proto;
+  AEnv := Frame.Env;
+  AThis := Frame.ThisValue;
+  AFunction := Frame.FunctionValue;
+  ANewTarget := Frame.NewTarget;
   Result := FHeap.Undefined;
   Env := AEnv;
   OldCurrentEnv := FCurrentEnv;
   FCurrentEnv := Env;
-  Frame := TJSFrame.Create(AProto, AFunction, Env, AThis, ANewTarget, Base,
-    AArgs);
   ThisVal := AThis;
-  FFrames.AddFrame(Frame);
+  // Возобновление: вернуть операндный стек генератора и скорректировать
+  // абсолютные глубины try под новую позицию FStack.
+  // EN: Resume: restore the generator operand stack and shift absolute try
+  // depths to the new FStack position.
+  if Frame.Suspended then
+  begin
+    Self.RestoreFrameStack(Frame);
+    Frame.Suspended := False;
+  end;
+  Base := Frame.Base;
+  Suspended := False;
+  PendingThrow := nil;
+  PendingThrowActive := False;
   // Байт-код неизменен во время исполнения: читаем опкод/операнд напрямую,
   // не вызывая TJSChunk.ReadOp/ReadOperand на каждой инструкции.
   // EN: Bytecode is immutable during execution: read opcode/operand directly without calling
@@ -2802,9 +3035,48 @@ begin
   SetExceptionMask(OldFPU + [exInvalidOp, exDenormalized, exZeroDivide,
     exOverflow, exUnderflow, exPrecision]);
   try
-    DebugCheckFunctionEntry(AProto, Frame);
+    if not Frame.EntryChecked then
+    begin
+      Frame.EntryChecked := True;
+      DebugCheckFunctionEntry(AProto, Frame);
+    end;
     MaybeCollect;
-  PC := 0;
+  PC := Frame.PC;
+  // Подготовка возобновления после yield/yield*/generator-start.
+  // EN: Resume preparation after yield/yield*/generator-start.
+  if Frame.SuspendKind <> fskNone then
+  begin
+    case Frame.SuspendKind of
+      fskGeneratorStart:
+        begin
+          PC := Frame.SuspendNextPC;
+          Frame.ResumeKind := grkNext;
+        end;
+      fskYield:
+        begin
+          if Frame.ResumeKind = grkThrow then
+          begin
+            PC := Frame.YieldPC;
+            PendingThrow := Frame.ResumeValue;
+            PendingThrowActive := True;
+          end
+          else
+          begin
+            if Frame.ResumeValue <> nil then
+              Push(Frame.ResumeValue)
+            else
+              Push(FHeap.Undefined);
+            if Frame.ResumeKind = grkReturn then
+              Frame.ReturnResume := True;
+            PC := Frame.SuspendNextPC;
+          end;
+        end;
+      fskYieldStar:
+        PC := Frame.SuspendPC;
+    end;
+    Frame.SuspendKind := fskNone;
+  end;
+  Frame.PC := PC;
   while True do
   begin
     Handled := False;
@@ -2861,6 +3133,13 @@ begin
         if FBudgetActive or FCancelRequested then
           CheckExecutionBudget(Line, Col);
         InOpcode := True;
+        if PendingThrowActive then
+        begin
+          PendingThrowActive := False;
+          DebugExceptionStop(PendingThrow, Line, Col);
+          FExceptionActive := True;
+          raise EJSThrow.Create('uncaught exception', PendingThrow, Line, Col);
+        end;
         case Op of
         opNop:
           ;
@@ -3232,11 +3511,32 @@ begin
             else if V.IsObject then
             begin
               SourceObj := TJSObject(V);
-              Argc := Trunc(SourceObj.Get('length').ToNumber);
-              for I := 0 to Argc - 1 do
-                if SourceObj.HasProperty(IntToStr(I)) then
-                  TJSArray(Obj).Put(IntToStr(TJSArray(Obj).LengthValue),
-                    SourceObj.Get(IntToStr(I)), False);
+              V2 := SourceObj.Get(FHeap.SymbolIterator.StringValue);
+              if V2 is TJSFunction then
+              begin
+                // Настоящий iterable (включая генераторы) разворачивается по
+                // протоколу; array-like fallback сохранён для совместимости.
+                // EN: A real iterable (including generators) is expanded via
+                // the protocol; the array-like fallback is kept for
+                // compatibility.
+                V2 := Self.GetIterator(V);
+                while True do
+                begin
+                  V3 := Self.IteratorStep(V2, Found);
+                  if Found then
+                    Break;
+                  TJSArray(Obj).Put(IntToStr(TJSArray(Obj).LengthValue), V3,
+                    False);
+                end;
+              end
+              else
+              begin
+                Argc := Trunc(SourceObj.Get('length').ToNumber);
+                for I := 0 to Argc - 1 do
+                  if SourceObj.HasProperty(IntToStr(I)) then
+                    TJSArray(Obj).Put(IntToStr(TJSArray(Obj).LengthValue),
+                      SourceObj.Get(IntToStr(I)), False);
+              end;
             end
             else
               ThrowError('TypeError: value is not iterable', Line, Col);
@@ -3355,6 +3655,28 @@ begin
             Fn.IsMethod := C.FunctionProto.IsMethod;
             Fn.IsDefaultDerived := C.FunctionProto.IsDefaultDerived;
             Fn.IsDerivedConstructor := C.FunctionProto.IsDerivedConstructor;
+            if C.FunctionProto.IsGenerator then
+            begin
+              // Generator-функции не конструкторы, а их prototype-объект
+              // наследует %GeneratorPrototype% уже при создании функции.
+              // EN: Generator functions are not constructors, and their
+              // prototype object inherits %GeneratorPrototype% at creation.
+              Fn.IsConstructor := False;
+              Self.EnsureGeneratorPrototype;
+              Fn.Prototype := FGeneratorFunctionPrototype;
+              // Только generator declarations/expressions имеют собственный
+              // prototype; у методов его нет, и Get() вернул бы
+              // %GeneratorPrototype% из %GeneratorFunction.prototype%.
+              // EN: Only generator declarations/expressions have an own
+              // prototype; methods do not, and Get() would return
+              // %GeneratorPrototype% from %GeneratorFunction.prototype%.
+              if Fn.GetOwnProperty('prototype') <> nil then
+              begin
+                V := Fn.Get('prototype');
+                if V is TJSObject then
+                  TJSObject(V).Prototype := FGeneratorPrototype;
+              end;
+            end;
             if Fn.IsClassConstructor then
               Fn.HomeObject := Fn
             else if Fn.IsArrow and (Frame.FunctionValue <> nil) then
@@ -4049,8 +4371,16 @@ begin
             if not (V is TJSFunction) then
               ThrowError('TypeError: right operand of instanceof is not a function',
                 Line, Col);
-            P := TJSObject(V).GetOwnProperty('prototype');
-            if (P = nil) or (P.Kind <> jpkData) or (not P.Value.IsObject) then
+            // OrdinaryHasInstance uses Get(C, "prototype"): generator
+            // methods inherit %GeneratorPrototype% from
+            // %GeneratorFunction.prototype%. Ordinary methods/arrows still
+            // resolve to undefined.
+            // EN: OrdinaryHasInstance uses Get(C, "prototype"): generator
+            // methods inherit %GeneratorPrototype% from
+            // %GeneratorFunction.prototype%. Ordinary methods/arrows still
+            // resolve to undefined.
+            V3 := TJSObject(V).Get('prototype');
+            if not V3.IsObject then
               ThrowError('TypeError: invalid prototype', Line, Col);
             Found := False;
             if V2.IsObject then
@@ -4058,7 +4388,7 @@ begin
               Obj := TJSObject(V2).Prototype;
               while Obj <> nil do
               begin
-                if Obj = TJSObject(P.Value) then
+                if Obj = TJSObject(V3) then
                 begin
                   Found := True;
                   Break;
@@ -4248,6 +4578,74 @@ begin
             Push(Frame.Completion)
           else
             Push(FHeap.Undefined);
+        opGeneratorStart:
+          begin
+            if AStopAtGeneratorStart then
+            begin
+              Frame.SuspendNextPC := NextPC;
+              Frame.PC := NextPC;
+              Frame.SuspendValue := FHeap.Undefined;
+              Frame.SuspendIsResult := False;
+              Self.SuspendFrame(Frame, fskGeneratorStart, PC);
+              Result := FHeap.Undefined;
+              Suspended := True;
+              Break;
+            end;
+          end;
+        opYield:
+          begin
+            V := Pop;
+            Frame.YieldPC := PC;
+            Frame.SuspendNextPC := NextPC;
+            Frame.PC := NextPC;
+            Frame.SuspendValue := V;
+            Frame.SuspendIsResult := False;
+            Self.SuspendFrame(Frame, fskYield, PC);
+            Result := V;
+            Suspended := True;
+            Break;
+          end;
+        opYieldStar:
+          begin
+            if Frame.YieldStarIterator = nil then
+            begin
+              Frame.ResumeKind := grkNext;
+              Frame.ResumeValue := FHeap.Undefined;
+            end;
+            case Self.YieldStarStep(Frame, V) of
+              ysrContinue:
+                begin
+                  Push(V);
+                  PC := NextPC;
+                  Continue;
+                end;
+              ysrReturn:
+                begin
+                  Push(V);
+                  PC := A;
+                  Continue;
+                end;
+              ysrSuspend:
+                begin
+                  Frame.SuspendValue := V;
+                  Frame.SuspendIsResult := True;
+                  Frame.PC := PC;
+                  Self.SuspendFrame(Frame, fskYieldStar, PC);
+                  Result := V;
+                  Suspended := True;
+                  Break;
+                end;
+            end;
+          end;
+        opYieldCheckReturn:
+          begin
+            if Frame.ReturnResume then
+            begin
+              Frame.ReturnResume := False;
+              PC := A;
+              Continue;
+            end;
+          end;
         opReturn:
           begin
             Result := Pop;
@@ -4306,10 +4704,440 @@ begin
   end;
   finally
     FCurrentEnv := OldCurrentEnv;
-    FStack.Truncate(Base);
-    FFrames.RemoveLast;
-    Frame.Free;
+    if not Suspended then
+    begin
+      FStack.Truncate(Base);
+      FFrames.RemoveFrame(Frame);
+    end;
     SetExceptionMask(OldFPU);
+  end;
+end;
+
+// %GeneratorPrototype%: next/return/throw/[Symbol.iterator] и toStringTag.
+// Создаётся лениво, чтобы использовать уже инициализированный %IteratorPrototype%.
+// EN: %GeneratorPrototype%: next/return/throw/[Symbol.iterator] and
+// toStringTag. Created lazily so the initialized %IteratorPrototype% is used.
+procedure TJSVM.EnsureGeneratorPrototype;
+var
+  Base: TJSObject;
+begin
+  if FGeneratorPrototype <> nil then
+    Exit;
+  Base := FHeap.IteratorPrototype;
+  if Base = nil then
+    Base := FHeap.ObjectPrototype;
+  FGeneratorPrototype := FHeap.NewObject(Base);
+  FGeneratorPrototype.DefineDataProperty('next',
+    FHeap.NewNativeFunction('next', 1, @GeneratorNext, nil), True, False, True);
+  FGeneratorPrototype.DefineDataProperty('return',
+    FHeap.NewNativeFunction('return', 1, @GeneratorReturn, nil), True, False, True);
+  FGeneratorPrototype.DefineDataProperty('throw',
+    FHeap.NewNativeFunction('throw', 1, @GeneratorThrow, nil), True, False, True);
+  FGeneratorPrototype.DefineDataProperty(
+    FHeap.SymbolIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.iterator]', 0, @GeneratorSelf, nil),
+    True, False, True);
+  FGeneratorPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Generator'),
+    False, False, True);
+
+  // %GeneratorFunction% и %GeneratorFunction.prototype%: цепочка
+  // generator-функция -> GeneratorFunction.prototype -> Function.prototype.
+  // EN: %GeneratorFunction% and %GeneratorFunction.prototype%: generator
+  // function -> GeneratorFunction.prototype -> Function.prototype.
+  FGeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FGeneratorFunction := FHeap.NewNativeFunction('GeneratorFunction', 1,
+    @GeneratorFunctionConstructor, nil);
+  FGeneratorFunction.IsConstructor := True;
+  FGeneratorFunction.DefineDataProperty('prototype',
+    FGeneratorFunctionPrototype, False, False, False);
+  FGeneratorFunctionPrototype.DefineDataProperty('constructor',
+    FGeneratorFunction, False, False, True);
+  FGeneratorFunctionPrototype.DefineDataProperty('prototype',
+    FGeneratorPrototype, False, False, True);
+  FGeneratorFunctionPrototype.DefineAccessorProperty('caller',
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    False, False);
+  FGeneratorFunctionPrototype.DefineAccessorProperty('arguments',
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    False, False);
+  FGeneratorFunctionPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('GeneratorFunction'),
+    False, False, True);
+  FGeneratorPrototype.DefineDataProperty('constructor',
+    FGeneratorFunctionPrototype, False, False, True);
+end;
+
+// Dynamic GeneratorFunction: исходник оборачивается в generator function
+// expression, компилируется eval-путём и получает обычную цепочку
+// %GeneratorFunction.prototype%.
+// EN: Dynamic GeneratorFunction: the source is wrapped in a generator function
+// expression, compiled through the eval path and gets the regular
+// %GeneratorFunction.prototype% chain.
+function TJSVM.CreateGeneratorFromSource(const AParams,
+  ABody: UnicodeString): TJSValue;
+var
+  Name: UnicodeString;
+  Source: UnicodeString;
+begin
+  Inc(FHelperCounter);
+  Name := '$genfn' + UnicodeString(IntToStr(FHelperCounter));
+  Source := 'var ' + Name + ' = function* anonymous(' + AParams + ') {' +
+    ABody + '};';
+  EvalInEnv(Source, FGlobalEnv, '<GeneratorFunction>');
+  Result := FHeap.Global.Get(Name);
+  FHeap.Global.DeleteProperty(Name, False);
+end;
+
+function TJSVM.GeneratorFunctionConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  I: Integer;
+  Params, BodyText: UnicodeString;
+begin
+  Params := '';
+  BodyText := '';
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+  begin
+    for I := 0 to AArgs.Count - 2 do
+    begin
+      if I > 0 then
+        Params := Params + ',';
+      Params := Params + AArgs.ValueAt(I).ToString;
+    end;
+    BodyText := AArgs.ValueAt(AArgs.Count - 1).ToString;
+  end;
+  Result := CreateGeneratorFromSource(Params, BodyText);
+end;
+
+function TJSVM.MakeGeneratorResult(const AValue: TJSValue;
+  ADone: Boolean): TJSValue;
+var
+  Obj: TJSObject;
+begin
+  Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  Obj.DefineDataProperty('value', AValue, True, True, True);
+  Obj.DefineDataProperty('done', FHeap.NewBoolean(ADone), True, True, True);
+  Result := Obj;
+end;
+
+// Вызов generator-функции: параметры/hoisting выполняются сразу (до первого
+// next), затем кадр приостанавливается на opGeneratorStart и переходит во
+// владение объектом-генератором.
+// EN: Generator function call: parameters/hoisting run immediately (before
+// the first next), then the frame suspends at opGeneratorStart and is owned by
+// the generator object.
+function TJSVM.CreateGenerator(AFunction: TJSFunction; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Proto: TJSFunctionProto;
+  Env: TJSEnv;
+  B: TJSBinding;
+  I: Integer;
+  ArgsObj: TJSArray;
+  ThisValue: TJSValue;
+  HasArgumentsParam: Boolean;
+  Frame: TJSFrame;
+  Gen: TJSGenerator;
+  Prototype: TJSObject;
+  ProtoVal: TJSValue;
+begin
+  Proto := TJSFunctionProto(AFunction.Proto);
+  if Proto.UseLocalSlots then
+    Env := AFunction.Env
+  else
+  begin
+    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    FHeap.RegisterEnv(Env);
+    HasArgumentsParam := False;
+    for I := 0 to Proto.ParamNames.Count - 1 do
+    begin
+      if Proto.ParamNames.NameAt(I) = 'arguments' then
+        HasArgumentsParam := True;
+      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
+      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
+        B.Value := AArgs.ValueAt(I)
+      else
+        B.Value := FHeap.Undefined;
+      B.Initialized := not Proto.HasComplexParams;
+    end;
+    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
+      (Proto.NeedsArguments or Self.DebugActive) then
+    begin
+      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
+      B := Env.CreateMutableBinding('arguments', False);
+      B.Value := ArgsObj;
+      B.Initialized := True;
+    end;
+  end;
+  if AFunction.IsArrow then
+    ThisValue := AFunction.ArrowThis
+  else
+  begin
+    ThisValue := AThis;
+    if not AFunction.StrictMode then
+    begin
+      if ThisValue.IsUndefined or ThisValue.IsNull then
+        ThisValue := FHeap.Global
+      else if ThisValue.IsString then
+        ThisValue := FHeap.NewStringObject(ThisValue.StringValue)
+      else if ThisValue.IsNumber then
+        ThisValue := FHeap.NewNumberObject(ThisValue.NumberValue)
+      else if ThisValue.IsBoolean then
+        ThisValue := FHeap.NewBooleanObject(ThisValue.BoolValue);
+    end;
+  end;
+  Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
+    FStack.Length, AArgs);
+  FFrames.AddFrame(Frame);
+  try
+    RunFrameCore(Frame, True);
+  except
+    Frame.Free;
+    raise;
+  end;
+  EnsureGeneratorPrototype;
+  Prototype := FGeneratorPrototype;
+  ProtoVal := AFunction.Get('prototype');
+  if ProtoVal is TJSObject then
+    Prototype := TJSObject(ProtoVal);
+  Gen := TJSGenerator.Create(FHeap, Prototype, Frame);
+  Frame.GeneratorObject := Gen;
+  if not Frame.Suspended then
+  begin
+    Gen.State := gsCompleted;
+    Gen.Frame := nil;
+    Frame.Free;
+  end;
+  FHeap.Register(Gen);
+  Result := Gen;
+end;
+
+// Возобновление/завершение генератора. Все переходы состояния выполняются
+// под State=gsExecuting, поэтому повторный next() из тела — TypeError.
+// EN: Generator resume/completion. All state transitions run under
+// State=gsExecuting, so a re-entrant next() from the body is a TypeError.
+function TJSVM.ResumeGenerator(AGenerator: TJSGenerator;
+  AKind: TJSGeneratorResumeKind; const AValue: TJSValue): TJSValue;
+var
+  V: TJSValue;
+  Frame: TJSFrame;
+begin
+  if AGenerator.State = gsExecuting then
+    ThrowError('TypeError: generator is already running', 0, 0);
+  if AGenerator.State = gsCompleted then
+  begin
+    if AKind = grkThrow then
+      raise EJSThrow.Create('uncaught exception', AValue, 0, 0);
+    if AKind = grkReturn then
+      Exit(MakeGeneratorResult(AValue, True));
+    Exit(MakeGeneratorResult(FHeap.Undefined, True));
+  end;
+  Frame := AGenerator.Frame;
+  if AGenerator.State = gsSuspendedStart then
+  begin
+    if AKind = grkReturn then
+    begin
+      AGenerator.State := gsCompleted;
+      AGenerator.Frame := nil;
+      Frame.Free;
+      Exit(MakeGeneratorResult(AValue, True));
+    end;
+    if AKind = grkThrow then
+    begin
+      AGenerator.State := gsCompleted;
+      AGenerator.Frame := nil;
+      Frame.Free;
+      raise EJSThrow.Create('uncaught exception', AValue, 0, 0);
+    end;
+  end;
+  Frame.ResumeKind := AKind;
+  Frame.ResumeValue := AValue;
+  AGenerator.State := gsExecuting;
+  FFrames.AddFrame(Frame);
+  try
+    V := RunFrameCore(Frame, False);
+  except
+    AGenerator.State := gsCompleted;
+    AGenerator.Frame := nil;
+    Frame.Free;
+    raise;
+  end;
+  if Frame.Suspended then
+  begin
+    AGenerator.State := gsSuspendedYield;
+    if Frame.SuspendIsResult then
+      Result := Frame.SuspendValue
+    else
+      Result := MakeGeneratorResult(Frame.SuspendValue, False);
+    Frame.SuspendIsResult := False;
+  end
+  else
+  begin
+    AGenerator.State := gsCompleted;
+    AGenerator.Frame := nil;
+    Frame.Free;
+    Result := MakeGeneratorResult(V, True);
+  end;
+end;
+
+function TJSVM.GeneratorNext(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  if not (AThis is TJSGenerator) then
+    ThrowError('TypeError: next called on incompatible receiver', 0, 0);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeGenerator(TJSGenerator(AThis), grkNext, Value);
+end;
+
+function TJSVM.GeneratorReturn(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  if not (AThis is TJSGenerator) then
+    ThrowError('TypeError: return called on incompatible receiver', 0, 0);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeGenerator(TJSGenerator(AThis), grkReturn, Value);
+end;
+
+function TJSVM.GeneratorThrow(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  if not (AThis is TJSGenerator) then
+    ThrowError('TypeError: throw called on incompatible receiver', 0, 0);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeGenerator(TJSGenerator(AThis), grkThrow, Value);
+end;
+
+function TJSVM.GeneratorSelf(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSGenerator) then
+    ThrowError('TypeError: [Symbol.iterator] called on incompatible receiver',
+      0, 0);
+  Result := AThis;
+end;
+
+// Один шаг yield*: next/return/throw во внутренний iterator, проверка
+// результата и решение — продолжить, вернуться наружу или приостановиться.
+// EN: One yield* step: next/return/throw into the inner iterator, result
+// validation and the decision to continue, return outward, or suspend.
+function TJSVM.YieldStarStep(AFrame: TJSFrame;
+  out AValue: TJSValue): TJSYieldStarResult;
+var
+  Iter, NextMethod, M, R: TJSValue;
+  Args: TJSValueList;
+  Kind: TJSGeneratorResumeKind;
+  Value: TJSValue;
+  Done: Boolean;
+begin
+  AValue := FHeap.Undefined;
+  Kind := AFrame.ResumeKind;
+  Value := AFrame.ResumeValue;
+  if AFrame.YieldStarIterator = nil then
+  begin
+    Iter := Self.GetIterator(Pop);
+    NextMethod := GetPropertyValue(Iter, 'next');
+    if not (NextMethod is TJSFunction) then
+      ThrowError('TypeError: iterator.next is not a function', 0, 0);
+    Kind := grkNext;
+    Value := FHeap.Undefined;
+  end
+  else
+  begin
+    Iter := AFrame.YieldStarIterator;
+    NextMethod := AFrame.YieldStarNext;
+  end;
+  // Поля очищаются до вызова пользовательского метода: если он бросит,
+  // в кадре не останется устаревшего итератора.
+  // EN: Fields are cleared before calling a user method: if it throws, the
+  // frame keeps no stale iterator.
+  AFrame.YieldStarIterator := nil;
+  AFrame.YieldStarNext := nil;
+  if Kind = grkReturn then
+  begin
+    M := GetPropertyValue(Iter, 'return');
+    if M.IsUndefined or M.IsNull then
+    begin
+      AValue := Value;
+      Exit(ysrReturn);
+    end;
+    if not (M is TJSFunction) then
+      ThrowError('TypeError: iterator.return is not a function', 0, 0);
+  end
+  else if Kind = grkThrow then
+  begin
+    M := GetPropertyValue(Iter, 'throw');
+    if M.IsUndefined or M.IsNull then
+    begin
+      Self.IteratorCloseValue(Iter);
+      ThrowError('TypeError: iterator does not have a throw method', 0, 0);
+    end;
+    if not (M is TJSFunction) then
+      ThrowError('TypeError: iterator.throw is not a function', 0, 0);
+  end
+  else
+    M := NextMethod;
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(Value);
+    R := CallFunction(TJSFunction(M), Iter, Args, False);
+  finally
+    Args.Free;
+  end;
+  if not R.IsObject then
+    ThrowError('TypeError: iterator result is not object', 0, 0);
+  Done := TJSObject(R).Get('done').ToBoolean;
+  if Done then
+  begin
+    AValue := TJSObject(R).Get('value');
+    if Kind = grkReturn then
+      Exit(ysrReturn);
+    Exit(ysrContinue);
+  end;
+  // Спецификация GeneratorYield для yield* использует сам iterator result
+  // object: value не читается, пока делегирование не завершено.
+  // EN: The yield* GeneratorYield path uses the iterator result object itself:
+  // value is not read until delegation completes.
+  AValue := R;
+  AFrame.YieldStarIterator := Iter;
+  AFrame.YieldStarNext := NextMethod;
+  AFrame.SuspendValue := R;
+  Result := ysrSuspend;
+end;
+
+// Обычный вызов: создаёт кадр, добавляет его в активный стек и освобождает
+// после завершения/исключения. Генераторы используют RunFrameCore напрямую,
+// потому что их кадр переживает возврат из ExecuteFrameLoop.
+// EN: Ordinary call: creates a frame, adds it to the active stack, and frees
+// it after completion/exception. Generators use RunFrameCore directly because
+// their frame survives the return from ExecuteFrameLoop.
+function TJSVM.RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
+  const AThis: TJSValue; AFunction: TJSFunction;
+  const ANewTarget: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  Frame: TJSFrame;
+begin
+  Frame := TJSFrame.Create(AProto, AFunction, AEnv, AThis, ANewTarget,
+    FStack.Length, AArgs);
+  try
+    FFrames.AddFrame(Frame);
+    Result := RunFrameCore(Frame, False);
+  finally
+    Frame.Free;
   end;
 end;
 

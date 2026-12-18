@@ -11,7 +11,7 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2017 Test262 slice: **1586/1586 files, 3136/3136 runs**
+- Curated ES2015–ES2017 Test262 slice: **1902/1902 files, 3725/3725 runs**
   (supported subset; unsupported features are excluded and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
@@ -19,7 +19,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `#names`, static blocks), arrow functions, spread, destructuring,
   default/rest parameters, object literals with computed keys/accessors,
   `Symbol`/well-known symbols (including wrappers and `description`),
-  iterators with their standard prototypes and `for...of`, template literals,
+  iterators with their standard prototypes and `for...of`, generators
+  (`function*`, `yield`/`yield*`, `next/return/throw`, generator methods and
+  intrinsics), template literals,
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
@@ -35,11 +37,13 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   and Symbol dispatch.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
-- Not yet available: `import/export`, generators, `async/await`, typed arrays,
+- Not yet available: `import/export`, `async/await`, typed arrays,
   `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`, worker
   threads, and symbols as weak keys. Unicode RegExp is implemented in the
   practical scope (UCD 15.1, no emoji string properties); the continuation
-  matcher may overflow the stack on very long subjects. Large-stage backlog:
+  matcher may overflow the stack on very long subjects. Rework R-1 requires an
+  analysis of options and a choice of a fast, error-free fix; see
+  `docs/ARCHITECTURE.md` §24.5. Large-stage backlog:
   `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and

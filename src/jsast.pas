@@ -3,9 +3,10 @@ unit jsast;
 
 { jsast — синтаксическое дерево ES5.1 и ES6-подмножества.
   Назначение: классы узлов AST для операторов, выражений, функций, объектов,
-  массивов, классов, spread, binding patterns и optional chaining
+  массивов, классов, spread, binding patterns, optional chaining
   (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
-  `JSHasOptionalChain`).
+  `JSHasOptionalChain`) и generator-выражений (`TJSYieldExpression`,
+  `TJSFunctionNode.IsGenerator`).
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -40,7 +41,7 @@ type
     nkArrayLiteral, nkObjectLiteral, nkProperty, nkFunction, nkSequence,
     nkUnary, nkBinary, nkLogical, nkAssignment, nkConditional, nkUpdate,
     nkCall, nkNew, nkMember, nkSpread, nkPrivateIn, nkTemplate,
-    nkTaggedTemplate);
+    nkTaggedTemplate, nkYield);
 
   TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkString, lkRegExp);
 
@@ -304,6 +305,7 @@ type
     IsDeclaration: Boolean;
     IsStrict: Boolean;
     IsArrow: Boolean;
+    IsGenerator: Boolean;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString;
       AIsDeclaration: Boolean);
     destructor Destroy; override;
@@ -349,6 +351,18 @@ type
     Argument: TJSNode;
     constructor Create(ALine, AColumn: Integer; const AOperator: UnicodeString;
       AArgument: TJSNode);
+  end;
+
+  // ES2015 yield/yield*: значение приходит из next(arg); Delegate включает
+  // делегирование внешнему iterator-у (yield*).
+  // EN: ES2015 yield/yield*: value comes from next(arg); Delegate enables
+  // delegation to an outer iterator (yield*).
+  TJSYieldExpression = class(TJSNode)
+  public
+    Argument: TJSNode;
+    Delegate: Boolean;
+    constructor Create(ALine, AColumn: Integer; AArgument: TJSNode;
+      ADelegate: Boolean);
   end;
 
   TJSBinaryExpression = class(TJSNode)
@@ -800,6 +814,7 @@ begin
   IsDeclaration := AIsDeclaration;
   IsStrict := False;
   IsArrow := False;
+  IsGenerator := False;
 end;
 
 destructor TJSFunctionNode.Destroy;
@@ -858,6 +873,14 @@ begin
   inherited Create(nkUnary, ALine, AColumn);
   Op := AOperator;
   Argument := AArgument;
+end;
+
+constructor TJSYieldExpression.Create(ALine, AColumn: Integer;
+  AArgument: TJSNode; ADelegate: Boolean);
+begin
+  inherited Create(nkYield, ALine, AColumn);
+  Argument := AArgument;
+  Delegate := ADelegate;
 end;
 
 constructor TJSBinaryExpression.Create(ALine, AColumn: Integer;

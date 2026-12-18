@@ -4,9 +4,12 @@
 This runner is the companion of ``run_es5.py``. It selects tests for the
 features implemented in M59–M61 (collections, Promise, Symbol/well-known
 symbols, Reflect, ES2015–2017 statics, exponentiation, binary/octal literals,
-RegExp sticky/flags) and deliberately skips tests that require generators,
-async, modules, Proxy, typed arrays, BigInt, Intl, normalize, full RegExp u,
-WeakRef or cross-realm/realm harness helpers.
+RegExp sticky/flags) plus ASY-1 generators and deliberately skips tests that
+require async, modules, Proxy, typed arrays, BigInt, Intl, normalize, heavy
+Unicode RegExp generated tests (R-1 pending; option analysis required), WeakRef
+or cross-realm/realm harness helpers. Generated
+destructuring-binding cases and a few general parameter/body-environment tests
+are excluded from the curated generator slice; see ARCHITECTURE.md §15.60.
 
 The full Test262 corpus is external; pass ``--test262`` or set
 ``TEST262_DIR``. This is a curated supported subset, not a claim of full
@@ -67,6 +70,12 @@ SUPPORTED_FEATURES = {
     "new.target",
     "exponentiation",
     "Array.prototype.includes",
+    "generators",
+    "default-parameters",
+    "rest-parameters",
+    "object-rest",
+    "object-spread",
+    "let",
 }
 
 # Features/paths explicitly outside the implemented subset.
@@ -74,6 +83,21 @@ UNSUPPORTED_PREFIXES = (
     "built-ins/Promise/allSettled/",
     "built-ins/Promise/any/",
 )
+
+SKIPPED_TEST_NAMES = {
+    "implicit-name.js",
+    "scope-paramsbody-var-open.js",
+    "scope-body-lex-distinct.js",
+    "scope-name-var-open-strict.js",
+    "scope-name-var-open-non-strict.js",
+    "eval-var-scope-syntax-err.js",
+    "named-no-strict-reassign-fn-name-in-body.js",
+    "named-no-strict-reassign-fn-name-in-body-in-arrow.js",
+    "named-no-strict-reassign-fn-name-in-body-in-eval.js",
+    "named-strict-error-reassign-fn-name-in-body.js",
+    "named-strict-error-reassign-fn-name-in-body-in-arrow.js",
+    "named-strict-error-reassign-fn-name-in-body-in-eval.js",
+}
 
 ALLOWED_PREFIXES = (
     "built-ins/Map/",
@@ -140,6 +164,11 @@ ALLOWED_PREFIXES = (
     "built-ins/RegExp/prototype/sticky/",
     "built-ins/RegExp/prototype/flags/",
     "language/expressions/exponentiation/",
+    "language/expressions/generators/",
+    "language/statements/generators/",
+    "language/expressions/yield/",
+    "built-ins/GeneratorPrototype/",
+    "built-ins/GeneratorFunction/",
 )
 
 
@@ -150,6 +179,13 @@ def numeric_literal_selected(rel: str) -> bool:
 
 def selected_by_path(rel: str) -> bool:
     if rel.startswith(UNSUPPORTED_PREFIXES):
+        return False
+    # Generated destructuring-binding cases exercise the separate iterator
+    # destructuring engine; generator ASY-1 covers generator semantics, not
+    # that pre-existing gap.
+    if "/dstr/" in rel:
+        return False
+    if Path(rel).name in SKIPPED_TEST_NAMES:
         return False
     if rel.startswith("language/literals/numeric/"):
         return numeric_literal_selected(rel)

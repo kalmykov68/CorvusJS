@@ -5,7 +5,9 @@ unit jsparser;
   Назначение: строит AST по грамматике ES5.1, включая функции, объектные
   литералы с get/set, массивы, switch, try/catch/finally, with, метки и for-in;
   дополнительно let/const, class/extends/super, arrow functions, object/array
-  spread, default/rest/pattern-параметры и destructuring declarations.
+  spread, default/rest/pattern-параметры, destructuring declarations и
+  генераторы (`function*`, `yield`/`yield*`, generator methods) с ранними
+  ошибками параметров/имени generator-expression.
   Дополнительно ES2019–ES2021: optional catch binding, `??` с запретом
   смешивания с `||`/`&&`, логические присваивания и optional chaining
   (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
@@ -52,6 +54,8 @@ type
     FStrictMode: Boolean;
     FStrictContext: Boolean;
     FInAllowed: Boolean;
+    FInGenerator: Boolean;
+    FInGeneratorParams: Boolean;
     FFunctionDepth: Integer;
     function IsPunct(const AText: UnicodeString): Boolean;
     function IsKeyword(const AText: UnicodeString): Boolean;
@@ -95,6 +99,7 @@ type
       AColumn: Integer): TJSFunctionNode;
     procedure ArrowParamsFromExpression(AExpr: TJSNode; AParams: TJSNodeList);
     procedure ValidateFunctionStrict(AFunction: TJSFunctionNode);
+    procedure ValidateNonSimpleParams(AFunction: TJSFunctionNode);
     function ParseIfStatement: TJSNode;
     function ParseDoWhileStatement: TJSNode;
     function ParseWhileStatement: TJSNode;
@@ -111,6 +116,7 @@ type
     function ParseExpressionStatement: TJSNode;
     function ParseExpression: TJSNode;
     function ParseAssignmentExpression: TJSNode;
+    function ParseYieldExpression: TJSNode;
     function ParseConditionalExpression: TJSNode;
     function ParseShortCircuitExpression: TJSNode;
     function ParseLogicalOrExpression: TJSNode;
@@ -160,6 +166,8 @@ begin
   FStrictMode := AStrictContext;
   FStrictContext := AStrictContext;
   FInAllowed := True;
+  FInGenerator := False;
+  FInGeneratorParams := False;
   FFunctionDepth := 0;
 end;
 
@@ -187,6 +195,8 @@ begin
   Result.SourceName := FSourceName;
   FStrictMode := FStrictContext;
   FInAllowed := True;
+  FInGenerator := False;
+  FInGeneratorParams := False;
   FCurrent := FLexer.NextToken;
   FNext := nil;
   BodyList := ParseDirectiveStatementList('', SawStrict);
@@ -225,6 +235,9 @@ begin
     ((FCurrent.Kind = tkIdentifier) or
      ((FCurrent.Kind = tkKeyword) and (not FStrictMode) and
       IsStrictReservedWord(FCurrent.Text)));
+  if Result and (FInGenerator or FInGeneratorParams) and
+    (FCurrent.Text = 'yield') then
+    Result := False;
 end;
 
 function TJSParser.IsIdentifierNameToken: Boolean;
@@ -820,11 +833,24 @@ var
   L, C: Integer;
   Name: UnicodeString;
   ParamNode: TJSNode;
-  RestSeen: Boolean;
+  RestSeen, IsGenerator, OuterGenerator, OuterGeneratorParams: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectKeyword('function');
+  // Имя и параметры функции разбираются в её собственном контексте, а не в
+  // контексте объемлющего генератора: `(function yield(){})` внутри
+  // generator body допустим в sloppy-режиме.
+  // EN: Function name and parameters are parsed in the function's own context,
+  // not the surrounding generator: `(function yield(){})` inside a generator
+  // body is allowed in sloppy mode.
+  OuterGenerator := FInGenerator;
+  OuterGeneratorParams := FInGeneratorParams;
+  FInGenerator := False;
+  FInGeneratorParams := False;
+  IsGenerator := IsPunct('*');
+  if IsGenerator then
+    Advance;
   Name := '';
   if AIsDeclaration then
   begin
@@ -840,8 +866,12 @@ begin
     if FStrictMode then
       CheckStrictBindingName(Name, L, C);
   end;
+  if IsGenerator and (not AIsDeclaration) and (Name = 'yield') then
+    ErrorAt('yield is not allowed as generator expression name', L, C);
   Result := TJSFunctionNode(Track(TJSFunctionNode.Create(L, C, Name,
     AIsDeclaration)));
+  Result.IsGenerator := IsGenerator;
+  FInGeneratorParams := IsGenerator;
   ExpectPunct('(');
   RestSeen := False;
   if not IsPunct(')') then
@@ -869,7 +899,10 @@ begin
     until IsPunct(')');
   end;
   ExpectPunct(')');
+  FInGeneratorParams := False;
   ParseFunctionBody(Result);
+  FInGenerator := OuterGenerator;
+  FInGeneratorParams := OuterGeneratorParams;
 end;
 
 // Тело функции имеет собственный strict-контекст и FInAllowed=True;
@@ -880,7 +913,7 @@ function TJSParser.ParseFunctionBody(
   AFunction: TJSFunctionNode): TJSBlockStatement;
 var
   L, C: Integer;
-  OuterStrict, OuterIn: Boolean;
+  OuterStrict, OuterIn, OuterGenerator: Boolean;
   BodyList: TJSNodeList;
   SawStrict: Boolean;
 begin
@@ -889,7 +922,9 @@ begin
   ExpectPunct('{');
   OuterStrict := FStrictMode;
   OuterIn := FInAllowed;
+  OuterGenerator := FInGenerator;
   FInAllowed := True;
+  FInGenerator := AFunction.IsGenerator;
   Inc(FFunctionDepth);
   try
     BodyList := ParseDirectiveStatementList('}', SawStrict);
@@ -897,6 +932,7 @@ begin
     Dec(FFunctionDepth);
     FInAllowed := OuterIn;
     FStrictMode := OuterStrict;
+    FInGenerator := OuterGenerator;
   end;
   ExpectPunct('}');
   Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
@@ -905,6 +941,13 @@ begin
   AFunction.IsStrict := OuterStrict or SawStrict;
   if AFunction.IsStrict then
     ValidateFunctionStrict(AFunction);
+  if not ParamsAreSimple(AFunction) then
+  begin
+    if SawStrict then
+      ErrorAt('use strict is not allowed with non-simple parameters',
+        AFunction.Line, AFunction.Column);
+    ValidateNonSimpleParams(AFunction);
+  end;
 end;
 
 // Постпроверки strict-функции: запрет eval/arguments и reserved words в
@@ -942,6 +985,34 @@ begin
           if Q.Name = P.Name then
             ErrorAt('duplicate parameter name in strict mode', P.Line, P.Column);
         end;
+    end;
+  finally
+    Names.Free;
+  end;
+end;
+
+// Не-simple parameter list запрещает дубликаты BoundNames даже вне strict.
+// EN: A non-simple parameter list forbids duplicate BoundNames even outside
+// strict mode.
+procedure TJSParser.ValidateNonSimpleParams(AFunction: TJSFunctionNode);
+var
+  I, J: Integer;
+  Names: TJSNodeList;
+  P, Q: TJSIdentifier;
+begin
+  Names := TJSNodeList.Create;
+  try
+    for I := 0 to AFunction.Params.Count - 1 do
+      CollectBindingNames(AFunction.Params.NodeAt(I), Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      P := TJSIdentifier(Names.NodeAt(I));
+      for J := 0 to I - 1 do
+      begin
+        Q := TJSIdentifier(Names.NodeAt(J));
+        if Q.Name = P.Name then
+          ErrorAt('duplicate parameter name', P.Line, P.Column);
+      end;
     end;
   finally
     Names.Free;
@@ -1006,7 +1077,7 @@ end;
 function TJSParser.ParseClassElement: TJSClassElement;
 var
   L, C, PL, PC: Integer;
-  IsStatic, IsAccessor: Boolean;
+  IsStatic, IsAccessor, IsGenerator: Boolean;
   AccessorKind, KeyName: UnicodeString;
   Peek: TToken;
   Fn: TJSFunctionNode;
@@ -1017,6 +1088,7 @@ var
   Body: TJSBlockStatement;
   IsComputed: Boolean;
   SaveStrict: Boolean;
+  OuterGenerator, OuterGeneratorParams: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -1037,9 +1109,13 @@ begin
     Exit(TJSClassElement(Track(TJSClassElement.Create(L, C, cekStaticBlock,
       '', nil, True, nil, nil, Body))));
   end;
+  IsGenerator := IsPunct('*');
+  if IsGenerator then
+    Advance;
   IsAccessor := False;
   AccessorKind := '';
-  if ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
+  if (not IsGenerator) and
+    ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
     ((FCurrent.Text = 'get') or (FCurrent.Text = 'set')) then
   begin
     Peek := PeekToken;
@@ -1073,8 +1149,11 @@ begin
     else
       Kind := cekSet;
   end
-  else if (not IsStatic) and (not IsComputed) and (KeyName = 'constructor') then
+  else if (not IsGenerator) and (not IsStatic) and (not IsComputed) and
+    (KeyName = 'constructor') then
     Kind := cekConstructor;
+  if IsGenerator and (not IsPunct('(')) then
+    Error('generator marker requires a method');
   if (not IsAccessor) and (not IsPunct('(')) then
   begin
     if Kind = cekConstructor then
@@ -1092,6 +1171,11 @@ begin
       KeyName, KeyExpr, IsStatic, nil, FieldInit))));
   end;
   Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(L, C, KeyName, False)));
+  Fn.IsGenerator := IsGenerator;
+  OuterGenerator := FInGenerator;
+  OuterGeneratorParams := FInGeneratorParams;
+  FInGenerator := False;
+  FInGeneratorParams := IsGenerator;
   ExpectPunct('(');
   if IsAccessor and (AccessorKind = 'get') then
   begin
@@ -1133,6 +1217,8 @@ begin
     until IsPunct(')');
   end;
   ExpectPunct(')');
+  FInGenerator := OuterGenerator;
+  FInGeneratorParams := OuterGeneratorParams;
   SaveStrict := FStrictMode;
   FStrictMode := True;
   try
@@ -1591,6 +1677,7 @@ var
   Body: TJSBlockStatement;
   Ret: TJSReturnStatement;
   Expr: TJSNode;
+  OuterGenerator: Boolean;
 begin
   ExpectPunct('=>');
   Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(ALine, AColumn, '', False)));
@@ -1601,7 +1688,13 @@ begin
     ParseFunctionBody(Fn)
   else
   begin
-    Expr := ParseAssignmentExpression;
+    OuterGenerator := FInGenerator;
+    FInGenerator := False;
+    try
+      Expr := ParseAssignmentExpression;
+    finally
+      FInGenerator := OuterGenerator;
+    end;
     Body := TJSBlockStatement(Track(TJSBlockStatement.Create(ALine, AColumn)));
     Ret := TJSReturnStatement(Track(TJSReturnStatement.Create(Expr.Line,
       Expr.Column, Expr)));
@@ -1610,6 +1703,38 @@ begin
     Fn.IsStrict := FStrictMode;
   end;
   Result := Fn;
+end;
+
+// YieldExpression: `yield`, `yield expr`, `yield* expr`. Перевод строки
+// после yield завершает выражение; между yield и * перевод строки запрещён.
+// EN: YieldExpression: `yield`, `yield expr`, `yield* expr`. A line break
+// after yield ends the expression; a line break between yield and * is
+// forbidden.
+function TJSParser.ParseYieldExpression: TJSNode;
+var
+  L, C: Integer;
+  Arg: TJSNode;
+  Delegate: Boolean;
+begin
+  L := FCurrent.Line;
+  C := FCurrent.Column;
+  ExpectKeyword('yield');
+  Delegate := False;
+  Arg := nil;
+  if not FCurrent.NewlineBefore then
+  begin
+    if IsPunct('*') then
+    begin
+      Delegate := True;
+      Advance;
+      Arg := ParseAssignmentExpression;
+    end
+    else if not ((FCurrent.Kind = tkEOF) or
+      (IsPunct(';') or IsPunct(')') or IsPunct(']') or IsPunct('}') or
+       IsPunct(',') or IsPunct(':') or IsPunct('?') or IsPunct('=>'))) then
+      Arg := ParseAssignmentExpression;
+  end;
+  Result := Track(TJSYieldExpression.Create(L, C, Arg, Delegate));
 end;
 
 function TJSParser.ParseAssignmentExpression: TJSNode;
@@ -1621,6 +1746,8 @@ var
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
+  if FInGenerator and IsKeyword('yield') then
+    Exit(ParseYieldExpression);
   if IsPunct('...') then
   begin
     Advance;
@@ -2282,6 +2409,8 @@ begin
           Exit(ParseFunction(False));
         if FCurrent.Text = 'class' then
           Exit(ParseClass(False));
+        if FInGeneratorParams and (FCurrent.Text = 'yield') then
+          Error('yield is not allowed in generator parameters');
         if (not FStrictMode) and IsStrictReservedWord(FCurrent.Text) then
         begin
           Name := ParseIdentifier;
@@ -2469,7 +2598,8 @@ var
   Fn: TJSFunctionNode;
   KeyName: UnicodeString;
   KeyExpr, Value: TJSNode;
-  IsAccessor, IsMethod, ShorthandPossible, RestSeen: Boolean;
+  IsAccessor, IsMethod, IsGenerator, ShorthandPossible, RestSeen: Boolean;
+  OuterGenerator, OuterGeneratorParams: Boolean;
   AccessorKind: UnicodeString;
   Peek: TToken;
   PL, PC: Integer;
@@ -2494,9 +2624,13 @@ begin
         ExpectPunct(',');
       Continue;
     end;
+    IsGenerator := IsPunct('*');
+    if IsGenerator then
+      Advance;
     IsAccessor := False;
     AccessorKind := '';
-    if ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
+    if (not IsGenerator) and
+      ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
       ((FCurrent.Text = 'get') or (FCurrent.Text = 'set')) then
     begin
       Peek := PeekToken;
@@ -2523,6 +2657,10 @@ begin
         KeyName := ParsePropertyName;
       Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(KL, KC, '',
         False)));
+      OuterGenerator := FInGenerator;
+      OuterGeneratorParams := FInGeneratorParams;
+      FInGenerator := False;
+      FInGeneratorParams := False;
       ExpectPunct('(');
       if AccessorKind = 'get' then
       begin
@@ -2538,6 +2676,8 @@ begin
           Error('setter must have exactly one parameter');
       end;
       ExpectPunct(')');
+      FInGenerator := OuterGenerator;
+      FInGeneratorParams := OuterGeneratorParams;
       ParseFunctionBody(Fn);
       if AccessorKind = 'get' then
         Prop := TJSPropertyNode(Track(TJSPropertyNode.Create(KL, KC, KeyName,
@@ -2564,12 +2704,21 @@ begin
       end;
       IsMethod := False;
       if AcceptPunct(':') then
-        Value := ParseAssignmentExpression
+      begin
+        if IsGenerator then
+          Error('generator marker requires a method');
+        Value := ParseAssignmentExpression;
+      end
       else if IsPunct('(') then
       begin
         IsMethod := True;
         Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(KL, KC, KeyName,
           False)));
+        Fn.IsGenerator := IsGenerator;
+        OuterGenerator := FInGenerator;
+        OuterGeneratorParams := FInGeneratorParams;
+        FInGenerator := False;
+        FInGeneratorParams := IsGenerator;
         ExpectPunct('(');
         if not IsPunct(')') then
         begin
@@ -2597,11 +2746,15 @@ begin
           until IsPunct(')');
         end;
         ExpectPunct(')');
+        FInGenerator := OuterGenerator;
+        FInGeneratorParams := OuterGeneratorParams;
         ParseFunctionBody(Fn);
         Value := Fn;
       end
       else
       begin
+        if IsGenerator then
+          Error('generator marker requires a method');
         if (not ShorthandPossible) or (KeyExpr <> nil) then
           Error('expected property value');
         Value := Track(TJSIdentifier.Create(KL, KC, KeyName));
