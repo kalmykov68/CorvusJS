@@ -5,19 +5,20 @@
 ## 0. Quick orientation for a new chat
 
 **State:** a working ES5.1 engine plus an ES2015–ES2017 subset (let/const,
-classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`, template
-literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
-`Reflect`, `**`, RegExp `y`, and ES2015–ES2017 library statics), implemented
+classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`,
+generators/`yield`/`yield*`, template literals, `Map`/`Set`/`WeakMap`/
+`WeakSet`, `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y`, and
+ES2015–ES2017 library statics), implemented
 ES2019–ES2026 syntax/library features (`?.`, `??`, logical assignment,
 numeric separators, optional catch binding, hashbang, `globalThis`,
 Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
 `String.matchAll`) and Unicode RegExp (`s`, named groups, lookbehind, `d`,
 `u`, `v`, `\p{...}`) with bytecode, a stack VM and mark & sweep GC; build and
 tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
-ES2015–ES2017 — 1586/1586 (3136/3136). The public API is a single class
-`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: `5a71a9c` (Unicode
-RegExp), `97bbbd6` (ES2019–ES2026 syntax/library/iterators), `69e4b58`
-(roadmap).
+ES2015–ES2017 — 1902/1902 (3725/3725). The public API is a single class
+`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: ASY-1 (generators),
+`5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
+(ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
 
 **Verification:**
 ```
@@ -30,8 +31,8 @@ REPL/debug_cli pipe sessions, and launches `thread_test`, `gc_test`, `host_test`
 `fs_test`, `memory_test`. Test262 is run separately:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` and
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
-(curated ES2015–ES2017 slice; reports `tests/test262/report-es5-round26.json`,
-`report-es2015-round26.json`). Release: `./scripts/package_release.sh`. Microbenchmarks:
+(curated ES2015–ES2017 slice; reports `tests/test262/report-es5.json`,
+`report-es2015.json`). Release: `./scripts/package_release.sh`. Microbenchmarks:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
 The practical perf reference is the application-level scenario and the gap to BESEN;
@@ -48,11 +49,13 @@ exact absolute microbenchmark numbers are not a goal of the project.
    (`python3 scripts/gen_unicode_regex.py`).
 
 **Immediate tasks:** Roadmap Waves 0/1 (ES2019–ES2026 syntax/library,
-Iterator helpers, Unicode RegExp) are complete. The next stage is Wave 2:
-generators/`async`/modules (`ASY-1…`, XL; suspension/resume design in §24),
-then `Proxy`, typed arrays/BigInt and `Intl`/`WeakRef`. Major optimizations are
+Iterator helpers, Unicode RegExp) and `ASY-1` (generators) are complete. The
+next stage is `ASY-2` (`async`/`await`), then modules, `Proxy`, typed
+arrays/BigInt and `Intl`/`WeakRef` (§24). Major optimizations are
 deferred until the plans are complete; the known RegExp continuation-matcher
-recursion limit is documented in §22. See `docs/FUTURE_ES_FEATURES.md` and §22.
+recursion limit is documented in §22, and R-1 requires an analysis of options
+before choosing a fast, error-free fix (§24.5). See
+`docs/FUTURE_ES_FEATURES.md` and §22.
 
 **Order of work on a task:** update the decision/plan in this document → implement
 in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
@@ -1478,7 +1481,9 @@ M29 replaces the first-success matcher with continuation-passing:
 Implemented and covered by `regex4.js`: `(a|ab)c`, nested alternatives,
 greedy/lazy quantifiers, captures/lookahead, and resetting captures between
 iterations. The comparison corpus with Node shows no discrepancies in the
-supported set.
+supported set. The known subject-length recursion limit is deferred to R-1,
+whose fix option is not chosen yet and requires analysis/measurements
+(see §24.5).
 
 ### 15.20. Direct/indirect eval (M30, implemented)
 
@@ -1576,8 +1581,9 @@ M38. Current limitations: `extends null` and certain rare forms.
   `ArrowThis` when creating the closure, does not create its own `arguments`,
   and uses the outer `arguments` and lexical `this`.
 - An arrow has no `prototype`; `new arrow()` gives TypeError.
-- Limitations: async arrows and generators are not implemented; default/rest/
-  pattern parameters were implemented in M54.
+- Limitations: async arrows are not implemented; generator arrows are invalid
+  by syntax. Generators themselves are implemented in ASY-1 (§15.60);
+  default/rest/pattern parameters were implemented in M54.
 
 Criteria: `arrows.js` (expression/block body, lexical this/arguments, no new,
 no prototype); the remaining tests are green.
@@ -2105,10 +2111,10 @@ exact toFixed, ToUint32 length, sort/split, Date validation) and full
 This milestone closes practical ES6 gaps that do not require changes to the
 execution model (VM/compiler) and introduce no global state. M59 (syntax and
 library statics), M60 (`Map`/`Set`/weak collections) and M61
-(`Promise`/`queueMicrotask`) are implemented. Generators, `async/await`,
-modules, `Proxy`, `String.prototype.normalize`, typed arrays, tail calls and
-Unicode RegExp (practical scope) is covered by §15.59 (these features require a
-separate large milestone). Their backlog — dependencies, affected modules and
+(`Promise`/`queueMicrotask`) are implemented. Generators were added later in
+ASY-1 (§15.60). `async/await`, modules, `Proxy`,
+`String.prototype.normalize`, typed arrays and tail calls remain separate
+large milestones; Unicode RegExp (practical scope) is covered by §15.59. Their backlog — dependencies, affected modules and
 acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 
 **M59. Syntax and static/prototype methods (package A).**
@@ -2250,7 +2256,7 @@ acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 
 **Conformance run and fixes (2026-12-18).**
 
-- Curated ES2015–ES2017 Test262 slice is green: 1586/1586 files, 3136/3136
+- Curated ES2015–ES2017 Test262 slice is green: 1902/1902 files, 3725/3725
   runs; the ES5.1 slice stays 8087/8087.
 - Iterators now have real `%ArrayIteratorPrototype%`,
   `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
@@ -2407,6 +2413,42 @@ First slice of Wave 1 RegExp conformance.
   versions); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …) are out of
   scope; `i` for property escapes uses BMP simple case folding; heavy generated
   property tests are not part of the curated run.
+
+### 15.60. Generators `function*`/`yield`/`yield*` (ASY-1, implemented)
+
+- **Syntax/early errors:** generator declarations/expressions and
+  object/class/static generator methods; `yield`/`yield*` ASI rules (`yield`
+  plus newline ends the expression, `yield*` without newline); `yield` is
+  rejected in parameters, as a generator-expression name, and with `"use
+  strict"`/duplicate BoundNames in non-simple parameter lists. `yield` remains
+  a valid generator declaration name in sloppy mode.
+- **VM:** `RunFrameCore` is a resumable instruction loop. On suspend the `FStack`
+  segment is copied to `TJSFrame.SuspendedStack`, the frame leaves `FFrames`,
+  and absolute `TryDepths`/`Base` are shifted on resume. `TJSGenerator` owns the
+  suspended frame; `TJSFrame.Trace` covers `this`, `new.target`, `arguments`,
+  slots, environments, completion, delegated iterator and the generator object.
+- **Semantics:** `next/return/throw`, `finally` (including `yield` inside
+  finally), `for-of` iterator closing, `yield*` with cached `next`,
+  `return`/`throw` forwarding, `IteratorClose`, done completion, and returning
+  the iterator-result object without prematurely reading `value`.
+- **Intrinsics/prototypes:** `%GeneratorPrototype%`, `%GeneratorFunction%`,
+  `%GeneratorFunction.prototype%`, generator function `prototype`, the
+  `generator function -> GeneratorFunction.prototype -> Function.prototype`
+  chain, `Symbol.iterator`, `Symbol.toStringTag`, restricted
+  `caller`/`arguments`, and dynamic `GeneratorFunction`.
+- **Parameters:** parameters/defaults/hoisting run at generator call time; the
+  body starts on the first `next()`; the first `next()` argument is ignored.
+  `return()`/`throw()` before start do not execute the body or finally.
+- **Debugger:** the generator frame is re-added to `FFrames` on resume;
+  breakpoints/step-over inside the body and locals inspection work; covered by
+  `debug_test`.
+- **Tests:** `tests/cases/generator_es6.js`, `gc_test` (suspended frame
+  survival), `debug_test` (pause/step after resume).
+- **Test262:** the curated slice now includes generator paths and
+  `GeneratorFunction`/`GeneratorPrototype`: 1902/1902 files, 3725/3725 runs.
+  Generated `dstr` cases and several tests depending on separate parameter/body
+  environments, name inference and named function expression binding are
+  excluded as separate general engine gaps.
 
 ## 16. CLI
 
@@ -2655,7 +2697,14 @@ JScript -h | --help
   duplicate named groups, inline modifiers, Symbol dispatch; test
   `regexp_unicode.js`; Unicode 15.1, emoji string properties out of scope
   (see §15.58–15.59).
-- [ ] W2. Generators/`async`/modules; suspension design in §24.
+- [x] W2/ASY-1. Generators (`function*`, `yield`/`yield*`, next/return/throw,
+  intrinsics, GC/debugger) — §15.60. Next is ASY-2 (`async`/`await`), then
+  modules; design in §24.
+- [ ] R-1 (deferred). RegExp: remove recursion over the subject length and add
+  per-engine depth/step limits. This requires an analysis of options and a
+  choice of a fast, error-free fix without semantic regressions; explicit
+  stack is only a preliminary candidate; detailed plan/criteria in §24.5. Do
+  not start before the roadmap is complete.
 
 Completion criterion for each milestone: `./compile.sh` without errors and `./tests/run_tests.sh` green.
 
@@ -3056,7 +3105,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   (`?.`/`?.[]`/`?.()`), including `delete`, private/super, short-circuit and
   parenthesis boundaries. Added `es2019_2021_syntax.js`,
   `optional_chaining.js`, `hashbang.js`; fixed `delete` on null/undefined
-  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 1586/1586.
+  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 1902/1902.
 - 2026-12-18 — ES2019–ES2026 library package implemented: `globalThis`, Array
   at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
   fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
@@ -3065,6 +3114,13 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   Set methods, JSON superset/well-formed, `String.matchAll`/`Symbol.matchAll`,
   Iterator helpers and the global `Iterator`. Added
   `es2019_2026_library.js`.
+- 2026-12-18 — RegExp robustness debt recorded: the recursive continuation
+  matcher can overflow the stack on long subjects. Stage R-1 is tracked in
+  checklist §19 and §24.5; it requires an analysis of options and a choice of
+  a fast, error-free fix without semantic regressions (explicit stack is only
+  a preliminary candidate), with per-engine depth/step limits. Implementation
+  is deferred until the roadmap is complete; current tests and benchmark
+  numbers are unchanged.
 
 ## 22. Current implementation state (updated 2026-12-18)
 
@@ -3102,6 +3158,10 @@ Implemented and covered by tests (`tests/run_tests.sh`):
 - `Symbol`/iterator protocol/`for-of`: primitive Symbol, `Symbol.iterator`,
   Array/String/arguments iterators, custom iterables, closing on break/return;
   verified by `iterators_es6.js`.
+- ASY-1 generators: `function*`, generator methods, `yield`/`yield*`,
+  `next/return/throw`, `try/finally`, `for-of`, prototypes/intrinsics,
+  GC tracing of the suspended frame and debugger resume; verified by
+  `generator_es6.js`, `gc_test`, `debug_test`.
 - Debug API distinguishes `dvsValue`/`dvsMissing`/`dvsUninitialized` via
   `DebugLocalState`/`DebugVariableState`; verified by `debug_test`.
 - Debug lifetime control of `TJSValue`: `DebugValueLifetime` + quarantine and
@@ -3116,9 +3176,9 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   `EJSMemoryLimitExceeded`, per-engine approximate accounting of values/strings/env/
   bindings/properties/dense; verified by `memory_test`.
 - ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
-  current report `tests/test262/report-es5-round26.json`. Curated ES2015–ES2017
-  slice: 1586/1586 files, 3136/3136 runs,
-  `tests/test262/report-es2015-round26.json`. No open failures; further work —
+  current report `tests/test262/report-es5.json`. Curated ES2015–ES2017
+  slice: 1902/1902 files, 3725/3725 runs,
+  `tests/test262/report-es2015.json`. No open failures; further work —
   property lookup/global/with, call overhead and maintaining the full Test262
   run.
 
@@ -3241,8 +3301,15 @@ Known limitations:
 - The RegExp continuation matcher is recursive: a subject with millions of
   code units (`+`/`*`) can overflow the stack. This appears on heavy generated
   Test262 property tests (`Any`, `Assigned`, `Script_*`) that build nearly the
-  whole Unicode range; they are not part of the curated run. An iterative
-  matcher/depth guard is deferred until after the plans.
+  whole Unicode range; they are not part of the curated run. Rework R-1 is
+  deferred: first analyse the options and choose a fast, error-free fix
+  without regressions, then implement (see §24.5).
+- Generators: parameters/hoisting run at call time, but a separate
+  parameter/body environment and the full iterator semantics of destructuring
+  (generated `dstr`, elision/IteratorClose) remain general engine gaps; the
+  corresponding Test262 cases are therefore excluded from the curated generator
+  slice. Name inference and named function expression binding are also general
+  limitations.
 - `Number::toString`/`toFixed`/`toPrecision` are exact for decimal binary double;
   for fractional radix (other than 10) the representation is implementation-defined and limited
   to 32 digits.
@@ -3274,12 +3341,11 @@ Known limitations:
 
 Immediate tasks (in priority order):
 
-1. Roadmap Waves 0/1 are complete: ES2019–ES2026 syntax/library, Iterator
-   helpers, Unicode RegExp. The next stage is Wave 2: generators/`async`/
-   modules (`ASY-1`, XL; design options in §24), then `Proxy`, typed
-   arrays/BigInt and `Intl`/`WeakRef`.
-2. After the plans: optimizations — iterative RegExp matcher/depth, GC/
-   allocator, shape/inline caches, call overhead (see §24.3).
+1. Roadmap Waves 0/1 and `ASY-1` (generators) are complete. The next stage is
+   `ASY-2` (`async`/`await`), then modules, `Proxy`, typed arrays/BigInt and
+   `Intl`/`WeakRef` (§24).
+2. After the plans: RegExp R-1 (analysis, then the chosen fast fix), GC/
+   allocator, shape/inline caches, call overhead (see §24.3/§24.5).
 3. Maintain ES5.1 and the curated ES2015–ES2017 Test262 in a green state; do
    not tune the timeout.
 4. Debugger/CLI remote/DAP and profiler — as needed.
@@ -3392,8 +3458,8 @@ embedding, not by code volume.
   budget, fuzzing and differential tests against Node for the supported
   subset remain; verify combinations of MemoryLimit with deferred/worker.
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
-  ES2015–ES2017 slice: **1586/1586 files, 3136/3136 runs** (sloppy/strict,
-  harness, `report-es2015-round26.json`). Unsupported features (generators/async/
+  ES2015–ES2017 slice: **1902/1902 files, 3725/3725 runs** (sloppy/strict,
+  harness, `report-es2015.json`). Unsupported features (async functions/
   modules, typed arrays, Proxy, BigInt, Intl, WeakRef; symbols-as-weakmap-keys
   and unsupported property/string features) are excluded
   during selection and reported, not treated as failures of the implemented
@@ -3404,9 +3470,9 @@ embedding, not by code volume.
   heap snapshot, `console`; without this the engine is inconvenient for application
   developers.
 - **[x] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet` and
-  `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55). Modules/
-  generators, `async/await` and `Proxy` remain a separate large stage; do not
-  try to catch up with all of ES2020.
+  `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55), generators in
+  ASY-1 (§15.60). Modules, `async/await` and `Proxy` remain a separate large
+  stage; do not try to catch up with all of ES2020.
 
 Rule for this section: an item is moved to `[x]` only after
 verification in a clean environment and updating README/manual.
@@ -3429,22 +3495,25 @@ verification in a clean environment and updating README/manual.
 
 ### 24.1. Checkpoint
 
-- Latest commits: `5a71a9c` (Unicode RegExp, property escapes, Symbol
-  dispatch), `97bbbd6` (ES2019–ES2026 syntax/library/iterators), `69e4b58`
-  (ES2018–ES2026 roadmap).
-- Roadmap Waves 0/1 are closed for the practical scope. All standard runs are
+- Latest checkpoints: ASY-1 (generators), `5bd40b9` (documentation/handoff),
+  `5a71a9c` (Unicode RegExp, property escapes, Symbol dispatch), `97bbbd6`
+  (ES2019–ES2026 syntax/library/iterators), `69e4b58` (ES2018–ES2026 roadmap).
+- Roadmap Waves 0/1 and `ASY-1` are closed for the practical scope. All standard runs are
   green: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269), and
-  the curated ES2015–ES2017 slice 1586/1586 (3136/3136).
+  the curated ES2015–ES2017 slice 1902/1902 (3725/3725).
 - Unicode RegExp data: `src/jsunicode.pas`, regenerated with
   `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
   (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
 
-### 24.2. Next stage: generators/async (Wave 2)
+### 24.2. ASY-1: generators (implemented), next is ASY-2
 
-`ASY-1` (generators) is the critical path for `async/await`, async iteration,
-top-level await and `await using`. The current `RunFrame` in `jsvm.pas` is
-recursive: a frame lives only while the function runs, so `yield` needs
-suspension/resume.
+`ASY-1` (generators) is complete and opens the path to `async/await`, async
+iteration, top-level await and `await using`. Implementation: resumable
+`RunFrameCore` in `jsvm.pas`, `TJSFrame.SuspendedStack`, the generator object,
+`opGeneratorStart`/`opYield`/`opYieldStar`/`opYieldCheckReturn`, and
+`%GeneratorPrototype%`/`%GeneratorFunction%`; details in §15.60. The suspended
+frame is GC-traced and the debugger restores it on resume. Async functions
+remain the next stage.
 
 Options considered:
 
@@ -3464,24 +3533,39 @@ Options considered:
    state). Pro: no VM suspension. Con: complex control-flow/`try`/`finally`
    transformation; higher semantic risk.
 
-Recommendation: start with option 1 or 2, document the design here, then
-implement a minimally complete set: `function*`, `yield`/`yield*`,
-`next/return/throw`, `Symbol.iterator`, `for-of`, and `try/finally` across
-yield. Verify GC roots of suspended frames, the debugger and budgets.
-`async/await` only after generators.
+**Accepted ASY-1 design (implemented).** Option 1 was chosen: a single
+`RunFrameCore` that suspends normally on `yield` without exceptions. On suspend
+the operand-stack segment is copied into `TJSFrame.SuspendedStack`, the frame is
+removed from `FFrames` and owned by the generator object; on resume the values
+are restored into `FStack`, and absolute `TryDepths`/`Base` are adjusted to the
+new depth. The frame, environments, `Slots`, `Arguments`, `Completion`, `PC`,
+`TryDepths` and delegated iterator are GC-traced; the suspended frame stays
+reachable through the generator object.
+
+The full ES2015 semantics are implemented: `function*` (declarations,
+expressions, object/class methods), `yield`/`yield*`, `next/return/throw`,
+`Symbol.iterator`, `for-of`, `try/catch/finally` across yield, forwarding
+`return()`/`throw()` to the delegated iterator and closing it correctly. The
+debugger supports pauses/steps inside a generator and resume without losing the
+frame. Async functions and async generators remain subsequent stages.
 
 ### 24.3. Known RegExp limitations (optimization deferred)
 
 - The continuation matcher is recursive; on a subject with millions of code
   units (`+`/`*`) it can overflow the stack. This was found on heavy generated
   Test262 property tests (`Any`, `Assigned`, `Script_*`) that build nearly
-  whole-Unicode strings. They are not part of the curated run.
+  whole-Unicode strings. They are not part of the curated run. The cause and
+  preliminary plan are recorded as deferred item R-1 in §24.5. The final fix
+  requires an analysis and prototyping of candidates (iterative explicit
+  stack, recursion limiting/segmentation, bytecode VM, etc.): choose the fast
+  option that causes no errors or semantic regressions. Explicit stack is a
+  preliminary candidate, not an accepted decision.
 - Unicode 15.1 data vs Unicode 17 in some generated tests; emoji string
   properties, `\q` set operations/negated classes are out of scope; duplicate
   named groups are accepted without full static validation; `i` for property
   escapes uses BMP simple case folding.
-- Optimizations (iterative matcher, recursion depth, shape/IC, GC) are planned
-  after all roadmap stages, not now.
+- Optimizations (RegExp R-1 after the option analysis, recursion depth,
+  shape/IC, GC) are planned after all roadmap stages, not now.
 
 ### 24.4. How to continue
 
@@ -3490,3 +3574,144 @@ yield. Verify GC roots of suspended frames, the debugger and budgets.
 3. Implement in `src/`, add `tests/cases/*.js + .expected`.
 4. Before finishing: `./compile.sh`, `./tests/run_tests.sh`, ES5/ES2015
    Test262, update `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.
+
+### 24.5. Deferred stage R-1: RegExp matcher rework
+
+**Status:** not started, deferred until the roadmap is complete (after ASY-2
+and the following large plans). **The option is not finally chosen.** A
+separate analysis of candidates, prototyping and measurements is required, then
+choose a fast fix that causes no errors or semantic regressions. A preliminary
+candidate is **option B**: an iterative explicit-stack matcher over the current
+AST, without compiling the regexp to separate bytecode. Complexity limits are
+**per-engine**. Do not mix this work with other stages and do not start it
+without separate confirmation.
+
+**Diagnosis.** The overflow is not caused by AST depth (bounded by the
+pattern) but by recursion over the subject length in the continuation matcher:
+
+- `MatchQuantCont` (`src/jsregex.pas:2381`) creates `TRegQuantCont` and calls
+  `MatchAtomCont`; `MatchAtomCont` calls `ACont.Run(pos)`, and
+  `TRegQuantCont.Run` (`src/jsregex.pas:558`) re-enters `MatchQuantCont`.
+  Every `*`/`+` repetition adds several native frames.
+- Each frame holds a local copy of `Saved: TRegCaps` (`array[0..200]`,
+  `src/jsregex.pas:112`), i.e. ~2 KB per repetition, which lowers the failure
+  threshold.
+- `MatchSeqCont` ↔ `TRegSeqCont.Run` (`src/jsregex.pas:2359`, `:516`) recurse
+  over the number of pattern terms; nested groups/lookahead recurse over
+  pattern depth.
+- Lookbehind (`src/jsregex.pas:2549`) inside the continuation matcher calls
+  the old recursive `MatchAlt` → `MatchSeq`/`TryQuant`
+  (`src/jsregex.pas:2236`, `:2262`), so lookbehind with `a*` on a large text
+  also overflows.
+- `ExecAt` (`src/jsregex.pas:2641`) scans start positions in non-global mode;
+  this is not a stack issue but gives O(n²) for some patterns.
+
+Empirical check of the current binary: `/a*/` on `'a'.repeat(2000)` is ok, on
+`'a'.repeat(4000)` — SIGSEGV; `/.*/`, `/[^z]*/`, `/(a)*/`, `/(ab)*/`,
+`/(?=(a*))a*/` on 20000 — SIGSEGV. Merely replacing pointers in the existing
+continuation objects is insufficient: their `Run` still calls the matcher
+recursively. An explicit frame stack is a likely candidate, but the final
+choice is made after comparing options and measurements.
+
+**Target design (for option B, if chosen after the analysis).**
+
+1. Keep parsing and the AST (`TRegAlternation`/`TRegSequence`/`TRegTerm`/
+   `TRegNode`).
+2. Replace recursive `MatchSeqCont`/`MatchQuantCont`/`MatchAtomCont`/
+   `MatchAltCont` and the old `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`
+   with a single iterative driver. The driver keeps:
+   - a continuation-frame stack (sequence, group, quantifier, lookaround,
+     final);
+   - a backtrack-stack of choice points (alternative/repetition) with the
+     subject position and an undo-log mark.
+3. Frames and choice points follow project rules: `TList` subclasses or packed
+   records in `TMemoryStream`; no generics and no dynamic arrays. Repetition
+   frames may be pooled/reused so `*` over 10^6 characters does not create
+   10^6 objects.
+4. Captures use an undo log: every `FCaps[group]` change writes the old
+   `TRegCap`; a choice point stores the mark and restores by unwinding. This
+   removes the whole-`TRegCaps` copy per frame.
+5. Replace `ClearCapsInNode` with a compile-time list of group indices per
+   atom; reset them before a quantifier retry.
+6. Run lookaround by a nested driver invocation; native recursion then remains
+   only over pattern nesting (bounded), not subject length. Lookbehind stops
+   using the old matcher; the start-position loop stays in Pascal and, when a
+   finite max width is available, candidates are limited to
+   `[APos - maxWidth, APos]`.
+7. Keep `TJSRegExp.ExecAt` signature and contract (`AMatchStart`, `AMatchEnd`,
+   captures, `lastIndex`) so `jsstdlib`/`jsvm` do not change.
+8. Positive lookahead remains atomic (current semantics), zero-length
+   protection is preserved, a backreference to an unmatched group yields the
+   empty string.
+
+**Per-engine limits.** Fields live in the per-engine heap (or another
+per-engine owner without global state) and are published through `TJSEngine`;
+`TJSRegExp` obtains them from `AHeap` at creation:
+
+- `RegExpStackLimit: Int64` — maximum simultaneously live frames/choice
+  points per match;
+- `RegExpStepLimit: Int64` — maximum matcher steps (advance/backtrack) per
+  `ExecAt` call.
+
+Proposed initial values: `RegExpStackLimit = 1_000_000`,
+`RegExpStepLimit = 100_000_000`; finalize by memory/time measurements during
+implementation. `0` means "no explicit limit". Exceeding a limit throws
+`EJSThrow` with `RangeError: regular expression too complex` (catchable by
+scripts), not SIGSEGV. Counters reset per `ExecAt`; in global
+`replace`/`matchAll` loops each iteration gets its own budget.
+
+**Candidates and selection criteria.** Before implementation, compare at least:
+A — a specialized iterative scan for simple quantifiers (`.*`/`a*`/`[^"]*`);
+B — a general explicit-stack driver over the AST; C — compiling the regexp to
+bytecode and executing it in a VM; D — limiting/segmenting the existing
+recursion. Option A does not cover `(ab)*`, `(a|b)+`, lookbehind and long
+patterns. Option C is cleaner long-term but much larger and riskier. The final
+choice must satisfy: no stack overflow/SIGSEGV and no semantic errors, all
+RegExp modes preserved, acceptable `regexp`/app-level benchmark speed, and a
+reasonable change size/risk. Option B is a preliminary favorite, not an
+accepted decision.
+
+**Semantics to preserve.** Greedy/lazy quantifiers; alternative order; atomic
+positive lookahead; negative lookahead/lookbehind; capture restore/reset
+between iterations; backreferences; inline modifiers (`(?i:...)` etc.);
+`s`/`m`/`i`/`u`/`v`; UTF-16 code-unit behavior and surrogate pairs; `d`
+indices and named groups.
+
+**Work order.**
+
+1. Analyse and compare options A–D, build prototypes/measurements, and record
+   the chosen fast option without errors/regressions; update this section/R-1
+   status and, if needed, `AGENTS.md`.
+2. Introduce frame/choice-point structures and the undo log in
+   `src/jsregex.pas`.
+3. Rewrite the existing `Match*Cont` into an iterative driver; remove
+   recursive `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`.
+4. Move lookbehind onto the driver; preserve lookaround semantics.
+5. Add per-engine limits and the `RangeError` exception; expose properties in
+   `TJSEngine` and `docs/USER_API_MANUAL.md`.
+6. Add `tests/cases/regexp_large_subject.js` (+ `.expected`) with a 10^6
+   code-unit subject: `.*`, `.*?`, `[^"]*`, `a*`, `(ab)*`, `(a|b)+`,
+   `(?:a+b)*`, `(?<=...)`, backrefs, named groups, `d`; verify no crash and
+   correct captures/indices.
+7. Add a per-engine limit test (extend `tests/budget_test.lpr` or add
+   `tests/regexp_limit_test.lpr`): exceeding the limit yields `RangeError`,
+   not a crash.
+8. Run `./compile.sh`, `./tests/run_tests.sh`, ES5.1 and ES2015–ES2017
+   Test262; check `bench/run_compare.py` on `regexp` and app-level so no
+   regression is introduced.
+9. Update `ARCHITECTURE.md` (§11, §15.19, §22/§24), `USER_API_MANUAL.md`,
+   `PERFORMANCE_PROFILING.md`, checklist §19; remove the "recursive
+   continuation matcher" limitation after completion.
+
+**Risks and limitations.**
+
+- An explicit stack moves the risk from stack overflow to heap growth:
+  pathological patterns can still exhaust memory, so limits are mandatory.
+- Catastrophic backtracking (`(a+)+$` etc.) does not disappear: a step limit
+  bounds time but gives no polynomial guarantee.
+- O(n²) start-position scanning in non-global mode remains; optimizing it
+  (required literal/prefix analysis) is a separate task.
+- The main risk is capture and lookahead atomicity semantics; lock it with
+  tests before and after the rewrite.
+- Limits must not be global: only per-engine fields, no singletons or shared
+  state.

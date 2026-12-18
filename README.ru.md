@@ -11,8 +11,8 @@ ES6-подмножество. Используется как CLI-интерпр
 ## Состояние
 
 - ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2017-срез Test262: **1586/1586 файлов,
-  3136/3136 запусков** (поддерживаемое подмножество; неподдерживаемые
+- Курируемый ES2015–ES2017-срез Test262: **1902/1902 файлов,
+  3725/3725 запусков** (поддерживаемое подмножество; неподдерживаемые
   возможности исключены и перечислены в `docs/ARCHITECTURE.md` §22.2).
 - Сборка и `tests/run_tests.sh` зелёные.
 - ES2015–ES2017-подмножество: `let/const`, классы (`extends/super`, поля,
@@ -20,7 +20,8 @@ ES6-подмножество. Используется как CLI-интерпр
   default/rest-параметры, объектные литералы с вычисляемыми ключами и
   accessor-ами, `Symbol`/well-known символы (включая wrapper-объекты и
   `description`), итераторы со стандартными прототипами и `for...of`,
-  template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
+  генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
+  methods и интринсики), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
@@ -36,12 +37,14 @@ ES6-подмножество. Используется как CLI-интерпр
   и Symbol dispatch.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap).
-- Пока нет `import/export`, генераторов, `async/await`, typed arrays,
+- Пока нет `import/export`, `async/await`, typed arrays,
   `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`,
   worker-потоков и символов в качестве weak-ключей. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties);
-  continuation-матчер может переполнять стек на очень длинных строках. Backlog
-  крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
+  continuation-матчер может переполнять стек на очень длинных строках.
+  Переработка R-1 требует анализа вариантов и выбора быстродействующей правки
+  без ошибок/регрессий; см. `docs/ARCHITECTURE.md` §24.5. Backlog крупных
+  этапов — `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
 `docs/USER_API_MANUAL.md`.

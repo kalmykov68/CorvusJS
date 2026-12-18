@@ -3,13 +3,14 @@ program debug_test;
   EN: debug_test — M14 debugger check.
   Purpose: line/function/conditional/temporary/ignore breakpoints,
   pause/resume, step into/over/out, run-to-line, stack, locals/this, get/set,
-  DebugEvaluate, and exception pause. Test uses only public API.}{$H+}
+  DebugEvaluate, exception pause and generator resume/step. Test uses only public API.}{$H+}
 
 { debug_test — проверка отладчика M14. / Debugger (M14) tests.
   EN: Breakpoints, pause/resume/stepping, opCall accuracy, scope/eval, VM hooks and debug events.
   Назначение: line/function/conditional/temporary/ignore breakpoint-ы,
   pause/resume, step into/over/out, run-to-line, стек, locals/this, get/set,
-  DebugEvaluate и пауза по исключению. Тест использует только публичный API.
+  DebugEvaluate, пауза по исключению и resume/шаг в генераторе. Тест использует
+  только публичный API.
   EN: Purpose: covers breakpoints/stepping/run-to-line/stack/locals-this/get-set/DebugEvaluate/exception pause.
   EN: Uses only public API. }
 
@@ -259,6 +260,27 @@ begin
           end;
       else
         Check(False, 'unexpected finally step event');
+      end;
+    16:
+      case Events of
+        1:
+          begin
+            Check(AReason = dprBreakpoint, 'generator breakpoint reason');
+            Check(AEngine.DebugFrameName(0) = 'gen', 'generator frame');
+            Check(AEngine.DebugCurrentLine = 4, 'generator resume line');
+            Check(AEngine.DebugGetVariable('b', 0).NumberValue = 5,
+              'generator local after resume');
+            AEngine.DebugStepOver;
+          end;
+        2:
+          begin
+            Check(AReason = dprStep, 'generator step reason');
+            Check(AEngine.DebugFrameName(0) = 'gen', 'generator step frame');
+            Check(AEngine.DebugCurrentLine = 5, 'generator step line');
+            AEngine.DebugContinue;
+          end;
+      else
+        Check(False, 'unexpected generator debug event');
       end;
     15:
       begin
@@ -656,6 +678,42 @@ begin
   end;
 end;
 
+procedure RunGenerator;
+var
+  E: TJSEngine;
+  P: TProbe;
+  V: TJSValue;
+  Source: UnicodeString;
+begin
+  E := TJSEngine.Create;
+  P := TProbe.Create;
+  P.Engine := E;
+  P.Mode := 16;
+  P.Events := 0;
+  try
+    E.DebugEnabled := True;
+    E.OnDebugPause := @P.OnPause;
+    E.SetBreakpoint('debug-generator', 4);
+    Source :=
+      'function* gen(a) {' + #10 +
+      '  var b = a + 1;' + #10 +
+      '  yield b;' + #10 +
+      '  b = b + 1;' + #10 +
+      '  return b;' + #10 +
+      '}' + #10 +
+      'var it = gen(4);' + #10 +
+      'it.next();' + #10 +
+      'var r = it.next();' + #10 +
+      'r.value;';
+    V := E.Evaluate(Source, 'debug-generator');
+    Check(P.Events = 2, 'generator debug event count');
+    Check(V.NumberValue = 6, 'generator debug result');
+  finally
+    E.Free;
+    P.Free;
+  end;
+end;
+
 begin
   RunBasic;
   RunSteps;
@@ -668,5 +726,6 @@ begin
   RunClassStep;
   RunFinallyStep;
   RunVariableState;
+  RunGenerator;
   WriteLn('debug ok');
 end.

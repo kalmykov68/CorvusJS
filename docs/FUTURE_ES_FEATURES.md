@@ -18,7 +18,7 @@ Free Pascal/ObjFPC, без дженериков и динамических ма
 
 | № | Возможность | Зависит от | Объём | Риск |
 |---|---|---|---|---|
-| F1 | Генераторы (`function*`, `yield`) | — | XL | высокий |
+| F1 | Генераторы (`function*`, `yield`) — **готово** (ASY-1) | — | XL | высокий |
 | F2 | `async`/`await` | F1 + Promise | L | высокий |
 | F3 | Модули (`import`/`export`) | — | XL | высокий |
 | F4 | `Proxy` | — | L | высокий |
@@ -34,7 +34,9 @@ Free Pascal/ObjFPC, без дженериков и динамических ма
 Декомпозиция ES2018–ES2026+ и топологический порядок без блокировок —
 в разделе «Roadmap: ES2018–ES2026+», §11.
 
-## F1. Генераторы (`function*`, `yield`, `yield*`)
+## F1. Генераторы (`function*`, `yield`, `yield*`) — реализовано
+
+**Статус.** ASY-1 реализован: resumable `RunFrameCore`, `TJSFrame.SuspendedStack`, `opGeneratorStart/opYield/opYieldStar/opYieldCheckReturn`, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка приостановленного кадра и debugger-resume. Тесты: `generator_es6.js`, `gc_test`, `debug_test`; курируемый Test262-срез 1902/1902 файлов, 3725/3725 запусков. Подробности — `ARCHITECTURE.md` §15.60/§24.2.
 
 **Почему рефакторинг.** Сейчас `TJSVM.RunFrame` — рекурсивный вызов без
 приостановки: кадр живёт только во время выполнения функции. Генератору нужен
@@ -244,9 +246,9 @@ M59–M61 (см. `ARCHITECTURE.md` §15.55) закрыли ES2015–ES2017 бе�
 `0b/0o`, `**`, RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`,
 `Promise`/`queueMicrotask`. Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
 Iterator helpers, Unicode RegExp `u`/`v`/`\p{...}` в практическом объёме)
-также реализованы. Генераторы, `async/await`, модули, `Proxy`, typed arrays,
-`BigInt`, `Intl`, `normalize`, `WeakRef` и перечисленные выше пункты
-остаются в этом документе как будущие этапы.
+также реализованы. Генераторы (F1/ASY-1) закрыты. `async/await`, модули,
+`Proxy`, typed arrays, `BigInt`, `Intl`, `normalize`, `WeakRef` и
+перечисленные выше пункты остаются в этом документе как будущие этапы.
 
 ## Roadmap: ES2018–ES2026+ (дополнение к F1–F12)
 
@@ -270,8 +272,8 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 (lookbehind), `RE-4` (`\p{...}`), `RE-5` (`u`), `RE-6` (hasIndices),
 `RE-7` (`v`), `RE-8` (duplicate named groups), `RE-9` (inline modifiers) и
 `RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
-string properties. Следующий крупный этап — Wave 2 (генераторы/async/модули);
-варианты suspension/resume и риски зафиксированы в `ARCHITECTURE.md` §24.
+string properties. ASY-1 (генераторы) реализован; следующий крупный этап —
+ASY-2 (`async`/`await`), затем модули; см. `ARCHITECTURE.md` §24.
 
 **Ограничения Unicode RegExp:** данные UCD 15.1; emoji string properties
 (`RGI_Emoji`/`Basic_Emoji`) вне подмножества; `\q` с set-операциями и
@@ -279,8 +281,10 @@ negated-классами отклоняется; duplicate named groups без �
 проверки; `i` для property escapes — BMP simple case folding. Тяжёлые
 generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не входят в
 курируемый прогон: рекурсивный continuation-матчер может переполнять стек
-на subject в миллионы code units; итеративный matcher/лимит глубины — после
-завершения планов.
+на subject в миллионы code units. Переработка R-1 отложена и требует анализа
+вариантов (explicit-stack, сегментация/лимит рекурсии, bytecode-VM и др.):
+нужно выбрать быстродействующую правку без ошибок и регрессий семантики, а не
+фиксировать вариант заранее.
 
 ### 1. Принципы планирования
 
@@ -303,10 +307,10 @@ generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не вхо�
 
 | Версия | Статус в CorvusJS | Чего не хватает |
 |---|---|---|
-| ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, proper tail calls; `species`/`isConcatSpreadable`/`unscopables` не маршрутизируют все встроенные пути |
+| ES2015 | частично | модули, `Proxy`, typed arrays, `Intl`, `normalize`, proper tail calls; `species`/`isConcatSpreadable`/`unscopables` не маршрутизируют все встроенные пути |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | частично | `async/await`, `SharedArrayBuffer`/`Atomics` |
-| ES2018 | частично (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`) | async iteration |
+| ES2018 | частично (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`, generators) | async iteration |
 | ES2019 | да (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify`) | — |
 | ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
 | ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
@@ -395,8 +399,8 @@ Test262-набор Unicode 17 не входят.
 Примечания:
 
 - `u`-режим меняет `lastIndex`, `.`, классы, квантификаторы и escapes на
-  code points; текущий matcher работает по code units. `RE-5` стоит раньше
-  `RE-4`/`RE-7`, потому что property escapes и `v` требуют code points.
+  code points. RE-5 уже реализован; R-1 должен сохранить code-point режим и
+  не вернуть регрессии code-unit semantics.
 - `RE-3` не блокируется: continuation matcher уже реализован в M29.
 - `v`-режим дополнительно вводит set-нотацию классов (`[[...]]`, `&&`, `--`).
 - `Symbol.match/...` уже объявлены, но String-методы должны сначала проверять
@@ -411,7 +415,7 @@ Test262-набор Unicode 17 не входят.
 
 | ID | Возможность | Версия | Зависит | Объём |
 |---|---|---|---|---|
-| ASY-1 | генераторы `function*`, `yield`, `yield*` | ES2015 (F1) | — | XL |
+| ASY-1 | генераторы `function*`, `yield`, `yield*` — **готово** | ES2015 (F1) | — | XL |
 | ASY-2 | `async`/`await`, async arrows/methods | ES2017 (F2) | ASY-1 | L |
 | ASY-3 | async iteration, `for await...of`, `Symbol.asyncIterator` | ES2018 | ASY-2 | L |
 | ASY-4 | top-level await | ES2022 | ASY-2 + MOD-1 | M |
@@ -425,8 +429,8 @@ Test262-набор Unicode 17 не входят.
 - `yield*` — делегирование с корректной обработкой `return`/`throw` у iterator-а.
 - `await` — точка приостановки на микрозадаче; `jspromise` даёт реакции.
 - Отладчик должен корректно шагать внутри генератора и не ломать resume.
-- `ASY-1` — критический путь для `ASY-2`, `ASY-3`, `ASY-4`, `HOST-6` и async
-  iterator helpers; запускать на уровне 0, не дожидаясь остальных волн.
+- `ASY-1` реализован и открывает `ASY-2`, `ASY-3`, `ASY-4`, `HOST-6` и async
+  iterator helpers.
 - `ASY-4` дополнительно требует `MOD-1`; это единственная точка, где async и
   модули сходятся, поэтому `MOD-1` тоже стартует на уровне 0.
 - `ASY-5` не блокирует остальное; делать по потребности.
@@ -619,9 +623,9 @@ Test262-набор Unicode 17 не входят.
 
 ### 12. Затрагиваемые модули (сводка)
 
-- **Лексер/парсер/AST:** новые токены `?.`, `??`, `_` в числах, `function*`,
-  `yield`, `await`, `import`/`export`, `using`; узлы для chaining, generators,
-  modules, resource management.
+- **Лексер/парсер/AST:** новые токены `?.`, `??`, `_` в числах; уже
+  реализованы `function*`/`yield`, узлы generators. Остаются `await`,
+  `import`/`export`, `using`, узлы modules/resource management.
 - **Компилятор/опкоды:** short-circuit chaining, logical assignment, suspend/
   resume, await, module linking, import(), `using`-cleanup; новые опкоды только
   после замера профиля.
@@ -660,6 +664,9 @@ Test262-набор Unicode 17 не входят.
 - **`Proxy`** — инварианты и hot-path обычных объектов; нельзя замедлить
   базовые пути.
 - **`u`/`v` RegExp** — переписать matcher на code points без регрессий ES5.
+- **RegExp R-1** — устранить stack overflow на длинных subject; требуется
+  сравнить варианты и выбрать быстродействующий путь без семантических
+  ошибок (explicit-stack — только предварительный кандидат).
 - **Модули** — live bindings, циклы, loader-API и top-level await.
 - **`Intl`/`Temporal`/`normalize`** — объём locale/Unicode-данных.
 - **BigInt/typed arrays** — новый primitive-kind и учёт памяти.

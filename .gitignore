@@ -35,4 +35,5 @@ opencode.json
 do_commit.sh
 /tests/memory_test
 /tests/test262/report.json
+/tests/test262/report-es5.json
 /tests/test262/report-es2015.json

@@ -278,6 +278,7 @@ type
     Name: UnicodeString;
     ParamCount: Integer;
     IsStrict: Boolean;
+    IsGenerator: Boolean;
     constructor Create;
     destructor Destroy; override;
     procedure AddRef;
@@ -2374,6 +2375,7 @@ constructor TJSFunctionCode.Create;
 begin
   inherited Create;
   FRefCount := 1;
+  IsGenerator := False;
 end;
 
 destructor TJSFunctionCode.Destroy;
@@ -2456,7 +2458,8 @@ begin
   FHost := nil;
   FIsEval := False;
   FIsArrow := AIsArrow;
-  FIsConstructor := (not AIsArrow) and (not AIsMethod);
+  FIsConstructor := (not AIsArrow) and (not AIsMethod) and
+    ((AProto = nil) or (not AProto.IsGenerator));
   FIsClassConstructor := False;
   FIsMethod := AIsMethod;
   FIsDefaultDerived := False;
@@ -2480,10 +2483,15 @@ begin
   if (not AIsArrow) and (not AIsMethod) then
   begin
     ProtoObj := AHeap.NewObject(AHeap.ObjectPrototype);
-    ProtoObj.DefineDataProperty('constructor', Self, True, False, True);
+    // У generator-функции prototype-объект не имеет own-свойств; его
+    // [[Prototype]] выставляет VM (%GeneratorPrototype%).
+    // EN: A generator function's prototype object has no own properties; the
+    // VM sets its [[Prototype]] to %GeneratorPrototype%.
+    if (AProto = nil) or (not AProto.IsGenerator) then
+      ProtoObj.DefineDataProperty('constructor', Self, True, False, True);
     DefineDataProperty('prototype', ProtoObj, True, False, False);
   end;
-  if FStrictMode then
+  if FStrictMode and ((AProto = nil) or (not AProto.IsGenerator)) then
   begin
     DefineAccessorProperty('caller',
       AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),

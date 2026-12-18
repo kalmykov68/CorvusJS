@@ -20,8 +20,10 @@
   корректный non-strict boxing `this`, ES5-теги `Object.prototype.toString`,
   ToUint32 length/apply/split, точные `toFixed/toPrecision`, sort/Date
   validation;
-- `Symbol`/iterator protocol, `for...of`, template literals (включая tagged
-  templates и `strings.raw`), well-known символы (`toPrimitive`, `toStringTag`,
+- `Symbol`/iterator protocol, `for...of`, генераторы (`function*`,
+  `yield`/`yield*`, `next/return/throw`, generator methods, `%GeneratorPrototype%`,
+  `%GeneratorFunction%`), template literals (включая tagged templates и
+  `strings.raw`), well-known символы (`toPrimitive`, `toStringTag`,
   `hasInstance`, `match/replace/search/split`, `species`, ...);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak-ключи чистятся GC; конструктор
   вызывает `set`/`add` и закрывает итератор при их ошибке; `WeakMap/WeakSet
@@ -53,8 +55,7 @@
   inline modifiers и Symbol dispatch;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
-Пока **не реализованы**: `import/export`, генераторы, `async/await`,
-typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
+Пока **не реализованы**: `import/export`, `async/await`, typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
 `WeakRef`/`FinalizationRegistry`, полноценные модули и worker-потоки.
 Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
 
@@ -1418,6 +1419,10 @@ symlink-проверка не реализована. Глобальных `requ
   проверки; `i` для property escapes — BMP simple case folding.
 - Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
   возможен stack overflow; тяжёлые generated property-тесты Test262 не
-  входят в курируемый прогон.
+  входят в курируемый прогон. Переработка R-1 отложена: требуется анализ
+  вариантов и выбор быстродействующей правки без ошибок/регрессий
+  (explicit-stack — лишь предварительный кандидат) и per-engine лимиты
+  глубины/шагов вместо падения; см. `ARCHITECTURE.md` §24.5. Публичные
+  свойства лимитов появятся после реализации.
 - Генераторы, `async/await`, модули, `Proxy`, `normalize`, typed arrays,
   `BigInt`, `Intl` и `WeakRef` остаются вне текущего подмножества.

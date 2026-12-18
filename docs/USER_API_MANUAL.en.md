@@ -22,9 +22,11 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   correct non-strict boxing of `this`, ES5 `Object.prototype.toString` tags,
   ToUint32 length/apply/split, exact `toFixed/toPrecision`, sort/Date
   validation;
-- `Symbol`/iterator protocol, `for...of`, template literals (including tagged
-  templates and `strings.raw`), well-known symbols (`toPrimitive`, `toStringTag`,
-  `hasInstance`, `match/replace/search/split`, `species`, ...);
+- `Symbol`/iterator protocol, `for...of`, generators (`function*`,
+  `yield`/`yield*`, `next/return/throw`, generator methods,
+  `%GeneratorPrototype%`, `%GeneratorFunction%`), template literals (including
+  tagged templates and `strings.raw`), well-known symbols (`toPrimitive`,
+  `toStringTag`, `hasInstance`, `match/replace/search/split`, `species`, ...);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak keys are pruned by GC; the
   constructor calls `set`/`add` and closes the iterator on their error;
   `WeakMap/WeakSet get/has/delete` return `undefined`/`false` for non-objects,
@@ -55,8 +57,8 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   inline modifiers and Symbol dispatch;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import/export`, generators,
-`async/await`, typed arrays, `Proxy`, `BigInt`, `Intl`,
+The following are **not yet implemented**: `import/export`, `async/await`,
+typed arrays, `Proxy`, `BigInt`, `Intl`,
 `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
 full-fledged modules and worker threads. The backlog for large stages is in
 `docs/FUTURE_ES_FEATURES.md`.
@@ -1399,3 +1401,8 @@ the symlink check is not implemented. There are no global `require`, `process` o
   limitations; fractional `Number.toString` for radix ≠ 10 is
   implementation-defined and limited to 32 digits; `Date.parse` does not accept
   extended/abbreviated non-ES5 ISO forms.
+- The recursive RegExp continuation matcher may overflow the stack on very
+  long subjects. Rework R-1 is deferred and requires an analysis of options
+  and a choice of a fast, error-free fix (explicit stack is only a preliminary
+  candidate), plus per-engine depth/step limits; see `ARCHITECTURE.md` §24.5.
+  Public limit properties will appear after implementation.
