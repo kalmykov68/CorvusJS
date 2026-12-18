@@ -48,14 +48,15 @@
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
-  well-formed JSON и RegExp `s`/named groups/lookbehind/`d`, `u`/`v`,
-  `\p{...}`/`\P{...}`, duplicate named groups, inline modifiers и Symbol dispatch;
+  well-formed JSON, `String.fromCodePoint` и RegExp `s`/named groups/
+  lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
+  inline modifiers и Symbol dispatch;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
 Пока **не реализованы**: `import/export`, генераторы, `async/await`,
-typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, полный
-Unicode-режим RegExp `u`, `WeakRef`/`FinalizationRegistry`, полноценные
-модули и worker-потоки. Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
+typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
+`WeakRef`/`FinalizationRegistry`, полноценные модули и worker-потоки.
+Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Быстрый старт
 
@@ -1405,10 +1406,18 @@ symlink-проверка не реализована. Глобальных `requ
 - Symbol-значения не собираются GC: property map хранит внутренний строковый
   ключ, поэтому иначе терялась бы identity в `getOwnPropertySymbols`/
   `Reflect.ownKeys`. `Symbol.for`-реестр также является GC-корнем.
-- `Symbol.match/replace/search/split/species/isConcatSpreadable/unscopables`
-  доступны как well-known символы, но `String`/`Array` пока не вызывают через
-  них соответствующие методы (проверяется наличие/identity).
+- `Symbol.match/replace/search/split/matchAll` вызываются соответствующими
+  String-методами; `species`/`isConcatSpreadable`/`unscopables` доступны как
+  well-known символы, но Array/коллекции пока не маршрутизируют через них все
+  встроенные пути.
 - `Promise` не ведёт полноценную диагностику unhandled rejection: последняя
-  ошибка доступна через `LastError`. Генераторы, `async/await`, модули,
-  `Proxy`, `normalize`, typed arrays и полный RegExp `u` остаются вне
-  текущего подмножества.
+  ошибка доступна через `LastError`.
+- Unicode RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`,
+  `Basic_Emoji`) не входят; `\q` с set-операциями/negated-классами
+  отклоняется; duplicate named groups принимаются без полной статической
+  проверки; `i` для property escapes — BMP simple case folding.
+- Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
+  возможен stack overflow; тяжёлые generated property-тесты Test262 не
+  входят в курируемый прогон.
+- Генераторы, `async/await`, модули, `Proxy`, `normalize`, typed arrays,
+  `BigInt`, `Intl` и `WeakRef` остаются вне текущего подмножества.

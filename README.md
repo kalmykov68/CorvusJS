@@ -28,18 +28,19 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
-  `AggregateError`, Math.f16round/sumPrecise, Promise
+  `Symbol.matchAll`, Iterator helpers, `String.fromCodePoint`, `RegExp.escape`,
+  `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
   finally/allSettled/any/withResolvers/try, Set methods, RegExp
   `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
   and Symbol dispatch.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
 - Not yet available: `import/export`, generators, `async/await`, typed arrays,
-  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, full RegExp `u`,
-  `WeakRef`, worker threads, and later ES2020+ extensions such as
-  `Promise.allSettled/any` and symbols as weak keys.
-  Large-stage backlog: `docs/FUTURE_ES_FEATURES.md`.
+  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`, worker
+  threads, and symbols as weak keys. Unicode RegExp is implemented in the
+  practical scope (UCD 15.1, no emoji string properties); the continuation
+  matcher may overflow the stack on very long subjects. Large-stage backlog:
+  `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.

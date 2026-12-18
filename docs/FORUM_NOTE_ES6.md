@@ -64,9 +64,12 @@ print(0b1010, 0o755); // 10 493
   ошибка доступна через `LastError`.
 - Таймеры по-прежнему прокручивает host через `ProcessDeferred`; CLI/REPL
   их не крутят.
+- Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
+  добавлен позже в практическом объёме (UCD 15.1, без emoji string
+  properties); см. `ARCHITECTURE.md` §15.58–15.59.
 - Пока нет генераторов, `async/await`, модулей, `Proxy`, typed arrays,
-  `BigInt`, `Intl`, `String.prototype.normalize`, полного RegExp `u`,
-  `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
+  `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`. Планы —
+  `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -152,9 +155,12 @@ print(0b1010, 0o755); // 10 493
   available through `LastError`.
 - Timers are still pumped by the host through `ProcessDeferred`; CLI/REPL do
   not pump them.
+- Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
+  was added later in the practical scope (UCD 15.1, no emoji string
+  properties); see `ARCHITECTURE.md` §15.58–15.59.
 - Generators, `async/await`, modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize`, full RegExp `u` and `WeakRef` are not
-  implemented yet. Plans — `docs/FUTURE_ES_FEATURES.md`.
+  `String.prototype.normalize` and `WeakRef` are not implemented yet. Plans —
+  `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification
 

@@ -5,11 +5,16 @@
 **Состояние:** рабочий движок ES5.1 плюс ES2015–ES2017-подмножество
 (let/const, классы, стрелки, spread/destructuring, `Symbol`/iterator/`for-of`,
 template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
-`Reflect`, `**`, RegExp `y` и ES2015–ES2017 statics) и отдельные
-ES2019–ES2021 syntax-возможности (`?.`, `??`, логические присваивания,
-numeric separators, optional catch binding, hashbang) с байт-кодом, стековой
-VM и mark & sweep GC; сборка и тесты зелёные. Публичный API — один класс
-`TJSEngine` (`src/jsengine.pas`).
+`Reflect`, `**`, RegExp `y` и ES2015–ES2017 statics), а также реализованные
+ES2019–ES2026 syntax/library-возможности (`?.`, `??`, логические присваивания,
+numeric separators, optional catch binding, hashbang, `globalThis`,
+Array/String/Object/Promise/Set/Error/Math/JSON-дополнения, Iterator helpers,
+`String.matchAll`) и Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`,
+`v`, `\p{...}`) с байт-кодом, стековой VM и mark & sweep GC; сборка и тесты
+зелёные. Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков),
+курируемый ES2015–ES2017 — 1586/1586 (3136/3136). Публичный API — один класс
+`TJSEngine` (`src/jsengine.pas`). Последние этапы: `5a71a9c` (Unicode RegExp),
+`97bbbd6` (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
 
 **Проверка:**
 ```
@@ -19,9 +24,11 @@ VM и mark & sweep GC; сборка и тесты зелёные. Публичн
 `run_tests.sh` собирает CLI, прогоняет `tests/cases/*.js` против `.expected`,
 pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`, `host_test`,
 `deferred_test`, `debug_test`, `budget_test`, `events_test`, `protect_test`,
-`fs_test`, `memory_test`. ES5.1-срез Test262 запускается отдельно:
-`python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000`.
-Релиз: `./scripts/package_release.sh`. Микробенчмарки:
+`fs_test`, `memory_test`. Test262 запускается отдельно:
+`python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` и
+`python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
+(курируемый ES2015–ES2017-срез; отчёты — `tests/test262/report-es5-round26.json`,
+`report-es2015-round26.json`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
 Практический perf-ориентир — application-level сценарий и отставание от BESEN;
@@ -34,18 +41,16 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`,
 4. `src/jslexer.pas` → `jsparser.pas` → `jscompiler.pas` → `jsvm.pas` — конвейер.
 5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jscollections.pas` /
    `jspromise.pas` / `jsjson.pas` / `jsdate.pas` / `jsregex.pas` — встроенные
-   объекты.
+   объекты; `src/jsunicode.pas` — сгенерированные Unicode-таблицы
+   (`python3 scripts/gen_unicode_regex.py`).
 
-**Ближайшие задачи:** этап крупных оптимизаций завершён; идёт консолидация,
-финальная документация и сопровождение. Добавлен per-engine `MemoryLimit`
-(§15.54). Bindings/Array/VM-hot-path оптимизированы, ES5.1 Test262 полностью
-зелёный (8087/8087 файлов, 15269/15269 запусков). M10–M61 и REPL завершены
-(M59–M61 — ES2015–ES2017 без крупного рефакторинга, §15.55);
-remote/DAP/профайлер, модули/async/generators, `Proxy` и typed arrays
-остаются вне текущего подмножества (`docs/FUTURE_ES_FEATURES.md`, там же —
-roadmap ES2018–ES2026+ с волнами и зависимостями). Новые
-крупные оптимизации — только по реальному профилю
-FPC-приложения. Подробнее — §15.48–§15.54 и §22.
+**Ближайшие задачи:** Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
+Iterator helpers, Unicode RegExp) завершены; следующий этап — Wave 2:
+генераторы/`async`/модули (`ASY-1…`, XL, требует suspension/resume VM, см.
+§24), затем `Proxy`, typed arrays/BigInt и `Intl`/`WeakRef`. Крупные
+оптимизации отложены до завершения планов; известное ограничение — рекурсивный
+continuation-матчер RegExp может переполнять стек на очень длинных subject
+(см. §22). Детали — `docs/FUTURE_ES_FEATURES.md` и §22.
 
 **Порядок работы над задачей:** обновить решение/план в этом документе → реализовать
 в `src/` → добавить/обновить тест в `tests/cases/` → `./compile.sh` и
@@ -348,8 +353,9 @@ implementation-defined (степени двойки точные, остальн
   отрицательные `\D/\W/\S`, octal внутри класса и legacy-fallback вне его),
   группы и захваты, single/multi-digit backreferences, `^`, `$`, `\b`, `\B`,
   квантификаторы (жадные/ленивые), альтернатива, lookahead `(?=...)` / `(?!...)`;
-- флаги `g`, `i`, `m`, `y` (sticky); `flags`/`sticky` и sticky-exec с
-  точным `lastIndex`; полный `u`-режим остаётся вне подмножества;
+- флаги `g`, `i`, `m`, `s`, `y`, `u`, `v`, `d`; `flags`/`sticky`/`dotAll`/
+  `hasIndices` и sticky-exec с точным `lastIndex`; `u`/`v`, property escapes,
+  named groups и lookbehind — практический объём §15.58–15.59;
 - backtracking-матчер по кодовым единицам UTF-16;
 - `exec`/`test`, `lastIndex`, массивы захватов, `index`, `input`;
 - `\s/\S` покрывают полный ES5 WhiteSpace, class ignoreCase сравнивает
@@ -2079,8 +2085,8 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
 исполнения (VM/компилятор) и не вводят глобального состояния. Реализованы
 M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллекции) и M61
 (`Promise`/`queueMicrotask`). Генераторы, `async/await`, модули, `Proxy`,
-`String.prototype.normalize`, typed arrays, tail calls и полный `u`-режим
-RegExp остаются вне текущего подмножества (требуют отдельного крупного этапа).
+`String.prototype.normalize`, typed arrays и tail calls остаются вне текущего
+подмножества; практический `u`/`v`-режим RegExp реализован в §15.59 (требуют отдельного крупного этапа).
 Их backlog, зависимости, затрагиваемые модули и критерии готовности вынесены
 в `docs/FUTURE_ES_FEATURES.md`.
 
@@ -2205,7 +2211,8 @@ RegExp остаются вне текущего подмножества (тре
 - `Symbol.match/replace/search/split/species/isConcatSpreadable/unscopables`
   экспонируются как well-known символы, но `String`/`Array` пока не вызывают
   соответствующие методы через них; тесты проверяют наличие/identity.
-- `String.prototype.normalize` и полный Unicode-`u`-режим RegExp не входят.
+- `String.prototype.normalize` не входит; Unicode RegExp реализован в
+  практическом объёме §15.59 (Unicode 15.1, без emoji string properties).
 
 **Устойчивость после прогона ES2015 Test262 (2026-12-18).**
 
@@ -2488,6 +2495,10 @@ JScript -h | --help
 - `hashbang.js`: `#!` в первой строке источника.
 - `regexp_unicode.js`: `u`/`v`, property escapes, duplicate named groups,
   inline modifiers и Symbol dispatch.
+- Generated Test262 `property-escapes`/`unicodeSets` не входят в курируемый
+  runner: часть тестов строит строки почти на весь Unicode и проверяет
+  миллионы code points; рекурсивный continuation-матчер на таких subject
+  может переполнять стек (см. §22/§24).
 - `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
   Math/Promise/Set/JSON, `matchAll` и Iterator helpers ES2019–ES2026.
 - `tests/repl_input.txt` + `repl.expected`: pipe-сессия REPL с многострочной
@@ -2626,6 +2637,16 @@ JScript -h | --help
   `padStart/padEnd`, `includes`; см. §15.55.
 - [x] M60. `Map`/`Set`/`WeakMap`/`WeakSet` и weak-pruning в GC; см. §15.55.
 - [x] M61. `Promise`/`queueMicrotask` и очередь микрозадач; см. §15.55.
+- [x] W0/W1 (roadmap). ES2019–ES2026 syntax/library: `?.`/`??`/logical
+  assignment/numeric separators/`catch {}`/hashbang, `globalThis`, Array/
+  Object/String/Promise/Set/Error/Math/JSON-дополнения, Iterator helpers,
+  `String.matchAll`; тесты `es2019_2021_syntax.js`,
+  `es2019_2026_library.js`, `optional_chaining.js`, `hashbang.js`.
+- [x] W1 RegExp. `s`, named groups, lookbehind, `d`, `u`/`v`, `\p{...}`,
+  duplicate named groups, inline modifiers, Symbol dispatch; тест
+  `regexp_unicode.js`; Unicode 15.1, emoji string properties вне подмножества
+  (см. §15.58–15.59).
+- [ ] W2. Генераторы/`async`/модули; дизайн и варианты suspension — §24.
 
 Критерий завершения каждого этапа: `./compile.sh` без ошибок и `./tests/run_tests.sh` зелёный.
 
@@ -3066,7 +3087,12 @@ JScript -h | --help
   Set methods, JSON superset/well-formed; проверено
   `es2019_2026_library.js`; см. §15.57.
 - RegExp ES2018/ES2022 subset: `s`/dotAll, named groups/groups, `d`/
-  hasIndices/indices; проверено `es2019_2026_library.js`; см. §15.58.
+  hasIndices/indices, lookbehind; проверено `es2019_2026_library.js`;
+  см. §15.58.
+- Unicode RegExp: `u`/`v`, astral/code-point matching, `\p{...}`/`\P{...}`
+  (GC/Script/SCX/binary, Unicode 15.1), `v` set operations и `\q`,
+  duplicate named groups, inline modifiers, Symbol dispatch и
+  `String.fromCodePoint`; проверено `regexp_unicode.js`; см. §15.59.
 - Template literals: interpolation, raw/cooked, nested, tagged templates с
   `strings.raw` и замороженными массивами; проверено `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: очередь под критической секцией,
@@ -3206,7 +3232,16 @@ JScript -h | --help
   `DefineOneProperty`, включая `Array.length`, mapped `arguments` и
   ArraySetLength с остановкой на non-configurable индексе.
 - RegExp: не все редкие углы ES5 (special casing, отдельные legacy-escape,
-  performance на больших backtracking-шаблонах).
+  performance на больших backtracking-шаблонах). Unicode RegExp реализован
+  в практическом объёме §15.59: данные UCD 15.1, emoji string properties
+  (`RGI_Emoji`/`Basic_Emoji`) не входят, `\q` с set-операциями/negated
+  классами отклоняется, duplicate named groups без полной статической
+  проверки, `i` для property escapes — BMP simple case folding.
+- Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
+  (`+`/`*`) возможен stack overflow. Это проявляется на тяжёлых generated
+  property-тестах Test262 (`Any`, `Assigned`, `Script_*`), которые строят
+  почти весь Unicode; в курируемый прогон они не входят. Итеративный matcher
+  и ограничение глубины — после завершения планов.
 - `Number::toString`/`toFixed`/`toPrecision` точны для decimal binary double;
   для дробных radix (кроме 10) запись implementation-defined и ограничена
   32 разрядами.
@@ -3229,25 +3264,20 @@ JScript -h | --help
 
 Ближайшие задачи (в порядке приоритета):
 
-1. Продуктовая обвязка: README, LICENSE, CI, воспроизводимый release-
-   артефакт и публикация (см. §22.2, п. 1).
-2. Кросс-движковые бенчмарки: первый срез на Duktape/QuickJS/MuJS/BESEN/
-   Node выполнен, отчёт — `docs/CROSS_ENGINE_BENCHMARKS.md` (см. §22.2, п. 2).
-3. Performance: direct stores, `PropertyKey`, lazy `arguments`, frame-level
-   SEH, inline-декодирование, dense Array, superinstructions, frame slots,
-   fused slot-опкоды и MemoryLimit внедрены (см. §22.2 п. 3 и
-   `docs/PERFORMANCE_PROFILING.md`). Этап крупных оптимизаций завершён;
-   новые — только по реальному профилю. Bindings-создание для простых
-   функций больше не использует env (`§15.53`), lookup-и оптимизированы
-   (`NameId`, sorted-index, Reference-кэш; см. §15.48 и
-   `docs/BINDING_LOOKUP_PERFORMANCE.md`).
-4. Поддержание ES5.1 Test262 в зелёном состоянии; timeout не подгонять.
-5. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
+1. Waves 0/1 roadmap закрыты: ES2019–ES2026 syntax/library, Iterator helpers,
+   Unicode RegExp. Следующий этап — Wave 2: генераторы/`async`/модули
+   (`ASY-1`, XL; дизайн и варианты — §24), затем `Proxy`, typed arrays/BigInt
+   и `Intl`/`WeakRef`.
+2. После завершения планов — оптимизации: итеративный RegExp-матчер/глубина,
+   GC/allocator, shape/inline caches, call overhead (см. §24.3).
+3. Поддержание ES5.1 и курируемого ES2015–ES2017 Test262 в зелёном
+   состоянии; timeout не подгонять.
+4. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
 6. ES2015–ES2017 без крупного рефакторинга (M59–M61) завершён: методы/Symbol/
    Reflect/`**`/RegExp `y`, `Map`/`Set`/weak-коллекции, `Promise`/
    `queueMicrotask`; границы и ограничения — §15.55. Следующий крупный этап
    (при потребности): генераторы, `async/await`, модули, `Proxy`, `normalize`,
-   typed arrays и полный `u`-режим RegExp.
+   typed arrays; практический Unicode RegExp — §15.59.
 
 ### 22.1. Закрытые пробелы встраивания
 
@@ -3357,8 +3387,8 @@ JScript -h | --help
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
   ES2015–ES2017-срез: **1586/1586 файлов, 3136/3136 запусков** (sloppy/strict,
   harness, отчёт `report-es2015-round26.json`). Неподдерживаемые возможности
-  (generators/async/modules, typed arrays, Proxy, BigInt, Intl, full RegExp
-  `u`, WeakRef; ES2020+ `Promise.allSettled/any` и symbols-as-weakmap-keys)
+  (generators/async/modules, typed arrays, Proxy, BigInt, Intl, WeakRef;
+  symbols-as-weakmap-keys и неподдерживаемые property/string-возможности)
   исключаются на этапе отбора и учитываются в отчёте, а не считаются ошибками
   реализованного подмножества. Собственные регрессии M59–M61 —
   `es6_builtins_1/2`, `collections_es6`, `promise_es6`, `es6_coverage`,
@@ -3387,3 +3417,70 @@ JScript -h | --help
   код построчно. Очевидные геттеры/сеттеры и однострочники не комментируются.
 - При изменении поведения функции или алгоритма комментарий обновляется вместе
   с кодом (этап M10 и жизненный цикл задачи в `AGENTS.md`).
+
+## 24. Handoff: состояние и следующий этап
+
+### 24.1. Чекпойнт
+
+- Последние коммиты: `5a71a9c` (Unicode RegExp, property escapes, Symbol
+  dispatch), `97bbbd6` (ES2019–ES2026 syntax/library/iterators), `69e4b58`
+  (roadmap ES2018–ES2026+).
+- Waves 0/1 roadmap закрыты в практическом объёме. Все штатные прогоны
+  зелёные: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269),
+  курируемый ES2015–ES2017 1586/1586 (3136/3136).
+- Unicode-таблицы RegExp: `src/jsunicode.pas`, генератор
+  `python3 scripts/gen_unicode_regex.py`; данные UCD 15.1, emoji string
+  properties (`RGI_Emoji`/`Basic_Emoji`) намеренно не включены.
+
+### 24.2. Следующий этап: генераторы/async (Wave 2)
+
+`ASY-1` (генераторы) — критический путь для `async/await`, async iteration,
+top-level await и `await using`. Текущий `RunFrame` в `jsvm.pas` рекурсивен:
+кадр живёт только во время выполнения, поэтому для `yield` нужен
+suspension/resume.
+
+Рассмотренные варианты:
+
+1. **Вынести instruction loop в resumable-метод.** Один большой `case`
+   диспетчера уже есть; можно вынести его в `ExecuteFrameLoop(Frame,
+   CanSuspend)`, сохранять/восстанавливать `PC`, операндный стек, `EnvStack`,
+   `TryDepths`, `Slots`, `Arguments`, `this`, `NewTarget`. Плюс: без
+   дублирования диспетчера. Минус: крупный механический рефакторинг
+   `RunFrame` (~1500 строк).
+2. **Исключение `EJSYield` и сохранение кадра.** `opYield` бросает
+   `EJSYield(value, NextPC)`; `RunFrame` для generator-прототипа ловит его,
+   передаёт владение `TJSFrame` объекту-генератору и не освобождает кадр.
+   На resume кадр возвращается в `FFrames`, восстанавливается стек и
+   выполнение продолжается. Плюс: минимальные правки вокруг существующего
+   цикла. Минус: `throw/return` через `finally` и `yield*` требуют отдельной
+   проработки; GC должен трассировать приостановленный кадр.
+3. **Компиляторный state-machine transform** (сегменты функции + скрытое
+   состояние). Плюс: без VM suspension. Минус: сложная трансформация
+   control flow/`try`/`finally`; выше риск семантических ошибок.
+
+Рекомендация: начать с варианта 1 или 2, зафиксировать дизайн в этом
+документе, затем реализовать минимально полный набор: `function*`,
+`yield`/`yield*`, `next/return/throw`, `Symbol.iterator`, `for-of`,
+`try/finally` через yield. Отдельно проверить GC-корни приостановленного
+кадра, отладчик и бюджеты. `async/await` — только после генераторов.
+
+### 24.3. Известные ограничения RegExp (оптимизация отложена)
+
+- Continuation-матчер рекурсивен; на subject в миллионы код-единиц
+  (`+`/`*`) возможен stack overflow. Это обнаружилось на тяжёлых generated
+  property-тестах Test262 (`Any`, `Assigned`, `Script_*`), которые строят
+  строки почти на весь Unicode. В курируемый прогон они не входят.
+- Unicode-данные 15.1 против Unicode 17 в части generated-тестов; emoji
+  string properties и `\q`-set-операции/negated classes вне подмножества;
+  duplicate named groups принимаются без полной статической проверки;
+  `i` для property escapes — BMP simple case folding.
+- Оптимизации (итеративный matcher, глубина рекурсии, shape/IC, GC) —
+  после завершения планов, не сейчас.
+
+### 24.4. Как продолжать
+
+1. Прочитать `AGENTS.md`, этот раздел и `docs/FUTURE_ES_FEATURES.md` §11.
+2. Для нового крупного этапа сначала обновить дизайн здесь.
+3. Реализовывать в `src/`, добавлять `tests/cases/*.js + .expected`.
+4. Перед завершением: `./compile.sh`, `./tests/run_tests.sh`, ES5/ES2015
+   Test262, обновить `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.

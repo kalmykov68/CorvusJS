@@ -50,15 +50,16 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
-  well-formed JSON and RegExp `s`/named groups/lookbehind/`d`, `u`/`v`,
-  `\p{...}`/`\P{...}`, duplicate named groups, inline modifiers and Symbol dispatch;
+  well-formed JSON, `String.fromCodePoint` and RegExp `s`/named groups/
+  lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
+  inline modifiers and Symbol dispatch;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
 The following are **not yet implemented**: `import/export`, generators,
 `async/await`, typed arrays, `Proxy`, `BigInt`, `Intl`,
-`String.prototype.normalize`, full Unicode RegExp `u` mode,
-`WeakRef`/`FinalizationRegistry`, full-fledged modules and worker threads.
-The backlog for large stages is in `docs/FUTURE_ES_FEATURES.md`.
+`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
+full-fledged modules and worker threads. The backlog for large stages is in
+`docs/FUTURE_ES_FEATURES.md`.
 
 ### Quick start
 

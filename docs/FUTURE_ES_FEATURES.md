@@ -242,15 +242,17 @@ host-API, документация.
 M59–M61 (см. `ARCHITECTURE.md` §15.55) закрыли ES2015–ES2017 без крупного
 рефакторинга: library statics, `Symbol`/well-known символы, `Reflect`,
 `0b/0o`, `**`, RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`,
-`Promise`/`queueMicrotask`. Генераторы, `async/await`, модули, `Proxy`,
-typed arrays, `BigInt`, полный `u`-режим и перечисленные выше пункты
+`Promise`/`queueMicrotask`. Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
+Iterator helpers, Unicode RegExp `u`/`v`/`\p{...}` в практическом объёме)
+также реализованы. Генераторы, `async/await`, модули, `Proxy`, typed arrays,
+`BigInt`, `Intl`, `normalize`, `WeakRef` и перечисленные выше пункты
 остаются в этом документе как будущие этапы.
 
 ## Roadmap: ES2018–ES2026+ (дополнение к F1–F12)
 
 Статус: **план/backlog**, не обязательство по срокам. F1–F12 остаются
 стратегическим ядром (генераторы, async, модули, `Proxy`, typed arrays,
-`BigInt`, RegExp `u`, `normalize`, tail calls, `WeakRef`, `Intl`, worker I/O).
+`BigInt`, `normalize`, tail calls, `WeakRef`, `Intl`, worker I/O).
 Этот раздел добавляет недостающий **синтаксис и library-слой ES2018–ES2026+**
 и раскладывает всё по волнам с зависимостями, модулями и критериями.
 
@@ -268,7 +270,17 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 (lookbehind), `RE-4` (`\p{...}`), `RE-5` (`u`), `RE-6` (hasIndices),
 `RE-7` (`v`), `RE-8` (duplicate named groups), `RE-9` (inline modifiers) и
 `RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
-string properties.
+string properties. Следующий крупный этап — Wave 2 (генераторы/async/модули);
+варианты suspension/resume и риски зафиксированы в `ARCHITECTURE.md` §24.
+
+**Ограничения Unicode RegExp:** данные UCD 15.1; emoji string properties
+(`RGI_Emoji`/`Basic_Emoji`) вне подмножества; `\q` с set-операциями и
+negated-классами отклоняется; duplicate named groups без полной статической
+проверки; `i` для property escapes — BMP simple case folding. Тяжёлые
+generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не входят в
+курируемый прогон: рекурсивный continuation-матчер может переполнять стек
+на subject в миллионы code units; итеративный matcher/лимит глубины — после
+завершения планов.
 
 ### 1. Принципы планирования
 
@@ -291,11 +303,11 @@ string properties.
 
 | Версия | Статус в CorvusJS | Чего не хватает |
 |---|---|---|
-| ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, полный RegExp `u`, proper tail calls; частичная диспетчеризация `Symbol.match/replace/search/split/species` |
+| ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, proper tail calls; `species`/`isConcatSpreadable`/`unscopables` не маршрутизируют все встроенные пути |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | частично | `async/await`, `SharedArrayBuffer`/`Atomics` |
 | ES2018 | частично (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`) | async iteration |
-| ES2019 | частично (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, JSON superset, well-formed `stringify`) | stable sort |
+| ES2019 | да (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify`) | — |
 | ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
 | ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
 | ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`) | top-level await |
