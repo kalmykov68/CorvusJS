@@ -12,7 +12,7 @@ only based on a real profile of an FPC application.
 
 ## Goal
 
-Find the real hotspots of PasJS and assess how suitable the engine is for
+Find the real hotspots of CorvusJS and assess how suitable the engine is for
 a real program, rather than obtain exact absolute microbenchmark numbers.
 The practical reference point is the application-level scenario (`bench/app_bench.js`)
 and the gap to BESEN; exact absolute values of micro-measurements are not the
@@ -285,7 +285,7 @@ Checks: `./compile.sh`, `./tests/run_tests.sh`, Test262
 
 `tmp/profile/bin/JScript-fp` was rebuilt with `-OoSTACKFRAME`; the full
 `bench/bench.js` and the category `prof2_*` were captured in `perf3_*`. Kernel symbols
-are unavailable (`kptr_restrict`), but PasJS user symbols are resolved.
+are unavailable (`kptr_restrict`), but CorvusJS user symbols are resolved.
 
 `perf stat` on the full benchmark, one run:
 
@@ -336,7 +336,7 @@ Artifacts: `tmp/profile/perf_stat_after_direct.txt`,
 `tests/cases/numeric_keys.js`: `-0`, `1.0`, `1.5`, `-1`, `4294967295`,
 `NaN`, `Infinity`, an accessor on an index.
 
-PasJS-only benchmark, median ops/s; raw output —
+CorvusJS-only benchmark, median ops/s; raw output —
 `tmp/profile/bench_after_numeric_key.md`:
 
 | Category | After Candidate 0 | After Candidate 1 | Gain |
@@ -371,7 +371,7 @@ in the frame. If a parameter is named `arguments`, the object is not created. Ad
 `tests/cases/lazy_arguments.js`: direct eval, arrow capture, nested function,
 eval in an arrow, assignment, parameter `arguments`, with and `typeof`.
 
-PasJS-only benchmark, median ops/s; raw output —
+CorvusJS-only benchmark, median ops/s; raw output —
 `tmp/profile/bench_after_lazy_arguments.md`:
 
 | Category | After Candidate 1 | After Candidate 2 | Gain |
@@ -402,7 +402,7 @@ runs. Artifacts: `tmp/profile/callgrind5_*`, `cg5_*`, `perf5_*`,
 `DebugCheckInstruction` is called only when the debugger is active. The behavior of
 debug hooks has not changed; `debug_cli` and `debug_test` are green.
 
-PasJS-only benchmark, median ops/s; raw output —
+CorvusJS-only benchmark, median ops/s; raw output —
 `tmp/profile/bench_after_debug_inline.md`:
 
 | Category | After Candidate 2 | After inline DebugActive | Gain |
@@ -443,7 +443,7 @@ Callgrind SEH decreased from about 10–13% to 5–8% inclusive Ir.
 - `RunFrame` caches `Code.Memory`/`Code.Size` and reads the opcode/operand
   directly, without calling `ReadOp`/`ReadOperand` on every instruction.
 
-PasJS-only benchmark, median ops/s:
+CorvusJS-only benchmark, median ops/s:
 
 | Category | After frame SEH | + direct TList | + line lookup | + inline decode | + inline VM | + TJSValueStack | + FData/hint/inline stack |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -481,7 +481,7 @@ runs. Artifacts: `tmp/profile/perf_stat_final2.txt`,
 - `TJSArguments` is forced to sparse and overrides `GetIndex/PutIndex`.
 - `TraceChildren` traces dense elements, `Destroy` frees the list.
 
-PasJS-only benchmark (`tmp/profile/bench_dense1_5.md`):
+CorvusJS-only benchmark (`tmp/profile/bench_dense1_5.md`):
 
 | Category | Before dense | After dense | Gain |
 |---|---:|---:|---:|
@@ -514,7 +514,7 @@ numeric literal uses the const-opcode without `load_const`.
 Dynamic scope, ToNumber/ToInt32, strict/global errors, and `arguments` are
 preserved; verified by `tests/cases/superinstructions.js`.
 
-PasJS-only benchmark (`tmp/profile/bench_super1_5.md`):
+CorvusJS-only benchmark (`tmp/profile/bench_super1_5.md`):
 
 | Category | Before super | After super | Gain |
 |---|---:|---:|---:|
@@ -553,7 +553,7 @@ stored in `TJSFrame.Slots` rather than in `TJSEnv`/`TJSBinding`:
 - GC traces slots, and debug compilation with the debugger enabled
   conservatively disables slots.
 
-PasJS-only benchmark (`tmp/profile/bench_slots1_5.md`):
+CorvusJS-only benchmark (`tmp/profile/bench_slots1_5.md`):
 
 | Category | Before slots | After slots | Gain |
 |---|---:|---:|---:|
@@ -585,7 +585,7 @@ Based on the `opprof3_*` data, the following were added:
 uses slot-opcodes when the right side or both sides are local slots.
 Fallback remains for other expressions.
 
-PasJS-only benchmark (`tmp/profile/bench_slotfuse1_5.md`):
+CorvusJS-only benchmark (`tmp/profile/bench_slotfuse1_5.md`):
 
 | Category | Before fused slot | After fused slot | Gain |
 |---|---:|---:|---:|

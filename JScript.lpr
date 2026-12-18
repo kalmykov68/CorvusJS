@@ -1,7 +1,7 @@
 program JScript;
 {$mode objfpc}{$H+}
 
-{ PasJS — CLI-обёртка над TJSEngine.
+{ CorvusJS — CLI-обёртка над TJSEngine.
   Назначение: запуск файла сценария, кода из -e, help и интерактивный REPL.
   Устройство: создаёт отдельный TJSEngine на запуск; REPL держит один движок на
   сессию, печатает completion value, поддерживает многострочный ввод по
@@ -15,7 +15,7 @@ program JScript;
   EN: .help/.exit/.quit/.clear. REPL errors do not terminate session; prompts only for TTY.
   EN: Links: uses public jsengine and parser to detect incomplete input.
 
-  EN: PasJS — CLI wrapper over TJSEngine.
+  EN: CorvusJS — CLI wrapper over TJSEngine.
   Purpose: run a script file, code from -e, help, and interactive REPL.
   Design: creates a separate TJSEngine per run; REPL keeps one engine per session,
   prints completion value, supports multiline input via trial parsing and
