@@ -23,6 +23,15 @@ ES6-подмножество. Используется как CLI-интерпр
   template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
+- Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
+  логические присваивания `||=`/`&&=`/`??=`, numeric separators,
+  `catch {}` и hashbang.
+- ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
+  toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
+  String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
+  `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
+  `AggregateError`, Math.f16round/sumPrecise, Promise
+  finally/allSettled/any/withResolvers/try, Set methods.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap).
 - Пока нет `import/export`, генераторов, `async/await`, typed arrays,

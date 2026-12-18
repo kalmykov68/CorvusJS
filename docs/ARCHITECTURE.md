@@ -5,8 +5,10 @@
 **Состояние:** рабочий движок ES5.1 плюс ES2015–ES2017-подмножество
 (let/const, классы, стрелки, spread/destructuring, `Symbol`/iterator/`for-of`,
 template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
-`Reflect`, `**`, RegExp `y` и ES2015–ES2017 statics) с байт-кодом, стековой VM
-и mark & sweep GC; сборка и тесты зелёные. Публичный API — один класс
+`Reflect`, `**`, RegExp `y` и ES2015–ES2017 statics) и отдельные
+ES2019–ES2021 syntax-возможности (`?.`, `??`, логические присваивания,
+numeric separators, optional catch binding, hashbang) с байт-кодом, стековой
+VM и mark & sweep GC; сборка и тесты зелёные. Публичный API — один класс
 `TJSEngine` (`src/jsengine.pas`).
 
 **Проверка:**
@@ -2256,6 +2258,93 @@ RegExp остаются вне текущего подмножества (тре
 динамических массивов. Новые well-known символы/реестры — поля `TJSHeap` и
 `TJSEngine`, без глобального изменяемого состояния.
 
+### 15.56. ES2019–ES2021 syntax pack и optional chaining (реализовано)
+
+Первый пакет Roadmap §11 (уровень 0/1): `??`, `||=`, `&&=`, `??=`, numeric
+separators, optional catch binding, hashbang и optional chaining. Изменения
+затрагивают только lexer/parser/AST/compiler; VM и модель исполнения не
+меняются.
+
+- **`??`** разбирается на уровне `ShortCircuitExpression` над `||`/`&&`.
+  Смешивание `??` с `||`/`&&` без скобок — `SyntaxError`; проверка идёт по
+  флагу `TJSNode.Parenthesized`. Lowering — существующие опкоды:
+  `left; dup; load_null; eq; jump_if_false; pop; right`. Отдельный opcode не
+  вводится. `left == null` покрывает и `null`, и `undefined` без пользовательских
+  конверсий.
+- **Логические присваивания** (`||=`, `&&=`, `??=`) используют общий путь
+  compound assignment: LHS-reference вычисляется один раз, затем короткое
+  замыкание по truthiness/nullishness, и только при необходимости вычисляется
+  RHS и выполняется запись. Поддержаны identifier (slot/name/dynamic ref),
+  member, computed member, private `#x`, `super.x`/`super[x]`. Для member
+  объект/ключ сохраняются на стеке (`dup`/`dup2`/`swap`/`swapUnder`), поэтому
+  getter/setter и побочные эффекты не дублируются.
+- **Numeric separators**: `_` разрешён только между цифрами в
+  decimal/hex/binary/octal integer, fraction и exponent. Запрещены `0_1`,
+  `01_0`, `1__0`, `1_`, `1._0`, `0x_1`. Значение и legacy-octal detection
+  используют очищенный текст без `_`.
+- **Optional catch binding** (`catch {}`): парсер допускает отсутствие
+  `(`...`)`; компилятор не создаёт пустое catch-окружение, а на входе
+  обработчика снимает значение исключения через `opPop`.
+- **Hashbang** (`#!...`) пропускается только в позиции 0 источника; BOM и
+  пробелы перед `#!` не допускаются (как в Node).
+- **Optional chaining** представлен флагами `TJSMemberExpression.Optional` и
+  `TJSCallExpression.Optional`. `JSHasOptionalChain` следует только по
+  непарентезированной цепочке `ObjectExpr`/`Callee`, поэтому `(a?.b).c`
+  разрывает цепочку. Компилятор использует chain-context с общим списком
+  патчей на конец выражения и режимами value/callee/delete:
+  - value: nullish-ветка очищает стек, кладёт `undefined` и прыгает в конец;
+  - callee: сохраняет пару `[this, callee]`, включая `this` для методов;
+  - delete: nullish-ветка даёт `true`, иначе выполняется `delete`.
+  Скобки создают изолированный chain-context (для callee — с парой
+  `undefined/undefined`), поэтому `(a?.b)()` бросает `TypeError` при nullish,
+  а `a?.b()` — нет. Запрещены `super?.x`, `new a?.b()`, tagged template на
+  optional chain, а также optional chain как цель assignment/update
+  (`a?.b = c`, `a?.b++`).
+- **Тесты**: `es2019_2021_syntax.js`, `optional_chaining.js`, `hashbang.js`;
+  негативные формы проверяются через `eval`/`SyntaxError`.
+
+### 15.57. ES2019–ES2026 library batch (реализовано)
+
+Второй пакет Roadmap §11: базовые library-методы ES2019–ES2026 без крупного
+рефакторинга ядра.
+
+- `globalThis`.
+- Array: `at`, `findLast`, `findLastIndex`, `flat`, `flatMap`, `toSorted`,
+  `toReversed`, `toSpliced`, `with`. Новые методы используют ToLength и
+  generic array-like путь; `flat`/`flatMap` работают по iterator/hole-семантике,
+  non-mutating копии сохраняют holes.
+- Object: `fromEntries`, `hasOwn`, `groupBy` (null-prototype результат).
+  `Map.groupBy` возвращает настоящий `Map` с массивами групп.
+- String: `trimStart`, `trimEnd`, `replaceAll` (regexp требует `g`),
+  `matchAll` (RegExp String Iterator, клон regexp с копией `lastIndex`),
+  `isWellFormed`, `toWellFormed`.
+- Symbol: well-known `Symbol.matchAll`.
+- Iterator: глобальный `Iterator`, `Iterator.from`, общий
+  `%IteratorPrototype%` для Array/String/Map/Set/RegExp String итераторов и
+  helper-методы `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`,
+  `toArray`, `forEach`, `some`, `every`, `find`.
+- RegExp: `RegExp.escape` (консервативный escape синтаксиса и control-символов).
+- Error: `cause` в конструкторе, `Error.isError`, `AggregateError` с `errors`.
+- Math: `f16round` (binary16 round-to-nearest-even) и `sumPrecise`
+  (компенсированное суммирование с масштабированием при переполнении).
+- Promise: `finally`, `allSettled`, `any` (с `AggregateError`),
+  `withResolvers`, `try`.
+- Set: `union`, `intersection`, `difference`, `symmetricDifference`,
+  `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`; поддерживаются Set-like
+  объекты с `size`/`has`/`keys`.
+- JSON: superset-строки с U+2028/U+2029 и well-formed `stringify`
+  (lone surrogates экранируются как `\uXXXX`).
+- **Тест**: `es2019_2026_library.js`.
+- **Отложено до следующего пакета:** `Float16Array`, import attributes,
+  `using`/`await using`, RegExp `v`/modifiers, `Atomics`/
+  `SharedArrayBuffer`.
+- **Ограничения:** `Math.sumPrecise` использует compensated floating-point
+  суммирование, а не точную рациональную арифметику; `Promise.finally`
+  использует внутренний Promise для ожидания thenable-результата
+  `onFinally`, поэтому экзотические species-сценарии могут отличаться;
+  `String.matchAll` не вызывает пользовательский `@@matchAll`, а строит
+  встроенный RegExp String Iterator.
+
 ## 16. CLI
 
 ```
@@ -2341,6 +2430,13 @@ JScript -h | --help
 - `arguments.js`: mapped/strict `arguments`, delete/length/callee.
 - `es5_extras.js`: `Object.create` со вторым аргументом,
   `defineProperties`, locale-методы.
+- `es2019_2021_syntax.js`: `??`, `||=`/`&&=`/`??=`, numeric separators,
+  optional catch binding, негативные формы через `eval`.
+- `optional_chaining.js`: member/computed/call/delete, private/super,
+  короткое замыкание, скобки и запрещённые цели присваивания.
+- `hashbang.js`: `#!` в первой строке источника.
+- `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
+  Math/Promise/Set/JSON, `matchAll` и Iterator helpers ES2019–ES2026.
 - `tests/repl_input.txt` + `repl.expected`: pipe-сессия REPL с многострочной
   функцией, completion value, ошибкой и `.exit`.
 - `tests/debug_cli_input.txt` + `debug_cli.expected`: pipe-сессия CLI-отладчика
@@ -2879,6 +2975,20 @@ JScript -h | --help
   false вместо TypeError при отказе, отклонение Promise при throwing
   `then`-getter/неитерабельном аргументе all/race, `[object Symbol]`,
   IteratorClose в `Array.from`.
+- 2026-12-18 — Реализован первый пакет Roadmap: `??`, `||=`/`&&=`/`??=`,
+  numeric separators, optional catch binding, hashbang и optional chaining
+  (`?.`/`?.[]`/`?.()`), включая `delete`, private/super, короткое замыкание и
+  разрыв скобками. Добавлены `es2019_2021_syntax.js`, `optional_chaining.js`,
+  `hashbang.js`; исправлен `delete` свойства null/undefined (TypeError).
+  Test262: ES5.1 8087/8087, ES2015–ES2017 1586/1586.
+- 2026-12-18 — Реализован library-пакет ES2019–ES2026: `globalThis`, Array
+  at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
+  fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
+  isWellFormed/toWellFormed, `RegExp.escape`, Error.cause/isError/AggregateError,
+  Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
+  Set methods, JSON superset/well-formed, `String.matchAll`/`Symbol.matchAll`,
+  Iterator helpers и глобальный `Iterator`. Добавлен
+  `es2019_2026_library.js`.
 
 ## 22. Текущее состояние реализации (обновлено 2026-12-18)
 
@@ -2889,6 +2999,19 @@ JScript -h | --help
   RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`;
   проверено `es6_builtins_1.js`, `es6_builtins_2.js`, `collections_es6.js`,
   `promise_es6.js`, `gc_test`; см. §15.55.
+- ES2019–ES2021 syntax pack: `??`, `||=`/`&&=`/`??=`, numeric separators,
+  optional catch binding, hashbang; проверено `es2019_2021_syntax.js`,
+  `hashbang.js`; см. §15.56.
+- Optional chaining: member/computed/call/delete, private/super, короткое
+  замыкание и разрыв скобками; проверено `optional_chaining.js`; см. §15.56.
+- ES2019–ES2026 library batch: `globalThis`, Array at/flat/flatMap/
+  findLast/toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/
+  groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/matchAll/
+  isWellFormed/toWellFormed, `Symbol.matchAll`, Iterator helpers,
+  `RegExp.escape`, Error.cause/isError/AggregateError,
+  Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
+  Set methods, JSON superset/well-formed; проверено
+  `es2019_2026_library.js`; см. §15.57.
 - Template literals: interpolation, raw/cooked, nested, tagged templates с
   `strings.raw` и замороженными массивами; проверено `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: очередь под критической секцией,
@@ -2911,7 +3034,9 @@ JScript -h | --help
   `EJSMemoryLimitExceeded`, per-engine приблизительный учёт values/strings/env/
   bindings/свойств/dense; проверено `memory_test`.
 - ES5.1 Test262: 8087/8087 файлов и 15269/15269 запусков;
-  актуальный отчёт `tests/test262/report-es5-round25.json`. Открытых падений нет;
+  актуальный отчёт `tests/test262/report-es5-round26.json`. Курируемый
+  ES2015–ES2017-срез: 1586/1586 файлов, 3136/3136 запусков,
+  `tests/test262/report-es2015-round26.json`. Открытых падений нет;
   дальнейшие работы — property lookup/global/with, call overhead и поддержание
   полного прогона Test262.
 
@@ -3176,7 +3301,7 @@ JScript -h | --help
   подмножества; проверить комбинации MemoryLimit с deferred/worker.
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
   ES2015–ES2017-срез: **1586/1586 файлов, 3136/3136 запусков** (sloppy/strict,
-  harness, отчёт `report-es2015.json`). Неподдерживаемые возможности
+  harness, отчёт `report-es2015-round26.json`). Неподдерживаемые возможности
   (generators/async/modules, typed arrays, Proxy, BigInt, Intl, full RegExp
   `u`, WeakRef; ES2020+ `Promise.allSettled/any` и symbols-as-weakmap-keys)
   исключаются на этапе отбора и учитываются в отчёте, а не считаются ошибками

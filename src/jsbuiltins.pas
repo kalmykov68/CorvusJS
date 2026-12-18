@@ -67,6 +67,8 @@ type
       AUserData: Pointer): TJSValue;
     function ErrorConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function ErrorIsError(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function ErrorToString(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
@@ -216,6 +218,9 @@ begin
   ErrProto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
   DefineMethod(ErrProto, 'toString', @ErrorToString, 0);
   ErrCtor := NewConstructor('Error', @ErrorConstructor, ErrProto, 1);
+  ErrCtor.DefineDataProperty('isError',
+    FHeap.NewNativeFunction('isError', 1, @ErrorIsError, nil),
+    True, False, True);
   DefineGlobal('Error', ErrCtor, True);
 
   SetupErrorType('EvalError', ErrProto, ErrCtor);
@@ -492,6 +497,7 @@ var
   Obj: TJSObject;
   Proto: TJSObject;
   ErrName: UnicodeString;
+  Opt, Cause: TJSValue;
 begin
   Proto := TJSObject(AUserData);
   ErrName := Proto.Get('name').ToString;
@@ -501,7 +507,41 @@ begin
   if AArgs.Count > 0 then
     Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(0).ToString),
       True, False, True);
+  // ES2022 Error.cause: options = ToObject(options), cause добавляется только
+  // если он не undefined. Примитив/null игнорируются, как в Node.
+  // EN: ES2022 Error.cause: cause is added only when options is an object and
+  // cause is not undefined. Primitive/null options are ignored, matching Node.
+  if AArgs.Count > 1 then
+  begin
+    Opt := AArgs.ValueAt(1);
+    if Opt.IsObject then
+    begin
+      Cause := TJSObject(Opt).Get('cause');
+      if not Cause.IsUndefined then
+        Obj.DefineDataProperty('cause', Cause, True, False, True);
+    end;
+  end;
   Result := Obj;
+end;
+
+// ES2026 Error.isError: проверяет внутренний Error-класс объектов движка.
+// EN: ES2026 Error.isError: checks the engine's internal Error class name.
+function TJSBuiltins.ErrorIsError(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  V: TJSValue;
+  N: UnicodeString;
+begin
+  if (AArgs = nil) or (AArgs.Count = 0) then
+    Exit(FHeap.FalseValue);
+  V := AArgs.ValueAt(0);
+  if not V.IsObject then
+    Exit(FHeap.FalseValue);
+  N := TJSObject(V).ClassName;
+  Result := FHeap.NewBoolean(
+    (N = 'Error') or (N = 'EvalError') or (N = 'RangeError') or
+    (N = 'ReferenceError') or (N = 'SyntaxError') or (N = 'TypeError') or
+    (N = 'URIError') or (N = 'AggregateError'));
 end;
 
 function TJSBuiltins.ErrorToString(const AThis: TJSValue;

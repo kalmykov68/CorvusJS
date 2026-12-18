@@ -95,6 +95,8 @@ type
       AUserData: Pointer): TJSValue;
     function MapCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function MapGroupBy(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function SetCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function WeakMapCallback(const AThis: TJSValue; AArgs: TJSValueList;
@@ -611,6 +613,63 @@ begin
   end;
 end;
 
+// ES2024 Map.groupBy(items, callback): Map ключ -> массив элементов.
+// EN: ES2024 Map.groupBy(items, callback): Map key -> array of items.
+function TJSCollections.MapGroupBy(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Callback, Items, Iter, V, KeyVal, GroupVal: TJSValue;
+  GroupArr: TJSArray;
+  MapObj: TJSCollectionObject;
+  Idx: Integer;
+  Index: Int64;
+  Done: Boolean;
+  CallArgs: TJSValueList;
+begin
+  Callback := ArgAt(AArgs, 1, FHeap.Undefined);
+  if not (Callback is TJSFunction) then
+    raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  MapObj := NewCollection(ckMap, 'Map');
+  Items := ArgAt(AArgs, 0, FHeap.Undefined);
+  Iter := FVM.GetIteratorValue(Items);
+  Index := 0;
+  Done := False;
+  try
+    while not Done do
+    begin
+      V := FVM.IteratorStepValue(Iter, Done);
+      if Done then
+        Break;
+      CallArgs := TJSValueList.Create;
+      try
+        CallArgs.AddValue(V);
+        CallArgs.AddValue(FHeap.NewNumber(Index));
+        KeyVal := FVM.CallScript(TJSFunction(Callback), FHeap.Undefined,
+          CallArgs);
+      finally
+        CallArgs.Free;
+      end;
+      Idx := MapObj.FindIndex(KeyVal);
+      if Idx < 0 then
+      begin
+        GroupArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        MapObj.AddEntry(KeyVal, GroupArr);
+      end
+      else
+        GroupArr := TJSArray(MapObj.EntryAt(Idx).Value);
+      GroupArr.Put(IntToStr(GroupArr.LengthValue), V, False);
+      Inc(Index);
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      FVM.IteratorCloseValue(Iter);
+      raise;
+    end;
+  end;
+  Result := MapObj;
+end;
+
 function TJSCollections.SetCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -621,6 +680,118 @@ var
   E: TJSMapEntry;
   Serial: Int64;
   Args: TJSValueList;
+  Keys: TJSValueList;
+  OtherValue, HasFn, KeysFn, Iter, Item: TJSValue;
+  Done: Boolean;
+  NewSet: TJSCollectionObject;
+
+  function AsSet(const V: TJSValue): TJSCollectionObject;
+  begin
+    if (V is TJSCollectionObject) and
+      (TJSCollectionObject(V).Kind = ckSet) then
+      Result := TJSCollectionObject(V)
+    else
+      Result := nil;
+  end;
+
+  function OtherSize(const V: TJSValue): Int64;
+  var
+    N: Double;
+  begin
+    if AsSet(V) <> nil then
+      Exit(AsSet(V).EntryCount);
+    if not V.IsObject then
+      raise EJSThrow.Create('TypeError: Set-like value is not an object',
+        nil, 0, 0);
+    N := TJSObject(V).Get('size').ToNumber;
+    if IsNaN(N) or (N < 0) then
+      raise EJSThrow.Create('TypeError: invalid Set-like size', nil, 0, 0);
+    if N > 9007199254740991.0 then
+      Result := 9007199254740991
+    else
+      Result := Trunc(N);
+  end;
+
+  function OtherHas(const V: TJSValue; const AKey: TJSValue): Boolean;
+  var
+    S: TJSCollectionObject;
+    CallArgs: TJSValueList;
+  begin
+    S := AsSet(V);
+    if S <> nil then
+      Exit(S.FindIndex(AKey) >= 0);
+    if not V.IsObject then
+      Exit(False);
+    HasFn := TJSObject(V).Get('has');
+    if not (HasFn is TJSFunction) then
+      raise EJSThrow.Create('TypeError: Set-like has is not a function',
+        nil, 0, 0);
+    CallArgs := TJSValueList.Create;
+    try
+      CallArgs.AddValue(AKey);
+      Result := FVM.CallScript(TJSFunction(HasFn), V, CallArgs).ToBoolean;
+    finally
+      CallArgs.Free;
+    end;
+  end;
+
+  procedure CollectKeys(const V: TJSValue; AList: TJSValueList);
+  var
+    S: TJSCollectionObject;
+    J: Integer;
+    CallArgs: TJSValueList;
+  begin
+    S := AsSet(V);
+    if S <> nil then
+    begin
+      for J := 0 to S.EntryCount - 1 do
+        AList.AddValue(S.EntryAt(J).Key);
+      Exit;
+    end;
+    if not V.IsObject then
+      raise EJSThrow.Create('TypeError: Set-like value is not an object',
+        nil, 0, 0);
+    KeysFn := TJSObject(V).Get('keys');
+    if not (KeysFn is TJSFunction) then
+      raise EJSThrow.Create('TypeError: Set-like keys is not a function',
+        nil, 0, 0);
+    CallArgs := TJSValueList.Create;
+    try
+      Iter := FVM.CallScript(TJSFunction(KeysFn), V, CallArgs);
+    finally
+      CallArgs.Free;
+    end;
+    Iter := FVM.GetIteratorValue(Iter);
+    Done := False;
+    try
+      while not Done do
+      begin
+        Item := FVM.IteratorStepValue(Iter, Done);
+        if Done then
+          Break;
+        AList.AddValue(Item);
+      end;
+    except
+      on E: EJSThrow do
+      begin
+        FVM.IteratorCloseValue(Iter);
+        raise;
+      end;
+    end;
+  end;
+
+  function NewResult: TJSCollectionObject;
+  begin
+    Result := TJSCollectionObject.Create(FHeap, FSetPrototype, ckSet, 'Set');
+    FHeap.Register(Result);
+  end;
+
+  procedure AddKey(A: TJSCollectionObject; const K: TJSValue);
+  begin
+    if A.FindIndex(K) < 0 then
+      A.AddEntry(K, FHeap.Undefined);
+  end;
+
 begin
   if not (AThis is TJSCollectionObject) or
     (TJSCollectionObject(AThis).Kind <> ckSet) then
@@ -684,6 +855,136 @@ begin
       Result := NewIterator(C, cikValues);
     6: // entries
       Result := NewIterator(C, cikEntries);
+    // ES2025 Set methods: поддерживают как настоящий Set, так и Set-like
+    // объекты с size/has/keys.
+    // EN: ES2025 Set methods: support both a real Set and Set-like objects
+    // with size/has/keys.
+    7: // union
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        NewSet := NewResult;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            AddKey(NewSet, Keys.ValueAt(I));
+          Keys.Clear;
+          CollectKeys(OtherValue, Keys);
+          for I := 0 to Keys.Count - 1 do
+            AddKey(NewSet, Keys.ValueAt(I));
+        finally
+          Keys.Free;
+        end;
+        Result := NewSet;
+      end;
+    8: // intersection
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        NewSet := NewResult;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if OtherHas(OtherValue, Keys.ValueAt(I)) then
+              AddKey(NewSet, Keys.ValueAt(I));
+        finally
+          Keys.Free;
+        end;
+        Result := NewSet;
+      end;
+    9: // difference
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        NewSet := NewResult;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if not OtherHas(OtherValue, Keys.ValueAt(I)) then
+              AddKey(NewSet, Keys.ValueAt(I));
+        finally
+          Keys.Free;
+        end;
+        Result := NewSet;
+      end;
+    10: // symmetricDifference
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        NewSet := NewResult;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if not OtherHas(OtherValue, Keys.ValueAt(I)) then
+              AddKey(NewSet, Keys.ValueAt(I));
+          Keys.Clear;
+          CollectKeys(OtherValue, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if C.FindIndex(Keys.ValueAt(I)) < 0 then
+              AddKey(NewSet, Keys.ValueAt(I));
+        finally
+          Keys.Free;
+        end;
+        Result := NewSet;
+      end;
+    11: // isSubsetOf
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        Result := FHeap.TrueValue;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if not OtherHas(OtherValue, Keys.ValueAt(I)) then
+            begin
+              Result := FHeap.FalseValue;
+              Break;
+            end;
+        finally
+          Keys.Free;
+        end;
+      end;
+    12: // isSupersetOf
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        Result := FHeap.TrueValue;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(OtherValue, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if C.FindIndex(Keys.ValueAt(I)) < 0 then
+            begin
+              Result := FHeap.FalseValue;
+              Break;
+            end;
+        finally
+          Keys.Free;
+        end;
+      end;
+    13: // isDisjointFrom
+      begin
+        OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
+        OtherSize(OtherValue);
+        Result := FHeap.TrueValue;
+        Keys := TJSValueList.Create;
+        try
+          CollectKeys(C, Keys);
+          for I := 0 to Keys.Count - 1 do
+            if OtherHas(OtherValue, Keys.ValueAt(I)) then
+            begin
+              Result := FHeap.FalseValue;
+              Break;
+            end;
+        finally
+          Keys.Free;
+        end;
+      end;
   else
     Result := FHeap.Undefined;
   end;
@@ -890,11 +1191,15 @@ end;
 
 procedure TJSCollections.Setup;
 var
-  MapProto, SetProto, WeakMapProto, WeakSetProto: TJSObject;
+  MapProto, SetProto, WeakMapProto, WeakSetProto, BaseProto: TJSObject;
   MapCtor, SetCtor, WeakMapCtor, WeakSetCtor: TJSFunction;
   Getter: TJSFunction;
 begin
-  FHeap.MapIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  if FHeap.IteratorPrototype <> nil then
+    BaseProto := FHeap.IteratorPrototype
+  else
+    BaseProto := FHeap.ObjectPrototype;
+  FHeap.MapIteratorPrototype := FHeap.NewObject(BaseProto);
   FHeap.MapIteratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Map Iterator'),
     False, False, True);
@@ -905,7 +1210,7 @@ begin
     FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.iterator]', 0, @IteratorSelf, nil),
     True, False, True);
-  FHeap.SetIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.SetIteratorPrototype := FHeap.NewObject(BaseProto);
   FHeap.SetIteratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Set Iterator'),
     False, False, True);
@@ -936,6 +1241,9 @@ begin
   Getter := FHeap.NewNativeFunction('get size', 0, @SizeGetter, Pointer(0));
   MapProto.DefineAccessorProperty('size', Getter, nil, False, True);
   MapCtor := NewConstructor('Map', @MapConstructor, MapProto, 0);
+  MapCtor.DefineDataProperty('groupBy',
+    FHeap.NewNativeFunction('groupBy', 2, @MapGroupBy, nil),
+    True, False, True);
   FGlobal.DefineDataProperty('Map', MapCtor, True, False, True);
 
   SetProto := FHeap.NewObject(FHeap.ObjectPrototype);
@@ -948,6 +1256,15 @@ begin
   DefineNative(SetProto, 'keys', @SetCallback, 0, Pointer(PtrInt(5)));
   DefineNative(SetProto, 'values', @SetCallback, 0, Pointer(PtrInt(5)));
   DefineNative(SetProto, 'entries', @SetCallback, 0, Pointer(PtrInt(6)));
+  DefineNative(SetProto, 'union', @SetCallback, 1, Pointer(PtrInt(7)));
+  DefineNative(SetProto, 'intersection', @SetCallback, 1, Pointer(PtrInt(8)));
+  DefineNative(SetProto, 'difference', @SetCallback, 1, Pointer(PtrInt(9)));
+  DefineNative(SetProto, 'symmetricDifference', @SetCallback, 1,
+    Pointer(PtrInt(10)));
+  DefineNative(SetProto, 'isSubsetOf', @SetCallback, 1, Pointer(PtrInt(11)));
+  DefineNative(SetProto, 'isSupersetOf', @SetCallback, 1, Pointer(PtrInt(12)));
+  DefineNative(SetProto, 'isDisjointFrom', @SetCallback, 1,
+    Pointer(PtrInt(13)));
   SetProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('Set'), False, False, True);
   // keys === values, @@iterator === values.

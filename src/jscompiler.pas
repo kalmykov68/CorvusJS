@@ -18,7 +18,11 @@ unit jscompiler;
   opBitAndConst/opBitOrConst. Простые функции без замыканий/динамики
   компилируют locals и params в frame slots (opLoadSlot/opStoreSlot).
   Флаг NeedsArguments выставляется при компиляции обращений к arguments;
-  arrow-функции наследуют owner внешней non-arrow функции.
+  arrow-функции наследуют owner внешней non-arrow функции. ES2019–ES2021:
+  optional catch binding без пустого окружения; `??` через dup/load_null/eq;
+  логические присваивания с однократным LHS-reference; optional chaining
+  через chain-context с режимами value/callee/delete и общими патчами конца
+  цепочки.
   EN: Design: emits instructions via TJSChunk, interns names in TJSHeap.Names and stores NameId in ckName;
   EN: collects var/function hoisting, patches forward/back jumps, compiles loops/switch/for-in/with/
   EN: try/catch/finally (finally is inlined on return/break/continue paths); creates nested function protos,
@@ -28,6 +32,9 @@ unit jscompiler;
   EN: update opcodes; dynamic scope is detected by AST pre-scan. Bitwise literals on &/| right side use const opcodes.
   EN: Simple functions without closures/dynamics compile locals/params to frame slots (opLoadSlot/opStoreSlot).
   EN: NeedsArguments is set when compiling `arguments` access; arrows inherit outer non-arrow owner.
+  EN: ES2019–ES2021: optional catch binding without an empty environment; `??` via dup/load_null/eq;
+  EN: logical assignment with a single LHS reference; optional chaining via chain contexts with
+  EN: value/callee/delete modes and shared end patches.
   Владение: CompileProgram/CompileFunctionNode возвращают owned-прототип;
   TJSChunk.AddFunction забирает владение вложенным прототипом.
   EN: Ownership: CompileProgram/CompileFunctionNode return an owned proto; TJSChunk.AddFunction takes ownership of nested proto.
@@ -66,6 +73,7 @@ type
   end;
 
   TJSBindingMode = (bmInitialize, bmStore);
+  TJSChainMode = (cmValue, cmCallee, cmDelete);
 
   TJSCompiler = class
   private
@@ -134,10 +142,18 @@ type
     procedure CompileBinary(ANode: TJSBinaryExpression);
     procedure CompileLogical(ANode: TJSLogicalExpression);
     procedure CompileAssignment(ANode: TJSAssignmentExpression);
+    procedure CompileLogicalAssignment(ANode: TJSAssignmentExpression);
     procedure CompileUpdate(ANode: TJSUpdateExpression);
     procedure CompileCall(ANode: TJSCallExpression);
     procedure CompileNew(ANode: TJSNewExpression);
     procedure CompileMemberGet(ANode: TJSMemberExpression);
+    procedure CompileChainValue(ANode: TJSNode);
+    procedure CompileChainIsolatedValue(ANode: TJSNode);
+    procedure CompileChainIsolatedCallee(ANode: TJSNode);
+    procedure CompileChainCallee(ACallee: TJSNode; AJumps: TList;
+      AShortCircuitTrue, AShortCircuitPair: Boolean);
+    procedure CompileChainNode(ANode: TJSNode; AMode: TJSChainMode;
+      AJumps: TList; AShortCircuitTrue, AShortCircuitPair: Boolean);
     procedure CompileDelete(ANode: TJSNode);
     procedure CompileArguments(AArgs: TJSNodeList);
     procedure CompileTemplateArray(AParts: TJSStringPartList);
@@ -2396,11 +2412,17 @@ begin
     nkUpdate:
       Self.CompileUpdate(TJSUpdateExpression(ANode));
     nkCall:
-      Self.CompileCall(TJSCallExpression(ANode));
+      if JSHasOptionalChain(ANode) then
+        Self.CompileChainValue(ANode)
+      else
+        Self.CompileCall(TJSCallExpression(ANode));
     nkNew:
       Self.CompileNew(TJSNewExpression(ANode));
     nkMember:
-      Self.CompileMemberGet(TJSMemberExpression(ANode));
+      if JSHasOptionalChain(ANode) then
+        Self.CompileChainValue(ANode)
+      else
+        Self.CompileMemberGet(TJSMemberExpression(ANode));
   else
     raise EJSCompileError.Create('unsupported expression', ANode.Line,
       ANode.Column);
@@ -2486,6 +2508,16 @@ begin
   Emit(opDup);
   if ANode.Op = '&&' then
     JF := Self.EmitJump(opJumpIfFalse)
+  else if ANode.Op = '??' then
+  begin
+    // `left == null` истинно ровно для null/undefined и не вызывает
+    // пользовательских конверсий. Отдельный opcode не нужен.
+    // EN: `left == null` is true exactly for null/undefined and triggers no
+    // user conversions. No separate opcode is needed.
+    Emit(opLoadNull);
+    Emit(opEq);
+    JF := Self.EmitJump(opJumpIfFalse);
+  end
   else
     JF := Self.EmitJump(opJumpIfTrue);
   Emit(opPop);
@@ -2599,6 +2631,11 @@ begin
         ANode.Line, ANode.Column);
     Exit;
   end;
+  if (ANode.Op = '&&=') or (ANode.Op = '||=') or (ANode.Op = '??=') then
+  begin
+    Self.CompileLogicalAssignment(ANode);
+    Exit;
+  end;
   Op := Self.MapCompoundOp(ANode.Op);
   if (ANode.Left.Kind = nkMember) and
     (TJSMemberExpression(ANode.Left).ObjectExpr.Kind = nkSuper) then
@@ -2709,6 +2746,178 @@ begin
   else
     raise EJSCompileError.Create('unsupported assignment target',
       ANode.Line, ANode.Column);
+end;
+
+// ES2021: `||=`, `&&=`, `??=`. LHS-reference вычисляется один раз; RHS и
+// запись выполняются только при срабатывании условия. Для member объект/ключ
+// остаются на стеке, поэтому getter/setter не дублируются.
+// EN: ES2021: `||=`, `&&=`, `??=`. The LHS reference is evaluated once; RHS
+// and the write happen only when the condition fires. For members the
+// object/key stay on the stack, so getters/setters are not duplicated.
+procedure TJSCompiler.CompileLogicalAssignment(ANode: TJSAssignmentExpression);
+var
+  Op, Name: UnicodeString;
+  Slot: Integer;
+  SaveCompletion: Boolean;
+  JKeep, JEnd: Integer;
+  IsNullish: Boolean;
+
+  // Проверяет значение на вершине стека и прыгает в keep-ветку, если
+  // присваивание не требуется. Стек до проверки: [.., V]; после: [.., V].
+  // EN: Tests the value on top of the stack and jumps to the keep branch when
+  // no assignment is needed. Stack before: [.., V]; after: [.., V].
+  procedure EmitLogicalTest;
+  begin
+    Emit(opDup);
+    if IsNullish then
+    begin
+      Emit(opLoadNull);
+      Emit(opEq);
+      JKeep := Self.EmitJump(opJumpIfFalse);
+    end
+    else if Op = '||=' then
+      JKeep := Self.EmitJump(opJumpIfTrue)
+    else
+      JKeep := Self.EmitJump(opJumpIfFalse);
+  end;
+
+begin
+  Op := ANode.Op;
+  IsNullish := Op = '??=';
+  if ANode.Left.Kind = nkIdentifier then
+  begin
+    Name := TJSIdentifier(ANode.Left).Name;
+    if Name = 'arguments' then
+      NoteArgumentsUse;
+    Slot := SlotIndex(Name);
+    if Slot >= 0 then
+    begin
+      Emit(opLoadSlot, Slot);
+      EmitLogicalTest;
+      Emit(opPop);
+      SaveCompletion := FCompletionStoreSlot;
+      FCompletionStoreSlot := False;
+      try
+        Self.CompileExpression(ANode.Right);
+      finally
+        FCompletionStoreSlot := SaveCompletion;
+      end;
+      if SaveCompletion then
+      begin
+        Emit(opStoreSlotCompletion, Slot);
+        FCompletionEmitted := True;
+      end
+      else
+        Emit(opStoreSlot, Slot);
+      JEnd := Self.EmitJump(opJump);
+      Patch(JKeep, Here);
+      Patch(JEnd, Here);
+      Exit;
+    end;
+    if not FProto.HasDynamicScope then
+    begin
+      Emit(opLoadName, AddName(Name));
+      EmitLogicalTest;
+      Emit(opPop);
+      Self.CompileExpression(ANode.Right);
+      Emit(opStoreName, AddName(Name));
+      JEnd := Self.EmitJump(opJump);
+      Patch(JKeep, Here);
+      Patch(JEnd, Here);
+      Exit;
+    end;
+    // Dynamic scope: Reference фиксируется до RHS и переиспользуется.
+    // EN: Dynamic scope: the Reference is fixed before RHS and reused.
+    Emit(opResolveRefName, AddName(Name));
+    Emit(opGetRefValue);
+    EmitLogicalTest;
+    Emit(opPop);
+    Self.CompileExpression(ANode.Right);
+    Emit(opPutRefName);
+    JEnd := Self.EmitJump(opJump);
+    Patch(JKeep, Here);
+    Emit(opSwap);
+    Emit(opPop);
+    Patch(JEnd, Here);
+    Exit;
+  end;
+  if ANode.Left.Kind <> nkMember then
+    raise EJSCompileError.Create('unsupported assignment target',
+      ANode.Line, ANode.Column);
+  if TJSMemberExpression(ANode.Left).ObjectExpr.Kind = nkSuper then
+  begin
+    if TJSMemberExpression(ANode.Left).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+      Emit(opDup);
+      Emit(opLoadSuperPropDyn);
+      EmitLogicalTest;
+      Emit(opPop);
+      Self.CompileExpression(ANode.Right);
+      Emit(opPutSuperPropDyn);
+      JEnd := Self.EmitJump(opJump);
+      Patch(JKeep, Here);
+      Emit(opSwap);
+      Emit(opPop);
+      Patch(JEnd, Here);
+    end
+    else
+    begin
+      Name := TJSIdentifier(
+        TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+      Emit(opLoadSuperProp, AddName(Name));
+      EmitLogicalTest;
+      Emit(opPop);
+      Self.CompileExpression(ANode.Right);
+      Emit(opPutSuperProp, AddName(Name));
+      JEnd := Self.EmitJump(opJump);
+      Patch(JKeep, Here);
+      Patch(JEnd, Here);
+    end;
+    Exit;
+  end;
+  Name := '';
+  if not TJSMemberExpression(ANode.Left).Computed then
+    Name := TJSIdentifier(
+      TJSMemberExpression(ANode.Left).PropertyExpr).Name;
+  if TJSMemberExpression(ANode.Left).Computed then
+  begin
+    Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+    Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
+    Emit(opDup2);
+    Emit(opGetPropDyn);
+    EmitLogicalTest;
+    Emit(opPop);
+    Self.CompileExpression(ANode.Right);
+    Emit(opPutPropDyn);
+    JEnd := Self.EmitJump(opJump);
+    Patch(JKeep, Here);
+    Emit(opSwapUnder);
+    Emit(opSwap);
+    Emit(opPop);
+    Emit(opSwap);
+    Emit(opPop);
+    Patch(JEnd, Here);
+    Exit;
+  end;
+  Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+  Emit(opDup);
+  if (Length(Name) > 0) and (Name[1] = '#') then
+    Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line, ANode.Column)))
+  else
+    Emit(opGetProp, AddName(Name));
+  EmitLogicalTest;
+  Emit(opPop);
+  Self.CompileExpression(ANode.Right);
+  if (Length(Name) > 0) and (Name[1] = '#') then
+    Emit(opPrivatePut, AddName(PrivateTarget(Name, ANode.Line, ANode.Column)))
+  else
+    Emit(opPutProp, AddName(Name));
+  JEnd := Self.EmitJump(opJump);
+  Patch(JKeep, Here);
+  Emit(opSwap);
+  Emit(opPop);
+  Patch(JEnd, Here);
 end;
 
 // ++/-- для identifier и member. Для postfix значение сохраняется на стеке,
@@ -3006,7 +3215,15 @@ begin
   end;
   if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkMember) then
   begin
-    if TJSMemberExpression(ANode.Callee).Computed then
+    // Скобки вокруг optional chain разрывают общий chain, но callee всё
+    // равно требует optional-lowering как изолированная цепочка.
+    // EN: Parentheses around an optional chain break the chain, but the callee
+    // still needs optional lowering as an isolated chain.
+    if JSHasOptionalChain(ANode.Callee) then
+    begin
+      Self.CompileChainIsolatedCallee(ANode.Callee);
+    end
+    else if TJSMemberExpression(ANode.Callee).Computed then
     begin
       Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
       Emit(opDup);
@@ -3109,6 +3326,276 @@ begin
   end;
 end;
 
+// Компилирует optional chain в value-режиме: short-circuit даёт undefined.
+// EN: Compiles an optional chain in value mode: short-circuit yields undefined.
+procedure TJSCompiler.CompileChainValue(ANode: TJSNode);
+var
+  Jumps: TList;
+begin
+  Jumps := TList.Create;
+  try
+    Self.CompileChainNode(ANode, cmValue, Jumps, False, False);
+    PatchAll(Jumps, Here);
+  finally
+    Jumps.Free;
+  end;
+end;
+
+// Изолированная (парентезированная) optional chain в value-режиме.
+// EN: Isolated (parenthesized) optional chain in value mode.
+procedure TJSCompiler.CompileChainIsolatedValue(ANode: TJSNode);
+var
+  Jumps: TList;
+begin
+  Jumps := TList.Create;
+  try
+    Self.CompileChainNode(ANode, cmValue, Jumps, False, False);
+    PatchAll(Jumps, Here);
+  finally
+    Jumps.Free;
+  end;
+end;
+
+// Изолированная цепочка в позиции callee. Для member сохраняется пара
+// [this, callee] и при nullish (undefined, undefined); для call/иного
+// значения получаем undefined this. Скобки разрывают chain, поэтому
+// `(a?.b)()` при nullish бросает TypeError, а не short-circuit'ит.
+// EN: Isolated chain in callee position. For a member it preserves the
+// [this, callee] pair and yields (undefined, undefined) on nullish; for a
+// call/other value this is undefined. Parentheses break the chain, so
+// `(a?.b)()` throws a TypeError on nullish instead of short-circuiting.
+procedure TJSCompiler.CompileChainIsolatedCallee(ANode: TJSNode);
+var
+  Jumps: TList;
+begin
+  Jumps := TList.Create;
+  try
+    if (ANode <> nil) and (ANode.Kind = nkMember) then
+    begin
+      Self.CompileChainNode(ANode, cmCallee, Jumps, False, True);
+      PatchAll(Jumps, Here);
+    end
+    else
+    begin
+      Self.CompileChainNode(ANode, cmValue, Jumps, False, False);
+      PatchAll(Jumps, Here);
+      Emit(opLoadUndefined);
+      Emit(opSwap);
+    end;
+  finally
+    Jumps.Free;
+  end;
+end;
+
+// Компилирует callee в [this, callee]. Непарентезированный member/call
+// остаётся в том же chain-context, чтобы short-circuit пропустил вызов.
+// EN: Compiles a callee into [this, callee]. An unparenthesized member/call
+// stays in the same chain context so short-circuit skips the call.
+procedure TJSCompiler.CompileChainCallee(ACallee: TJSNode; AJumps: TList;
+  AShortCircuitTrue, AShortCircuitPair: Boolean);
+begin
+  if (ACallee <> nil) and (ACallee.Kind = nkMember) then
+  begin
+    if ACallee.Parenthesized then
+      Self.CompileChainIsolatedCallee(ACallee)
+    else
+      Self.CompileChainNode(ACallee, cmCallee, AJumps,
+        AShortCircuitTrue, AShortCircuitPair);
+    Exit;
+  end;
+  if (ACallee <> nil) and (ACallee.Kind = nkCall) then
+  begin
+    if ACallee.Parenthesized then
+      Self.CompileChainIsolatedValue(ACallee)
+    else
+      Self.CompileChainNode(ACallee, cmValue, AJumps,
+        AShortCircuitTrue, AShortCircuitPair);
+    Emit(opLoadUndefined);
+    Emit(opSwap);
+    Exit;
+  end;
+  Emit(opLoadUndefined);
+  Self.CompileExpression(ACallee);
+end;
+
+// Ядро optional chaining. AMode задаёт форму результата:
+// cmValue — одно значение, cmCallee — [this, callee], cmDelete — boolean.
+// AJumps собирает переходы на конец chain; AShortCircuitTrue используется
+// delete-контекстом (short-circuit даёт true), AShortCircuitPair — изолированным
+// callee-context'ом (short-circuit даёт [undefined, undefined]).
+// EN: Optional chaining core. AMode selects the result shape: cmValue — one
+// value, cmCallee — [this, callee], cmDelete — boolean. AJumps collects jumps
+// to the chain end; AShortCircuitTrue is used by delete context (short-circuit
+// yields true), AShortCircuitPair by isolated callee context (short-circuit
+// yields [undefined, undefined]).
+procedure TJSCompiler.CompileChainNode(ANode: TJSNode; AMode: TJSChainMode;
+  AJumps: TList; AShortCircuitTrue, AShortCircuitPair: Boolean);
+var
+  Member: TJSMemberExpression;
+  Call: TJSCallExpression;
+  Name: UnicodeString;
+  JNonNull: Integer;
+
+  procedure EmitShortCircuitValue;
+  begin
+    if AShortCircuitPair then
+    begin
+      Emit(opLoadUndefined);
+      Emit(opLoadUndefined);
+    end
+    else if AShortCircuitTrue then
+      Emit(opLoadTrue)
+    else
+      Emit(opLoadUndefined);
+  end;
+
+begin
+  if ANode = nil then
+    raise EJSCompileError.Create('empty optional chain', 0, 0);
+  if ANode.Kind = nkMember then
+  begin
+    Member := TJSMemberExpression(ANode);
+    if Member.ObjectExpr.Kind = nkSuper then
+    begin
+      if Member.Optional then
+        raise EJSCompileError.Create('optional chain on super is not allowed',
+          ANode.Line, ANode.Column);
+      if AMode = cmDelete then
+        raise EJSCompileError.Create('delete of super property is not supported',
+          ANode.Line, ANode.Column);
+      if AMode = cmCallee then
+        Emit(opLoadThis);
+      if Member.Computed then
+      begin
+        Self.CompileExpression(Member.PropertyExpr);
+        Emit(opLoadSuperPropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(Member.PropertyExpr).Name;
+        Emit(opLoadSuperProp, AddName(Name));
+      end;
+      Exit;
+    end;
+    if (Member.ObjectExpr.Kind in [nkMember, nkCall]) and
+      (not Member.ObjectExpr.Parenthesized) and
+      JSHasOptionalChain(Member.ObjectExpr) then
+      Self.CompileChainNode(Member.ObjectExpr, cmValue, AJumps,
+        AShortCircuitTrue, AShortCircuitPair)
+    else
+      Self.CompileExpression(Member.ObjectExpr);
+    // Стек: [object]. Optional-проверка выполняется до доступа к property.
+    // EN: Stack: [object]. The optional check runs before property access.
+    if Member.Optional then
+    begin
+      Emit(opDup);
+      Emit(opLoadNull);
+      Emit(opEq);
+      JNonNull := Self.EmitJump(opJumpIfFalse);
+      Emit(opPop);
+      EmitShortCircuitValue;
+      AddPatch(AJumps, Self.EmitJump(opJump));
+      Patch(JNonNull, Here);
+    end;
+    if AMode = cmValue then
+    begin
+      if Member.Computed then
+      begin
+        Self.CompileExpression(Member.PropertyExpr);
+        Emit(opGetPropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(Member.PropertyExpr).Name;
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+            ANode.Column)))
+        else
+          Emit(opGetProp, AddName(Name));
+      end;
+    end
+    else if AMode = cmCallee then
+    begin
+      Emit(opDup);
+      if Member.Computed then
+      begin
+        Self.CompileExpression(Member.PropertyExpr);
+        Emit(opGetPropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(Member.PropertyExpr).Name;
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+            ANode.Column)))
+        else
+          Emit(opGetProp, AddName(Name));
+      end;
+    end
+    else
+    begin
+      if Member.Computed then
+      begin
+        Self.CompileExpression(Member.PropertyExpr);
+        Emit(opDeletePropDyn);
+      end
+      else
+      begin
+        Name := TJSIdentifier(Member.PropertyExpr).Name;
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          raise EJSCompileError.Create('private fields cannot be deleted',
+            ANode.Line, ANode.Column);
+        Emit(opDeleteProp, AddName(Name));
+      end;
+    end;
+    Exit;
+  end;
+  if ANode.Kind = nkCall then
+  begin
+    Call := TJSCallExpression(ANode);
+    Self.CompileChainCallee(Call.Callee, AJumps, AShortCircuitTrue,
+      AShortCircuitPair);
+    if Call.Optional then
+    begin
+      Emit(opDup);
+      Emit(opLoadNull);
+      Emit(opEq);
+      JNonNull := Self.EmitJump(opJumpIfFalse);
+      Emit(opPop);
+      Emit(opPop);
+      EmitShortCircuitValue;
+      AddPatch(AJumps, Self.EmitJump(opJump));
+      Patch(JNonNull, Here);
+    end;
+    if ArgsHaveSpread(Call.Arguments) then
+    begin
+      Self.CompileArgArray(Call.Arguments);
+      Emit(opCallSpread, 0);
+    end
+    else
+    begin
+      Self.CompileArguments(Call.Arguments);
+      Emit(opCall, Call.Arguments.Count);
+    end;
+    if AMode = cmCallee then
+    begin
+      Emit(opLoadUndefined);
+      Emit(opSwap);
+    end;
+    Exit;
+  end;
+  if AMode = cmDelete then
+    raise EJSCompileError.Create('unsupported delete target',
+      ANode.Line, ANode.Column);
+  if AMode = cmCallee then
+  begin
+    Emit(opLoadUndefined);
+    Self.CompileExpression(ANode);
+    Exit;
+  end;
+  Self.CompileExpression(ANode);
+end;
+
 // delete: имя удаляется через binding, member — через DeleteProperty;
 // прочие выражения вычисляются и дают true.
 // EN: delete: name is removed via binding, member via DeleteProperty; other expressions are
@@ -3120,6 +3607,7 @@ end;
 procedure TJSCompiler.CompileDelete(ANode: TJSNode);
 var
   Name: UnicodeString;
+  Jumps: TList;
 begin
   if ANode.Kind = nkIdentifier then
   begin
@@ -3132,6 +3620,21 @@ begin
   end
   else if ANode.Kind = nkMember then
   begin
+    if JSHasOptionalChain(ANode) then
+    begin
+      // `delete a?.b` возвращает true при short-circuit; VM-путь удаления
+      // строится chain-компилятором в режиме cmDelete.
+      // EN: `delete a?.b` returns true on short-circuit; the deletion path is
+      // built by the chain compiler in cmDelete mode.
+      Jumps := TList.Create;
+      try
+        Self.CompileChainNode(ANode, cmDelete, Jumps, True, False);
+        PatchAll(Jumps, Here);
+      finally
+        Jumps.Free;
+      end;
+      Exit;
+    end;
     Self.CompileExpression(TJSMemberExpression(ANode).ObjectExpr);
     if TJSMemberExpression(ANode).Computed then
     begin
@@ -3247,29 +3750,42 @@ begin
     // EN: not change outer binding.
     // EN: Catch parameter lives in a separate lexical environment: nested catch with same name must
     // EN: not change outer binding.
-    Emit(opPushLexScope);
-    Inc(FScopeDepth);
-    Emit(opDeclareVar, AddName(CatchName));
-    Emit(opStoreName, AddName(CatchName));
-    Emit(opPop);
-    if ANode.CatchTarget <> nil then
+    if (CatchName = '') and (ANode.CatchTarget = nil) then
     begin
-      Names := TJSNameList.Create;
-      try
-        CollectPatternNames(ANode.CatchTarget, Names, False);
-        for I := 0 to Names.Count - 1 do
-          Emit(opDeclareVar, AddName(Names.NameAt(I)));
-      finally
-        for I := 0 to Names.Count - 1 do
-          TJSNameEntry(Names[I]).Free;
-        Names.Free;
+      // ES2019 `catch {}`: привязки нет, пустое catch-окружение не создаём;
+      // VM уже положила значение исключения на стек — просто снимаем его.
+      // EN: ES2019 `catch {}`: there is no binding, so no empty catch
+      // environment is created; the VM already pushed the exception value, so
+      // it is simply popped.
+      Emit(opPop);
+      Self.CompileStatement(ANode.CatchBlock);
+    end
+    else
+    begin
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+      Emit(opDeclareVar, AddName(CatchName));
+      Emit(opStoreName, AddName(CatchName));
+      Emit(opPop);
+      if ANode.CatchTarget <> nil then
+      begin
+        Names := TJSNameList.Create;
+        try
+          CollectPatternNames(ANode.CatchTarget, Names, False);
+          for I := 0 to Names.Count - 1 do
+            Emit(opDeclareVar, AddName(Names.NameAt(I)));
+        finally
+          for I := 0 to Names.Count - 1 do
+            TJSNameEntry(Names[I]).Free;
+          Names.Free;
+        end;
+        Emit(opLoadName, AddName(CatchName));
+        CompilePattern(ANode.CatchTarget, bmStore);
       end;
-      Emit(opLoadName, AddName(CatchName));
-      CompilePattern(ANode.CatchTarget, bmStore);
+      Self.CompileStatement(ANode.CatchBlock);
+      Emit(opPopScope);
+      Dec(FScopeDepth);
     end;
-    Self.CompileStatement(ANode.CatchBlock);
-    Emit(opPopScope);
-    Dec(FScopeDepth);
   end;
   if ANode.FinallyBlock <> nil then
   begin

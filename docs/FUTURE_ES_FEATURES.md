@@ -254,6 +254,18 @@ typed arrays, `BigInt`, полный `u`-режим и перечисленны�
 Этот раздел добавляет недостающий **синтаксис и library-слой ES2018–ES2026+**
 и раскладывает всё по волнам с зависимостями, модулями и критериями.
 
+**Уже выполнено:** `SYN-1…SYN-6` (optional chaining, `??`, logical
+assignment, numeric separators, optional catch binding, hashbang) — см.
+`ARCHITECTURE.md` §15.56 и тесты `optional_chaining.js`,
+`es2019_2021_syntax.js`, `hashbang.js`. Также выполнен базовый library-пакет
+уровня 0/1: `globalThis`, Array at/findLast/flat/flatMap/toSorted/toReversed/
+toSpliced/with, Object fromEntries/hasOwn/groupBy, Map.groupBy, String
+trimStart/trimEnd/replaceAll/isWellFormed/toWellFormed, `RegExp.escape`,
+`Error.cause/isError`, `AggregateError`, `Math.f16round/sumPrecise`, Promise
+finally/allSettled/any/withResolvers/try, Set methods, JSON superset и
+well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
+и глобальный `Iterator` — см. §15.57 и `es2019_2026_library.js`.
+
 ### 1. Принципы планирования
 
 - Цель — не «догнать весь ES2026», а пригодность движка для встраивания.
@@ -278,14 +290,14 @@ typed arrays, `BigInt`, полный `u`-режим и перечисленны�
 | ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, полный RegExp `u`, proper tail calls; частичная диспетчеризация `Symbol.match/replace/search/split/species` |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | частично | `async/await`, `SharedArrayBuffer`/`Atomics` |
-| ES2018 | нет | async iteration, `Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}` |
-| ES2019 | нет (кроме `Symbol.description`) | optional catch binding, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify` |
-| ES2020 | частично | `?.`, `??`, `BigInt`, `globalThis`, `Promise.allSettled`, `matchAll`, `import()`/`import.meta` |
-| ES2021 | нет | `replaceAll`, `Promise.any`/`AggregateError`, `WeakRef`/`FinalizationRegistry`, logical assignment, numeric separators |
-| ES2022 | частично (классы — да) | `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`, top-level await |
-| ES2023 | нет | `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`, hashbang, symbols as WeakMap keys |
-| ES2024 | нет | `Object.groupBy`/`Map.groupBy`, `Promise.withResolvers`, RegExp `v`, `isWellFormed/toWellFormed`, resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Math.f16round` |
-| ES2025/2026 | нет | Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, import attributes, `Float16Array`, duplicate named groups, `using`/`await using`, `Error.isError`, `Math.sumPrecise`, base64/hex `Uint8Array`, RegExp modifiers |
+| ES2018 | частично (`Promise.finally`) | async iteration, RegExp `s`/named groups/lookbehind/`\p{...}` |
+| ES2019 | частично (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, JSON superset, well-formed `stringify`) | stable sort |
+| ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
+| ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
+| ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`) | RegExp `d`, top-level await |
+| ES2023 | частично (hashbang, `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`) | symbols as WeakMap keys |
+| ES2024 | частично (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round) | RegExp `v`, resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Float16Array` |
+| ES2025/2026 | частично (Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, `Error.isError`, `Math.sumPrecise`) | import attributes, `Float16Array`, duplicate named groups, `using`/`await using`, base64/hex `Uint8Array`, RegExp modifiers |
 | вне ES | — | `Temporal` (Stage 3), decorators (Stage 3), `Array.fromAsync`, source phase imports; включать только после стандартизации |
 
 ### 3. Волна 0 — дешёвый syntax/library-слой (S/M)
@@ -296,6 +308,9 @@ typed arrays, `BigInt`, полный `u`-режим и перечисленны�
 
 Порядок строк в таблицах волн — тематический, а не порядок выполнения.
 Фактическая очерёдность с учётом зависимостей — в §11.
+
+**Статус:** `SYN-1…SYN-6`, `LIB-1…LIB-20` и `JSON-1/2` реализованы
+(см. `ARCHITECTURE.md` §15.56–15.57).
 
 | ID | Возможность | Версия | Зависит | Модули | Объём |
 |---|---|---|---|---|---|

@@ -1,0 +1,20 @@
+basic undefined undefined 1 undefined 2
+numeric 0.0 2
+key undefined 0
+args undefined 0
+this 1 2 3
+log 1,2,m,3
+chain 5 5 5 undefined
+break1 TypeError
+break2 TypeError
+break3 TypeError
+parenthis 4
+delete true true false true 4
+delete2 true false
+private undefined 3
+super :7
+spread 3 5
+typeof undefined object
+mix fallback
+invalid SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+validnew ok

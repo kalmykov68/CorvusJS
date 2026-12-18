@@ -1,0 +1,41 @@
+globalThis true
+at 1 4 undefined
+findLast 3 2
+flat 1|2|3|4|5 1|2|3|4|5
+flatMap 1,2,2,4,3,6
+toSorted 1,2,3 3,1,2
+toReversed 3,2,1 1,2,3
+toSpliced 1,8,9,4 1,2,3,4
+with 1,9,3 1,2,3 1,7
+withErr RangeError
+fromEntries {"a":1,"b":2}
+hasOwn true false false
+groupBy 2,4 1,3 true
+mapGroupBy 2,4 1,3 true
+trim x  | |  x
+wellFormed false 7
+replaceAll bbb -a-b-c- a-b
+replaceAllErr TypeError
+matchAll 1,2 4 symbol
+matchAllErr TypeError
+escape a\.b\*c\(d\) a\-b
+errorCause m 42 true false true
+aggregate AggregateError agg 1,2 3 true [object Error]
+aggregateErr TypeError
+f16 1.3369140625 65504 Infinity
+sumPrecise 6 0.6000000000000001 0
+set 4 1 2 3
+setPred false true true true false
+json "\uD800" "𐀀" 3 3
+iterator function function 2,3,4 2,4 1,2 3,4 1,2,2,4 4,5 6
+tryType TypeError
+finallyFulfilled
+finallyRejected
+withResolvers 7
+try 7
+tryErr t
+allSettled fulfilled 1 rejected 2
+any 2
+anyErr AggregateError 2 All promises were rejected
+finallyValue 1
+finallyReason 2

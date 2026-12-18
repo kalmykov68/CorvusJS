@@ -23,6 +23,14 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
+- Also ES2019–ES2021 syntax: optional chaining `?.`, `??`, logical
+  assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}` and hashbang.
+- ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
+  toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
+  String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
+  `Symbol.matchAll`, Iterator helpers, `RegExp.escape`, `Error.cause/isError`,
+  `AggregateError`, Math.f16round/sumPrecise, Promise
+  finally/allSettled/any/withResolvers/try, Set methods.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
 - Not yet available: `import/export`, generators, `async/await`, typed arrays,

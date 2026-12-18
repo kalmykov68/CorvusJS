@@ -637,6 +637,8 @@ type
     FStringIteratorPrototype: TJSObject;
     FMapIteratorPrototype: TJSObject;
     FSetIteratorPrototype: TJSObject;
+    FRegExpStringIteratorPrototype: TJSObject;
+    FIteratorPrototype: TJSObject;
     FNumberPrototype: TJSObject;
     FBooleanPrototype: TJSObject;
     FRegExpPrototype: TJSObject;
@@ -648,6 +650,7 @@ type
     FSymbolToStringTag: TJSValue;
     FSymbolHasInstance: TJSValue;
     FSymbolMatch: TJSValue;
+    FSymbolMatchAll: TJSValue;
     FSymbolReplace: TJSValue;
     FSymbolSearch: TJSValue;
     FSymbolSplit: TJSValue;
@@ -760,6 +763,7 @@ type
     property SymbolToStringTag: TJSValue read FSymbolToStringTag;
     property SymbolHasInstance: TJSValue read FSymbolHasInstance;
     property SymbolMatch: TJSValue read FSymbolMatch;
+    property SymbolMatchAll: TJSValue read FSymbolMatchAll;
     property SymbolReplace: TJSValue read FSymbolReplace;
     property SymbolSearch: TJSValue read FSymbolSearch;
     property SymbolSplit: TJSValue read FSymbolSplit;
@@ -781,6 +785,10 @@ type
       write FMapIteratorPrototype;
     property SetIteratorPrototype: TJSObject read FSetIteratorPrototype
       write FSetIteratorPrototype;
+    property RegExpStringIteratorPrototype: TJSObject
+      read FRegExpStringIteratorPrototype write FRegExpStringIteratorPrototype;
+    property IteratorPrototype: TJSObject read FIteratorPrototype
+      write FIteratorPrototype;
     property NumberPrototype: TJSObject read FNumberPrototype write FNumberPrototype;
     property BooleanPrototype: TJSObject read FBooleanPrototype write FBooleanPrototype;
     property RegExpPrototype: TJSObject read FRegExpPrototype write FRegExpPrototype;
@@ -2760,6 +2768,8 @@ begin
 end;
 
 procedure TJSHeap.EnsureArrayIteratorPrototypes;
+var
+  BaseProto: TJSObject;
 begin
   // Создаются лениво: NewNativeFunction требует уже готовый
   // Function.prototype, которого нет в момент TJSHeap.Create.
@@ -2767,7 +2777,11 @@ begin
   // EN: not available during TJSHeap.Create.
   if FArrayIteratorPrototype <> nil then
     Exit;
-  FArrayIteratorPrototype := NewObject(FObjectPrototype);
+  if FIteratorPrototype <> nil then
+    BaseProto := FIteratorPrototype
+  else
+    BaseProto := FObjectPrototype;
+  FArrayIteratorPrototype := NewObject(BaseProto);
   FArrayIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
     NewString('Array Iterator'), False, False, True);
   FArrayIteratorPrototype.DefineDataProperty('next',
@@ -2775,7 +2789,7 @@ begin
   FArrayIteratorPrototype.DefineDataProperty(FSymbolIterator.StringValue,
     NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
     True, False, True);
-  FStringIteratorPrototype := NewObject(FObjectPrototype);
+  FStringIteratorPrototype := NewObject(BaseProto);
   FStringIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
     NewString('String Iterator'), False, False, True);
   FStringIteratorPrototype.DefineDataProperty('next',
@@ -3936,6 +3950,8 @@ begin
   FStringIteratorPrototype := nil;
   FMapIteratorPrototype := nil;
   FSetIteratorPrototype := nil;
+  FRegExpStringIteratorPrototype := nil;
+  FIteratorPrototype := nil;
   FNumberPrototype := nil;
   FBooleanPrototype := nil;
   FRegExpPrototype := nil;
@@ -3947,6 +3963,7 @@ begin
   FSymbolToStringTag := nil;
   FSymbolHasInstance := nil;
   FSymbolMatch := nil;
+  FSymbolMatchAll := nil;
   FSymbolReplace := nil;
   FSymbolSearch := nil;
   FSymbolSplit := nil;
@@ -3976,6 +3993,7 @@ begin
   FSymbolToStringTag := NewSymbol('Symbol.toStringTag');
   FSymbolHasInstance := NewSymbol('Symbol.hasInstance');
   FSymbolMatch := NewSymbol('Symbol.match');
+  FSymbolMatchAll := NewSymbol('Symbol.matchAll');
   FSymbolReplace := NewSymbol('Symbol.replace');
   FSymbolSearch := NewSymbol('Symbol.search');
   FSymbolSplit := NewSymbol('Symbol.split');
@@ -4370,6 +4388,8 @@ begin
   MarkValue(FStringIteratorPrototype);
   MarkValue(FMapIteratorPrototype);
   MarkValue(FSetIteratorPrototype);
+  MarkValue(FRegExpStringIteratorPrototype);
+  MarkValue(FIteratorPrototype);
   MarkValue(FNumberPrototype);
   MarkValue(FBooleanPrototype);
   MarkValue(FRegExpPrototype);
@@ -4378,6 +4398,7 @@ begin
   MarkValue(FSymbolToStringTag);
   MarkValue(FSymbolHasInstance);
   MarkValue(FSymbolMatch);
+  MarkValue(FSymbolMatchAll);
   MarkValue(FSymbolReplace);
   MarkValue(FSymbolSearch);
   MarkValue(FSymbolSplit);

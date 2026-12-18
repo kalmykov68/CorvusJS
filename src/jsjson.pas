@@ -126,9 +126,33 @@ var
   Code: Integer;
 begin
   Result := '"';
-  for I := 1 to Length(S) do
+  I := 1;
+  while I <= Length(S) do
   begin
     C := S[I];
+    // ES2019 well-formed JSON.stringify: одиночные surrogates экранируются
+    // как \uXXXX; корректная pair копируется целиком.
+    // EN: ES2019 well-formed JSON.stringify: lone surrogates are escaped as
+    // \uXXXX; a valid pair is copied as a whole.
+    if (Ord(C) >= $D800) and (Ord(C) <= $DBFF) then
+    begin
+      if (I < Length(S)) and (Ord(S[I + 1]) >= $DC00) and
+        (Ord(S[I + 1]) <= $DFFF) then
+      begin
+        Result := Result + C + S[I + 1];
+        Inc(I, 2);
+        Continue;
+      end;
+      Result := Result + '\u' + UnicodeString(IntToHex(Ord(C), 4));
+      Inc(I);
+      Continue;
+    end;
+    if (Ord(C) >= $DC00) and (Ord(C) <= $DFFF) then
+    begin
+      Result := Result + '\u' + UnicodeString(IntToHex(Ord(C), 4));
+      Inc(I);
+      Continue;
+    end;
     case C of
       '"': Result := Result + '\"';
       '\': Result := Result + '\\';
@@ -146,6 +170,7 @@ begin
       else
         Result := Result + C;
     end;
+    Inc(I);
   end;
   Result := Result + '"';
 end;

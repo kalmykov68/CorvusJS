@@ -9,11 +9,14 @@ unit jslexer;
   (нет глобального изменяемого состояния); regexp-литерал распознаётся по
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
   флаг NewlineBefore используется для ASI. Поддерживаются ES2015-литералы
-  0b/0o, code point escapes \u{...} и пунктуатор **.
+  0b/0o, code point escapes \u{...} и пунктуатор **; ES2019–ES2021: numeric
+  separators `_`, `??`/`??=`/`?.`, `||=`/`&&=` и hashbang в позиции 0.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
   EN: per-instance keyword table, regex rescanning via context, NewlineBefore for ASI.
+  EN: Supports ES2019–ES2021 numeric separators, `??`/`??=`/`?.`, `||=`/`&&=`
+  EN: and a position-0 hashbang.
   EN: Links: consumed by jsparser; errors are EJSSyntaxError.
 
   EN: jslexer — ECMAScript 5.1 lexer.
@@ -477,6 +480,17 @@ var
   L, Col: Integer;
 begin
   FNewlineBefore := False;
+  // ES2023: HashbangComment допускается только в самой первой позиции
+  // источника (BOM и пробелы перед #! не допускаются, как в Node).
+  // EN: ES2023: HashbangComment is only allowed at the very start of the
+  // source (no BOM/whitespace before #!, matching Node).
+  if (FIndex = 1) and (PeekChar(0) = '#') and (PeekChar(1) = '!') then
+  begin
+    AdvanceChar;
+    AdvanceChar;
+    while (FIndex <= FLength) and (not JSIsLineTerminator(PeekChar(0))) do
+      AdvanceChar;
+  end;
   SkipWhitespaceAndComments;
   L := FLine;
   Col := FColumn;
@@ -579,39 +593,119 @@ end;
 // EN: strict check).
 procedure TJSLexer.ScanNumber(AToken: TToken);
 var
-  Start, IntStart, D, P, E, Dot, First, Exp10: Integer;
-  Base, Digit: Integer;
+  Start, D, P, E, Dot, First, Exp10: Integer;
+  Base: Integer;
   C: WideChar;
-  Mant, ExpText, Sig: UnicodeString;
+  Mant, ExpText: UnicodeString;
   Value: Double;
-  HasDigits: Boolean;
-  Text: UnicodeString;
+  HasDigits, SegHasDigits: Boolean;
+  Text, Prefix, IntText, FracText, ExpDigits: UnicodeString;
+  IntSawSep, FracSawSep, ExpSawSep: Boolean;
   FS: TFormatSettings;
+
+  // Проверяет цифру в заданной системе счисления и возвращает её значение.
+  // EN: Checks a digit in the given radix and returns its value.
+  function BaseDigit(Ch: WideChar; ABase: Integer; out ADigit: Integer): Boolean;
+  begin
+    ADigit := 0;
+    if (Ch >= '0') and (Ch <= '9') then
+      ADigit := Ord(Ch) - Ord('0')
+    else if (Ch >= 'a') and (Ch <= 'f') then
+      ADigit := Ord(Ch) - Ord('a') + 10
+    else if (Ch >= 'A') and (Ch <= 'F') then
+      ADigit := Ord(Ch) - Ord('A') + 10
+    else
+      Exit(False);
+    Result := ADigit < ABase;
+  end;
+
+  // Читает десятичные цифры с separators: `_` только между цифрами.
+  // EN: Reads decimal digits with separators: `_` is allowed only between digits.
+  procedure ScanDecDigits(var AText: UnicodeString; var AHasDigits: Boolean;
+    var ASawSep: Boolean);
+  var
+    Ch: WideChar;
+  begin
+    AHasDigits := False;
+    ASawSep := False;
+    while FIndex <= FLength do
+    begin
+      Ch := PeekChar(0);
+      if (Ch >= '0') and (Ch <= '9') then
+      begin
+        AText := AText + Ch;
+        AHasDigits := True;
+        AdvanceChar;
+      end
+      else if Ch = '_' then
+      begin
+        if not AHasDigits then
+          Error('numeric separator is not allowed here');
+        Ch := PeekChar(1);
+        if (Ch < '0') or (Ch > '9') then
+          Error('numeric separator must be between digits');
+        AdvanceChar;
+        ASawSep := True;
+      end
+      else
+        Break;
+    end;
+  end;
+
+  // Читает цифры hex/bin/oct с separators и накапливает значение.
+  // EN: Reads hex/bin/oct digits with separators and accumulates the value.
+  procedure ScanRadixDigits(ABase: Integer; var AText: UnicodeString;
+    var AValue: Double; var AHasDigits: Boolean; var ASawSep: Boolean);
+  var
+    Ch: WideChar;
+    Dg: Integer;
+  begin
+    AHasDigits := False;
+    ASawSep := False;
+    while FIndex <= FLength do
+    begin
+      Ch := PeekChar(0);
+      if BaseDigit(Ch, ABase, Dg) then
+      begin
+        AValue := AValue * ABase + Dg;
+        AText := AText + Ch;
+        AHasDigits := True;
+        AdvanceChar;
+      end
+      else if Ch = '_' then
+      begin
+        if not AHasDigits then
+          Error('numeric separator is not allowed here');
+        if not BaseDigit(PeekChar(1), ABase, Dg) then
+          Error('numeric separator must be between digits');
+        AdvanceChar;
+        ASawSep := True;
+      end
+      else
+        Break;
+    end;
+  end;
+
 begin
   Start := FIndex;
   AToken.IsLegacyOctal := False;
   if (PeekChar(0) = '0') and ((PeekChar(1) = 'x') or (PeekChar(1) = 'X')) then
   begin
+    Prefix := Copy(FSource, Start, 2);
     AdvanceChar;
     AdvanceChar;
     Value := 0;
+    Text := '';
     HasDigits := False;
-    while FIndex <= FLength do
-    begin
-      C := PeekChar(0);
-      if not HexDigit(C, D) then
-        Break;
-      Value := Value * 16 + D;
-      HasDigits := True;
-      AdvanceChar;
-    end;
+    IntSawSep := False;
+    ScanRadixDigits(16, Text, Value, HasDigits, IntSawSep);
     if not HasDigits then
       Error('invalid hexadecimal literal');
     if JSIsIdentifierPart(PeekChar(0)) then
       Error('invalid character after number');
     AToken.Kind := tkNumber;
     AToken.NumberValue := Value;
-    AToken.Text := Copy(FSource, Start, FIndex - Start);
+    AToken.Text := Prefix + Text;
     Exit;
   end;
   // ES2015 binary/octal integer literals: 0b1010 / 0o755. Дробная часть и
@@ -626,58 +720,62 @@ begin
       Base := 2
     else
       Base := 8;
+    Prefix := Copy(FSource, Start, 2);
     AdvanceChar;
     AdvanceChar;
     Value := 0;
+    Text := '';
     HasDigits := False;
-    while FIndex <= FLength do
-    begin
-      C := PeekChar(0);
-      if (C >= '0') and (C <= '9') then
-        Digit := Ord(C) - Ord('0')
-      else
-        Break;
-      if Digit >= Base then
-        Break;
-      Value := Value * Base + Digit;
-      HasDigits := True;
-      AdvanceChar;
-    end;
+    IntSawSep := False;
+    ScanRadixDigits(Base, Text, Value, HasDigits, IntSawSep);
     if not HasDigits then
       Error('invalid binary/octal literal');
     if JSIsIdentifierPart(PeekChar(0)) then
       Error('invalid character after number');
     AToken.Kind := tkNumber;
     AToken.NumberValue := Value;
-    AToken.Text := Copy(FSource, Start, FIndex - Start);
+    AToken.Text := Prefix + Text;
     Exit;
   end;
-  IntStart := FIndex;
-  while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
-    AdvanceChar;
-  if (PeekChar(0) = '.') then
+  IntText := '';
+  ScanDecDigits(IntText, HasDigits, IntSawSep);
+  Text := IntText;
+  FracText := '';
+  FracSawSep := False;
+  SegHasDigits := False;
+  if PeekChar(0) = '.' then
   begin
     AdvanceChar;
-    while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
-      AdvanceChar;
+    Text := Text + '.';
+    ScanDecDigits(FracText, SegHasDigits, FracSawSep);
+    Text := Text + FracText;
   end;
+  ExpSawSep := False;
   if (PeekChar(0) = 'e') or (PeekChar(0) = 'E') then
   begin
+    C := PeekChar(0);
+    Text := Text + C;
     AdvanceChar;
     if (PeekChar(0) = '+') or (PeekChar(0) = '-') then
-      AdvanceChar;
-    HasDigits := False;
-    while (FIndex <= FLength) and (PeekChar(0) >= '0') and (PeekChar(0) <= '9') do
     begin
-      HasDigits := True;
+      Text := Text + PeekChar(0);
       AdvanceChar;
     end;
-    if not HasDigits then
+    ExpDigits := '';
+    ScanDecDigits(ExpDigits, SegHasDigits, ExpSawSep);
+    if not SegHasDigits then
       Error('invalid exponent');
+    Text := Text + ExpDigits;
   end;
+  // `_` после ведущего нуля запрещён, как и separators в legacy-octal
+  // литералах с несколькими цифрами перед точкой/экспонентой.
+  // EN: `_` after a leading zero is forbidden, as are separators in
+  // legacy-octal literals with multiple digits before dot/exponent.
+  if (Length(IntText) > 1) and (IntText[1] = '0') and
+    (IntSawSep or FracSawSep or ExpSawSep) then
+    Error('numeric separator is not allowed in a leading-zero literal');
   if JSIsIdentifierPart(PeekChar(0)) then
     Error('invalid character after number');
-  Text := Copy(FSource, Start, FIndex - Start);
   if (Length(Text) > 1) and (Text[1] = '0') and
     (Pos('.', Text) = 0) and (Pos('e', Text) = 0) and (Pos('E', Text) = 0) then
   begin
@@ -706,8 +804,6 @@ begin
   begin
     // TryStrToFloat не различает overflow/underflow. Для положительного
     // литерала оцениваем десятичный порядок старшей цифры.
-    // EN: TryStrToFloat does not distinguish overflow/underflow. For a positive literal estimate
-    // EN: decimal order of the leading digit.
     // EN: TryStrToFloat does not distinguish overflow/underflow. For a positive literal estimate
     // EN: decimal order of the leading digit.
     P := Pos('e', Text);
@@ -751,16 +847,13 @@ begin
   end;
   AToken.Kind := tkNumber;
   AToken.NumberValue := Value;
-  AToken.Text := Copy(FSource, Start, FIndex - Start);
+  AToken.Text := Text;
   // Ведущий ноль делает литерал legacy octal только без дробной части и
   // экспоненты; например 0e1 — обычный десятичный литерал.
   // EN: Leading zero makes literal legacy octal only without fraction and exponent; e.g. 0e1 is a
   // EN: normal decimal literal.
-  // EN: Leading zero makes literal legacy octal only without fraction and exponent; e.g. 0e1 is a
-  // EN: normal decimal literal.
-  if (IntStart < FIndex) and (FSource[IntStart] = '0') and
-    (FIndex - IntStart > 1) and (Pos('.', AToken.Text) = 0) and
-    (Pos('e', AToken.Text) = 0) and (Pos('E', AToken.Text) = 0) then
+  if (Length(Text) > 1) and (Text[1] = '0') and
+    (Pos('.', Text) = 0) and (Pos('e', Text) = 0) and (Pos('E', Text) = 0) then
     AToken.IsLegacyOctal := True;
 end;
 
@@ -786,7 +879,9 @@ begin
     if FIndex > FLength then
       Error('unterminated string literal');
     C := PeekChar(0);
-    if JSIsLineTerminator(C) then
+    // ES2019 JSON superset: U+2028/U+2029 разрешены в строковых литералах.
+    // EN: ES2019 JSON superset: U+2028/U+2029 are allowed in string literals.
+    if JSIsLineTerminator(C) and (C <> #$2028) and (C <> #$2029) then
       Error('unterminated string literal');
     if C = Quote then
     begin
@@ -893,7 +988,17 @@ begin
       Continue;
     end;
     Value := Value + C;
-    AdvanceChar;
+    // U+2028/U+2029 внутри строки не меняют FLine (в отличие от реальных
+    // line terminators); FColumn всё равно сдвигается.
+    // EN: U+2028/U+2029 inside a string do not change FLine (unlike real line
+    // terminators); FColumn still advances.
+    if (C = #$2028) or (C = #$2029) then
+    begin
+      Inc(FIndex);
+      Inc(FColumn);
+    end
+    else
+      AdvanceChar;
   end;
   AToken.Kind := tkString;
   AToken.StringValue := Value;
@@ -1242,8 +1347,21 @@ begin
   N3 := PeekChar(3);
   S := '';
   case C of
-    '{', '}', '(', ')', '[', ']', ';', ',', '~', '?', ':':
+    '{', '}', '(', ')', '[', ']', ';', ',', '~', ':':
       TakeOne;
+    '?':
+      // ES2020: ?? и ??. `?.` не токенизируется, если за ним цифра —
+      // это тернарный оператор и числовой литерал вида .5.
+      // EN: ES2020: ?? and ??. `?.` is not tokenized when followed by a digit;
+      // that is a ternary operator and a .5 numeric literal.
+      if (N = '?') and (N2 = '=') then
+        TakeThree
+      else if N = '?' then
+        TakeTwo
+      else if (N = '.') and not ((N2 >= '0') and (N2 <= '9')) then
+        TakeTwo
+      else
+        TakeOne;
     '.':
       if (N = '.') and (N2 = '.') then
         TakeThree
@@ -1316,14 +1434,18 @@ begin
       else
         TakeOne;
     '&':
-      if N = '&' then
+      if (N = '&') and (N2 = '=') then
+        TakeThree
+      else if N = '&' then
         TakeTwo
       else if N = '=' then
         TakeTwo
       else
         TakeOne;
     '|':
-      if N = '|' then
+      if (N = '|') and (N2 = '=') then
+        TakeThree
+      else if N = '|' then
         TakeTwo
       else if N = '=' then
         TakeTwo

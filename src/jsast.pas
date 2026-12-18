@@ -3,13 +3,17 @@ unit jsast;
 
 { jsast — синтаксическое дерево ES5.1 и ES6-подмножества.
   Назначение: классы узлов AST для операторов, выражений, функций, объектов,
-  массивов, классов, spread и binding patterns.
+  массивов, классов, spread, binding patterns и optional chaining
+  (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
+  `JSHasOptionalChain`).
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
   Связи: создаётся jsparser, обходится jscompiler; сам AST не исполняется.
   EN: Purpose: AST node classes for statements, expressions, functions, objects,
-  EN: arrays, classes, spread and binding patterns.
+  EN: arrays, classes, spread, binding patterns and optional chaining
+  EN: (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
+  EN: `JSHasOptionalChain`).
   EN: Design: each node is a class with Kind/source position/flags; child lists are
   EN: TJSNodeList; TJSProgram owns node arena and frees whole tree in Destroy.
   EN: Links: created by jsparser, traversed by jscompiler; AST is not executed.
@@ -396,6 +400,8 @@ type
   public
     Callee: TJSNode;
     Arguments: TJSNodeList;
+    // ES2020: `callee?.(...)`.
+    Optional: Boolean;
     constructor Create(ALine, AColumn: Integer; ACallee: TJSNode);
     destructor Destroy; override;
   end;
@@ -436,6 +442,8 @@ type
     ObjectExpr: TJSNode;
     PropertyExpr: TJSNode;
     Computed: Boolean;
+    // ES2020: `obj?.prop` / `obj?.[key]`.
+    Optional: Boolean;
     constructor Create(ALine, AColumn: Integer; AObjectExpr, APropertyExpr: TJSNode;
       AComputed: Boolean);
   end;
@@ -448,6 +456,14 @@ type
       AObjectExpr: TJSNode);
   end;
 
+// True, если узел содержит optional link в своей непарентезированной
+// цепочке ObjectExpr/Callee. Флаг Parenthesized самого узла не скрывает его
+// собственный Optional: `(a?.b)` всё ещё требует optional-lowering.
+// EN: True if the node contains an optional link in its unparenthesized
+// ObjectExpr/Callee spine. The node's own Parenthesized flag does not hide its
+// own Optional: `(a?.b)` still needs optional lowering.
+function JSHasOptionalChain(ANode: TJSNode): Boolean;
+
 implementation
 
 constructor TJSNode.Create(AKind: TJSNodeKind; ALine, AColumn: Integer);
@@ -457,6 +473,26 @@ begin
   Line := ALine;
   Column := AColumn;
   Parenthesized := False;
+end;
+
+function JSHasOptionalChain(ANode: TJSNode): Boolean;
+begin
+  if ANode = nil then
+    Exit(False);
+  case ANode.Kind of
+    nkMember:
+      Result := TJSMemberExpression(ANode).Optional or
+        ((TJSMemberExpression(ANode).ObjectExpr <> nil) and
+         (not TJSMemberExpression(ANode).ObjectExpr.Parenthesized) and
+         JSHasOptionalChain(TJSMemberExpression(ANode).ObjectExpr));
+    nkCall:
+      Result := TJSCallExpression(ANode).Optional or
+        ((TJSCallExpression(ANode).Callee <> nil) and
+         (not TJSCallExpression(ANode).Callee.Parenthesized) and
+         JSHasOptionalChain(TJSCallExpression(ANode).Callee));
+  else
+    Result := False;
+  end;
 end;
 
 function TJSNodeList.NodeAt(AIndex: Integer): TJSNode;
@@ -874,6 +910,7 @@ begin
   inherited Create(nkCall, ALine, AColumn);
   Callee := ACallee;
   Arguments := TJSNodeList.Create;
+  Optional := False;
 end;
 
 destructor TJSCallExpression.Destroy;
@@ -956,6 +993,7 @@ begin
   ObjectExpr := AObjectExpr;
   PropertyExpr := APropertyExpr;
   Computed := AComputed;
+  Optional := False;
 end;
 
 constructor TJSPrivateInExpression.Create(ALine, AColumn: Integer;

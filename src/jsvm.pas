@@ -3698,9 +3698,16 @@ begin
           end;
         opDeleteProp:
           begin
+            // ES5: delete свойства null/undefined бросает TypeError; для
+            // примитивов ToObject-семантика даёт true.
+            // EN: ES5: deleting a property of null/undefined throws TypeError;
+            // for primitives the ToObject semantics yield true.
             Name := AProto.Chunk.Constants.ConstantAt(A).Name;
             Obj := Pop;
-            if Obj.IsObject then
+            if Obj.IsNull or Obj.IsUndefined then
+              ThrowError('TypeError: cannot delete property of null/undefined',
+                Line, Col)
+            else if Obj.IsObject then
               Push(FHeap.NewBoolean(TJSObject(Obj).DeleteProperty(Name,
                 AProto.IsStrict)))
             else
@@ -3710,7 +3717,10 @@ begin
           begin
             Key := Pop.PropertyKey;
             Obj := Pop;
-            if Obj.IsObject then
+            if Obj.IsNull or Obj.IsUndefined then
+              ThrowError('TypeError: cannot delete property of null/undefined',
+                Line, Col)
+            else if Obj.IsObject then
               Push(FHeap.NewBoolean(TJSObject(Obj).DeleteProperty(Key,
                 AProto.IsStrict)))
             else
