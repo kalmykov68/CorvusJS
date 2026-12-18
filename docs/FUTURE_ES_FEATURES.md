@@ -31,6 +31,9 @@ Free Pascal/ObjFPC, без дженериков и динамических ма
 | F11 | `Intl` | — | XL | средний |
 | F12 | Worker-потоки / async I/O | F3, event loop | XL | высокий |
 
+Декомпозиция ES2018–ES2026+ и топологический порядок без блокировок —
+в разделе «Roadmap: ES2018–ES2026+», §11.
+
 ## F1. Генераторы (`function*`, `yield`, `yield*`)
 
 **Почему рефакторинг.** Сейчас `TJSVM.RunFrame` — рекурсивный вызов без
@@ -242,3 +245,394 @@ M59–M61 (см. `ARCHITECTURE.md` §15.55) закрыли ES2015–ES2017 бе�
 `Promise`/`queueMicrotask`. Генераторы, `async/await`, модули, `Proxy`,
 typed arrays, `BigInt`, полный `u`-режим и перечисленные выше пункты
 остаются в этом документе как будущие этапы.
+
+## Roadmap: ES2018–ES2026+ (дополнение к F1–F12)
+
+Статус: **план/backlog**, не обязательство по срокам. F1–F12 остаются
+стратегическим ядром (генераторы, async, модули, `Proxy`, typed arrays,
+`BigInt`, RegExp `u`, `normalize`, tail calls, `WeakRef`, `Intl`, worker I/O).
+Этот раздел добавляет недостающий **синтаксис и library-слой ES2018–ES2026+**
+и раскладывает всё по волнам с зависимостями, модулями и критериями.
+
+### 1. Принципы планирования
+
+- Цель — не «догнать весь ES2026», а пригодность движка для встраивания.
+  Полный конформанс ES2026 — отдельная долгая программа, а не один этап.
+- Каждая волна должна быть самостоятельно полезной и не ломать ES5.1-базу.
+- Порядок определяется зависимостями: сначала дешёвый syntax/library-слой,
+  затем RegExp-конформанс, затем подсистемы исполнения (generators → async →
+  modules), затем объектная модель и бинарные данные.
+- Действуют ограничения `AGENTS.md`: ObjFPC, без дженериков и динамических
+  массивов, изменяемые коллекции — наследники `TList`, строки `UnicodeString`,
+  всё состояние per-engine, документация пишется до реализации.
+- Для каждой волны обязательны: `./compile.sh`, `./tests/run_tests.sh`,
+  расширение Test262-среза и отдельный регрессионный тест.
+
+Легенда объёма: **S** — дни, **M** — 1–3 недели, **L** — 3–8 недель,
+**XL** — больше 8 недель (грубая оценка, не контракт).
+
+### 2. Сводная матрица версий
+
+| Версия | Статус в CorvusJS | Чего не хватает |
+|---|---|---|
+| ES2015 | частично | генераторы, модули, `Proxy`, typed arrays, `Intl`, `normalize`, полный RegExp `u`, proper tail calls; частичная диспетчеризация `Symbol.match/replace/search/split/species` |
+| ES2016 | да | — (`**`, `Array.includes`) |
+| ES2017 | частично | `async/await`, `SharedArrayBuffer`/`Atomics` |
+| ES2018 | нет | async iteration, `Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}` |
+| ES2019 | нет (кроме `Symbol.description`) | optional catch binding, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify` |
+| ES2020 | частично | `?.`, `??`, `BigInt`, `globalThis`, `Promise.allSettled`, `matchAll`, `import()`/`import.meta` |
+| ES2021 | нет | `replaceAll`, `Promise.any`/`AggregateError`, `WeakRef`/`FinalizationRegistry`, logical assignment, numeric separators |
+| ES2022 | частично (классы — да) | `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`, top-level await |
+| ES2023 | нет | `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`, hashbang, symbols as WeakMap keys |
+| ES2024 | нет | `Object.groupBy`/`Map.groupBy`, `Promise.withResolvers`, RegExp `v`, `isWellFormed/toWellFormed`, resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Math.f16round` |
+| ES2025/2026 | нет | Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, import attributes, `Float16Array`, duplicate named groups, `using`/`await using`, `Error.isError`, `Math.sumPrecise`, base64/hex `Uint8Array`, RegExp modifiers |
+| вне ES | — | `Temporal` (Stage 3), decorators (Stage 3), `Array.fromAsync`, source phase imports; включать только после стандартизации |
+
+### 3. Волна 0 — дешёвый syntax/library-слой (S/M)
+
+Не требует изменения модели исполнения. Затрагивает `jslexer`, `jsparser`,
+`jsast`, `jscompiler`, `jsvm`, `jsstdlib`, `jsbuiltins`, `jsjson`,
+`jspromise`, `jscollections`.
+
+Порядок строк в таблицах волн — тематический, а не порядок выполнения.
+Фактическая очерёдность с учётом зависимостей — в §11.
+
+| ID | Возможность | Версия | Зависит | Модули | Объём |
+|---|---|---|---|---|---|
+| SYN-1 | optional chaining `?.` и `?.[]`/`?.()` | ES2020 | — | lexer/parse/ast/compiler/VM | M |
+| SYN-2 | nullish coalescing `??` | ES2020 | — | lexer/parse/ast/compiler | S |
+| SYN-3 | logical assignment `\|\|=`, `&&=`, `??=` | ES2021 | SYN-2 | parse/ast/compiler | S |
+| SYN-4 | numeric separators `1_000_000` | ES2021 | — | lexer | S |
+| SYN-5 | optional catch binding `catch {}` | ES2019 | — | parser/AST/compiler | S |
+| SYN-6 | hashbang `#!...` в начале файла | ES2023 | — | lexer/CLI | S |
+| LIB-1 | `globalThis` | ES2020 | — | engine/global | S |
+| LIB-2 | `Array.prototype.at` | ES2022 | — | stdlib | S |
+| LIB-3 | `Array.prototype.flat/flatMap` | ES2019 | — | stdlib | S |
+| LIB-4 | `Array.prototype.findLast/findLastIndex` | ES2023 | — | stdlib | S |
+| LIB-5 | `Array.prototype.toSorted/toReversed/toSpliced/with` | ES2023 | — | stdlib | S |
+| LIB-6 | `Object.fromEntries`, `Object.hasOwn` | ES2019/2022 | — | stdlib | S |
+| LIB-7 | `Object.groupBy`, `Map.groupBy` | ES2024 | — | stdlib/collections | S |
+| LIB-8 | `String.prototype.trimStart/trimEnd` | ES2019 | — | stdlib | S |
+| LIB-9 | `String.prototype.replaceAll` | ES2021 | — | stdlib | S |
+| LIB-10 | `String.prototype.matchAll` | ES2020 | OBJ-3 (`Symbol.matchAll`) | stdlib/regex | S |
+| LIB-11 | `String.prototype.isWellFormed/toWellFormed` | ES2024 | — | stdlib | S |
+| LIB-12 | `Promise.prototype.finally` | ES2018 | — | jspromise | S |
+| LIB-13 | `Promise.allSettled` | ES2020 | — | jspromise | S |
+| LIB-14 | `Promise.any` + `AggregateError` | ES2021 | — | jspromise/error | S |
+| LIB-15 | `Promise.withResolvers`, `Promise.try` | ES2024/2025 | — | jspromise | S |
+| LIB-16 | `Error.cause`, `Error.isError` | ES2022/2026 | — | builtins | S |
+| LIB-17 | `Math.sumPrecise`, `Math.f16round` | ES2026/2024 | — | stdlib | S |
+| LIB-18 | Set methods: `union/intersection/difference/symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom` | ES2025 | — | jscollections | M |
+| LIB-19 | Iterator helpers и глобальный `Iterator` (sync; async-часть — после ASY-3) | ES2025 | iterator protocol (есть) | stdlib/VM | M |
+| LIB-20 | `RegExp.escape` | ES2025 | — | jsregex/stdlib | S |
+| JSON-1 | JSON superset: U+2028/U+2029 в строках | ES2019 | — | lexer/json | S |
+| JSON-2 | well-formed `JSON.stringify` (lone surrogates) | ES2019 | — | jsjson | S |
+
+Примечания:
+
+- `?.`/`??` компилируются в существующие условные переходы; новые опкоды не
+  обязательны, но для короткого замыкания нужно аккуратно сохранить порядок
+  вычисления и `this` у `obj?.method()`.
+- `Array.prototype.at` и `flat` должны быть generic по array-like контракту,
+  как остальные Array-методы (M31).
+- `Iterator` helpers требуют объекта-обёртки и прототипов, но не меняют VM;
+  проверять на sync/async iterable (async — после ASY-3).
+- `AggregateError` добавляется как наследник `Error` с `errors`.
+
+### 4. Волна 1 — RegExp-конформанс (M/L)
+
+Затрагивает `jsregex.pas`, `jslexer.pas`, `jsstdlib.pas`; частично зависит от
+`u`-режима (RE-5).
+
+| ID | Возможность | Версия | Зависит | Объём |
+|---|---|---|---|---|
+| RE-1 | флаг `s` (dotAll) | ES2018 | — | S |
+| RE-2 | named groups `(?<name>...)` + `groups` | ES2018 | — | M |
+| RE-3 | lookbehind `(?<=...)`/`(?<!...)` | ES2018 | — | L |
+| RE-5 | полный `u`-режим (code points, `\u{...}`, surrogate pairs) | ES2015 | — | L |
+| RE-4 | Unicode property escapes `\p{...}`/`\P{...}` | ES2018 | RE-5 + Unicode-таблицы | M |
+| RE-6 | флаг `d` (`hasIndices`, `indices`) | ES2022 | — | M |
+| RE-7 | флаг `v` (`unicodeSets`) | ES2024 | RE-5 | L |
+| RE-8 | duplicate named groups | ES2025 | RE-2 | S |
+| RE-9 | inline modifiers `(?i:...)`, `(?-i:...)` | ES2026 | — | M |
+| RE-10 | `Symbol.match/replace/search/split` dispatch в String-методах | ES2015 | OBJ-3 | M |
+
+Примечания:
+
+- `u`-режим меняет `lastIndex`, `.`, классы, квантификаторы и escapes на
+  code points; текущий matcher работает по code units. `RE-5` стоит раньше
+  `RE-4`/`RE-7`, потому что property escapes и `v` требуют code points.
+- `RE-3` не блокируется: continuation matcher уже реализован в M29.
+- `v`-режим дополнительно вводит set-нотацию классов (`[[...]]`, `&&`, `--`).
+- `Symbol.match/...` уже объявлены, но String-методы должны сначала проверять
+  метод по well-known символу, затем встроенный путь. `OBJ-3` не требует
+  `Proxy` и делается на уровне 0, поэтому `RE-10` не ждёт волну 4.
+
+### 5. Волна 2 — приостановка исполнения и async (L/XL)
+
+Ключевой рефакторинг VM: `RunFrame` сейчас рекурсивный и не умеет сохранять
+состояние между вызовами. Затрагивает `jsvm`, `jscompiler`, `jsopcode`,
+`jscore`, `jspromise`, `jsengine`.
+
+| ID | Возможность | Версия | Зависит | Объём |
+|---|---|---|---|---|
+| ASY-1 | генераторы `function*`, `yield`, `yield*` | ES2015 (F1) | — | XL |
+| ASY-2 | `async`/`await`, async arrows/methods | ES2017 (F2) | ASY-1 | L |
+| ASY-3 | async iteration, `for await...of`, `Symbol.asyncIterator` | ES2018 | ASY-2 | L |
+| ASY-4 | top-level await | ES2022 | ASY-2 + MOD-1 | M |
+| ASY-5 | proper tail calls (strict) | ES2015 (F9) | — | M |
+| ASY-6 | unhandled-rejection диагностика и порядок микрозадач по спеке | ES2015+ | — | M |
+
+Примечания:
+
+- Генератору нужны suspension/resume: `pc`, операндный стек, окружения,
+  `try/finally`, обработчики исключений, GC-трассировка приостановленного кадра.
+- `yield*` — делегирование с корректной обработкой `return`/`throw` у iterator-а.
+- `await` — точка приостановки на микрозадаче; `jspromise` даёт реакции.
+- Отладчик должен корректно шагать внутри генератора и не ломать resume.
+- `ASY-1` — критический путь для `ASY-2`, `ASY-3`, `ASY-4`, `HOST-6` и async
+  iterator helpers; запускать на уровне 0, не дожидаясь остальных волн.
+- `ASY-4` дополнительно требует `MOD-1`; это единственная точка, где async и
+  модули сходятся, поэтому `MOD-1` тоже стартует на уровне 0.
+- `ASY-5` не блокирует остальное; делать по потребности.
+
+### 6. Волна 3 — модули (XL)
+
+| ID | Возможность | Версия | Зависит | Модули | Объём |
+|---|---|---|---|---|---|
+| MOD-1 | `import`/`export`, module-окружение и live bindings | ES2015 (F3) | — | lexer/parse/ast/comp/VM/engine + новый `jsmodules.pas` | XL |
+| MOD-2 | линковка, циклы импорта, кэш модулей per-engine | ES2015 | MOD-1 | jsmodules/engine | L |
+| MOD-3 | host-API загрузки (`ResolveModule`/`LoadModule`) | ES2015 | MOD-1 | jsengine | M |
+| MOD-4 | dynamic `import()` и `import.meta` | ES2020 | MOD-1 | parser/compiler/VM | M |
+| MOD-5 | import attributes (`with { type: 'json' }`) и JSON-модули | ES2025 | MOD-1 | jsmodules/jsjson | M |
+
+Примечания:
+
+- Top-level await — это `ASY-4`, отдельной задачи `MOD-6` нет: иначе она
+  дублировала бы работу и создавала ложную зависимость.
+- `MOD-1` — критический путь для `MOD-2…MOD-5` и `ASY-4`; начинать на уровне 0
+  параллельно с `ASY-1`.
+- Loader API должен следовать sandbox-подходу fs-расширения: пути задаёт хост,
+  глобального реестра нет.
+- Live bindings и циклы — основная сложность; нужно проектировать до кода.
+
+### 7. Волна 4 — объектная модель (L/XL)
+
+| ID | Возможность | Версия | Зависит | Модули | Объём |
+|---|---|---|---|---|---|
+| OBJ-3 | полная диспетчеризация well-known символов (включая `Symbol.matchAll`) | ES2015 | — | VM/stdlib/regex | M |
+| OBJ-4 | `Symbol.species` в Array/Promise/RegExp/typed arrays | ES2015 | — | stdlib/promise | M |
+| OBJ-5 | symbols как ключи `WeakMap`/`WeakSet` | ES2023 | — | jscollections/GC | S |
+| OBJ-1 | `Proxy` (все ловушки и инварианты) | ES2015 (F4) | — | jscore/VM/stdlib/json | XL |
+| OBJ-2 | revocable `Proxy` | ES2015 | OBJ-1 | jscore/stdlib | S |
+
+Примечания:
+
+- `OBJ-3`, `OBJ-4`, `OBJ-5` **не зависят от `Proxy`** и делаются на уровне 0.
+  Это разблокирует `RE-10`, `LIB-10` (`Symbol.matchAll`) и species-поведение
+  задолго до волны с `Proxy`.
+- `Proxy` требует единой точки диспетчеризации внутренних методов; сейчас они
+  размазаны по `TJSObject`, VM и stdlib. Нужен дизайн до реализации.
+- Инварианты non-configurable/non-extensible обязательны и проверяются тестами.
+- `OBJ-1` — долгая независимая задача: стартует на уровне 0, но завершает
+  только `OBJ-2`.
+
+### 8. Волна 5 — бинарные данные и BigInt (L/XL)
+
+| ID | Возможность | Версия | Зависит | Модули | Объём |
+|---|---|---|---|---|---|
+| BIN-1 | `ArrayBuffer`, `DataView`, typed arrays | ES2015 (F5) | — | новый `jstypedarray.pas`, jscore/VM/engine | XL |
+| BIN-4 | `BigInt` как primitive, литералы `123n`, арифметика | ES2020 (F6) | — | jscore/lexer/parse/comp/VM/stdlib/json | L |
+| BIN-2 | resizable/transferable/detached `ArrayBuffer` | ES2024 | BIN-1 | jstypedarray | L |
+| BIN-5 | `Float16Array` и `Math.f16round` | ES2025/2024 | BIN-1 | jstypedarray/stdlib | M |
+| BIN-6 | `Uint8Array.fromBase64/toBase64/fromHex/toHex` | ES2026 | BIN-1 | jstypedarray | S |
+| BIN-3 | `SharedArrayBuffer`, `Atomics`, `Atomics.waitAsync` | ES2017/2024 | BIN-1 + F12 | jstypedarray/engine | L |
+
+Примечания:
+
+- `BIN-1` и `BIN-4` независимы и стартуют на уровне 0. `BigInt64Array`
+  относится к `BIN-4`, но его typed-array-часть требует `BIN-1`; базовый
+  `BigInt` от typed arrays не зависит.
+- `BigInt` — новый `jvk`, отдельная арифметика, запрет смешивания с Number,
+  `BigInt.asIntN/asUintN`, интеграция с typed arrays (`BigInt64Array`).
+- `MemoryLimit` должен учитывать буферы; detached buffer — отдельное состояние.
+- `BIN-3` **не запускать до F12**: `SharedArrayBuffer`/`Atomics` без
+  worker-потоков дают ложное ощущение готовности и создают блокировку.
+
+### 9. Волна 6 — locale, время, lifetime, ресурсы (L/XL)
+
+| ID | Возможность | Версия | Зависит | Модули | Объём |
+|---|---|---|---|---|---|
+| HOST-3 | `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) | ES2015 (F8) | — | новый `jsunidata.pas`, stdlib | M |
+| HOST-4 | `WeakRef`/`FinalizationRegistry` | ES2021 (F10) | — | jscore/VM/engine | L |
+| HOST-5 | `using` (sync Explicit Resource Management) | ES2026 | — | lexer/parse/ast/comp/VM | M |
+| HOST-1 | `Intl` (Collator/NumberFormat/DateTimeFormat/PluralRules) | ES2015+ (F11) | — | новый `jsintl.pas`, jsdate/stdlib | XL |
+| HOST-6 | `await using` | ES2026 | HOST-5 + ASY-2 | lexer/parse/ast/comp/VM | M |
+| HOST-2 | `Temporal` | Stage 3 | финализация спецификации | новый `jstemporal.pas` | XL |
+
+Примечания:
+
+- `HOST-5` (`using`) **не зависит от async** и делается на уровне 0;
+  `HOST-6` (`await using`) добавляет асинхронный dispose после `ASY-2`.
+- `Temporal` не зависит от `Intl`; включать только после финализации
+  спецификации, до этого держать в разделе «вне ES».
+- `normalize` требует таблиц Unicode; объём данных — основной риск.
+- `using` требует `Symbol.dispose`/`Symbol.asyncDispose`, scope-семантики и
+  корректного взаимодействия с `try/finally`, `break`/`return`/`throw`.
+- `WeakRef`/`FinalizationRegistry` — post-GC колбэки на idle-границе, без
+  фоновых потоков; GC уже реализован, поэтому отдельного блокера нет.
+
+### 10. Сквозные работы (обязательны для каждого уровня)
+
+| ID | Работа | Когда |
+|---|---|---|
+| CONF-1 | расширение Test262-runner на ES2018+ по мере реализации | после каждого уровня |
+| CONF-2 | differential-тесты против Node для поддерживаемого подмножества | после каждого уровня |
+| CONF-3 | fuzzing парсера/RegExp/JSON | после уровней 0–2 |
+| CONF-4 | benchmark-регрессии (`bench/app_bench.js` + профиль) | после каждого уровня |
+| CONF-5 | поведенческий конформанс: порядок coercion, stable sort, property order, JSON superset, Annex B | постоянно |
+| CONF-6 | распределение памяти в `MemoryLimit` для новых видов хранения | BIN/HOST |
+
+### 11. Порядок без блокировок (уровни зависимостей)
+
+Ниже — топологическая сортировка: задача попадает на уровень `N`, только если
+все её зависимости лежат на уровнях `< N` (или уже реализованы). Внутри уровня
+задачи независимы и могут выполняться параллельно; порядок строк не задаёт
+очерёдность.
+
+Долгие независимые задачи уровня 0 (`ASY-1`, `MOD-1`, `OBJ-1`, `BIN-1`,
+`BIN-4`, `HOST-1`) запускаются сразу. Иначе они блокируют async, модули,
+бинарный слой и locale, хотя сами ни от чего не зависят.
+
+#### 11.1. Критический путь и параллельные дорожки
+
+| Дорожка | Путь | Что разблокирует |
+|---|---|---|
+| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3`; `ASY-2` + `MOD-1` → `ASY-4` | async iteration, top-level await, `await using`, async iterator helpers |
+| B. Модули | `MOD-1` → `MOD-2`/`MOD-3`/`MOD-4`/`MOD-5`; `MOD-1` + `ASY-2` → `ASY-4` | dynamic import, import attributes, top-level await |
+| C. Объектная модель | `OBJ-3`/`OBJ-4`/`OBJ-5` независимы; `OBJ-1` → `OBJ-2` | Symbol dispatch, species, revocable Proxy |
+| D. Бинарные данные | `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`; `BIN-1` + `F12` → `BIN-3`; `BIN-4` независим | base64/hex, Float16, Atomics, BigInt |
+| E. RegExp | `RE-5` → `RE-4`/`RE-7`; `RE-2` → `RE-8`; `OBJ-3` → `RE-10` | property escapes, `v`, duplicate groups, Symbol dispatch |
+| F. Ресурсы/locale | `HOST-3`/`HOST-4`/`HOST-5` независимы; `HOST-5` + `ASY-2` → `HOST-6`; `HOST-2` ждёт спецификацию | `normalize`, WeakRef, `using`, `await using` |
+
+#### 11.2. Уровень 0 — без зависимостей (можно начинать сразу)
+
+- **Syntax:** `SYN-1`, `SYN-2`, `SYN-4`, `SYN-5`, `SYN-6`.
+- **Library/JSON:** `LIB-1…LIB-9`, `LIB-11…LIB-18`, `LIB-19` (sync-часть),
+  `LIB-20`, `JSON-1`, `JSON-2`.
+- **RegExp:** `RE-1`, `RE-2`, `RE-3`, `RE-5`, `RE-6`, `RE-9`.
+- **Объектная модель:** `OBJ-3`, `OBJ-4`, `OBJ-5`.
+- **Host/locale:** `HOST-3`, `HOST-4`, `HOST-5`.
+- **Долгие независимые:** `ASY-1`, `ASY-5`, `ASY-6`, `MOD-1`, `OBJ-1`,
+  `BIN-1`, `BIN-4` (базовый BigInt), `HOST-1`.
+
+#### 11.3. Уровень 1 — после задач уровня 0
+
+- `SYN-3` — после `SYN-2`.
+- `LIB-10` — после `OBJ-3` (`Symbol.matchAll`).
+- `RE-4` — после `RE-5` (+ Unicode-таблицы).
+- `RE-7` — после `RE-5`.
+- `RE-8` — после `RE-2`.
+- `RE-10` — после `OBJ-3`.
+- `ASY-2` — после `ASY-1`.
+- `MOD-2`, `MOD-3`, `MOD-4`, `MOD-5` — после `MOD-1`.
+- `OBJ-2` — после `OBJ-1`.
+- `BIN-2`, `BIN-5`, `BIN-6` — после `BIN-1`.
+- `BigInt64Array` (typed-array-часть `BIN-4`) — после `BIN-1`; базовый
+  `BigInt` остаётся на уровне 0.
+
+#### 11.4. Уровень 2 — после async/модулей
+
+- `ASY-3` — после `ASY-2`.
+- `ASY-4` (top-level await) — после `ASY-2` + `MOD-1`.
+- `HOST-6` (`await using`) — после `HOST-5` + `ASY-2`.
+
+#### 11.5. Уровень 3 — после async iteration
+
+- `LIB-19` (async iterator helpers) — после `ASY-3`.
+
+#### 11.6. Внешние блокеры (не запускать до условия)
+
+- `BIN-3` (`SharedArrayBuffer`/`Atomics`) — только после `BIN-1` **и** `F12`
+  (worker-потоки). Без worker-потоков задача не имеет практического смысла.
+- `HOST-2` (`Temporal`) — только после финализации спецификации; от `Intl`
+  не зависит и её не блокирует.
+- Внешние данные: `RE-4` требует Unicode-таблиц, `HOST-1` — locale-данных.
+  Это предусловия, а не задачи: их подготовка идёт параллельно и не должна
+  блокировать реализацию кода.
+
+#### 11.7. Почему это убирает блокировки
+
+- `OBJ-3`/`OBJ-4`/`OBJ-5` больше не ждут `Proxy`: `RE-10` и `LIB-10`
+  (`Symbol.matchAll`) доступны на уровне 1, а не после волны 4.
+- `HOST-5` (`using`) отделён от `HOST-6` (`await using`): синхронный dispose
+  делается сразу, асинхронный ждёт только `ASY-2`.
+- `MOD-6` удалён: top-level await — это `ASY-4`; зависимость `ASY-2 + MOD-1`
+  выражена явно и не дублируется.
+- `RE-4`/`RE-7` стоят после `RE-5`: property escapes и `v` действительно
+  требуют code points.
+- `BIN-4` (BigInt) не ждёт typed arrays; только `BigInt64Array` — часть
+  `BIN-1`-зависимой интеграции.
+- `BIN-3` явно заблокирован до `F12`; `HOST-2` — до финализации спецификации.
+- `LIB-9` (`replaceAll`) не имеет жёсткой зависимости от RegExp-волны; базовый
+  путь `replace` уже есть.
+- `ASY-5`/`ASY-6` независимы и не входят в критический путь.
+
+Правило: уровень считается завершённым только при зелёных `./compile.sh`,
+`./tests/run_tests.sh`, соответствующем Test262-срезе и обновлённых
+`ARCHITECTURE.md` / `USER_API_MANUAL.md` / `AGENTS.md` / чек-листах.
+
+### 12. Затрагиваемые модули (сводка)
+
+- **Лексер/парсер/AST:** новые токены `?.`, `??`, `_` в числах, `function*`,
+  `yield`, `await`, `import`/`export`, `using`; узлы для chaining, generators,
+  modules, resource management.
+- **Компилятор/опкоды:** short-circuit chaining, logical assignment, suspend/
+  resume, await, module linking, import(), `using`-cleanup; новые опкоды только
+  после замера профиля.
+- **VM:** suspension/resume кадров, async/await, internal-method dispatch для
+  `Proxy`, модульные окружения, `using`-cleanup на всех путях выхода.
+- **jscore/GC:** `jvkBigInt`, typed-array storage, `Proxy` handler-ы,
+  `WeakRef`, symbols-as-weak-keys.
+- **jsstdlib/jsbuiltins:** десятки новых методов и статиков, `globalThis`,
+  `Iterator`, `AggregateError`, `Error.cause`.
+- **jsregex:** `s`, named groups, lookbehind, `\p{}`, `u`, `d`, `v`,
+  duplicate names, inline modifiers, `RegExp.escape`.
+- **jspromise:** `finally`, `allSettled`, `any`, `withResolvers`, `try`,
+  диагностика rejection.
+- **jscollections:** Set methods, `Map.groupBy`, symbols-as-weak-keys.
+- **jsjson:** JSON superset, well-formed stringify, JSON-модули.
+- **jsengine:** loader модулей, import attributes, top-level await, новые
+  исключения/лимиты.
+- **Новые юниты:** `jsmodules.pas`, `jstypedarray.pas`, `jsbigint.pas`,
+  `jsintl.pas`, `jstemporal.pas`, `jsunidata.pas`.
+
+### 13. Критерии готовности и риски
+
+Общие критерии для любого уровня:
+
+- нет регрессий ES5.1 Test262 (8087/8087 файлов, 15269/15269 запусков);
+- расширенный ES2018+-срез зелёный для реализованного подмножества;
+- нет глобального изменяемого состояния, всё per-engine;
+- новые коллекции — только `TList`-наследники, без дженериков/динмассивов;
+- MemoryLimit учитывает новые виды хранения;
+- документация и заголовки модулей обновлены в том же изменении.
+
+Главные риски:
+
+- **Приостановка VM** (генераторы/async/`await using`) — самый инвазивный этап;
+  ошибки в `finally`/GC-корнях/отладчике дорого исправлять.
+- **`Proxy`** — инварианты и hot-path обычных объектов; нельзя замедлить
+  базовые пути.
+- **`u`/`v` RegExp** — переписать matcher на code points без регрессий ES5.
+- **Модули** — live bindings, циклы, loader-API и top-level await.
+- **`Intl`/`Temporal`/`normalize`** — объём locale/Unicode-данных.
+- **BigInt/typed arrays** — новый primitive-kind и учёт памяти.
+
+### 14. Что остаётся вне ECMAScript
+
+Не входит в ES-конформанс и решается отдельно: `structuredClone`, `console`,
+`fetch`/сеть, worker-потоки (F12), `require`/`process`, `TextEncoder`/
+`TextDecoder` как host-API, source maps, DAP/remote-отладка. `Array.fromAsync`,
+decorators и source phase imports остаются в статусе Stage 3 и берутся только
+после стандартизации.
