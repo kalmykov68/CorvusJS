@@ -279,8 +279,10 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 `RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
 string properties. ASY-1 (генераторы), ASY-2 (`async`/`await`), ASY-3a/3b
 (async iteration/generators), MOD-1/MOD-2/MOD-3 (модули) и ASY-4
-(top-level await) реализованы; следующий крупный этап — `Proxy`/typed
-arrays/BigInt/`Intl`; см. `ARCHITECTURE.md` §24.
+(top-level await) реализованы. Ближайший малый этап — `MOD-4`
+(`import()`/`import.meta`) → `MOD-5`; затем крупные независимые дорожки
+`BIN-1`/`BIN-4`, `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, `F12`. Полный
+порядок и блокеры — §11 и `ARCHITECTURE.md` §24.10.
 
 **Ограничения Unicode RegExp:** данные UCD 15.1; emoji string properties
 (`RGI_Emoji`/`Basic_Emoji`) вне подмножества; `\q` с set-операциями и
@@ -541,90 +543,81 @@ Test262-набор Unicode 17 не входят.
 | CONF-5 | поведенческий конформанс: порядок coercion, stable sort, property order, JSON superset, Annex B | постоянно |
 | CONF-6 | распределение памяти в `MemoryLimit` для новых видов хранения | BIN/HOST |
 
-### 11. Порядок без блокировок (уровни зависимостей)
+### 11. Порядок работ с учётом блокировок
 
 Ниже — топологическая сортировка: задача попадает на уровень `N`, только если
 все её зависимости лежат на уровнях `< N` (или уже реализованы). Внутри уровня
 задачи независимы и могут выполняться параллельно; порядок строк не задаёт
 очерёдность.
 
-Долгие независимые задачи уровня 0 (`ASY-1`, `MOD-1`, `OBJ-1`, `BIN-1`,
-`BIN-4`, `HOST-1`) запускаются сразу. Иначе они блокируют async, модули,
-бинарный слой и locale, хотя сами ни от чего не зависят.
+Долгие независимые задачи, которые можно запускать сразу: `BIN-1`
+(typed arrays), `BIN-4` (базовый BigInt), `OBJ-1` (Proxy), `HOST-1` (Intl),
+`HOST-3` (normalize), `HOST-4` (WeakRef/Finalization), `F12` (workers),
+`ASY-5` (tail calls) и `ASY-6` (unhandled rejection). Они не ждут друг друга,
+кроме явно указанных интеграций.
 
-#### 11.1. Критический путь и параллельные дорожки
+#### 11.1. Критический путь и параллельные дорожки после ASY-4
 
 | Дорожка | Путь | Что разблокирует |
 |---|---|---|
-| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3a` → `ASY-3b` (готовы); `ASY-2` + `MOD-1` → `ASY-4` (готово) | async iteration, top-level await, `await using`, async iterator helpers |
-| B. Модули | `MOD-1`/`MOD-2`/`MOD-3` и `ASY-4` готовы; `MOD-4`/`MOD-5` → dynamic import/attributes | dynamic import, import attributes |
-| C. Объектная модель | `OBJ-3`/`OBJ-4`/`OBJ-5` независимы; `OBJ-1` → `OBJ-2` | Symbol dispatch, species, revocable Proxy |
-| D. Бинарные данные | `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`; `BIN-1` + `F12` → `BIN-3`; `BIN-4` независим | base64/hex, Float16, Atomics, BigInt |
-| E. RegExp | `RE-5` → `RE-4`/`RE-7`; `RE-2` → `RE-8`; `OBJ-3` → `RE-10` | property escapes, `v`, duplicate groups, Symbol dispatch |
-| F. Ресурсы/locale | `HOST-3`/`HOST-4`/`HOST-5` независимы; `HOST-5` + `ASY-2` → `HOST-6`; `HOST-2` ждёт спецификацию | `normalize`, WeakRef, `using`, `await using` |
+| A. VM/async | `ASY-1`…`ASY-4` готовы; далее `ASY-5`/`ASY-6` и async iterator helpers | tail calls, unhandled rejection, async-helper |
+| B. Модули | `MOD-1`/`MOD-2`/`MOD-3` и `ASY-4` готовы; `MOD-4` → `MOD-5` | dynamic import/import.meta, import attributes/JSON modules |
+| C. Объектная модель | `OBJ-3` готов; `OBJ-4`/`OBJ-5` независимы; `OBJ-1` → `OBJ-2` | species, symbols as weak keys, revocable Proxy |
+| D. Бинарные данные | `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`; `BIN-1` + `F12` → `BIN-3`; `BIN-4` независим | Float16Array, resizable/transferable, base64/hex, Atomics, BigInt |
+| E. RegExp | функциональные `RE-*` готовы; отдельно `R-1` | устранение stack overflow на длинных subject |
+| F. Ресурсы/locale | `HOST-3`/`HOST-4`/`HOST-5` независимы; `HOST-5` → `HOST-6`; `HOST-1` и `F12` крупные | normalize, WeakRef, using/await using, Intl, workers |
 
-#### 11.2. Уровень 0 — без зависимостей (можно начинать сразу)
+#### 11.2. Этап A — дешёвые независимые задачи (рекомендуемый старт)
 
-- **Syntax:** `SYN-1`, `SYN-2`, `SYN-4`, `SYN-5`, `SYN-6`.
-- **Library/JSON:** `LIB-1…LIB-9`, `LIB-11…LIB-18`, `LIB-19` (sync-часть),
-  `LIB-20`, `JSON-1`, `JSON-2`.
-- **RegExp:** `RE-1`, `RE-2`, `RE-3`, `RE-5`, `RE-6`, `RE-9`.
-- **Объектная модель:** `OBJ-3`, `OBJ-4`, `OBJ-5`.
-- **Host/locale:** `HOST-3`, `HOST-4`, `HOST-5`.
-- **Долгие независимые:** `ASY-1`, `ASY-5`, `ASY-6`, `MOD-1`, `OBJ-1`,
-  `BIN-1`, `BIN-4` (базовый BigInt), `HOST-1`.
+- `MOD-4` — dynamic `import()`/`import.meta`; после него `MOD-5`.
+- `OBJ-5` — symbols как ключи WeakMap/WeakSet.
+- `OBJ-4` — `Symbol.species` во всех встроенных путях.
+- `ASY-6` — unhandled-rejection диагностика и точный порядок микрозадач.
+- `LIB-19` — async iterator helpers (sync-часть уже готова).
+- `HOST-5` → `HOST-6` — `using` и `await using`.
+- `ASY-5` — proper tail calls в strict-режиме (независим, но затрагивает VM).
 
-#### 11.3. Уровень 1 — после задач уровня 0
+#### 11.3. Этап B — крупные независимые дорожки (можно вести параллельно)
 
-- `SYN-3` — после `SYN-2`.
-- `LIB-10` — после `OBJ-3` (`Symbol.matchAll`).
-- `RE-4` — после `RE-5` (+ Unicode-таблицы).
-- `RE-7` — после `RE-5`.
-- `RE-8` — после `RE-2`.
-- `RE-10` — после `OBJ-3`.
-- `ASY-2` — после `ASY-1` (готово).
-- `MOD-2`, `MOD-3`, `MOD-4`, `MOD-5` — после `MOD-1`.
-- `OBJ-2` — после `OBJ-1`.
-- `BIN-2`, `BIN-5`, `BIN-6` — после `BIN-1`.
-- `BigInt64Array` (typed-array-часть `BIN-4`) — после `BIN-1`; базовый
-  `BigInt` остаётся на уровне 0.
+- `BIN-1` (typed arrays/ArrayBuffer/DataView) → `BIN-2`/`BIN-5`/`BIN-6`.
+- `BIN-4` (базовый BigInt); `BigInt64Array` — только после `BIN-1` + `BIN-4`.
+- `OBJ-1` (Proxy) → `OBJ-2` (revocable Proxy).
+- `HOST-3` (`normalize`) — после подготовки Unicode-таблиц.
+- `HOST-4` (`WeakRef`/`FinalizationRegistry`) — после GC post-sweep hooks.
+- `HOST-1` (`Intl`) — после подготовки locale-данных.
+- `F12` (workers/event loop) — после дизайна маршалинга и владения значениями.
 
-#### 11.4. Уровень 2 — после async/модулей
+#### 11.4. Этап C — заблокированные до зависимостей
 
-- `ASY-3a` и `ASY-3b` реализованы.
-- `ASY-4` (top-level await) — реализовано после `ASY-2` + `MOD-1`.
-- `HOST-6` (`await using`) — после `HOST-5` + `ASY-2`.
+- `MOD-5` (import attributes/JSON modules) — только после `MOD-4`.
+- `HOST-6` (`await using`) — только после `HOST-5`; `ASY-2` уже готов.
+- `BIN-2`, `BIN-5`, `BIN-6` — только после `BIN-1`.
+- `BigInt64Array` — только после `BIN-1` + `BIN-4`.
+- `BIN-3` (`SharedArrayBuffer`/`Atomics`) — только после `BIN-1` + `F12`.
+- `Atomics.waitAsync` — только после `BIN-3`.
+- `HOST-2` (`Temporal`), `Decorators`, `Source phase imports`,
+  `Array.fromAsync` — только после финализации спецификации/Stage 4.
 
-#### 11.5. Уровень 3 — после async iteration
+#### 11.5. Внешние и архитектурные блокеры
 
-- `LIB-19` (async iterator helpers) — после `ASY-3b`.
-
-#### 11.6. Внешние блокеры (не запускать до условия)
-
-- `BIN-3` (`SharedArrayBuffer`/`Atomics`) — только после `BIN-1` **и** `F12`
-  (worker-потоки). Без worker-потоков задача не имеет практического смысла.
-- `HOST-2` (`Temporal`) — только после финализации спецификации; от `Intl`
-  не зависит и её не блокирует.
-- Внешние данные: `RE-4` требует Unicode-таблиц, `HOST-1` — locale-данных.
-  Это предусловия, а не задачи: их подготовка идёт параллельно и не должна
-  блокировать реализацию кода.
-
-#### 11.7. Почему это убирает блокировки
-
-- `OBJ-3`/`OBJ-4`/`OBJ-5` больше не ждут `Proxy`: `RE-10` и `LIB-10`
-  (`Symbol.matchAll`) доступны на уровне 1, а не после волны 4.
-- `HOST-5` (`using`) отделён от `HOST-6` (`await using`): синхронный dispose
-  делается сразу, асинхронный ждёт только `ASY-2`.
-- `MOD-6` удалён: top-level await — это `ASY-4`; зависимость `ASY-2 + MOD-1`
-  выражена явно и не дублируется.
-- `RE-4`/`RE-7` стоят после `RE-5`: property escapes и `v` действительно
-  требуют code points.
-- `BIN-4` (BigInt) не ждёт typed arrays; только `BigInt64Array` — часть
-  `BIN-1`-зависимой интеграции.
-- `BIN-3` явно заблокирован до `F12`; `HOST-2` — до финализации спецификации.
-- `LIB-9` (`replaceAll`) не имеет жёсткой зависимости от RegExp-волны; базовый
-  путь `replace` уже есть.
-- `ASY-5`/`ASY-6` независимы и не входят в критический путь.
+- **Proxy (`OBJ-1`)**: нужна единая диспетчеризация внутренних методов и
+  защита hot-path обычных объектов; риск замедления базовых операций.
+- **Typed arrays (`BIN-1`)**: новый вид хранения, detached/transferable
+  состояние, MemoryLimit и интеграция с BigInt/Atomics.
+- **BigInt (`BIN-4`)**: новый primitive-kind, произвольная точность, запрет
+  смешивания с Number, JSON/typed-array интеграция.
+- **R-1 RegExp**: рекурсивный matcher; нужен отдельный spike с explicit-stack/
+  сегментацией/bytecode-VM и замерами. Не блокирует feature-roadmap, но
+  ограничивает длинные subject и тяжёлые generated Test262.
+- **Proper tail calls (`ASY-5`)**: переиспользование кадра, `finally`,
+  `arguments`, debugger и бюджеты.
+- **`HOST-2`/Stage 3**: внешний блокер — незафинализированная спецификация.
+- **Данные**: `normalize`/`Intl` требуют Unicode/locale-таблиц; их подготовка
+  идёт параллельно и не должна блокировать код.
+- **Dynamic import (`MOD-4`)**: referrer для script/eval, rejected Promise на
+  load/link-ошибках и per-module `import.meta`.
+- **Workers (`F12`)**: event loop, structured clone/маршалинг, владение
+  значениями между heap-ами и отмена.
 
 Правило: уровень считается завершённым только при зелёных `./compile.sh`,
 `./tests/run_tests.sh`, соответствующем Test262-срезе и обновлённых

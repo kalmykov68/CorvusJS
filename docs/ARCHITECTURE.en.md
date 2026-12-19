@@ -51,15 +51,19 @@ exact absolute microbenchmark numbers are not a goal of the project.
    (`python3 scripts/gen_unicode_regex.py`).
 
 **Immediate tasks:** Roadmap Waves 0/1 (ES2019–ES2026 syntax/library,
-Iterator helpers, Unicode RegExp), `ASY-1` (generators) and `ASY-2`
-(`async`/`await`), ASY-3a (`for await...of`/`Symbol.asyncIterator`) and
-ASY-3b (async generators), modules (MOD-1/MOD-2/MOD-3), and top-level await
-(ASY-4) are complete. The next stage is `Proxy`, typed arrays/BigInt and
-`Intl`/`WeakRef` (§24). Major optimizations are
-deferred until the plans are complete; the known RegExp continuation-matcher
-recursion limit is documented in §22, and R-1 requires an analysis of options
-before choosing a fast, error-free fix (§24.5). See
-`docs/FUTURE_ES_FEATURES.md` and §22.
+Iterator helpers, Unicode RegExp), `ASY-1`…`ASY-4`, modules
+(MOD-1/MOD-2/MOD-3), and top-level await are complete. The next stage is
+`MOD-4` (dynamic `import()`/`import.meta`, M), then `MOD-5`. After/alongside
+it: cheap independent `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator helpers,
+`HOST-5` → `HOST-6`. Large independent tracks: `BIN-1` (typed arrays) →
+`BIN-2`/`BIN-5`/`BIN-6`, `BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy),
+`HOST-3` (normalize), `HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
+Blockers: `BIN-3`/`Atomics.waitAsync` need typed arrays + workers;
+`Float16Array`/resizable buffer/base64 need typed arrays; `BigInt64Array`
+needs typed arrays + BigInt; `MOD-5` needs MOD-4; `HOST-6` needs HOST-5;
+Stage 3 features need specification finalization. R-1 remains a separate
+deferred spike and does not block the feature roadmap. Full plan and
+dependencies — §24.10 and `docs/FUTURE_ES_FEATURES.md` §11.
 
 **Order of work on a task:** update the decision/plan in this document → implement
 in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
@@ -2865,6 +2869,13 @@ JScript -h | --help
   `yield*`, await, next/return/throw, intrinsics) — §15.63.
 - [x] ASY-4. Top-level await, async module evaluation, completion Promise,
   and host-gated resume — §15.64/§24.9; test `modules_test`.
+- [ ] W3-A (cheap independent). `MOD-4` → `MOD-5`, `OBJ-4`/`OBJ-5`,
+  `ASY-6`, async iterator helpers, `HOST-5` → `HOST-6`, `ASY-5`.
+- [ ] W3-B (large tracks). `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4`,
+  `OBJ-1` → `OBJ-2`, `HOST-3`, `HOST-4`, `HOST-1`, `F12`.
+- [ ] W3-C (dependencies). `BIN-3`/`Atomics.waitAsync` — after `BIN-1` + `F12`;
+  `BigInt64Array` — after `BIN-1` + `BIN-4`; Stage 3 features — after
+  specification finalization. Full plan — §24.10/FUTURE §11.
 - [ ] R-1 (deferred). RegExp: remove recursion over the subject length and add
   per-engine depth/step limits. This requires an analysis of options and a
   choice of a fast, error-free fix without semantic regressions; explicit
@@ -3526,9 +3537,11 @@ Known limitations:
 
 Immediate tasks (in priority order):
 
-1. Roadmap Waves 0/1, `ASY-1`/`ASY-2`/`ASY-3a`/`ASY-3b`, modules, and `ASY-4`
-   are complete. The next stage is `Proxy`, typed arrays/BigInt and
-   `Intl`/`WeakRef` (§24).
+1. Roadmap Waves 0/1, `ASY-1`…`ASY-4`, and modules are complete. The next
+   stage is `MOD-4` → `MOD-5`, then the cheap `OBJ-4`/`OBJ-5`, `ASY-6`, async
+   iterator helpers, and `HOST-5`/`HOST-6`. Large independent tracks are
+   `BIN-1`/`BIN-4`, `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, and `F12`;
+   dependencies and blockers are in §24.10.
 2. After the plans: RegExp R-1 (analysis, then the chosen fast fix), GC/
    allocator, shape/inline caches, call overhead (see §24.3/§24.5).
 3. Maintain ES5.1 and the curated ES2015–ES2017 Test262 in a green state; do
@@ -3536,7 +3549,7 @@ Immediate tasks (in priority order):
 4. Debugger/CLI remote/DAP and profiler — as needed.
 6. Further ES features (`Proxy`, typed arrays/BigInt, `Intl`/`WeakRef`,
    `normalize`, tail calls, workers) — only after a real need; they remain
-   outside the current subset.
+   outside the current subset. The current order and blockers are in §24.10.
 
 ### 22.1. Closed embedding gaps
 
@@ -3696,6 +3709,8 @@ verification in a clean environment and updating README/manual.
 - Unicode RegExp data: `src/jsunicode.pas`, regenerated with
   `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
   (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
+- Current plan and blockers after ASY-4 — §24.10 and
+  `FUTURE_ES_FEATURES.md` §11.
 
 ### 24.2. ASY-1…ASY-3b: generators, async/await, async iteration and async generators (implemented)
 
@@ -4026,3 +4041,50 @@ boundaries, repeated call (same Promise), script-goal TLA rejection, nested
 non-async functions, class fields, and static blocks. The same stage also adds compact
 post-ES2017 edge tests for Promise/Error, String matchAll/replaceAll,
 Iterator/Set, and RegExp indices/backreference.
+
+### 24.10. Current plan after ASY-4 and blockers
+
+The plan is synchronized with `docs/FUTURE_ES_FEATURES.md` §11. Priority is
+practical value, absence of external blockers, and minimal risk to the ES5.1
+base.
+
+**Stage A — cheap independent tasks (recommended start):**
+
+1. `MOD-4` — dynamic `import()`/`import.meta` (M), then `MOD-5`.
+2. `OBJ-5` — symbols as WeakMap/WeakSet keys (S), `OBJ-4` — complete species
+   routing (M).
+3. `ASY-6` — unhandled-rejection diagnostics and exact microtask order (M).
+4. Async iterator helpers (M; the sync part is already done).
+5. `HOST-5` → `HOST-6` — `using` and `await using` (M each).
+6. `ASY-5` — proper tail calls in strict mode (M; separate VM risk).
+
+**Stage B — large independent tracks (can run in parallel):**
+
+- `BIN-1` typed arrays/ArrayBuffer/DataView (XL) → `BIN-2`/`BIN-5`/`BIN-6`.
+- `BIN-4` base BigInt (L); `BigInt64Array` after `BIN-1` + `BIN-4`.
+- `OBJ-1` Proxy (L/XL) → `OBJ-2` revocable Proxy.
+- `HOST-3` normalize (M) — after Unicode tables.
+- `HOST-4` WeakRef/FinalizationRegistry (L) — after GC post-sweep hooks.
+- `HOST-1` Intl (XL) — after locale data.
+- `F12` workers/event loop (XL) — after marshalling/ownership design.
+
+**Stage C — blocked until dependencies:**
+
+- `BIN-2`/`BIN-5`/`BIN-6` — after `BIN-1`.
+- `BigInt64Array` — after `BIN-1` + `BIN-4`.
+- `BIN-3` SharedArrayBuffer/Atomics — after `BIN-1` + `F12`.
+- `Atomics.waitAsync` — after `BIN-3`.
+- `MOD-5` — after `MOD-4`; `HOST-6` — after `HOST-5`.
+- `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
+  after specification finalization/Stage 4.
+
+**Architectural blockers:** Proxy needs unified internal-method dispatch and
+hot-path protection; typed arrays need a new storage kind, detached/transferable
+state, and MemoryLimit; BigInt needs a new primitive kind; R-1 needs a separate
+matcher spike; tail calls need frame reuse; workers need an event loop and value
+marshalling; dynamic import needs a referrer, rejected Promises on load/link
+errors, and per-module `import.meta`.
+
+**Rule:** a stage is complete only with green `./compile.sh`,
+`./tests/run_tests.sh`, the corresponding Test262 slice, and updated
+`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/checklists.
