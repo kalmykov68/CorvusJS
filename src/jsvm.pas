@@ -334,6 +334,8 @@ type
       AArgs: TJSValueList; const ANewTarget: TJSValue = nil): TJSValue;
     function MakeArguments(AArgs: TJSValueList; AFunction: TJSFunction;
       AEnv: TJSEnv; AProto: TJSFunctionProto): TJSArray;
+    function CreateClosureValue(AProto: TJSFunctionProto; AConstIndex: Integer;
+      AEnv: TJSEnv; AFrame: TJSFrame; const AThis: TJSValue): TJSFunction;
     function ArgumentsCalleeGetter(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArgumentsCalleeSetter(const AThis: TJSValue;
@@ -460,6 +462,8 @@ type
     destructor Destroy; override;
     function Execute(AProto: TJSFunctionProto; AEnv: TJSEnv;
       const AThis: TJSValue): TJSValue;
+    function CreateModuleFunction(AProto: TJSFunctionProto; AConstIndex: Integer;
+      AEnv: TJSEnv): TJSValue;
     function CallScript(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList): TJSValue;
     function CallScriptFunction(AFunction: TJSFunction; const AThis: TJSValue;
@@ -914,35 +918,43 @@ end;
 // EN: While environment version is unchanged, found binding can be reused. Add/delete increments
 // EN: version, so stale pointer is not read.
 function TJSNameReference.ReadValue(AStrict: Boolean): TJSValue;
+var
+  B: TJSBinding;
 begin
   if RefBinding = nil then
     Exit(RefEnv.GetResolvedBindingValueId(RefNameId, AStrict));
   if RefEnv.Version <> RefVersion then
     Exit(RefEnv.GetResolvedBindingValueId(RefNameId, AStrict));
-  if not RefBinding.Initialized then
+  B := RefBinding.Deref;
+  if not B.Initialized then
     raise EJSThrow.Create('ReferenceError: ' + AnsiString(RefName) +
       ' is not defined', nil, 0, 0);
-  Result := RefBinding.Value;
+  Result := B.Value;
 end;
 
 procedure TJSNameReference.WriteValue(AValue: TJSValue; AStrict: Boolean);
+var
+  B: TJSBinding;
 begin
   if RefBinding = nil then
   begin
     RefEnv.SetResolvedBindingId(RefNameId, AValue, AStrict);
     Exit;
   end;
+  if RefBinding.AliasBinding <> nil then
+    raise EJSThrow.Create('TypeError: assignment to import binding', nil, 0, 0);
   if RefEnv.Version <> RefVersion then
   begin
     RefEnv.SetResolvedBindingId(RefNameId, AValue, AStrict);
     Exit;
   end;
-  if not RefBinding.Initialized then
+  B := RefBinding.Deref;
+  if not B.Initialized then
     raise EJSThrow.Create('ReferenceError: cannot access ' + AnsiString(RefName) +
       ' before initialization', nil, 0, 0);
-  if not RefBinding.Mutable then
+  if not B.Mutable then
     raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
-  RefBinding.Value := AValue;
+  B.Value := AValue;
 end;
 
 procedure TJSNameReference.TraceChildren(AHeap: TJSHeap);
@@ -3056,7 +3068,7 @@ begin
   begin
     if AItem < F.Env.BindingCount then
     begin
-      B := F.Env.BindingAt(AItem);
+      B := F.Env.BindingAt(AItem).Deref;
       if B.Initialized then
         Result := B.Value;
     end;
@@ -3086,7 +3098,7 @@ begin
   begin
     if AItem < F.Env.BindingCount then
     begin
-      B := F.Env.BindingAt(AItem);
+      B := F.Env.BindingAt(AItem).Deref;
       if B.Initialized then
         Result := dvsValue
       else
@@ -3134,6 +3146,7 @@ begin
     B := E.BindingAt(I);
     if B.Name = AName then
     begin
+      B := B.Deref;
       if B.Initialized then
         Exit(dvsValue)
       else
@@ -3280,6 +3293,97 @@ begin
     FStack.PushValue(AFrame.SuspendedStack.ValueAt(I));
   AFrame.SuspendedStack.Clear;
   AFrame.Base := NewBase;
+end;
+
+// Создаёт script-функцию из ckFunction-константы. Один путь используется
+// opNewClosure и module instantiation, поэтому generator/async prototypes,
+// BindSelf и arrow-this настраиваются одинаково.
+// EN: Creates a script function from a ckFunction constant. Single path for
+// opNewClosure and module instantiation, so generator/async prototypes,
+// BindSelf, and arrow-this are configured identically.
+function TJSVM.CreateClosureValue(AProto: TJSFunctionProto; AConstIndex: Integer;
+  AEnv: TJSEnv; AFrame: TJSFrame; const AThis: TJSValue): TJSFunction;
+var
+  C: TJSConstant;
+  Fn: TJSFunction;
+  E: TJSEnv;
+  B: TJSBinding;
+  V: TJSValue;
+begin
+  C := AProto.Chunk.Constants.ConstantAt(AConstIndex);
+  if C.Kind <> ckFunction then
+    raise EJSInternalError.Create('invalid closure constant');
+  Fn := TJSFunction.CreateScript(FHeap, FHeap.FunctionPrototype,
+    C.FunctionProto, AEnv, C.FunctionProto.IsStrict,
+    C.FunctionProto.IsArrow, C.FunctionProto.IsMethod);
+  if C.FunctionProto.BindSelf then
+  begin
+    E := TJSEnv.CreateDeclarative(FHeap, AEnv);
+    FHeap.RegisterEnv(E);
+    B := E.CreateMutableBinding(C.FunctionProto.Name, False);
+    B.Value := Fn;
+    B.Initialized := True;
+    Fn.Env := E;
+  end;
+  Fn.Host := Self;
+  Fn.IsArrow := C.FunctionProto.IsArrow;
+  Fn.IsClassConstructor := C.FunctionProto.IsClassConstructor;
+  Fn.IsMethod := C.FunctionProto.IsMethod;
+  Fn.IsDefaultDerived := C.FunctionProto.IsDefaultDerived;
+  Fn.IsDerivedConstructor := C.FunctionProto.IsDerivedConstructor;
+  if C.FunctionProto.IsGenerator and C.FunctionProto.IsAsync then
+  begin
+    Fn.IsConstructor := False;
+    Self.EnsureAsyncGeneratorPrototype;
+    Fn.Prototype := FAsyncGeneratorFunctionPrototype;
+    if Fn.GetOwnProperty('prototype') <> nil then
+    begin
+      V := Fn.Get('prototype');
+      if V is TJSObject then
+        TJSObject(V).Prototype := FAsyncGeneratorPrototype;
+    end;
+  end
+  else if C.FunctionProto.IsGenerator then
+  begin
+    Fn.IsConstructor := False;
+    Self.EnsureGeneratorPrototype;
+    Fn.Prototype := FGeneratorFunctionPrototype;
+    if Fn.GetOwnProperty('prototype') <> nil then
+    begin
+      V := Fn.Get('prototype');
+      if V is TJSObject then
+        TJSObject(V).Prototype := FGeneratorPrototype;
+    end;
+  end
+  else if C.FunctionProto.IsAsync then
+  begin
+    Self.EnsureAsyncFunctionPrototype;
+    Fn.Prototype := FAsyncFunctionPrototype;
+  end;
+  if Fn.IsClassConstructor then
+    Fn.HomeObject := Fn
+  else if Fn.IsArrow and (AFrame <> nil) and (AFrame.FunctionValue <> nil) then
+    Fn.HomeObject := AFrame.FunctionValue.HomeObject;
+  if Fn.IsArrow then
+  begin
+    Fn.ArrowThis := AThis;
+    if AFrame <> nil then
+      Fn.ArrowNewTarget := AFrame.NewTarget
+    else
+      Fn.ArrowNewTarget := nil;
+  end;
+  FHeap.Register(Fn);
+  Result := Fn;
+end;
+
+// Module instantiation создаёт hoisted-функции до evaluation модуля. В этом
+// контексте нет активного кадра и arrow-this не нужен.
+// EN: Module instantiation creates hoisted functions before module evaluation.
+// There is no active frame and arrow-this is not needed here.
+function TJSVM.CreateModuleFunction(AProto: TJSFunctionProto;
+  AConstIndex: Integer; AEnv: TJSEnv): TJSValue;
+begin
+  Result := CreateClosureValue(AProto, AConstIndex, AEnv, nil, FHeap.Undefined);
 end;
 
 function TJSVM.RunFrameCore(AFrame: TJSFrame;
@@ -3762,6 +3866,8 @@ begin
               B2.Value := B.Value;
               B2.Mutable := B.Mutable;
               B2.Initialized := B.Initialized;
+              B2.AliasBinding := B.AliasBinding;
+              B2.AliasEnv := B.AliasEnv;
             end;
             if Frame.EnvStack.Count = 0 then
               ThrowError('internal: renew scope underflow', Line, Col);
@@ -3987,76 +4093,7 @@ begin
           end;
         opNewClosure:
           begin
-            C := AProto.Chunk.Constants.ConstantAt(A);
-            if C.Kind <> ckFunction then
-              ThrowError('internal: invalid closure constant', Line, Col);
-            Fn := TJSFunction.CreateScript(FHeap, FHeap.FunctionPrototype,
-              C.FunctionProto, Env, C.FunctionProto.IsStrict,
-              C.FunctionProto.IsArrow, C.FunctionProto.IsMethod);
-            if C.FunctionProto.BindSelf then
-            begin
-              E := TJSEnv.CreateDeclarative(FHeap, Env);
-              FHeap.RegisterEnv(E);
-              B := E.CreateMutableBinding(C.FunctionProto.Name, False);
-              B.Value := Fn;
-              B.Initialized := True;
-              Fn.Env := E;
-            end;
-            Fn.Host := Self;
-            Fn.IsArrow := C.FunctionProto.IsArrow;
-            Fn.IsClassConstructor := C.FunctionProto.IsClassConstructor;
-            Fn.IsMethod := C.FunctionProto.IsMethod;
-            Fn.IsDefaultDerived := C.FunctionProto.IsDefaultDerived;
-            Fn.IsDerivedConstructor := C.FunctionProto.IsDerivedConstructor;
-            if C.FunctionProto.IsGenerator and C.FunctionProto.IsAsync then
-            begin
-              Fn.IsConstructor := False;
-              Self.EnsureAsyncGeneratorPrototype;
-              Fn.Prototype := FAsyncGeneratorFunctionPrototype;
-              if Fn.GetOwnProperty('prototype') <> nil then
-              begin
-                V := Fn.Get('prototype');
-                if V is TJSObject then
-                  TJSObject(V).Prototype := FAsyncGeneratorPrototype;
-              end;
-            end
-            else if C.FunctionProto.IsGenerator then
-            begin
-              // Generator-функции не конструкторы, а их prototype-объект
-              // наследует %GeneratorPrototype% уже при создании функции.
-              // EN: Generator functions are not constructors, and their
-              // prototype object inherits %GeneratorPrototype% at creation.
-              Fn.IsConstructor := False;
-              Self.EnsureGeneratorPrototype;
-              Fn.Prototype := FGeneratorFunctionPrototype;
-              // Только generator declarations/expressions имеют собственный
-              // prototype; у методов его нет, и Get() вернул бы
-              // %GeneratorPrototype% из %GeneratorFunction.prototype%.
-              // EN: Only generator declarations/expressions have an own
-              // prototype; methods do not, and Get() would return
-              // %GeneratorPrototype% from %GeneratorFunction.prototype%.
-              if Fn.GetOwnProperty('prototype') <> nil then
-              begin
-                V := Fn.Get('prototype');
-                if V is TJSObject then
-                  TJSObject(V).Prototype := FGeneratorPrototype;
-              end;
-            end
-            else if C.FunctionProto.IsAsync then
-            begin
-              Self.EnsureAsyncFunctionPrototype;
-              Fn.Prototype := FAsyncFunctionPrototype;
-            end;
-            if Fn.IsClassConstructor then
-              Fn.HomeObject := Fn
-            else if Fn.IsArrow and (Frame.FunctionValue <> nil) then
-              Fn.HomeObject := Frame.FunctionValue.HomeObject;
-            if Fn.IsArrow then
-            begin
-              Fn.ArrowThis := ThisVal;
-              Fn.ArrowNewTarget := Frame.NewTarget;
-            end;
-            FHeap.Register(Fn);
+            Fn := CreateClosureValue(AProto, A, Env, Frame, ThisVal);
             Push(Fn);
           end;
         opInitClass:
@@ -4670,6 +4707,7 @@ begin
               Push(FHeap.NewString('undefined'))
             else if B <> nil then
             begin
+              B := B.Deref;
               if not B.Initialized then
                 ThrowError('ReferenceError: ' + AnsiString(C.Name) +
                   ' is not defined', Line, Col);

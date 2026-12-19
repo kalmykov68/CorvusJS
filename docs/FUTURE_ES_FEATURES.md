@@ -274,9 +274,9 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 (lookbehind), `RE-4` (`\p{...}`), `RE-5` (`u`), `RE-6` (hasIndices),
 `RE-7` (`v`), `RE-8` (duplicate named groups), `RE-9` (inline modifiers) и
 `RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
-string properties. ASY-1 (генераторы) и ASY-2 (`async`/`await`) реализованы;
-следующий крупный этап — ASY-4 (top-level await после модулей) и модули;
-см. `ARCHITECTURE.md` §24.
+string properties. ASY-1 (генераторы), ASY-2 (`async`/`await`), ASY-3a/3b
+(async iteration/generators) и MOD-1/MOD-2 (модули) реализованы; следующий
+крупный этап — ASY-4 (top-level await); см. `ARCHITECTURE.md` §24.
 
 **Ограничения Unicode RegExp:** данные UCD 15.1; emoji string properties
 (`RGI_Emoji`/`Basic_Emoji`) вне подмножества; `\q` с set-операциями и
@@ -310,10 +310,10 @@ generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не вхо�
 
 | Версия | Статус в CorvusJS | Чего не хватает |
 |---|---|---|
-| ES2015 | частично | модули, `Proxy`, typed arrays, `Intl`, `normalize`, proper tail calls; `species`/`isConcatSpreadable`/`unscopables` не маршрутизируют все встроенные пути |
+| ES2015 | частично | `Proxy`, typed arrays, `Intl`, `normalize`, proper tail calls; модули (MOD-1/2/3) готовы, `import()`/`import.meta` — нет; `species` не маршрутизирует все встроенные пути |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | частично (async/await) | `SharedArrayBuffer`/`Atomics` |
-| ES2018 | частично (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`, generators, async iteration) | async generators |
+| ES2018 | да (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`, generators, async iteration, async generators) | — |
 | ES2019 | да (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify`) | — |
 | ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
 | ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
@@ -352,7 +352,7 @@ generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не вхо�
 | LIB-7 | `Object.groupBy`, `Map.groupBy` | ES2024 | — | stdlib/collections | S |
 | LIB-8 | `String.prototype.trimStart/trimEnd` | ES2019 | — | stdlib | S |
 | LIB-9 | `String.prototype.replaceAll` | ES2021 | — | stdlib | S |
-| LIB-10 | `String.prototype.matchAll` | ES2020 | OBJ-3 (`Symbol.matchAll`) | stdlib/regex | S |
+| LIB-10 | `String.prototype.matchAll` — **готово** | ES2020 | OBJ-3 (`Symbol.matchAll`) | stdlib/regex | S |
 | LIB-11 | `String.prototype.isWellFormed/toWellFormed` | ES2024 | — | stdlib | S |
 | LIB-12 | `Promise.prototype.finally` | ES2018 | — | jspromise | S |
 | LIB-13 | `Promise.allSettled` | ES2020 | — | jspromise | S |
@@ -397,7 +397,7 @@ Test262-набор Unicode 17 не входят.
 | RE-7 | флаг `v` (`unicodeSets`) | ES2024 | RE-5 | L |
 | RE-8 | duplicate named groups | ES2025 | RE-2 | S |
 | RE-9 | inline modifiers `(?i:...)`, `(?-i:...)` | ES2026 | — | M |
-| RE-10 | `Symbol.match/replace/search/split` dispatch в String-методах | ES2015 | OBJ-3 | M |
+| RE-10 | `Symbol.match/replace/search/split` dispatch в String-методах — **готово** | ES2015 | OBJ-3 | M |
 
 Примечания:
 
@@ -433,19 +433,19 @@ Test262-набор Unicode 17 не входят.
 - `yield*` — делегирование с корректной обработкой `return`/`throw` у iterator-а.
 - `await` — точка приостановки на микрозадаче; `jspromise` даёт реакции.
 - Отладчик должен корректно шагать внутри генератора и не ломать resume.
-- `ASY-1`, `ASY-2`, `ASY-3a` и `ASY-3b` реализованы; следующий — `ASY-4`,
-  `HOST-6` и async iterator helpers.
-- `ASY-4` дополнительно требует `MOD-1`; это единственная точка, где async и
-  модули сходятся, поэтому `MOD-1` тоже стартует на уровне 0.
+- `ASY-1`, `ASY-2`, `ASY-3a`, `ASY-3b` и `MOD-1`/`MOD-2` реализованы; следующий —
+  `ASY-4`, `HOST-6` и async iterator helpers.
+- `ASY-4` дополнительно требует `MOD-1` (готов); это единственная точка, где
+  async и модули сходятся.
 - `ASY-5` не блокирует остальное; делать по потребности.
 
 ### 6. Волна 3 — модули (XL)
 
 | ID | Возможность | Версия | Зависит | Модули | Объём |
 |---|---|---|---|---|---|
-| MOD-1 | `import`/`export`, module-окружение и live bindings | ES2015 (F3) | — | lexer/parse/ast/comp/VM/engine + новый `jsmodules.pas` | XL |
-| MOD-2 | линковка, циклы импорта, кэш модулей per-engine | ES2015 | MOD-1 | jsmodules/engine | L |
-| MOD-3 | host-API загрузки (`ResolveModule`/`LoadModule`) | ES2015 | MOD-1 | jsengine | M |
+| MOD-1 | `import`/`export`, module-окружение и live bindings — **готово** | ES2015 (F3) | — | lexer/parse/ast/comp/VM/engine + новый `jsmodules.pas` | XL |
+| MOD-2 | линковка, циклы импорта, кэш модулей per-engine — **готово** | ES2015 | MOD-1 | jsmodules/engine | L |
+| MOD-3 | host-API загрузки (`ResolveModule`/`LoadModule`) — **готово** | ES2015 | MOD-1 | jsengine | M |
 | MOD-4 | dynamic `import()` и `import.meta` | ES2020 | MOD-1 | parser/compiler/VM | M |
 | MOD-5 | import attributes (`with { type: 'json' }`) и JSON-модули | ES2025 | MOD-1 | jsmodules/jsjson | M |
 
@@ -453,17 +453,18 @@ Test262-набор Unicode 17 не входят.
 
 - Top-level await — это `ASY-4`, отдельной задачи `MOD-6` нет: иначе она
   дублировала бы работу и создавала ложную зависимость.
-- `MOD-1` — критический путь для `MOD-2…MOD-5` и `ASY-4`; начинать на уровне 0
-  параллельно с `ASY-1`.
-- Loader API должен следовать sandbox-подходу fs-расширения: пути задаёт хост,
+- `MOD-1`/`MOD-2`/`MOD-3` реализованы; `MOD-4` (`import()`/`import.meta`) и
+  `MOD-5` (import attributes/JSON-модули) остаются.
+- Loader API следует sandbox-подходу fs-расширения: пути задаёт хост,
   глобального реестра нет.
-- Live bindings и циклы — основная сложность; нужно проектировать до кода.
+- Live bindings, циклы и namespace реализованы; `tests/modules_test.lpr`
+  покрывает ключевые сценарии.
 
 ### 7. Волна 4 — объектная модель (L/XL)
 
 | ID | Возможность | Версия | Зависит | Модули | Объём |
 |---|---|---|---|---|---|
-| OBJ-3 | полная диспетчеризация well-known символов (включая `Symbol.matchAll`) | ES2015 | — | VM/stdlib/regex | M |
+| OBJ-3 | полная диспетчеризация well-known символов (включая `Symbol.matchAll`, `isConcatSpreadable`, `unscopables`) — **готово** | ES2015 | — | VM/stdlib/regex | M |
 | OBJ-4 | `Symbol.species` в Array/Promise/RegExp/typed arrays | ES2015 | — | stdlib/promise | M |
 | OBJ-5 | symbols как ключи `WeakMap`/`WeakSet` | ES2023 | — | jscollections/GC | S |
 | OBJ-1 | `Proxy` (все ловушки и инварианты) | ES2015 (F4) | — | jscore/VM/stdlib/json | XL |
@@ -551,8 +552,8 @@ Test262-набор Unicode 17 не входят.
 
 | Дорожка | Путь | Что разблокирует |
 |---|---|---|
-| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3a` → `ASY-3b` (все готовы); `ASY-2` + `MOD-1` → `ASY-4` | async iteration, top-level await, `await using`, async iterator helpers |
-| B. Модули | `MOD-1` → `MOD-2`/`MOD-3`/`MOD-4`/`MOD-5`; `MOD-1` + `ASY-2` → `ASY-4` | dynamic import, import attributes, top-level await |
+| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3a` → `ASY-3b` (готовы); `ASY-2` + `MOD-1` → `ASY-4` (MOD-1 готов) | async iteration, top-level await, `await using`, async iterator helpers |
+| B. Модули | `MOD-1`/`MOD-2`/`MOD-3` готовы; `MOD-4`/`MOD-5` → dynamic import/attributes | dynamic import, import attributes, top-level await |
 | C. Объектная модель | `OBJ-3`/`OBJ-4`/`OBJ-5` независимы; `OBJ-1` → `OBJ-2` | Symbol dispatch, species, revocable Proxy |
 | D. Бинарные данные | `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`; `BIN-1` + `F12` → `BIN-3`; `BIN-4` независим | base64/hex, Float16, Atomics, BigInt |
 | E. RegExp | `RE-5` → `RE-4`/`RE-7`; `RE-2` → `RE-8`; `OBJ-3` → `RE-10` | property escapes, `v`, duplicate groups, Symbol dispatch |

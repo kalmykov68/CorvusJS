@@ -22,7 +22,8 @@ unit jsengine;
   изолированы и могут работать в разных потоках.
   EN: The instance owns TJSHeap, global object, TJSEnv, TJSVM and built-in
   libraries; Evaluate/ExecuteFile parse/compile/execute code and release
-  pending prototypes on the next boundary; RegisterFunction/GetGlobal/SetGlobal
+  pending prototypes on the next boundary; EvaluateModule provides the module
+  goal with host loader callbacks; RegisterFunction/GetGlobal/SetGlobal
   provide host access. Protect/Unprotect retain host values, CollectGarbage
   triggers manual collection, GC* properties expose stats. Debugger M14/M57 owns
   TJSDebugger: breakpoints, stepping, frames/variables, call/return/throw/
@@ -32,10 +33,10 @@ unit jsengine;
   sandboxed `fs`; disabled by default. No mutable global state, so instances are
   isolated and can run in different threads.
   Связи: агрегирует jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
-  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs; используется
-  JScript.lpr.
+  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs/jsmodules;
+  используется JScript.lpr.
   EN: Aggregates jslexer/jsparser/jscompiler/jsvm/jsbuiltins/jsstdlib/
-  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs; used by
+  jscollections/jspromise/jsjson/jsdate/jsregex/jsdebug/jsfs/jsmodules; used by
   JScript.lpr. }
 
 interface
@@ -43,7 +44,7 @@ interface
 uses
   SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
   jsvm, jsbuiltins, jsstdlib, jscollections, jspromise, jsjson, jsdate,
-  jsregex, jshost, jsdefer, jsdebug, jsfs;
+  jsregex, jshost, jsdefer, jsdebug, jsfs, jsmodules;
 
 type
   TJSEventHandler = class
@@ -60,6 +61,12 @@ type
   end;
 
   TJSEngine = class;
+  TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier, AReferrer: UnicodeString;
+    var AResolved: UnicodeString) of object;
+  TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; var ASource: UnicodeString;
+    var AFound: Boolean) of object;
   TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
   TJSDebugEvent = procedure(AEngine: TJSEngine;
     AReason: TJSDebugPauseReason) of object;
@@ -117,6 +124,10 @@ type
     FDebugger: TJSDebugger;
     FOnDebugPause: TJSDebugEvent;
     FFileSystem: TJSFileSystem;
+    FModules: TJSModuleManager;
+    FModuleHost: TJSModuleHost;
+    FOnModuleResolve: TJSModuleResolveEvent;
+    FOnModuleLoad: TJSModuleLoadEvent;
     procedure SetLastError(const AMessage: UnicodeString);
     procedure DebugPauseNotify(AReason: TJSDebugPauseReason);
     function GetDebugEnabled: Boolean;
@@ -184,6 +195,7 @@ type
     constructor Create;
     destructor Destroy; override;
     function Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
+    function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
     function ExecuteFile(const AFileName: UTF8String): TJSValue;
     function ParseJSON(const AJson: UnicodeString): TJSValue;
     function StringifyJSON(const AValue: TJSValue;
@@ -281,6 +293,10 @@ type
     procedure DisableFileSystem;
     property FileSystemEnabled: Boolean read GetFileSystemEnabled;
     property FileSystemRoot: UnicodeString read GetFileSystemRoot;
+    property OnModuleResolve: TJSModuleResolveEvent read FOnModuleResolve
+      write FOnModuleResolve;
+    property OnModuleLoad: TJSModuleLoadEvent read FOnModuleLoad
+      write FOnModuleLoad;
 
     function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
       AArgs: TJSValueList): Int64;
@@ -785,6 +801,43 @@ begin
   FGlobal.DefineDataProperty('clearInterval', Fn, True, False, True);
 end;
 
+type
+  // Мост от публичных event-ов движка к abstract TJSModuleHost.
+  // EN: Bridge from public engine events to abstract TJSModuleHost.
+  TEngineModuleHost = class(TJSModuleHost)
+  private
+    FEngine: TJSEngine;
+  public
+    constructor Create(AEngine: TJSEngine);
+    function Resolve(const ASpecifier, AReferrer: UnicodeString): UnicodeString;
+      override;
+    function Load(const ASpecifier: UnicodeString;
+      out AFound: Boolean): UnicodeString; override;
+  end;
+
+constructor TEngineModuleHost.Create(AEngine: TJSEngine);
+begin
+  inherited Create;
+  FEngine := AEngine;
+end;
+
+function TEngineModuleHost.Resolve(const ASpecifier,
+  AReferrer: UnicodeString): UnicodeString;
+begin
+  Result := ASpecifier;
+  if Assigned(FEngine.FOnModuleResolve) then
+    FEngine.FOnModuleResolve(FEngine, ASpecifier, AReferrer, Result);
+end;
+
+function TEngineModuleHost.Load(const ASpecifier: UnicodeString;
+  out AFound: Boolean): UnicodeString;
+begin
+  Result := '';
+  AFound := False;
+  if Assigned(FEngine.FOnModuleLoad) then
+    FEngine.FOnModuleLoad(FEngine, ASpecifier, Result, AFound);
+end;
+
 constructor TJSEngine.Create;
 begin
   inherited Create;
@@ -823,6 +876,10 @@ begin
   FDate.Setup;
   FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
   FRegExp.Setup;
+  FOnModuleResolve := nil;
+  FOnModuleLoad := nil;
+  FModuleHost := TEngineModuleHost.Create(Self);
+  FModules := TJSModuleManager.Create(FHeap, FVM, FGlobalEnv, FModuleHost);
   SetupTimerFunctions;
   FHeap.OnMarkRoots := @MarkExtraRoots;
   FLastError := '';
@@ -850,6 +907,8 @@ begin
   FCollections.Free;
   FStdlib.Free;
   FBuiltins.Free;
+  FModules.Free;
+  FModuleHost.Free;
   FVM.Free;
   FDebugger.Free;
   if FFileSystem <> nil then
@@ -1003,6 +1062,8 @@ begin
     TJSFunctionProto(FProtos[I]).Trace(AHeap);
   if FVM <> nil then
     FVM.MarkRoots;
+  if FModules <> nil then
+    FModules.MarkRoots(AHeap);
   if FFileSystem <> nil then
     FFileSystem.Trace(AHeap);
   MarkDeferredRoots(AHeap);
@@ -1519,6 +1580,44 @@ begin
     if ProgramNode <> nil then
       ProgramNode.Free;
     Parser.Free;
+  end;
+end;
+
+// Публичная точка входа module goal. Namespace корневого модуля является
+// результатом; импорты загружаются через OnModuleResolve/OnModuleLoad.
+// EN: Public module-goal entry point. The root namespace is the result; imports
+// are loaded through OnModuleResolve/OnModuleLoad.
+function TJSEngine.EvaluateModule(const ASource,
+  ASpecifier: UnicodeString): TJSValue;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('EvaluateModule: engine is paused in debugger');
+  FLastError := '';
+  if FVM.CanCollect then
+    ReleasePendingProtos;
+  try
+    FVM.BeginExecutionBudget;
+    try
+      Result := FModules.EvaluateModule(ASource, ASpecifier);
+      DrainMicrotasks;
+    finally
+      FVM.EndExecutionBudget;
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        SetLastError(E.Value.ToString)
+      else
+        SetLastError(UnicodeString(E.Message));
+      FVM.ExceptionActive := False;
+      raise;
+    end;
+    on E: Exception do
+    begin
+      SetLastError(UnicodeString(E.Message));
+      raise;
+    end;
   end;
 end;
 

@@ -2,8 +2,12 @@ unit jscompiler;
 {$mode objfpc}{$H+}
 
 { jscompiler — компилятор AST в байт-код. / Compiler from AST to bytecode.
-  Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM.
-  EN: Purpose: walks TJSProgram/TJSNode and generates TJSFunctionProto for the VM.
+  Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM;
+  module goal пропускает top-level lexical scope, экспортирует function-init
+  metadata и поддерживает block function hoisting.
+  EN: Purpose: walks TJSProgram/TJSNode and generates TJSFunctionProto for the
+  VM; the module goal skips the top-level lexical scope, records function-init
+  metadata, and handles block function hoisting.
   Устройство: эмитит инструкции через TJSChunk, интернирует имена в
   TJSHeap.Names и кладёт NameId в ckName; собирает hoisting var/function,
   патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
@@ -93,6 +97,7 @@ type
     FArgumentsOwner: TJSFunctionProto;
     FSlotNames: TJSNameList;
     FEnableLocalSlots: Boolean;
+    FIsModule: Boolean;
     FCompletionStoreSlot: Boolean;
     FCompletionEmitted: Boolean;
     FSourceName: UnicodeString;
@@ -113,6 +118,10 @@ type
     function AddName(const AName: UnicodeString): Integer;
     function AddValue(AValue: TJSValue): Integer;
     procedure CollectHoists(ANode: TJSNode; ANames: TList; AFuncs: TList);
+    procedure CollectTopLevelFunctions(ABody: TJSNodeList; AFuncs: TList);
+    procedure CollectDirectFunctions(ABody: TJSNodeList; AFuncs: TList);
+    function HasDirectFunctions(ABody: TJSNodeList): Boolean;
+    procedure EmitDirectFunctionHoists(ABody: TJSNodeList);
     procedure CollectPatternNames(ANode: TJSNode; ANames: TJSNameList;
       AIsConst: Boolean);
     procedure PushPrivateClass(ANode: TJSClassNode);
@@ -131,6 +140,7 @@ type
     procedure EmitFunctionHoists(ABody: TJSNodeList);
     procedure CompileStatements(ABody: TJSNodeList);
     procedure CompileStatement(ANode: TJSNode);
+    procedure CompileExportDeclaration(ANode: TJSExportDeclaration);
     procedure CollectLexicalDecls(ABody: TJSNodeList; ANames: TJSNameList);
     function BeginLexicalScope(ABody: TJSNodeList): Boolean;
     procedure EndLexicalScope(AUsed: Boolean);
@@ -196,11 +206,12 @@ type
     function MapCompoundOp(const AOp: UnicodeString): TJSOPCode;
   public
     constructor Create(AHeap: TJSHeap; const ASourceName: UnicodeString;
-      AEnableLocalSlots: Boolean = True);
+      AEnableLocalSlots: Boolean = True; AIsModule: Boolean = False);
     destructor Destroy; override;
     procedure ImportPrivateMappings(ASources, ATargets: TJSStringList);
     procedure ExportPrivateState;
     function CompileProgram(AProgram: TJSProgram): TJSFunctionProto;
+    function CompileModule(AProgram: TJSProgram): TJSFunctionProto;
   end;
 
 implementation
@@ -317,7 +328,7 @@ begin
 end;
 
 constructor TJSCompiler.Create(AHeap: TJSHeap; const ASourceName: UnicodeString;
-  AEnableLocalSlots: Boolean);
+  AEnableLocalSlots: Boolean; AIsModule: Boolean = False);
 begin
   inherited Create;
   FHeap := AHeap;
@@ -325,6 +336,7 @@ begin
   FArgumentsOwner := nil;
   FSlotNames := TJSNameList.Create;
   FEnableLocalSlots := AEnableLocalSlots;
+  FIsModule := AIsModule;
   FCompletionStoreSlot := False;
   FCompletionEmitted := False;
   FSourceName := ASourceName;
@@ -503,7 +515,12 @@ begin
         Fn := TJSFunctionNode(ANode);
         if Fn.IsDeclaration then
         begin
-          TJSNameList(ANames).AddUnique(Fn.Name);
+          // В module goal функции создаются module instantiation-ом; в
+          // variable environment они не попадают.
+          // EN: In module goal functions are created by module instantiation;
+          // they do not enter the variable environment.
+          if not FIsModule then
+            TJSNameList(ANames).AddUnique(Fn.Name);
           AFuncs.Add(Pointer(Fn));
         end;
       end;
@@ -554,6 +571,10 @@ begin
       end;
     nkLabeled:
       Self.CollectHoists(TJSLabeledStatement(ANode).Body, ANames, AFuncs);
+    nkExportNamed, nkExportDefault:
+      if TJSExportDeclaration(ANode).Declaration <> nil then
+        Self.CollectHoists(TJSExportDeclaration(ANode).Declaration,
+          ANames, AFuncs);
   end;
 end;
 
@@ -660,6 +681,10 @@ begin
         Self.NodeHasDynamicScope(TJSTryStatement(ANode).FinallyBlock);
     nkLabeled:
       Result := Self.NodeHasDynamicScope(TJSLabeledStatement(ANode).Body);
+    nkExportNamed, nkExportDefault:
+      Result := Self.NodeHasDynamicScope(TJSExportDeclaration(ANode).Declaration) or
+        ((TJSExportDeclaration(ANode).DefaultExpr <> nil) and
+         Self.NodeHasDynamicScope(TJSExportDeclaration(ANode).DefaultExpr));
     nkClass:
       begin
         Cl := TJSClassNode(ANode);
@@ -874,6 +899,10 @@ begin
         Self.ListAllowsLocalSlots(TJSSwitchCase(ANode).Statements);
     nkLabeled:
       Result := Self.NodeAllowsLocalSlots(TJSLabeledStatement(ANode).Body);
+    nkExportNamed, nkExportDefault:
+      Result := Self.NodeAllowsLocalSlots(TJSExportDeclaration(ANode).Declaration) and
+        ((TJSExportDeclaration(ANode).DefaultExpr = nil) or
+         Self.NodeAllowsLocalSlots(TJSExportDeclaration(ANode).DefaultExpr));
     nkProperty:
       begin
         P := TJSPropertyNode(ANode);
@@ -1307,6 +1336,81 @@ begin
   end;
 end;
 
+// Только direct top-level function declarations (включая export-обёртки).
+// Block-level functions в module goal остаются блочными.
+// EN: Only direct top-level function declarations (including export wrappers).
+// Block-level functions remain block-scoped in the module goal.
+procedure TJSCompiler.CollectTopLevelFunctions(ABody: TJSNodeList;
+  AFuncs: TList);
+var
+  I: Integer;
+  N: TJSNode;
+begin
+  for I := 0 to ABody.Count - 1 do
+  begin
+    N := ABody.NodeAt(I);
+    if (N.Kind = nkFunction) and TJSFunctionNode(N).IsDeclaration then
+      AFuncs.Add(Pointer(N))
+    else if (N.Kind in [nkExportNamed, nkExportDefault]) and
+      (TJSExportDeclaration(N).Declaration <> nil) and
+      (TJSExportDeclaration(N).Declaration.Kind = nkFunction) and
+      TJSFunctionNode(TJSExportDeclaration(N).Declaration).IsDeclaration then
+      AFuncs.Add(Pointer(TJSExportDeclaration(N).Declaration));
+  end;
+end;
+
+// Прямые function declarations блока; для module goal блок получает
+// собственный function-hoisting, а не module-wide.
+// EN: Direct block function declarations; module goal blocks get their own
+// function hoisting instead of module-wide hoisting.
+procedure TJSCompiler.CollectDirectFunctions(ABody: TJSNodeList; AFuncs: TList);
+var
+  I: Integer;
+begin
+  for I := 0 to ABody.Count - 1 do
+    if (ABody.NodeAt(I).Kind = nkFunction) and
+      TJSFunctionNode(ABody.NodeAt(I)).IsDeclaration then
+      AFuncs.Add(Pointer(ABody.NodeAt(I)));
+end;
+
+function TJSCompiler.HasDirectFunctions(ABody: TJSNodeList): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to ABody.Count - 1 do
+    if (ABody.NodeAt(I).Kind = nkFunction) and
+      TJSFunctionNode(ABody.NodeAt(I)).IsDeclaration then
+      Exit(True);
+  Result := False;
+end;
+
+// Block function hoisting для module goal (в текущем block env).
+// EN: Block function hoisting for the module goal (in the current block env).
+procedure TJSCompiler.EmitDirectFunctionHoists(ABody: TJSNodeList);
+var
+  Funcs: TList;
+  I, Idx: Integer;
+  Fn: TJSFunctionNode;
+  Proto: TJSFunctionProto;
+begin
+  Funcs := TList.Create;
+  try
+    CollectDirectFunctions(ABody, Funcs);
+    for I := 0 to Funcs.Count - 1 do
+    begin
+      Fn := TJSFunctionNode(Funcs[I]);
+      Emit(opDeclareVar, AddName(Fn.Name));
+      Proto := Self.CompileFunctionNode(Fn);
+      Idx := FProto.Chunk.AddFunction(Proto);
+      Emit(opNewClosure, Idx);
+      Emit(opStoreName, AddName(Fn.Name));
+      Emit(opPop);
+    end;
+  finally
+    Funcs.Free;
+  end;
+end;
+
 procedure TJSCompiler.EmitFunctionHoists(ABody: TJSNodeList);
 var
   Names: TJSNameList;
@@ -1320,8 +1424,11 @@ begin
   Names := TJSNameList.Create;
   Funcs := TList.Create;
   try
-    for I := 0 to ABody.Count - 1 do
-      Self.CollectHoists(ABody.NodeAt(I), Names, Funcs);
+    if FIsModule then
+      CollectTopLevelFunctions(ABody, Funcs)
+    else
+      for I := 0 to ABody.Count - 1 do
+        Self.CollectHoists(ABody.NodeAt(I), Names, Funcs);
     // Hoisted closures создаются уже внутри lexical scope, чтобы захватить
     // top-level/block let/const.
     // EN: Hoisted closures are created inside the lexical scope to capture
@@ -1331,9 +1438,15 @@ begin
       Fn := TJSFunctionNode(Funcs[I]);
       Proto := Self.CompileFunctionNode(Fn);
       Idx := FProto.Chunk.AddFunction(Proto);
-      Emit(opNewClosure, Idx);
-      Emit(opStoreName, AddName(Fn.Name));
-      Emit(opPop);
+      if FIsModule then
+        FProto.ModuleFunctionInits.AddInit(TJSModuleFunctionInit.Create(
+          Fn.Name, FHeap.Names.InternName(Fn.Name), Idx))
+      else
+      begin
+        Emit(opNewClosure, Idx);
+        Emit(opStoreName, AddName(Fn.Name));
+        Emit(opPop);
+      end;
     end;
   finally
     for I := 0 to Names.Count - 1 do
@@ -1363,12 +1476,20 @@ var
   UsedScope: Boolean;
 begin
   FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
+  FProto.IsModule := FIsModule;
   FProto.HasDynamicScope := Self.ListHasDynamicScope(AProgram.Body);
   FHeap.NoteAllocation;
   FProto.SourceName := FSourceName;
   FProto.Chunk.MarkLine(0, 1, 1);
   Self.EmitVarDeclarations(AProgram.Body);
-  UsedScope := Self.BeginLexicalScope(AProgram.Body);
+  // Module top-level bindings уже созданы на instantiation; отдельный
+  // lexical scope здесь сломал бы live bindings экспортов.
+  // EN: Module top-level bindings are already created at instantiation; a
+  // separate lexical scope here would break live export bindings.
+  if FIsModule then
+    UsedScope := False
+  else
+    UsedScope := Self.BeginLexicalScope(AProgram.Body);
   Self.EmitFunctionHoists(AProgram.Body);
   if (AProgram.Body.Count > 0) and
     (AProgram.Body.NodeAt(AProgram.Body.Count - 1).Kind = nkExpressionStatement) then
@@ -1390,6 +1511,16 @@ begin
   end;
   Result := FProto;
   FProto := nil;
+end;
+
+// Module goal компилируется тем же путём, но без top-level lexical scope:
+// bindings создаёт module instantiation, а не prologue выполнения.
+// EN: The module goal uses the same pipeline without a top-level lexical
+// scope: module instantiation creates bindings, not the execution prologue.
+function TJSCompiler.CompileModule(AProgram: TJSProgram): TJSFunctionProto;
+begin
+  FIsModule := True;
+  Result := CompileProgram(AProgram);
 end;
 
 // Компилирует тело функции в отдельный TJSFunctionProto. Вложенные
@@ -1648,6 +1779,21 @@ begin
   end;
 end;
 
+// export-обёртка не создаёт runtime-кода, кроме вычисления default expression;
+// объявления внутри неё компилируются обычным путём.
+// EN: An export wrapper emits no runtime code except for evaluating a default
+// expression; declarations inside are compiled normally.
+procedure TJSCompiler.CompileExportDeclaration(ANode: TJSExportDeclaration);
+begin
+  if ANode.Declaration <> nil then
+    Self.CompileStatement(ANode.Declaration)
+  else if ANode.DefaultExpr <> nil then
+  begin
+    Self.CompileExpression(ANode.DefaultExpr);
+    Emit(opInitializeName, AddName('*default*'));
+  end;
+end;
+
 procedure TJSCompiler.CompileStatement(ANode: TJSNode);
 var
   Decl: TJSVariableDeclarator;
@@ -1661,6 +1807,15 @@ begin
     nkBlock:
       begin
         UsedScope := BeginLexicalScope(TJSBlockStatement(ANode).Body);
+        if FIsModule and (not UsedScope) and
+          HasDirectFunctions(TJSBlockStatement(ANode).Body) then
+        begin
+          Emit(opPushLexScope);
+          Inc(FScopeDepth);
+          UsedScope := True;
+        end;
+        if FIsModule then
+          Self.EmitDirectFunctionHoists(TJSBlockStatement(ANode).Body);
         Self.CompileStatements(TJSBlockStatement(ANode).Body);
         EndLexicalScope(UsedScope);
       end;
@@ -1812,6 +1967,10 @@ begin
       end;
     nkFunction:
       ;
+    nkImportDeclaration, nkExportAll:
+      ;
+    nkExportNamed, nkExportDefault:
+      Self.CompileExportDeclaration(TJSExportDeclaration(ANode));
     nkDebugger:
       ;
     nkTry:

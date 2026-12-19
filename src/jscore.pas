@@ -479,6 +479,13 @@ type
     Mutable: Boolean;
     Initialized: Boolean;
     Deletable: Boolean;
+    // Import binding — неизменяемый alias на binding экспортёра. AliasEnv
+    // держит окружение цели для GC; само значение читается из Target.
+    // EN: Import binding is an immutable alias of the exporter binding.
+    // AliasEnv keeps the target environment alive for GC.
+    AliasBinding: TJSBinding;
+    AliasEnv: TJSEnv;
+    function Deref: TJSBinding;
     constructor Create(const AName: UnicodeString; ANameId: Integer;
       AValue: TJSValue; AMutable, AInitialized, ADeletable: Boolean);
   end;
@@ -540,6 +547,7 @@ type
       AStrict: Boolean);
     function DeleteBinding(const AName: UnicodeString): Boolean;
     function DeleteBindingId(AId: Integer): Boolean;
+    function ObjectHasBinding(const AName: UnicodeString): Boolean;
     function CreateMutableBinding(const AName: UnicodeString;
       ADeletable: Boolean): TJSBinding;
     function CreateMutableBindingId(AId: Integer;
@@ -3298,6 +3306,27 @@ begin
   Mutable := AMutable;
   Initialized := AInitialized;
   Deletable := ADeletable;
+  AliasBinding := nil;
+  AliasEnv := nil;
+end;
+
+// Alias-цепочка не должна быть циклической; предел защищает от повреждённого
+// состояния и даёт понятную внутреннюю ошибку вместо зависания.
+// EN: Alias chains must not be cyclic; the limit guards against corrupted
+// state and gives an internal error instead of hanging.
+function TJSBinding.Deref: TJSBinding;
+var
+  I: Integer;
+begin
+  Result := Self;
+  I := 0;
+  while Result.AliasBinding <> nil do
+  begin
+    Inc(I);
+    if I > 1024 then
+      raise EJSInternalError.Create('binding alias cycle');
+    Result := Result.AliasBinding;
+  end;
 end;
 
 constructor TJSBindingList.Create;
@@ -3494,9 +3523,38 @@ begin
   for I := 0 to FBindings.Count - 1 do
   begin
     B := FBindings.BindingAt(I);
+    if B.AliasEnv <> nil then
+      AHeap.MarkEnv(B.AliasEnv);
     if B.Value <> nil then
       AHeap.MarkValue(B.Value);
   end;
+end;
+
+// Object environment binding с учётом Symbol.unscopables (with).
+// EN: Object-environment binding lookup honoring Symbol.unscopables (with).
+function TJSEnv.ObjectHasBinding(const AName: UnicodeString): Boolean;
+var
+  U, Blocked: TJSValue;
+begin
+  if (FObject = nil) or (not FObject.HasProperty(AName)) then
+    Exit(False);
+  // @@unscopables относится к object environment для with; global env не
+  // должен платить за дополнительный Get на каждом разрешении имени.
+  // EN: @@unscopables belongs to the with object environment; the global env
+  // must not pay an extra Get on every name resolution.
+  if FKind <> jekObject then
+    Exit(True);
+  if (FHeap <> nil) and (FHeap.SymbolUnscopables <> nil) then
+  begin
+    U := FObject.Get(FHeap.SymbolUnscopables.StringValue);
+    if U.IsObject then
+    begin
+      Blocked := TJSObject(U).Get(AName);
+      if Blocked.ToBoolean then
+        Exit(False);
+    end;
+  end;
+  Result := True;
 end;
 
 function TJSEnv.HasOwnBindingId(AId: Integer): Boolean;
@@ -3506,7 +3564,7 @@ begin
   if FObject <> nil then
   begin
     Name := FHeap.Names.NameForId(AId);
-    if FObject.HasProperty(Name) then
+    if ObjectHasBinding(Name) then
       Exit(True);
   end;
   Result := FBindings.FindById(AId) <> nil;
@@ -3547,7 +3605,7 @@ begin
     if E.FObject <> nil then
     begin
       Name := E.FHeap.Names.NameForId(AId);
-      if E.FObject.HasProperty(Name) then
+      if E.ObjectHasBinding(Name) then
         Exit(E);
     end;
     B := E.FBindings.FindById(AId);
@@ -3592,6 +3650,7 @@ begin
   end;
   if B <> nil then
   begin
+    B := B.Deref;
     if not B.Initialized then
     begin
       Name := FHeap.Names.NameForId(AId);
@@ -3631,6 +3690,8 @@ begin
       Exit(FObject.Get(Name));
   end;
   B := FBindings.FindById(AId);
+  if B <> nil then
+    B := B.Deref;
   if (B = nil) or (not B.Initialized) then
   begin
     Name := FHeap.Names.NameForId(AId);
@@ -3665,6 +3726,8 @@ begin
     raise EJSThrow.Create('ReferenceError: ' + AnsiString(Name) +
       ' is not defined', nil, 0, 0);
   end;
+  if B.AliasBinding <> nil then
+    raise EJSThrow.Create('TypeError: assignment to import binding', nil, 0, 0);
   if not B.Initialized then
   begin
     Name := FHeap.Names.NameForId(AId);
@@ -3710,6 +3773,8 @@ begin
   end;
   if B <> nil then
   begin
+    if B.AliasBinding <> nil then
+      raise EJSThrow.Create('TypeError: assignment to import binding', nil, 0, 0);
     if not B.Initialized then
     begin
       Name := FHeap.Names.NameForId(AId);
@@ -3811,6 +3876,8 @@ begin
     raise EJSInternalError.Create('InitializeBinding: binding not found');
   if B = nil then
     raise EJSInternalError.Create('InitializeBinding: not a lexical binding');
+  if B.AliasBinding <> nil then
+    raise EJSInternalError.Create('InitializeBinding: import binding');
   B.Value := AValue;
   B.Initialized := True;
 end;

@@ -1,0 +1,1567 @@
+unit jsmodules;
+{$mode objfpc}{$H+}
+
+{ jsmodules — ES2015 modules (MOD-1/MOD-2).
+  Назначение: module goal parse/compile, module records, статические
+  import/export, live bindings, линковка с циклами, per-engine кэш,
+  module namespace и host-loader callbacks.
+  Устройство: TJSModuleManager загружает граф через TJSModuleHost, создаёт
+  TJSModuleRecord/TJSEnv для каждого модуля, инстанцирует top-level bindings
+  (var/function/let/const/class) и разрешает импорты/экспорты по module
+  semantics. Импортируемые имена — неизменяемые alias-ы на bindings
+  экспортёра; namespace читает их значения live. Top-level module code
+  исполняется в declarative env с outer = global env, `this` = undefined.
+  Связи: использует jsparser/jscompiler/jsvm/jscore; вызывается из jsengine.
+  EN: jsmodules — ES2015 modules (MOD-1/MOD-2).
+  Purpose: module-goal parsing/compilation, module records, static
+  import/export, live bindings, cyclic linking, per-engine cache, module
+  namespaces and host loader callbacks.
+  Design: TJSModuleManager loads the graph through TJSModuleHost, creates a
+  TJSModuleRecord/TJSEnv per module, instantiates top-level bindings
+  (var/function/let/const/class), and resolves imports/exports by module
+  semantics. Imported names are immutable aliases of exporter bindings;
+  namespaces read those values live. Top-level module code runs in a
+  declarative env with the global env as outer and `this` = undefined.
+  Links: uses jsparser/jscompiler/jsvm/jscore; called from jsengine. }
+
+interface
+
+uses
+  SysUtils, Classes, jscore, jsast, jsparser, jscompiler, jsopcode, jsvm;
+
+type
+  TJSModuleRecord = class;
+  TJSModuleRecordList = class;
+  TJSModuleNamespace = class;
+
+  TJSModuleStatus = (jmsLoaded, jmsInstantiating, jmsResolving, jmsEvaluating,
+    jmsEvaluated, jmsErrored);
+
+  // Хост задаёт политику путей и загрузку исходников. Resolve может вернуть
+  // пустую строку, Load — AFound=False; это link-time ошибки.
+  // EN: Host owns path policy and source loading. Resolve may return an empty
+  // string, Load may set AFound=False; both are link-time errors.
+  TJSModuleHost = class
+  public
+    function Resolve(const ASpecifier, AReferrer: UnicodeString): UnicodeString;
+      virtual;
+    function Load(const ASpecifier: UnicodeString;
+      out AFound: Boolean): UnicodeString; virtual; abstract;
+  end;
+
+  TJSModuleNameList = class(TList)
+  public
+    destructor Destroy; override;
+    function NameAt(AIndex: Integer): UnicodeString;
+    function AddName(const AName: UnicodeString): Integer;
+    function HasName(const AName: UnicodeString): Boolean;
+    procedure Clear; override;
+    procedure Sort;
+  end;
+
+  TJSModuleBindingInfo = class
+  public
+    Name: UnicodeString;
+    NameId: Integer;
+    IsVar: Boolean;
+    IsFunction: Boolean;
+    IsConst: Boolean;
+    IsImport: Boolean;
+    IsDefaultExpr: Boolean;
+    constructor Create(const AName: UnicodeString; ANameId: Integer;
+      AIsVar, AIsFunction, AIsConst, AIsImport, AIsDefaultExpr: Boolean);
+  end;
+
+  TJSModuleBindingInfoList = class(TList)
+  public
+    destructor Destroy; override;
+    function InfoAt(AIndex: Integer): TJSModuleBindingInfo;
+    function Find(const AName: UnicodeString): TJSModuleBindingInfo;
+    procedure AddInfo(AInfo: TJSModuleBindingInfo);
+  end;
+
+  TJSModuleImportEntry = class
+  public
+    ModuleSpecifier: UnicodeString;
+    ImportName: UnicodeString;
+    LocalName: UnicodeString;
+    LocalNameId: Integer;
+    TargetModule: TJSModuleRecord;
+    TargetBinding: TJSBinding;
+    TargetEnv: TJSEnv;
+    constructor Create(const AModuleSpecifier, AImportName,
+      ALocalName: UnicodeString; ALocalNameId: Integer);
+  end;
+
+  TJSModuleImportList = class(TList)
+  public
+    destructor Destroy; override;
+    function EntryAt(AIndex: Integer): TJSModuleImportEntry;
+    procedure AddEntry(AEntry: TJSModuleImportEntry);
+  end;
+
+  TJSModuleExportEntry = class
+  public
+    ExportName: UnicodeString;
+    LocalName: UnicodeString;
+    ModuleSpecifier: UnicodeString;
+    ImportName: UnicodeString;
+    IsStar: Boolean;
+    TargetModule: TJSModuleRecord;
+    Binding: TJSBinding;
+    BindingEnv: TJSEnv;
+    constructor Create(const AExportName, ALocalName, AModuleSpecifier,
+      AImportName: UnicodeString; AIsStar: Boolean);
+  end;
+
+  TJSModuleExportList = class(TList)
+  public
+    destructor Destroy; override;
+    function EntryAt(AIndex: Integer): TJSModuleExportEntry;
+    function Find(const AExportName: UnicodeString): TJSModuleExportEntry;
+    procedure AddEntry(AEntry: TJSModuleExportEntry);
+  end;
+
+  TJSModuleRecord = class
+  public
+    Specifier: UnicodeString;
+    Source: UnicodeString;
+    Proto: TJSFunctionProto;
+    Env: TJSEnv;
+    Namespace: TJSModuleNamespace;
+    Bindings: TJSModuleBindingInfoList;
+    Imports: TJSModuleImportList;
+    ExportEntries: TJSModuleExportList;
+    Requested: TJSModuleNameList;
+    Dependencies: TJSModuleRecordList;
+    Status: TJSModuleStatus;
+    ErrorText: UnicodeString;
+    Instantiated: Boolean;
+    Resolved: Boolean;
+    constructor Create(const ASpecifier: UnicodeString);
+    destructor Destroy; override;
+    function FindBindingInfo(const AName: UnicodeString): TJSModuleBindingInfo;
+    function FindLocalBinding(const AName: UnicodeString): TJSBinding;
+    function FindImport(const ALocalName: UnicodeString): TJSModuleImportEntry;
+  end;
+
+  TJSModuleRecordList = class(TList)
+  public
+    function RecordAt(AIndex: Integer): TJSModuleRecord;
+    function Find(const ASpecifier: UnicodeString): TJSModuleRecord;
+    procedure AddRecord(ARecord: TJSModuleRecord);
+  end;
+
+  TJSModuleNamespaceEntry = class
+  public
+    Name: UnicodeString;
+    Binding: TJSBinding;
+    BindingEnv: TJSEnv;
+    constructor Create(const AName: UnicodeString; ABinding: TJSBinding;
+      ABindingEnv: TJSEnv);
+  end;
+
+  TJSModuleNamespaceEntryList = class(TList)
+  public
+    destructor Destroy; override;
+    function EntryAt(AIndex: Integer): TJSModuleNamespaceEntry;
+    function Find(const AName: UnicodeString): TJSModuleNamespaceEntry;
+    procedure AddEntry(AEntry: TJSModuleNamespaceEntry);
+  end;
+
+  // Namespace exotic object: null-prototype, non-configurable enumerable
+  // export properties, live values from bindings, no writes/redefinitions.
+  // EN: Namespace exotic object: null-prototype, non-configurable enumerable
+  // export properties, live values from bindings, no writes/redefinitions.
+  TJSModuleNamespace = class(TJSObject)
+  private
+    FEntries: TJSModuleNamespaceEntryList;
+    function ReadEntry(AEntry: TJSModuleNamespaceEntry): TJSValue;
+    procedure RefreshProperty(AEntry: TJSModuleNamespaceEntry);
+  public
+    constructor Create(AHeap: TJSHeap);
+    destructor Destroy; override;
+    procedure AddEntry(const AName: UnicodeString; ABinding: TJSBinding;
+      ABindingEnv: TJSEnv);
+    procedure Seal;
+    function Get(const AName: UnicodeString): TJSValue; override;
+    function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
+    procedure Put(const AName: UnicodeString; AValue: TJSValue;
+      AThrow: Boolean); override;
+    function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
+      AWritable, AEnumerable, AConfigurable: Boolean): Boolean; override;
+    function DefineAccessorProperty(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AEnumerable,
+      AConfigurable: Boolean): Boolean; override;
+    function DeleteProperty(const AName: UnicodeString;
+      AThrow: Boolean): Boolean; override;
+    function VisiblePrototype: TJSObject; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSModuleManager = class
+  private
+    FHeap: TJSHeap;
+    FVM: TJSVM;
+    FGlobalEnv: TJSEnv;
+    FHost: TJSModuleHost;
+    FModules: TJSModuleRecordList;
+    function FindModule(const ASpecifier: UnicodeString): TJSModuleRecord;
+    function CreateRecord(const ASpecifier, ASource: UnicodeString):
+      TJSModuleRecord;
+    procedure LoadDependencies(ARecord: TJSModuleRecord);
+    procedure AddRequest(ARecord: TJSModuleRecord;
+      const ASpecifier: UnicodeString);
+    procedure AddBinding(ARecord: TJSModuleRecord; const AName: UnicodeString;
+      AIsVar, AIsFunction, AIsConst, AIsImport, AIsDefaultExpr: Boolean;
+      ALine, AColumn: Integer);
+    procedure AddExport(ARecord: TJSModuleRecord;
+      const AExportName, ALocalName, AModuleSpecifier,
+      AImportName: UnicodeString; AIsStar: Boolean);
+    procedure CollectPattern(ARecord: TJSModuleRecord; ANode: TJSNode;
+      AIsVar, AIsFunction, AIsConst, AIsImport, AIsDefaultExpr: Boolean;
+      ALine, AColumn: Integer);
+    procedure CollectVarHoists(ARecord: TJSModuleRecord; ANode: TJSNode);
+    procedure CollectTopLevel(ARecord: TJSModuleRecord; ANode: TJSNode);
+    procedure CollectDeclNames(ANode: TJSNode; ANames: TJSModuleNameList);
+    procedure CollectMetadata(ARecord: TJSModuleRecord; AProgram: TJSProgram);
+    procedure InstantiateRecord(ARecord: TJSModuleRecord);
+    procedure ResolveRecord(ARecord: TJSModuleRecord);
+    function ResolveExport(ARecord: TJSModuleRecord;
+      const AName: UnicodeString; ASeen: TJSModuleNameList):
+      TJSModuleExportEntry;
+    procedure GetExportedNames(ARecord: TJSModuleRecord;
+      ANames, ASeen: TJSModuleNameList);
+    procedure BuildNamespace(ARecord: TJSModuleRecord);
+    procedure PrepareAll;
+    procedure EvaluateRecord(ARecord: TJSModuleRecord);
+    function ModuleError(const AMessage: UnicodeString;
+      const ASpecifier: UnicodeString): EJSThrow;
+  public
+    constructor Create(AHeap: TJSHeap; AVM: TJSVM; AGlobalEnv: TJSEnv;
+      AHost: TJSModuleHost);
+    destructor Destroy; override;
+    function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+    procedure MarkRoots(AHeap: TJSHeap);
+  end;
+
+implementation
+
+// Module errors are visible to JS/host as SyntaxError/TypeError and must have a
+// non-nil value for EJSThrow's LastError path.
+// EN: Module errors are visible to JS/host as SyntaxError/TypeError.
+function TJSModuleManager.ModuleError(const AMessage: UnicodeString;
+  const ASpecifier: UnicodeString): EJSThrow;
+begin
+  Result := EJSThrow.Create('SyntaxError: ' + AnsiString(AMessage), nil, 0, 0);
+end;
+
+function TJSModuleHost.Resolve(const ASpecifier, AReferrer: UnicodeString):
+  UnicodeString;
+begin
+  Result := ASpecifier;
+end;
+
+destructor TJSModuleNameList.Destroy;
+begin
+  Clear;
+  inherited Destroy;
+end;
+
+function TJSModuleNameList.NameAt(AIndex: Integer): UnicodeString;
+begin
+  Result := TJSStringEntry(List^[AIndex]).Name;
+end;
+
+function TJSModuleNameList.HasName(const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if TJSStringEntry(List^[I]).Name = AName then
+      Exit(True);
+  Result := False;
+end;
+
+function TJSModuleNameList.AddName(const AName: UnicodeString): Integer;
+var
+  E: TJSStringEntry;
+begin
+  if HasName(AName) then
+    Exit(-1);
+  E := TJSStringEntry.Create;
+  E.Name := AName;
+  Result := inherited Add(Pointer(E));
+end;
+
+// Небольшие списки экспортов; сортировка вставками сохраняет стабильный
+// порядок namespace-ключей без внешних зависимостей.
+// EN: Small export lists; insertion sort gives stable namespace key order.
+procedure TJSModuleNameList.Clear;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TJSStringEntry(Items[I]).Free;
+  inherited Clear;
+end;
+
+procedure TJSModuleNameList.Sort;
+var
+  I, J: Integer;
+  Cur: TJSStringEntry;
+begin
+  for I := 1 to Count - 1 do
+  begin
+    Cur := TJSStringEntry(List^[I]);
+    J := I - 1;
+    while (J >= 0) and (TJSStringEntry(List^[J]).Name > Cur.Name) do
+    begin
+      List^[J + 1] := List^[J];
+      Dec(J);
+    end;
+    List^[J + 1] := Cur;
+  end;
+end;
+
+constructor TJSModuleBindingInfo.Create(const AName: UnicodeString;
+  ANameId: Integer; AIsVar, AIsFunction, AIsConst, AIsImport,
+  AIsDefaultExpr: Boolean);
+begin
+  inherited Create;
+  Name := AName;
+  NameId := ANameId;
+  IsVar := AIsVar;
+  IsFunction := AIsFunction;
+  IsConst := AIsConst;
+  IsImport := AIsImport;
+  IsDefaultExpr := AIsDefaultExpr;
+end;
+
+destructor TJSModuleBindingInfoList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    InfoAt(I).Free;
+  inherited Destroy;
+end;
+
+function TJSModuleBindingInfoList.InfoAt(AIndex: Integer): TJSModuleBindingInfo;
+begin
+  Result := TJSModuleBindingInfo(List^[AIndex]);
+end;
+
+function TJSModuleBindingInfoList.Find(const AName: UnicodeString):
+  TJSModuleBindingInfo;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if InfoAt(I).Name = AName then
+      Exit(InfoAt(I));
+  Result := nil;
+end;
+
+procedure TJSModuleBindingInfoList.AddInfo(AInfo: TJSModuleBindingInfo);
+begin
+  inherited Add(Pointer(AInfo));
+end;
+
+constructor TJSModuleImportEntry.Create(const AModuleSpecifier, AImportName,
+  ALocalName: UnicodeString; ALocalNameId: Integer);
+begin
+  inherited Create;
+  ModuleSpecifier := AModuleSpecifier;
+  ImportName := AImportName;
+  LocalName := ALocalName;
+  LocalNameId := ALocalNameId;
+  TargetModule := nil;
+  TargetBinding := nil;
+  TargetEnv := nil;
+end;
+
+destructor TJSModuleImportList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    EntryAt(I).Free;
+  inherited Destroy;
+end;
+
+function TJSModuleImportList.EntryAt(AIndex: Integer): TJSModuleImportEntry;
+begin
+  Result := TJSModuleImportEntry(List^[AIndex]);
+end;
+
+procedure TJSModuleImportList.AddEntry(AEntry: TJSModuleImportEntry);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
+constructor TJSModuleExportEntry.Create(const AExportName, ALocalName,
+  AModuleSpecifier, AImportName: UnicodeString; AIsStar: Boolean);
+begin
+  inherited Create;
+  ExportName := AExportName;
+  LocalName := ALocalName;
+  ModuleSpecifier := AModuleSpecifier;
+  ImportName := AImportName;
+  IsStar := AIsStar;
+  TargetModule := nil;
+  Binding := nil;
+  BindingEnv := nil;
+end;
+
+destructor TJSModuleExportList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    EntryAt(I).Free;
+  inherited Destroy;
+end;
+
+function TJSModuleExportList.EntryAt(AIndex: Integer): TJSModuleExportEntry;
+begin
+  Result := TJSModuleExportEntry(List^[AIndex]);
+end;
+
+function TJSModuleExportList.Find(const AExportName: UnicodeString):
+  TJSModuleExportEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if (not EntryAt(I).IsStar) and (EntryAt(I).ExportName = AExportName) then
+      Exit(EntryAt(I));
+  Result := nil;
+end;
+
+procedure TJSModuleExportList.AddEntry(AEntry: TJSModuleExportEntry);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
+constructor TJSModuleRecord.Create(const ASpecifier: UnicodeString);
+begin
+  inherited Create;
+  Specifier := ASpecifier;
+  Source := '';
+  Proto := nil;
+  Env := nil;
+  Namespace := nil;
+  Bindings := TJSModuleBindingInfoList.Create;
+  Imports := TJSModuleImportList.Create;
+  ExportEntries := TJSModuleExportList.Create;
+  Requested := TJSModuleNameList.Create;
+  Dependencies := TJSModuleRecordList.Create;
+  Status := jmsLoaded;
+  ErrorText := '';
+  Instantiated := False;
+  Resolved := False;
+end;
+
+destructor TJSModuleRecord.Destroy;
+begin
+  if Proto <> nil then
+    Proto.Release;
+  Bindings.Free;
+  Imports.Free;
+  ExportEntries.Free;
+  Requested.Free;
+  Dependencies.Free;
+  inherited Destroy;
+end;
+
+function TJSModuleRecord.FindBindingInfo(const AName: UnicodeString):
+  TJSModuleBindingInfo;
+begin
+  Result := Bindings.Find(AName);
+end;
+
+function TJSModuleRecord.FindLocalBinding(const AName: UnicodeString): TJSBinding;
+var
+  I: Integer;
+begin
+  if Env = nil then
+    Exit(nil);
+  for I := 0 to Env.BindingCount - 1 do
+    if Env.BindingAt(I).Name = AName then
+      Exit(Env.BindingAt(I));
+  Result := nil;
+end;
+
+function TJSModuleRecord.FindImport(const ALocalName: UnicodeString):
+  TJSModuleImportEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to Imports.Count - 1 do
+    if Imports.EntryAt(I).LocalName = ALocalName then
+      Exit(Imports.EntryAt(I));
+  Result := nil;
+end;
+
+function TJSModuleRecordList.RecordAt(AIndex: Integer): TJSModuleRecord;
+begin
+  Result := TJSModuleRecord(List^[AIndex]);
+end;
+
+function TJSModuleRecordList.Find(const ASpecifier: UnicodeString):
+  TJSModuleRecord;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if RecordAt(I).Specifier = ASpecifier then
+      Exit(RecordAt(I));
+  Result := nil;
+end;
+
+procedure TJSModuleRecordList.AddRecord(ARecord: TJSModuleRecord);
+begin
+  inherited Add(Pointer(ARecord));
+end;
+
+constructor TJSModuleNamespaceEntry.Create(const AName: UnicodeString;
+  ABinding: TJSBinding; ABindingEnv: TJSEnv);
+begin
+  inherited Create;
+  Name := AName;
+  Binding := ABinding;
+  BindingEnv := ABindingEnv;
+end;
+
+destructor TJSModuleNamespaceEntryList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    EntryAt(I).Free;
+  inherited Destroy;
+end;
+
+function TJSModuleNamespaceEntryList.EntryAt(AIndex: Integer):
+  TJSModuleNamespaceEntry;
+begin
+  Result := TJSModuleNamespaceEntry(List^[AIndex]);
+end;
+
+function TJSModuleNamespaceEntryList.Find(const AName: UnicodeString):
+  TJSModuleNamespaceEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if EntryAt(I).Name = AName then
+      Exit(EntryAt(I));
+  Result := nil;
+end;
+
+procedure TJSModuleNamespaceEntryList.AddEntry(AEntry: TJSModuleNamespaceEntry);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
+constructor TJSModuleNamespace.Create(AHeap: TJSHeap);
+begin
+  inherited Create(AHeap, nil, 'Module');
+  FEntries := TJSModuleNamespaceEntryList.Create;
+  inherited DefineDataProperty(AHeap.SymbolToStringTag.StringValue,
+    AHeap.NewString('Module'), False, False, True);
+end;
+
+destructor TJSModuleNamespace.Destroy;
+begin
+  FEntries.Free;
+  inherited Destroy;
+end;
+
+procedure TJSModuleNamespace.AddEntry(const AName: UnicodeString;
+  ABinding: TJSBinding; ABindingEnv: TJSEnv);
+begin
+  if FEntries.Find(AName) <> nil then
+    Exit;
+  FEntries.AddEntry(TJSModuleNamespaceEntry.Create(AName, ABinding,
+    ABindingEnv));
+  inherited DefineDataProperty(AName, ABinding.Deref.Value, True, True, False);
+end;
+
+procedure TJSModuleNamespace.Seal;
+begin
+  Extensible := False;
+end;
+
+// Значение namespace-свойства всегда читается из target binding; это и есть
+// live binding. TDZ target-а пробрасывается как ReferenceError.
+// EN: A namespace property value is always read from the target binding; this
+// is the live binding. A TDZ target throws ReferenceError.
+function TJSModuleNamespace.ReadEntry(AEntry: TJSModuleNamespaceEntry):
+  TJSValue;
+var
+  B: TJSBinding;
+begin
+  B := AEntry.Binding.Deref;
+  if not B.Initialized then
+    raise EJSThrow.Create('ReferenceError: cannot access ' +
+      AnsiString(AEntry.Name) + ' before initialization', nil, 0, 0);
+  Result := B.Value;
+end;
+
+procedure TJSModuleNamespace.RefreshProperty(
+  AEntry: TJSModuleNamespaceEntry);
+var
+  P: TJSProperty;
+begin
+  P := Properties.Find(AEntry.Name);
+  if P <> nil then
+    P.Value := ReadEntry(AEntry);
+end;
+
+function TJSModuleNamespace.Get(const AName: UnicodeString): TJSValue;
+var
+  E: TJSModuleNamespaceEntry;
+begin
+  E := FEntries.Find(AName);
+  if E <> nil then
+    Exit(ReadEntry(E));
+  Result := inherited Get(AName);
+end;
+
+function TJSModuleNamespace.GetOwnProperty(const AName: UnicodeString):
+  TJSProperty;
+var
+  E: TJSModuleNamespaceEntry;
+begin
+  E := FEntries.Find(AName);
+  if E <> nil then
+  begin
+    RefreshProperty(E);
+    Exit(Properties.Find(AName));
+  end;
+  Result := inherited GetOwnProperty(AName);
+end;
+
+procedure TJSModuleNamespace.Put(const AName: UnicodeString;
+  AValue: TJSValue; AThrow: Boolean);
+begin
+  if AThrow then
+    raise EJSThrow.Create('TypeError: module namespace is read-only', nil, 0, 0);
+end;
+
+function TJSModuleNamespace.DefineDataProperty(const AName: UnicodeString;
+  AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
+begin
+  Result := False;
+end;
+
+function TJSModuleNamespace.DefineAccessorProperty(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+begin
+  Result := False;
+end;
+
+function TJSModuleNamespace.DeleteProperty(const AName: UnicodeString;
+  AThrow: Boolean): Boolean;
+begin
+  if AThrow then
+    raise EJSThrow.Create('TypeError: module namespace is read-only', nil, 0, 0);
+  Result := False;
+end;
+
+function TJSModuleNamespace.VisiblePrototype: TJSObject;
+begin
+  Result := nil;
+end;
+
+procedure TJSModuleNamespace.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  E: TJSModuleNamespaceEntry;
+begin
+  inherited TraceChildren(AHeap);
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := FEntries.EntryAt(I);
+    if E.BindingEnv <> nil then
+      AHeap.MarkEnv(E.BindingEnv);
+  end;
+end;
+
+constructor TJSModuleManager.Create(AHeap: TJSHeap; AVM: TJSVM;
+  AGlobalEnv: TJSEnv; AHost: TJSModuleHost);
+begin
+  inherited Create;
+  FHeap := AHeap;
+  FVM := AVM;
+  FGlobalEnv := AGlobalEnv;
+  FHost := AHost;
+  FModules := TJSModuleRecordList.Create;
+end;
+
+destructor TJSModuleManager.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FModules.Count - 1 do
+    FModules.RecordAt(I).Free;
+  FModules.Free;
+  inherited Destroy;
+end;
+
+function TJSModuleManager.FindModule(const ASpecifier: UnicodeString):
+  TJSModuleRecord;
+begin
+  Result := FModules.Find(ASpecifier);
+end;
+
+procedure TJSModuleManager.AddRequest(ARecord: TJSModuleRecord;
+  const ASpecifier: UnicodeString);
+begin
+  ARecord.Requested.AddName(ASpecifier);
+end;
+
+// Регистрирует имя модуля; lexical/import duplicate — early error, var/function
+// могут сосуществовать в пределах module top-level.
+// EN: Registers a module name; lexical/import duplicates are early errors,
+// var/function may coexist at module top level.
+procedure TJSModuleManager.AddBinding(ARecord: TJSModuleRecord;
+  const AName: UnicodeString; AIsVar, AIsFunction, AIsConst, AIsImport,
+  AIsDefaultExpr: Boolean; ALine, AColumn: Integer);
+var
+  Existing: TJSModuleBindingInfo;
+  ExistingLexical, NewLexical: Boolean;
+begin
+  if AName = '' then
+    Exit;
+  Existing := ARecord.FindBindingInfo(AName);
+  if Existing <> nil then
+  begin
+    ExistingLexical := (not Existing.IsVar) and (not Existing.IsFunction);
+    NewLexical := (not AIsVar) and (not AIsFunction);
+    if ExistingLexical or NewLexical or Existing.IsImport or AIsImport then
+      raise EJSCompileError.Create('duplicate declaration ' +
+        AnsiString(AName), ALine, AColumn);
+    Existing.IsVar := Existing.IsVar or AIsVar;
+    Existing.IsFunction := Existing.IsFunction or AIsFunction;
+    Exit;
+  end;
+  ARecord.Bindings.AddInfo(TJSModuleBindingInfo.Create(AName,
+    FHeap.Names.InternName(AName), AIsVar, AIsFunction, AIsConst, AIsImport,
+    AIsDefaultExpr));
+end;
+
+// Добавляет explicit export и проверяет duplicate exported names.
+// EN: Adds an explicit export and rejects duplicate exported names.
+procedure TJSModuleManager.AddExport(ARecord: TJSModuleRecord;
+  const AExportName, ALocalName, AModuleSpecifier,
+  AImportName: UnicodeString; AIsStar: Boolean);
+var
+  Existing: TJSModuleExportEntry;
+begin
+  if not AIsStar then
+  begin
+    Existing := ARecord.ExportEntries.Find(AExportName);
+    if Existing <> nil then
+      raise EJSCompileError.Create('duplicate export ' +
+        AnsiString(AExportName), 1, 1);
+  end;
+  ARecord.ExportEntries.AddEntry(TJSModuleExportEntry.Create(AExportName,
+    ALocalName, AModuleSpecifier, AImportName, AIsStar));
+  if AModuleSpecifier <> '' then
+    AddRequest(ARecord, AModuleSpecifier);
+end;
+
+// Рекурсивно собирает BoundNames из identifier/array/object pattern.
+// EN: Recursively collects BoundNames from identifier/array/object patterns.
+procedure TJSModuleManager.CollectPattern(ARecord: TJSModuleRecord;
+  ANode: TJSNode; AIsVar, AIsFunction, AIsConst, AIsImport,
+  AIsDefaultExpr: Boolean; ALine, AColumn: Integer);
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      AddBinding(ARecord, TJSIdentifier(ANode).Name, AIsVar, AIsFunction,
+        AIsConst, AIsImport, AIsDefaultExpr, ANode.Line, ANode.Column);
+    nkSpread:
+      CollectPattern(ARecord, TJSSpreadExpression(ANode).Argument, AIsVar,
+        AIsFunction, AIsConst, AIsImport, AIsDefaultExpr, ALine, AColumn);
+    nkAssignment:
+      CollectPattern(ARecord, TJSAssignmentExpression(ANode).Left, AIsVar,
+        AIsFunction, AIsConst, AIsImport, AIsDefaultExpr, ALine, AColumn);
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        CollectPattern(ARecord, TJSArrayLiteral(ANode).Elements.NodeAt(I),
+          AIsVar, AIsFunction, AIsConst, AIsImport, AIsDefaultExpr, ALine,
+          AColumn);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        CollectPattern(ARecord, P.Value, AIsVar, AIsFunction, AIsConst,
+          AIsImport, AIsDefaultExpr, ALine, AColumn);
+      end;
+  end;
+end;
+
+// Собирает только var-declarations, включая вложенные блоки, но не входит в
+// тела функций. Top-level function/class/lexical обрабатываются отдельно.
+// EN: Collects var declarations including nested blocks but does not enter
+// function bodies. Top-level function/class/lexical are handled separately.
+procedure TJSModuleManager.CollectVarHoists(ARecord: TJSModuleRecord;
+  ANode: TJSNode);
+var
+  I: Integer;
+  D: TJSVariableDeclarator;
+  N: TJSNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind = dkVar then
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+          if D.Target <> nil then
+            CollectPattern(ARecord, D.Target, True, False, False, False,
+              False, D.Line, D.Column)
+          else
+            AddBinding(ARecord, D.Name, True, False, False, False, False,
+              D.Line, D.Column);
+        end;
+    nkBlock:
+      for I := 0 to TJSBlockStatement(ANode).Body.Count - 1 do
+        CollectVarHoists(ARecord, TJSBlockStatement(ANode).Body.NodeAt(I));
+    nkIf:
+      begin
+        CollectVarHoists(ARecord, TJSIfStatement(ANode).Consequent);
+        CollectVarHoists(ARecord, TJSIfStatement(ANode).Alternate);
+      end;
+    nkDoWhile:
+      CollectVarHoists(ARecord, TJSDoWhileStatement(ANode).Body);
+    nkWhile:
+      CollectVarHoists(ARecord, TJSWhileStatement(ANode).Body);
+    nkFor:
+      begin
+        N := TJSForStatement(ANode).Init;
+        if N <> nil then
+          CollectVarHoists(ARecord, N);
+        CollectVarHoists(ARecord, TJSForStatement(ANode).Body);
+      end;
+    nkForIn:
+      begin
+        CollectVarHoists(ARecord, TJSForInStatement(ANode).Left);
+        CollectVarHoists(ARecord, TJSForInStatement(ANode).Body);
+      end;
+    nkWith:
+      CollectVarHoists(ARecord, TJSWithStatement(ANode).Body);
+    nkSwitch:
+      for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+        CollectVarHoists(ARecord, TJSSwitchStatement(ANode).Cases.NodeAt(I));
+    nkSwitchCase:
+      for I := 0 to TJSSwitchCase(ANode).Statements.Count - 1 do
+        CollectVarHoists(ARecord, TJSSwitchCase(ANode).Statements.NodeAt(I));
+    nkTry:
+      begin
+        CollectVarHoists(ARecord, TJSTryStatement(ANode).Block);
+        CollectVarHoists(ARecord, TJSTryStatement(ANode).CatchBlock);
+        CollectVarHoists(ARecord, TJSTryStatement(ANode).FinallyBlock);
+      end;
+    nkLabeled:
+      CollectVarHoists(ARecord, TJSLabeledStatement(ANode).Body);
+    nkExportNamed, nkExportDefault:
+      if TJSExportDeclaration(ANode).Declaration <> nil then
+        CollectVarHoists(ARecord, TJSExportDeclaration(ANode).Declaration);
+  end;
+end;
+
+procedure TJSModuleManager.CollectDeclNames(ANode: TJSNode;
+  ANames: TJSModuleNameList);
+var
+  I: Integer;
+  D: TJSVariableDeclarator;
+
+  procedure AddPatternNames(APattern: TJSNode);
+  var
+    J: Integer;
+    Prop: TJSPropertyNode;
+  begin
+    if APattern = nil then
+      Exit;
+    case APattern.Kind of
+      nkIdentifier:
+        ANames.AddName(TJSIdentifier(APattern).Name);
+      nkSpread:
+        AddPatternNames(TJSSpreadExpression(APattern).Argument);
+      nkAssignment:
+        AddPatternNames(TJSAssignmentExpression(APattern).Left);
+      nkArrayLiteral:
+        for J := 0 to TJSArrayLiteral(APattern).Elements.Count - 1 do
+          AddPatternNames(TJSArrayLiteral(APattern).Elements.NodeAt(J));
+      nkObjectLiteral:
+        for J := 0 to TJSObjectLiteral(APattern).Properties.Count - 1 do
+        begin
+          Prop := TJSPropertyNode(TJSObjectLiteral(APattern).Properties.NodeAt(J));
+          AddPatternNames(Prop.Value);
+        end;
+    end;
+  end;
+
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkVarStatement:
+      for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+        if D.Target <> nil then
+          AddPatternNames(D.Target)
+        else
+          ANames.AddName(D.Name);
+      end;
+    nkFunction:
+      if TJSFunctionNode(ANode).IsDeclaration then
+        ANames.AddName(TJSFunctionNode(ANode).Name);
+    nkClass:
+      if TJSClassNode(ANode).IsDeclaration then
+        ANames.AddName(TJSClassNode(ANode).Name);
+  end;
+end;
+
+// Собирает top-level bindings/exports/imports из module AST; вложенные
+// lexical declarations остаются блочными.
+// EN: Collects top-level module bindings/exports/imports; nested lexical
+// declarations remain block-scoped.
+procedure TJSModuleManager.CollectTopLevel(ARecord: TJSModuleRecord;
+  ANode: TJSNode);
+var
+  I, J: Integer;
+  D: TJSVariableDeclarator;
+  Decl: TJSExportDeclaration;
+  Spec: TJSImportSpecifier;
+  ES: TJSExportSpecifier;
+  Names: TJSModuleNameList;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkImportDeclaration:
+      begin
+        AddRequest(ARecord, TJSImportDeclaration(ANode).Source);
+        for I := 0 to TJSImportDeclaration(ANode).Specifiers.Count - 1 do
+        begin
+          Spec := TJSImportSpecifier(TJSImportDeclaration(ANode).Specifiers.NodeAt(I));
+          AddBinding(ARecord, Spec.LocalName, False, False, False, True, False,
+            Spec.Line, Spec.Column);
+          ARecord.Imports.AddEntry(TJSModuleImportEntry.Create(
+            TJSImportDeclaration(ANode).Source, Spec.ImportedName,
+            Spec.LocalName, FHeap.Names.InternName(Spec.LocalName)));
+        end;
+      end;
+    nkExportAll:
+      AddExport(ARecord, '', '', TJSExportDeclaration(ANode).Source, '', True);
+    nkExportNamed, nkExportDefault:
+      begin
+        Decl := TJSExportDeclaration(ANode);
+        if Decl.Declaration <> nil then
+        begin
+          CollectTopLevel(ARecord, Decl.Declaration);
+          if Decl.IsDefault then
+          begin
+            case Decl.Declaration.Kind of
+              nkFunction:
+                AddExport(ARecord, 'default', TJSFunctionNode(Decl.Declaration).Name,
+                  '', '', False);
+              nkClass:
+                AddExport(ARecord, 'default', TJSClassNode(Decl.Declaration).Name,
+                  '', '', False);
+            else
+              AddExport(ARecord, 'default', '*default*', '', '', False);
+            end;
+          end
+          else
+          begin
+            Names := TJSModuleNameList.Create;
+            try
+              CollectDeclNames(Decl.Declaration, Names);
+              for J := 0 to Names.Count - 1 do
+                AddExport(ARecord, Names.NameAt(J), Names.NameAt(J), '', '',
+                  False);
+            finally
+              Names.Free;
+            end;
+          end;
+        end
+        else if Decl.DefaultExpr <> nil then
+        begin
+          AddBinding(ARecord, '*default*', False, False, True, False, True,
+            Decl.Line, Decl.Column);
+          AddExport(ARecord, 'default', '*default*', '', '', False);
+        end
+        else
+        begin
+          for I := 0 to Decl.Specifiers.Count - 1 do
+          begin
+            ES := TJSExportSpecifier(Decl.Specifiers.NodeAt(I));
+            if Decl.Source = '' then
+              AddExport(ARecord, ES.ExportedName, ES.LocalName, '', '', False)
+            else
+              AddExport(ARecord, ES.ExportedName, '', Decl.Source,
+                ES.LocalName, False);
+          end;
+        end;
+      end;
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind = dkVar then
+        CollectVarHoists(ARecord, ANode)
+      else
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+          if D.Target <> nil then
+            CollectPattern(ARecord, D.Target, False, False,
+              TJSVariableStatement(ANode).DeclarationKind = dkConst, False,
+              False, D.Line, D.Column)
+          else
+            AddBinding(ARecord, D.Name, False, False,
+              TJSVariableStatement(ANode).DeclarationKind = dkConst, False,
+              False, D.Line, D.Column);
+        end;
+    nkFunction:
+      if TJSFunctionNode(ANode).IsDeclaration then
+        AddBinding(ARecord, TJSFunctionNode(ANode).Name, False, True, False,
+          False, False, ANode.Line, ANode.Column);
+    nkClass:
+      if TJSClassNode(ANode).IsDeclaration then
+        AddBinding(ARecord, TJSClassNode(ANode).Name, False, False, False,
+          False, False, ANode.Line, ANode.Column);
+  else
+    CollectVarHoists(ARecord, ANode);
+  end;
+end;
+
+procedure TJSModuleManager.CollectMetadata(ARecord: TJSModuleRecord;
+  AProgram: TJSProgram);
+var
+  I: Integer;
+  Init: TJSModuleFunctionInit;
+begin
+  for I := 0 to AProgram.Body.Count - 1 do
+    CollectTopLevel(ARecord, AProgram.Body.NodeAt(I));
+  if ARecord.Proto <> nil then
+    for I := 0 to ARecord.Proto.ModuleFunctionInits.Count - 1 do
+    begin
+      Init := ARecord.Proto.ModuleFunctionInits.InitAt(I);
+      if ARecord.FindBindingInfo(Init.Name) = nil then
+        AddBinding(ARecord, Init.Name, False, True, False, False, False, 1, 1);
+    end;
+end;
+
+function TJSModuleManager.CreateRecord(const ASpecifier,
+  ASource: UnicodeString): TJSModuleRecord;
+var
+  Parser: TJSParser;
+  ProgramNode: TJSProgram;
+  Compiler: TJSCompiler;
+  Proto: TJSFunctionProto;
+begin
+  Result := TJSModuleRecord.Create(ASpecifier);
+  Result.Source := ASource;
+  FModules.AddRecord(Result);
+  try
+    if FVM.Debugger <> nil then
+      FVM.Debugger.RegisterSource(ASpecifier, ASource);
+    Parser := TJSParser.Create(ASource, ASpecifier, False, True);
+    try
+      ProgramNode := Parser.Parse;
+      try
+        Compiler := TJSCompiler.Create(FHeap, ASpecifier,
+          not FVM.Debugger.Enabled, True);
+        try
+          Proto := Compiler.CompileModule(ProgramNode);
+        finally
+          Compiler.Free;
+        end;
+        Result.Proto := Proto;
+        CollectMetadata(Result, ProgramNode);
+      finally
+        ProgramNode.Free;
+      end;
+    finally
+      Parser.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      Result.Status := jmsErrored;
+      Result.ErrorText := UnicodeString(E.Message);
+      raise;
+    end;
+  end;
+end;
+
+procedure TJSModuleManager.LoadDependencies(ARecord: TJSModuleRecord);
+var
+  I, J: Integer;
+  Spec, Resolved, Source: UnicodeString;
+  Found: Boolean;
+  Target: TJSModuleRecord;
+  ImportEntry: TJSModuleImportEntry;
+  ExportEntry: TJSModuleExportEntry;
+begin
+  for I := 0 to ARecord.Requested.Count - 1 do
+  begin
+    Spec := ARecord.Requested.NameAt(I);
+    Resolved := FHost.Resolve(Spec, ARecord.Specifier);
+    if Resolved = '' then
+      raise ModuleError('cannot resolve module: ' + Spec, ARecord.Specifier);
+    Target := FindModule(Resolved);
+    if Target = nil then
+    begin
+      Found := False;
+      Source := FHost.Load(Resolved, Found);
+      if not Found then
+        raise ModuleError('module not found: ' + Resolved, ARecord.Specifier);
+      Target := CreateRecord(Resolved, Source);
+      // Рекурсия после добавления в кэш: цикл увидит уже созданную запись.
+      // EN: Recurse after adding to the cache: a cycle sees the new record.
+      LoadDependencies(Target);
+    end;
+    if ARecord.Dependencies.Find(Target.Specifier) = nil then
+      ARecord.Dependencies.AddRecord(Target);
+    for J := 0 to ARecord.Imports.Count - 1 do
+    begin
+      ImportEntry := ARecord.Imports.EntryAt(J);
+      if ImportEntry.ModuleSpecifier = Spec then
+      begin
+        ImportEntry.TargetModule := Target;
+        ImportEntry.ModuleSpecifier := Resolved;
+      end;
+    end;
+    for J := 0 to ARecord.ExportEntries.Count - 1 do
+    begin
+      ExportEntry := ARecord.ExportEntries.EntryAt(J);
+      if ExportEntry.ModuleSpecifier = Spec then
+      begin
+        ExportEntry.TargetModule := Target;
+        ExportEntry.ModuleSpecifier := Resolved;
+      end;
+    end;
+  end;
+end;
+
+// ModuleDeclarationInstantiation: создаёт env/bindings, инициализирует var
+// и top-level функции до evaluation; let/const/class остаются в TDZ.
+// EN: ModuleDeclarationInstantiation: creates env/bindings, initializes var
+// and top-level functions before evaluation; let/const/class stay in TDZ.
+procedure TJSModuleManager.InstantiateRecord(ARecord: TJSModuleRecord);
+var
+  I: Integer;
+  Info: TJSModuleBindingInfo;
+  B: TJSBinding;
+  Init: TJSModuleFunctionInit;
+begin
+  if ARecord.Instantiated or (ARecord.Status = jmsErrored) or
+    (ARecord.Proto = nil) then
+    Exit;
+  ARecord.Status := jmsInstantiating;
+  ARecord.Env := TJSEnv.CreateDeclarative(FHeap, FGlobalEnv);
+  FHeap.RegisterEnv(ARecord.Env);
+  for I := 0 to ARecord.Bindings.Count - 1 do
+  begin
+    Info := ARecord.Bindings.InfoAt(I);
+    B := ARecord.Env.CreateMutableBindingId(Info.NameId, False);
+    B.Mutable := not (Info.IsConst or Info.IsImport or Info.IsDefaultExpr);
+    B.Initialized := Info.IsVar;
+    B.Value := FHeap.Undefined;
+  end;
+  for I := 0 to ARecord.Proto.ModuleFunctionInits.Count - 1 do
+  begin
+    Init := ARecord.Proto.ModuleFunctionInits.InitAt(I);
+    B := ARecord.FindLocalBinding(Init.Name);
+    if B = nil then
+      raise ModuleError('function binding not found: ' + Init.Name,
+        ARecord.Specifier);
+    B.Value := FVM.CreateModuleFunction(ARecord.Proto, Init.ProtoIndex,
+      ARecord.Env);
+    B.Initialized := True;
+  end;
+  ARecord.Instantiated := True;
+end;
+
+// Разрешает export name по module graph; local/indirect/star, cycle guard и
+// исключение ambiguous star names.
+// EN: Resolves an export name across the module graph; local/indirect/star,
+// cycle guard, and ambiguous star exclusion.
+function TJSModuleManager.ResolveExport(ARecord: TJSModuleRecord;
+  const AName: UnicodeString; ASeen: TJSModuleNameList): TJSModuleExportEntry;
+var
+  I: Integer;
+  Key: UnicodeString;
+  E: TJSModuleExportEntry;
+  Target: TJSModuleRecord;
+  Candidate: TJSModuleExportEntry;
+  B: TJSBinding;
+begin
+  Key := ARecord.Specifier + #1 + AName;
+  if ASeen.HasName(Key) then
+    Exit(nil);
+  ASeen.AddName(Key);
+
+  E := ARecord.ExportEntries.Find(AName);
+  if E <> nil then
+  begin
+    if E.LocalName <> '' then
+    begin
+      B := ARecord.FindLocalBinding(E.LocalName);
+      if B = nil then
+        raise ModuleError('exported binding not found: ' + E.LocalName,
+          ARecord.Specifier);
+      E.Binding := B;
+      E.BindingEnv := ARecord.Env;
+      Exit(E);
+    end;
+    Target := E.TargetModule;
+    if Target = nil then
+    begin
+      Target := FindModule(E.ModuleSpecifier);
+      E.TargetModule := Target;
+    end;
+    if Target = nil then
+      raise ModuleError('module not found: ' + E.ModuleSpecifier,
+        ARecord.Specifier);
+    Result := ResolveExport(Target, E.ImportName, ASeen);
+    if Result = nil then
+      raise ModuleError('export not found: ' + E.ImportName,
+        ARecord.Specifier);
+    E.Binding := Result.Binding;
+    E.BindingEnv := Result.BindingEnv;
+    Exit(Result);
+  end;
+
+  Result := nil;
+  for I := 0 to ARecord.ExportEntries.Count - 1 do
+  begin
+    E := ARecord.ExportEntries.EntryAt(I);
+    if not E.IsStar then
+      Continue;
+    if AName = 'default' then
+      Continue;
+    Target := E.TargetModule;
+    if Target = nil then
+    begin
+      Target := FindModule(E.ModuleSpecifier);
+      E.TargetModule := Target;
+    end;
+    if Target = nil then
+      raise ModuleError('module not found: ' + E.ModuleSpecifier,
+        ARecord.Specifier);
+    Candidate := ResolveExport(Target, AName, ASeen);
+    if Candidate = nil then
+      Continue;
+    if Result = nil then
+      Result := Candidate
+    else if (Result.Binding <> Candidate.Binding) or
+      (Result.BindingEnv <> Candidate.BindingEnv) then
+      // Ambiguous star exports are excluded from the namespace; importing the
+      // name will fail with "export not found".
+      // EN: Ambiguous star exports are excluded; importing them fails.
+      Exit(nil);
+  end;
+end;
+
+// Собирает имена, видимые для namespace, включая recursive export *;
+// default никогда не реэкспортируется через star.
+// EN: Collects namespace-visible names including recursive export *; default
+// is never re-exported through star.
+procedure TJSModuleManager.GetExportedNames(ARecord: TJSModuleRecord;
+  ANames, ASeen: TJSModuleNameList);
+var
+  I, J: Integer;
+  E: TJSModuleExportEntry;
+  Target: TJSModuleRecord;
+  ChildNames: TJSModuleNameList;
+begin
+  if ASeen.HasName(ARecord.Specifier) then
+    Exit;
+  ASeen.AddName(ARecord.Specifier);
+  for I := 0 to ARecord.ExportEntries.Count - 1 do
+  begin
+    E := ARecord.ExportEntries.EntryAt(I);
+    if not E.IsStar then
+      ANames.AddName(E.ExportName);
+  end;
+  ChildNames := TJSModuleNameList.Create;
+  try
+    for I := 0 to ARecord.ExportEntries.Count - 1 do
+    begin
+      E := ARecord.ExportEntries.EntryAt(I);
+      if not E.IsStar then
+        Continue;
+      Target := E.TargetModule;
+      if Target = nil then
+      begin
+        Target := FindModule(E.ModuleSpecifier);
+        E.TargetModule := Target;
+      end;
+      if Target = nil then
+        Continue;
+      ChildNames.Clear;
+      // Дочерний обход использует собственный seen-набор для корректного
+      // цикла, но имена всё равно исключают default.
+      // EN: The child walk uses its own seen set for cycles; names still
+      // exclude default.
+      GetExportedNames(Target, ChildNames, ASeen);
+      for J := 0 to ChildNames.Count - 1 do
+        if ChildNames.NameAt(J) <> 'default' then
+          ANames.AddName(ChildNames.NameAt(J));
+    end;
+  finally
+    ChildNames.Free;
+  end;
+end;
+
+// Линкует explicit exports и импорты; импортируемые bindings становятся
+// immutable alias-ами на bindings экспортёра.
+// EN: Links explicit exports and imports; imported bindings become immutable
+// aliases of exporter bindings.
+procedure TJSModuleManager.ResolveRecord(ARecord: TJSModuleRecord);
+var
+  I: Integer;
+  E: TJSModuleExportEntry;
+  Imp: TJSModuleImportEntry;
+  Target: TJSModuleRecord;
+  Seen: TJSModuleNameList;
+  B: TJSBinding;
+begin
+  if ARecord.Resolved or (ARecord.Status = jmsErrored) then
+    Exit;
+  ARecord.Status := jmsResolving;
+  Seen := TJSModuleNameList.Create;
+  try
+    for I := 0 to ARecord.ExportEntries.Count - 1 do
+    begin
+      E := ARecord.ExportEntries.EntryAt(I);
+      if E.IsStar then
+        Continue;
+      Seen.Clear;
+      ResolveExport(ARecord, E.ExportName, Seen);
+    end;
+    for I := 0 to ARecord.Imports.Count - 1 do
+    begin
+      Imp := ARecord.Imports.EntryAt(I);
+      if Imp.ImportName = '*' then
+        Continue;
+      Target := Imp.TargetModule;
+      if Target = nil then
+      begin
+        Target := FindModule(Imp.ModuleSpecifier);
+        Imp.TargetModule := Target;
+      end;
+      if Target = nil then
+        raise ModuleError('module not found: ' + Imp.ModuleSpecifier,
+          ARecord.Specifier);
+      Seen.Clear;
+      E := ResolveExport(Target, Imp.ImportName, Seen);
+      if E = nil then
+        raise ModuleError('export not found: ' + Imp.ImportName,
+          ARecord.Specifier);
+      B := ARecord.FindLocalBinding(Imp.LocalName);
+      if B = nil then
+        raise ModuleError('import binding not found: ' + Imp.LocalName,
+          ARecord.Specifier);
+      B.AliasBinding := E.Binding;
+      B.AliasEnv := E.BindingEnv;
+      B.Initialized := True;
+      B.Mutable := False;
+    end;
+  finally
+    Seen.Free;
+  end;
+  ARecord.Resolved := True;
+  ARecord.Status := jmsLoaded;
+end;
+
+// Создаёт namespace после разрешения экспортов; значения остаются live.
+// EN: Creates the namespace after export resolution; values remain live.
+procedure TJSModuleManager.BuildNamespace(ARecord: TJSModuleRecord);
+var
+  Names: TJSModuleNameList;
+  Seen: TJSModuleNameList;
+  I: Integer;
+  E: TJSModuleExportEntry;
+begin
+  if (ARecord.Namespace <> nil) or (ARecord.Status = jmsErrored) then
+    Exit;
+  Names := TJSModuleNameList.Create;
+  Seen := TJSModuleNameList.Create;
+  try
+    GetExportedNames(ARecord, Names, Seen);
+    Names.Sort;
+    ARecord.Namespace := TJSModuleNamespace.Create(FHeap);
+    FHeap.Register(ARecord.Namespace);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Seen.Clear;
+      E := ResolveExport(ARecord, Names.NameAt(I), Seen);
+      if (E <> nil) and (E.Binding <> nil) then
+        ARecord.Namespace.AddEntry(Names.NameAt(I), E.Binding, E.BindingEnv);
+    end;
+    ARecord.Namespace.Seal;
+  finally
+    Seen.Free;
+    Names.Free;
+  end;
+end;
+
+procedure TJSModuleManager.PrepareAll;
+var
+  I, J: Integer;
+  Rec, Target: TJSModuleRecord;
+  Imp: TJSModuleImportEntry;
+  B: TJSBinding;
+begin
+  for I := 0 to FModules.Count - 1 do
+    if not FModules.RecordAt(I).Instantiated then
+      InstantiateRecord(FModules.RecordAt(I));
+  for I := 0 to FModules.Count - 1 do
+    ResolveRecord(FModules.RecordAt(I));
+  for I := 0 to FModules.Count - 1 do
+    BuildNamespace(FModules.RecordAt(I));
+  // Namespace imports are bound after every namespace exists.
+  for I := 0 to FModules.Count - 1 do
+  begin
+    Rec := FModules.RecordAt(I);
+    for J := 0 to Rec.Imports.Count - 1 do
+    begin
+      Imp := Rec.Imports.EntryAt(J);
+      if Imp.ImportName <> '*' then
+        Continue;
+      Target := Imp.TargetModule;
+      if Target = nil then
+      begin
+        Target := FindModule(Imp.ModuleSpecifier);
+        Imp.TargetModule := Target;
+      end;
+      if Target = nil then
+        raise ModuleError('module not found: ' + Imp.ModuleSpecifier,
+          Rec.Specifier);
+      if Target.Namespace = nil then
+        raise ModuleError('module failed: ' + Target.Specifier, Rec.Specifier);
+      B := Rec.FindLocalBinding(Imp.LocalName);
+      if B = nil then
+        raise ModuleError('namespace import binding not found: ' + Imp.LocalName,
+          Rec.Specifier);
+      B.Value := Target.Namespace;
+      B.Initialized := True;
+      B.Mutable := False;
+    end;
+  end;
+end;
+
+// DFS evaluation: зависимости выполняются до модуля; статус evaluating
+// обрывает цикл, errored сохраняет ошибку для повторного вызова.
+// EN: DFS evaluation: dependencies run before the module; evaluating status
+// breaks cycles and errored preserves the failure for retries.
+procedure TJSModuleManager.EvaluateRecord(ARecord: TJSModuleRecord);
+var
+  I: Integer;
+begin
+  if ARecord.Status = jmsEvaluated then
+    Exit;
+  if ARecord.Status = jmsEvaluating then
+    Exit;
+  if ARecord.Status = jmsErrored then
+    raise EJSThrow.Create(AnsiString(ARecord.ErrorText), nil, 0, 0);
+  if (ARecord.Proto = nil) or (ARecord.Env = nil) then
+    raise ModuleError('module is not instantiated: ' + ARecord.Specifier,
+      ARecord.Specifier);
+  ARecord.Status := jmsEvaluating;
+  try
+    for I := 0 to ARecord.Dependencies.Count - 1 do
+      EvaluateRecord(ARecord.Dependencies.RecordAt(I));
+    FVM.Execute(ARecord.Proto, ARecord.Env, FHeap.Undefined);
+    ARecord.Status := jmsEvaluated;
+  except
+    on E: Exception do
+    begin
+      ARecord.Status := jmsErrored;
+      ARecord.ErrorText := UnicodeString(E.Message);
+      raise;
+    end;
+  end;
+end;
+
+function TJSModuleManager.EvaluateModule(const ASource,
+  ASpecifier: UnicodeString): TJSValue;
+var
+  Spec: UnicodeString;
+  Rec: TJSModuleRecord;
+begin
+  Spec := ASpecifier;
+  if Spec = '' then
+    Spec := '<module>';
+  Spec := FHost.Resolve(Spec, '');
+  if Spec = '' then
+    raise ModuleError('cannot resolve root module', ASpecifier);
+  Rec := FindModule(Spec);
+  if Rec = nil then
+  begin
+    Rec := nil;
+    try
+      Rec := CreateRecord(Spec, ASource);
+      LoadDependencies(Rec);
+    except
+      on E: Exception do
+      begin
+        if Rec <> nil then
+        begin
+          Rec.Status := jmsErrored;
+          Rec.ErrorText := UnicodeString(E.Message);
+        end;
+        raise;
+      end;
+    end;
+  end
+  else if Rec.Status = jmsErrored then
+    raise EJSThrow.Create(AnsiString(Rec.ErrorText), nil, 0, 0);
+  try
+    PrepareAll;
+    EvaluateRecord(Rec);
+  except
+    on E: Exception do
+    begin
+      Rec.Status := jmsErrored;
+      Rec.ErrorText := UnicodeString(E.Message);
+      raise;
+    end;
+  end;
+  Result := Rec.Namespace;
+end;
+
+procedure TJSModuleManager.MarkRoots(AHeap: TJSHeap);
+var
+  I: Integer;
+  Rec: TJSModuleRecord;
+begin
+  for I := 0 to FModules.Count - 1 do
+  begin
+    Rec := FModules.RecordAt(I);
+    if Rec.Env <> nil then
+      AHeap.MarkEnv(Rec.Env);
+    if Rec.Namespace <> nil then
+      AHeap.MarkValue(Rec.Namespace);
+    if Rec.Proto <> nil then
+      Rec.Proto.Trace(AHeap);
+  end;
+end;
+
+end.

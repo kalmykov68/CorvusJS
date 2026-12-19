@@ -18,13 +18,14 @@ ES6-подмножество. Используется как CLI-интерпр
 - ES2015–ES2017-подмножество: `let/const`, классы (`extends/super`, поля,
   private `#names`, static blocks), стрелочные функции, spread, destructuring,
   default/rest-параметры, объектные литералы с вычисляемыми ключами и
-  accessor-ами, `Symbol`/well-known символы (включая wrapper-объекты и
-  `description`), итераторы со стандартными прототипами и `for...of`,
+  accessor-ами, `Symbol`/well-known символы (включая `isConcatSpreadable`/
+  `unscopables`, wrapper-объекты и `description`), итераторы со стандартными прототипами и `for...of`,
   генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
   methods и интринсики), `async`/`await` (async functions/arrows/methods,
   интеграция с Promise и порядок микрозадач), async iteration
   (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync wrapper),
-  async generators (`async function*`, async `yield`/`yield*`), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
+  async generators (`async function*`, async `yield`/`yield*`), ES2015-модули
+  (`import`/`export`, live bindings, loader callbacks), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,

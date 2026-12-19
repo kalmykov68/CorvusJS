@@ -18,13 +18,15 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 - ES2015–ES2017 subset: `let/const`, classes (`extends/super`, fields, private
   `#names`, static blocks), arrow functions, spread, destructuring,
   default/rest parameters, object literals with computed keys/accessors,
-  `Symbol`/well-known symbols (including wrappers and `description`),
+  `Symbol`/well-known symbols (including `isConcatSpreadable`/`unscopables`,
+  wrappers and `description`),
   iterators with their standard prototypes and `for...of`, generators
   (`function*`, `yield`/`yield*`, `next/return/throw`, generator methods and
   intrinsics), `async`/`await` (async functions/arrows/methods, promise
   integration and microtask ordering), async iteration (`for await...of`,
   `Symbol.asyncIterator`, Async-from-Sync wrapper), async generators
-  (`async function*`, async `yield`/`yield*`), template literals,
+  (`async function*`, async `yield`/`yield*`), ES2015 modules
+  (`import`/`export`, live bindings, loader callbacks), template literals,
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.

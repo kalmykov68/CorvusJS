@@ -189,6 +189,7 @@ type
       AUserData: Pointer): TJSValue;
     function ArrayCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function IsConcatSpreadable(const AValue: TJSValue): Boolean;
     procedure FlattenArray(const AValue: TJSValue; ADepth: Int64;
       ATarget: TJSArray);
     function GlobalParseInt(const AThis: TJSValue; AArgs: TJSValueList;
@@ -1201,8 +1202,9 @@ var
   StrProto, NumProto, BoolProto, SymProto: TJSObject;
   StrCtor, NumCtor, BoolCtor, FnCtor, EvalFn, SymCtor, Getter: TJSFunction;
   ArrCtor, ErrCtor, AggCtor: TJSFunction;
-  MathObj, ObjCtor, ReflectObj, ErrProto, AggProto: TJSObject;
+  MathObj, ObjCtor, ReflectObj, ErrProto, AggProto, Unscopables: TJSObject;
   I: Integer;
+  UnscopableNames: array[0..16] of AnsiString;
   Names: array[0..8] of AnsiString;
   Values: array[0..8] of Double;
   MethodNames: array[0..19] of AnsiString;
@@ -1402,6 +1404,33 @@ begin
   SymCtor.DefineDataProperty('unscopables', FHeap.SymbolUnscopables, False,
     False, False);
   DefineGlobal('Symbol', SymCtor);
+  // ES2015 Array.prototype[@@unscopables]: with(array) не должен
+  // перекрывать эти методы.
+  // EN: ES2015 Array.prototype[@@unscopables]: with(array) must not shadow
+  // these methods.
+  UnscopableNames[0] := 'at';
+  UnscopableNames[1] := 'copyWithin';
+  UnscopableNames[2] := 'entries';
+  UnscopableNames[3] := 'fill';
+  UnscopableNames[4] := 'find';
+  UnscopableNames[5] := 'findIndex';
+  UnscopableNames[6] := 'findLast';
+  UnscopableNames[7] := 'findLastIndex';
+  UnscopableNames[8] := 'flat';
+  UnscopableNames[9] := 'flatMap';
+  UnscopableNames[10] := 'includes';
+  UnscopableNames[11] := 'keys';
+  UnscopableNames[12] := 'toReversed';
+  UnscopableNames[13] := 'toSorted';
+  UnscopableNames[14] := 'toSpliced';
+  UnscopableNames[15] := 'values';
+  UnscopableNames[16] := 'with';
+  Unscopables := FHeap.NewObject(FHeap.ObjectPrototype);
+  for I := 0 to High(UnscopableNames) do
+    Unscopables.DefineDataProperty(UnicodeString(UnscopableNames[I]),
+      FHeap.NewBoolean(True), True, False, True);
+  ArrProto.DefineDataProperty(FHeap.SymbolUnscopables.StringValue,
+    Unscopables, False, False, True);
   ArrProto.DefineDataProperty(FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('', 0, @FHeap.ArrayIteratorMethod, nil),
     True, False, True);
@@ -5800,12 +5829,28 @@ begin
   end;
 end;
 
+// ES2015 IsConcatSpreadable: explicit @@isConcatSpreadable wins over Array.isArray.
+// EN: ES2015 IsConcatSpreadable: explicit @@isConcatSpreadable wins over Array.isArray.
+function TJSStdlib.IsConcatSpreadable(const AValue: TJSValue): Boolean;
+var
+  V: TJSValue;
+begin
+  if not AValue.IsObject then
+    Exit(False);
+  V := TJSObject(AValue).Get(FHeap.SymbolIsConcatSpreadable.StringValue);
+  if not V.IsUndefined then
+    Exit(V.ToBoolean);
+  Result := TJSObject(AValue).IsArrayObject;
+end;
+
 function TJSStdlib.ArrayCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Op: TArrayOp;
   Obj: TJSObject;
   OutArr, OtherArr: TJSArray;
+  OtherObj: TJSObject;
+  OtherLen: Int64;
   Fn, ThisArg, V, V2, Acc, Key: TJSValue;
   I, J, StartPos, EndPos, Len, OutCount, DelCount, ItemCount, NewLen: Int64;
   UndefinedCount, Depth: Int64;
@@ -5830,7 +5875,7 @@ begin
   // EN: ToUint32 behavior (see es5_conformance).
   if Op in [aoFind, aoFindIndex, aoFill, aoCopyWithin, aoIncludes, aoAt,
     aoFindLast, aoFindLastIndex, aoFlat, aoFlatMap, aoToSorted,
-    aoToReversed, aoToSpliced, aoWith] then
+    aoToReversed, aoToSpliced, aoWith, aoConcat] then
     Len := ArrayLikeToLength(Obj)
   else
     Len := EffectiveArrayLikeLength(Obj, ArrayLikeLength(Obj));
@@ -6278,10 +6323,11 @@ begin
       begin
         OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
         OutCount := 0;
-        // concat раскрывает только настоящие Array; обычный объект
-        // добавляется одним элементом.
-        // EN: concat expands only real Arrays; a plain object is added as one element.
-        if Obj.IsArrayObject then
+        // @@isConcatSpreadable имеет приоритет; иначе раскрываются только
+        // настоящие Array. Длины вычисляются через ToLength.
+        // EN: @@isConcatSpreadable wins; otherwise only real Arrays spread.
+        // Lengths use ToLength.
+        if IsConcatSpreadable(Obj) then
         begin
           for I := 0 to Len - 1 do
           begin
@@ -6298,13 +6344,14 @@ begin
         for I := 0 to AArgs.Count - 1 do
         begin
           V := AArgs.ValueAt(I);
-          if V is TJSArray then
+          if IsConcatSpreadable(V) then
           begin
-            OtherArr := TJSArray(V);
-            for J := 0 to OtherArr.LengthValue - 1 do
+            OtherObj := TJSObject(V);
+            OtherLen := ArrayLikeToLength(OtherObj);
+            for J := 0 to OtherLen - 1 do
             begin
-              if OtherArr.HasProperty(IntToStr(J)) then
-                OutArr.Put(IntToStr(OutCount), OtherArr.Get(IntToStr(J)), False);
+              if OtherObj.HasProperty(IntToStr(J)) then
+                OutArr.Put(IntToStr(OutCount), OtherObj.Get(IntToStr(J)), False);
               Inc(OutCount);
             end;
           end

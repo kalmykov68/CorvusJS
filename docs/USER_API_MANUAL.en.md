@@ -59,10 +59,11 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   inline modifiers and Symbol dispatch;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import/export`, typed arrays, `Proxy`, `BigInt`, `Intl`,
-`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-full-fledged modules and worker threads. The backlog for large stages is in
-`docs/FUTURE_ES_FEATURES.md`.
+The following are **not yet implemented**: `import()`/`import.meta`,
+top-level await, typed arrays, `Proxy`, `BigInt`, `Intl`,
+`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, and worker
+threads. ES2015 modules (`import`/`export`) are implemented; the backlog for
+large stages is in `docs/FUTURE_ES_FEATURES.md`.
 
 ### Quick start
 
@@ -118,6 +119,7 @@ create different `TJSEngine` instances.
 
 ```pascal
 function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
+function EvaluateModule(const Source, Specifier: UnicodeString): TJSValue;
 function ExecuteFile(const FileName: UTF8String): TJSValue;
 ```
 
@@ -159,6 +161,75 @@ end;
 The classes `EJSSyntaxError`/`EJSCompileError` are declared in `jslexer`/`jscompiler`;
 include those units if you want to catch them separately. `EJSThrow` is in
 `jscore`.
+
+### Modules (ES2015)
+
+```pascal
+function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+
+type
+  TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier, AReferrer: UnicodeString;
+    var AResolved: UnicodeString) of object;
+  TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; var ASource: UnicodeString;
+    var AFound: Boolean) of object;
+
+property OnModuleResolve: TJSModuleResolveEvent;
+property OnModuleLoad: TJSModuleLoadEvent;
+```
+
+- `EvaluateModule` parses `ASource` with the module goal and evaluates it;
+  it returns the root module namespace as a `TJSObject`.
+- `import`/`export` (default, named, namespace, `export *`, re-export) are
+  supported; `import()`/`import.meta` and top-level `await` are not yet.
+- Imports are loaded only through host events. `OnModuleResolve` supplies the
+  canonical specifier (identity by default), `OnModuleLoad` returns the source
+  and `AFound`; the host owns path/sandbox policy. Without `OnModuleLoad`, an
+  import fails with `EJSThrow`.
+- Top-level module `var`/functions do not become global object properties;
+  top-level `this` is `undefined`. Import bindings are live and immutable:
+  writing one raises `TypeError`.
+- A namespace has a null prototype, `Symbol.toStringTag = "Module"`, and
+  non-configurable enumerable properties. The same specifier is not evaluated
+  twice: the per-engine cache is used.
+- Parse errors are `EJSSyntaxError`/`EJSCompileError`; linking/runtime errors
+  are `EJSThrow`; `LastError` is filled at the call boundary. The returned
+  namespace follows the general `Protect` contract.
+
+Example:
+
+```pascal
+type
+  TModuleHost = class
+  public
+    procedure Resolve(AEngine: TJSEngine; const ASpecifier, AReferrer:
+      UnicodeString; var AResolved: UnicodeString);
+    procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      var ASource: UnicodeString; var AFound: Boolean);
+  end;
+
+procedure TModuleHost.Resolve(AEngine: TJSEngine; const ASpecifier,
+  AReferrer: UnicodeString; var AResolved: UnicodeString);
+begin
+  AResolved := ASpecifier;
+end;
+
+procedure TModuleHost.Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+  var ASource: UnicodeString; var AFound: Boolean);
+begin
+  AFound := ASpecifier = 'app.js';
+  if AFound then
+    ASource := 'export const answer = 42;';
+end;
+
+E.OnModuleResolve := @Host.Resolve;
+E.OnModuleLoad := @Host.Load;
+V := E.EvaluateModule(
+  'import {answer} from "app.js"; export const result = answer + 1;',
+  'main.js');
+WriteLn(V.AsObject.Get('result').ToNumber); // 43
+```
 
 ### JSON helpers
 

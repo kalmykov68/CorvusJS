@@ -59,9 +59,11 @@
   inline modifiers и Symbol dispatch;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
-Пока **не реализованы**: `import/export`, typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
-`WeakRef`/`FinalizationRegistry`, полноценные модули и worker-потоки.
-Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
+Пока **не реализованы**: `import()`/`import.meta`, top-level await, typed
+arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
+`WeakRef`/`FinalizationRegistry` и worker-потоки. ES2015-модули
+(`import`/`export`) реализованы; backlog крупных этапов —
+`docs/FUTURE_ES_FEATURES.md`.
 
 ### Быстрый старт
 
@@ -117,6 +119,7 @@ end;
 
 ```pascal
 function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
+function EvaluateModule(const Source, Specifier: UnicodeString): TJSValue;
 function ExecuteFile(const FileName: UTF8String): TJSValue;
 ```
 
@@ -158,6 +161,76 @@ end;
 Классы `EJSSyntaxError`/`EJSCompileError` объявлены в `jslexer`/`jscompiler`;
 подключите эти юниты, если хотите ловить их отдельно. `EJSThrow` находится в
 `jscore`.
+
+### Модули (ES2015)
+
+```pascal
+function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+
+type
+  TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier, AReferrer: UnicodeString;
+    var AResolved: UnicodeString) of object;
+  TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; var ASource: UnicodeString;
+    var AFound: Boolean) of object;
+
+property OnModuleResolve: TJSModuleResolveEvent;
+property OnModuleLoad: TJSModuleLoadEvent;
+```
+
+- `EvaluateModule` разбирает `ASource` в module goal и выполняет модуль;
+  возвращает `TJSObject` — namespace корневого модуля.
+- `import`/`export` (default, named, namespace, `export *`, re-export)
+  поддерживаются; `import()`/`import.meta` и top-level `await` пока не входят.
+- Импорты загружаются только через host-события. `OnModuleResolve` задаёт
+  канонический specifier (по умолчанию — исходный), `OnModuleLoad` возвращает
+  исходник и `AFound`; путь и sandbox-политика — ответственность хоста.
+  Без `OnModuleLoad` импорт завершается `EJSThrow`.
+- Top-level `var` и функции модуля не становятся свойствами глобального
+  объекта; `this` на верхнем уровне — `undefined`. Import bindings live и
+  неизменяемы: запись в них даёт `TypeError`.
+- Namespace имеет null-prototype, `Symbol.toStringTag = "Module"` и
+  non-configurable enumerable свойства. Одинаковый specifier повторно не
+  вычисляется: используется per-engine кэш.
+- Ошибки разбора — `EJSSyntaxError`/`EJSCompileError`, ошибки линковки и
+  исполнения — `EJSThrow`; `LastError` заполняется на границе вызова.
+  Возвращённый namespace подчиняется общему контракту `Protect`.
+
+Пример:
+
+```pascal
+type
+  TModuleHost = class
+  public
+    Engine: TJSEngine;
+    procedure Resolve(AEngine: TJSEngine; const ASpecifier, AReferrer:
+      UnicodeString; var AResolved: UnicodeString);
+    procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      var ASource: UnicodeString; var AFound: Boolean);
+  end;
+
+procedure TModuleHost.Resolve(AEngine: TJSEngine; const ASpecifier,
+  AReferrer: UnicodeString; var AResolved: UnicodeString);
+begin
+  AResolved := ASpecifier;
+end;
+
+procedure TModuleHost.Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+  var ASource: UnicodeString; var AFound: Boolean);
+begin
+  AFound := ASpecifier = 'app.js';
+  if AFound then
+    ASource := 'export const answer = 42;';
+end;
+
+E.OnModuleResolve := @Host.Resolve;
+E.OnModuleLoad := @Host.Load;
+V := E.EvaluateModule(
+  'import {answer} from "app.js"; export const result = answer + 1;',
+  'main.js');
+WriteLn(V.AsObject.Get('result').ToNumber); // 43
+```
 
 ### JSON helpers
 
