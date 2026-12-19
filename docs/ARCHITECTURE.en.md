@@ -6,8 +6,8 @@
 
 **State:** a working ES5.1 engine plus an ES2015–ES2017 subset (let/const,
 classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`,
-generators/`yield`/`yield*`, template literals, `Map`/`Set`/`WeakMap`/
-`WeakSet`, `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y`, and
+generators/`yield`/`yield*`, `async`/`await`, template literals,
+`Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y`, and
 ES2015–ES2017 library statics), implemented
 ES2019–ES2026 syntax/library features (`?.`, `??`, logical assignment,
 numeric separators, optional catch binding, hashbang, `globalThis`,
@@ -15,9 +15,9 @@ Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
 `String.matchAll`) and Unicode RegExp (`s`, named groups, lookbehind, `d`,
 `u`, `v`, `\p{...}`) with bytecode, a stack VM and mark & sweep GC; build and
 tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
-ES2015–ES2017 — 1902/1902 (3725/3725). The public API is a single class
-`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: ASY-1 (generators),
-`5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
+ES2015–ES2017 — 2424/2424 (4736/4736). The public API is a single class
+`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: ASY-2 (`async`/`await`),
+ASY-1 (generators), `5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
 (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
 
 **Verification:**
@@ -49,9 +49,11 @@ exact absolute microbenchmark numbers are not a goal of the project.
    (`python3 scripts/gen_unicode_regex.py`).
 
 **Immediate tasks:** Roadmap Waves 0/1 (ES2019–ES2026 syntax/library,
-Iterator helpers, Unicode RegExp) and `ASY-1` (generators) are complete. The
-next stage is `ASY-2` (`async`/`await`), then modules, `Proxy`, typed
-arrays/BigInt and `Intl`/`WeakRef` (§24). Major optimizations are
+Iterator helpers, Unicode RegExp), `ASY-1` (generators) and `ASY-2`
+(`async`/`await`), ASY-3a (`for await...of`/`Symbol.asyncIterator`) and
+ASY-3b (async generators) are complete. The next stage is modules (MOD-1),
+then ASY-4 (top-level await), `Proxy`, typed arrays/BigInt and
+`Intl`/`WeakRef` (§24). Major optimizations are
 deferred until the plans are complete; the known RegExp continuation-matcher
 recursion limit is documented in §22, and R-1 requires an analysis of options
 before choosing a fast, error-free fix (§24.5). See
@@ -551,6 +553,11 @@ type
     destructor Destroy; override;
     function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
     function ExecuteFile(const FileName: UTF8String): TJSValue;
+    function ParseJSON(const AJson: UnicodeString): TJSValue;
+    function StringifyJSON(const AValue: TJSValue;
+      ASpaces: Integer = 0): UnicodeString;
+    function StringifyJSONValue(const AValue: TJSValue;
+      ASpaces: Integer = 0): TJSValue;
     procedure RegisterFunction(const Name: UnicodeString;
       Callback: TJSFunctionCallback; UserData: Pointer = nil);
     function GetGlobal(const Name: UnicodeString): TJSValue;
@@ -577,8 +584,13 @@ Values at the API boundary are passed as `TJSValue`. `Evaluate`/`ExecuteFile`
 return the completion value of the program's last expression (or `undefined`);
 on error, `LastError` is filled in and the exception is propagated further
 (`EJSSyntaxError`, `EJSCompileError`, `EJSThrow`). `GetGlobal`/`SetGlobal`
-operate on properties of the global object. The engine does not depend on the
-CLI or LCL.
+operate on properties of the global object. JSON helpers use `JSON.parse`/
+`JSON.stringify` without reviver/replacer; stringify invokes `toJSON` under the
+execution budget, indentation is 0..10, and errors/cycles raise `EJSThrow`;
+`StringifyJSON` returns `''` for top-level `undefined`/function while
+`StringifyJSONValue` returns the canonical `undefined`. JSON methods are
+rejected while the debugger is paused. The engine does not depend on the CLI
+or LCL.
 
 `Protect` returns a protection token. A value obtained by the host lives only
 until the next `Evaluate`/GC unless protected; to store it between calls,
@@ -1581,9 +1593,9 @@ M38. Current limitations: `extends null` and certain rare forms.
   `ArrowThis` when creating the closure, does not create its own `arguments`,
   and uses the outer `arguments` and lexical `this`.
 - An arrow has no `prototype`; `new arrow()` gives TypeError.
-- Limitations: async arrows are not implemented; generator arrows are invalid
-  by syntax. Generators themselves are implemented in ASY-1 (§15.60);
-  default/rest/pattern parameters were implemented in M54.
+- Generators are implemented in ASY-1 (§15.60) and async arrows in ASY-2
+  (§15.61); generator arrows are invalid by syntax. default/rest/pattern
+  parameters were implemented in M54.
 
 Criteria: `arrows.js` (expression/block body, lexical this/arguments, no new,
 no prototype); the remaining tests are green.
@@ -2112,9 +2124,9 @@ This milestone closes practical ES6 gaps that do not require changes to the
 execution model (VM/compiler) and introduce no global state. M59 (syntax and
 library statics), M60 (`Map`/`Set`/weak collections) and M61
 (`Promise`/`queueMicrotask`) are implemented. Generators were added later in
-ASY-1 (§15.60). `async/await`, modules, `Proxy`,
-`String.prototype.normalize`, typed arrays and tail calls remain separate
-large milestones; Unicode RegExp (practical scope) is covered by §15.59. Their backlog — dependencies, affected modules and
+ASY-1 (§15.60) and `async/await` in ASY-2 (§15.61). Async generators, modules,
+`Proxy`, `String.prototype.normalize`, typed arrays and tail calls remain
+separate large milestones; Unicode RegExp (practical scope) is covered by §15.59. Their backlog — dependencies, affected modules and
 acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 
 **M59. Syntax and static/prototype methods (package A).**
@@ -2256,7 +2268,7 @@ acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 
 **Conformance run and fixes (2026-12-18).**
 
-- Curated ES2015–ES2017 Test262 slice is green: 1902/1902 files, 3725/3725
+- Curated ES2015–ES2017 Test262 slice is green: 2424/2424 files, 4736/4736
   runs; the ES5.1 slice stays 8087/8087.
 - Iterators now have real `%ArrayIteratorPrototype%`,
   `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
@@ -2445,10 +2457,71 @@ First slice of Wave 1 RegExp conformance.
 - **Tests:** `tests/cases/generator_es6.js`, `gc_test` (suspended frame
   survival), `debug_test` (pause/step after resume).
 - **Test262:** the curated slice now includes generator paths and
-  `GeneratorFunction`/`GeneratorPrototype`: 1902/1902 files, 3725/3725 runs.
+  `GeneratorFunction`/`GeneratorPrototype`: 2424/2424 files, 4736/4736 runs.
   Generated `dstr` cases and several tests depending on separate parameter/body
   environments, name inference and named function expression binding are
   excluded as separate general engine gaps.
+
+### 15.61. Async functions/`await` (ASY-2, implemented)
+
+- **Syntax:** async function declarations/expressions, object/class/static
+  async methods, async arrows (`async x =>`, `async (x) =>`), contextual
+  `async`/`await`, `await` rejected in parameters, escaped `async` is not a
+  modifier, and `async function*` — async generators.
+- **VM:** an async call creates the result Promise and starts the body
+  synchronously until the first `opAwait`; `await` suspends the frame into
+  `TJSAsyncContext`, subscribes to a Promise through `TJSAsyncHost`, and
+  fulfilled/rejected resume runs as a microtask. A rejected `await` injects an
+  exception at the await point, so ordinary `try/catch/finally` works.
+- **Promise:** `TJSPromiseSupport` implements `TJSAsyncHost`; await reactions
+  do not depend on user species. A body/parameter error rejects the result
+  Promise instead of throwing synchronously.
+- **Intrinsics:** `%AsyncFunction%`, `%AsyncFunction.prototype%`
+  (`Symbol.toStringTag`, restricted caller/arguments through
+  `Function.prototype`); async functions are not constructors and have no own
+  `prototype`.
+- **GC/debugger:** `TJSAsyncContext`/frame/Promise are traced; a breakpoint
+  after await and locals inspection are covered by `debug_test`; suspended
+  frame survival is covered by `gc_test`.
+- **Tests:** `async_await.js`; the Test262 slice includes async functions,
+  async arrows/methods and `AsyncFunction` (2424/2424 files, 4736/4736 runs).
+  Async generators are §15.63; top-level await is ASY-4.
+
+### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
+
+- **Syntax:** `for await (... of ...)` only inside async functions;
+  `for await` with `in`/ordinary `for` is a SyntaxError.
+- **Iterator protocol:** `Symbol.asyncIterator`; if absent, a sync iterable is
+  wrapped in an Async-from-Sync iterator that awaits each result `value`.
+  `GetAsyncIterator` validates callable methods and iterator objects.
+- **VM/compiler:** hidden iterator variable, `await next()` via `opAwait`;
+  break/return perform `await iterator.return()`. Active async loops are
+  closed.
+- **Tests:** `tests/cases/async_iteration.js` (sync/async iterables,
+  generators, strings, arguments, promise values, break/close); the Test262
+  slice includes `for-await-of`/`Symbol.asyncIterator` (2424/2424 files,
+  4736/4736 runs).
+- Async generators (`async function*`, async `yield`/`yield*`) are
+  implemented in §15.63.
+
+### 15.63. Async generators (`async function*`, async `yield`/`yield*`)
+
+- **Syntax:** async generator declarations/expressions, object/class/static
+  async generator methods; `yield` and `await` in the same body; `yield*`
+  delegates sync/async iterables with await on each step.
+- **Object/VM:** `TJSAsyncGenerator` owns the frame, the current method Promise
+  and await-Promise; `next/return/throw` return Promises. The frame can suspend
+  on yield (to the caller) and await (to a Promise reaction).
+- **Semantics:** `return()` through finally with yield/await, `throw()` at the
+  yield point, completion awaits the returned value, and next/return/throw
+  requests are queued while executing.
+- **Intrinsics:** `%AsyncIteratorPrototype%`, `%AsyncGeneratorPrototype%`,
+  `%AsyncGeneratorFunctionPrototype%`, `%AsyncGeneratorFunction%`,
+  `Symbol.asyncIterator`, `Symbol.toStringTag`; functions are not
+  constructors and their `.prototype` inherits `%AsyncGeneratorPrototype%`.
+- **Tests:** `async_generator.js`; the Test262 slice includes async generator
+  paths (2424/2424 files, 4736/4736 runs); GC/debugger via `gc_test`/
+  `debug_test`.
 
 ## 16. CLI
 
@@ -2698,8 +2771,14 @@ JScript -h | --help
   `regexp_unicode.js`; Unicode 15.1, emoji string properties out of scope
   (see §15.58–15.59).
 - [x] W2/ASY-1. Generators (`function*`, `yield`/`yield*`, next/return/throw,
-  intrinsics, GC/debugger) — §15.60. Next is ASY-2 (`async`/`await`), then
-  modules; design in §24.
+  intrinsics, GC/debugger) — §15.60.
+- [x] W2/ASY-2. `async`/`await`, async arrows/methods, `%AsyncFunction%`,
+  Promise/microtasks, GC/debugger — §15.61/§24.6.
+- [x] W2/ASY-3a. `for await...of`, `Symbol.asyncIterator`, Async-from-Sync
+  iterator — §15.62/§24.7.
+- [x] W2/ASY-3b. Async generators (`async function*`, async `yield`/
+  `yield*`, await, next/return/throw, intrinsics) — §15.63. Next is
+  modules/ASY-4.
 - [ ] R-1 (deferred). RegExp: remove recursion over the subject length and add
   per-engine depth/step limits. This requires an analysis of options and a
   choice of a fast, error-free fix without semantic regressions; explicit
@@ -3105,7 +3184,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   (`?.`/`?.[]`/`?.()`), including `delete`, private/super, short-circuit and
   parenthesis boundaries. Added `es2019_2021_syntax.js`,
   `optional_chaining.js`, `hashbang.js`; fixed `delete` on null/undefined
-  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 1902/1902.
+  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 2424/2424.
 - 2026-12-18 — ES2019–ES2026 library package implemented: `globalThis`, Array
   at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
   fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
@@ -3162,6 +3241,14 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   `next/return/throw`, `try/finally`, `for-of`, prototypes/intrinsics,
   GC tracing of the suspended frame and debugger resume; verified by
   `generator_es6.js`, `gc_test`, `debug_test`.
+- ASY-2 async: async functions/arrows/methods, `await`, fulfilled/rejected
+  resume, `try/finally`, Promise adoption, `%AsyncFunction%`, GC/debugger;
+  verified by `async_await.js`, `gc_test`, `debug_test`.
+- ASY-3a async iteration: `for await...of`, `Symbol.asyncIterator`,
+  Async-from-Sync wrapper, closing; verified by `async_iteration.js`.
+- ASY-3b async generators: `async function*`, async `yield`/`yield*`,
+  await, next/return/throw, `%AsyncGeneratorFunction%`; verified by
+  `async_generator.js`, `gc_test`, `debug_test`.
 - Debug API distinguishes `dvsValue`/`dvsMissing`/`dvsUninitialized` via
   `DebugLocalState`/`DebugVariableState`; verified by `debug_test`.
 - Debug lifetime control of `TJSValue`: `DebugValueLifetime` + quarantine and
@@ -3177,7 +3264,7 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   bindings/properties/dense; verified by `memory_test`.
 - ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
   current report `tests/test262/report-es5.json`. Curated ES2015–ES2017
-  slice: 1902/1902 files, 3725/3725 runs,
+  slice: 2424/2424 files, 4736/4736 runs,
   `tests/test262/report-es2015.json`. No open failures; further work —
   property lookup/global/with, call overhead and maintaining the full Test262
   run.
@@ -3308,8 +3395,10 @@ Known limitations:
   parameter/body environment and the full iterator semantics of destructuring
   (generated `dstr`, elision/IteratorClose) remain general engine gaps; the
   corresponding Test262 cases are therefore excluded from the curated generator
-  slice. Name inference and named function expression binding are also general
-  limitations.
+  generator/async slice. Name inference and named function expression binding
+  are also general limitations; early `super` errors in async functions/arrows
+  outside methods are not yet checked by the parser and are excluded from the
+  async slice.
 - `Number::toString`/`toFixed`/`toPrecision` are exact for decimal binary double;
   for fractional radix (other than 10) the representation is implementation-defined and limited
   to 32 digits.
@@ -3458,7 +3547,7 @@ embedding, not by code volume.
   budget, fuzzing and differential tests against Node for the supported
   subset remain; verify combinations of MemoryLimit with deferred/worker.
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
-  ES2015–ES2017 slice: **1902/1902 files, 3725/3725 runs** (sloppy/strict,
+  ES2015–ES2017 slice: **2424/2424 files, 4736/4736 runs** (sloppy/strict,
   harness, `report-es2015.json`). Unsupported features (async functions/
   modules, typed arrays, Proxy, BigInt, Intl, WeakRef; symbols-as-weakmap-keys
   and unsupported property/string features) are excluded
@@ -3471,8 +3560,9 @@ embedding, not by code volume.
   developers.
 - **[x] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet` and
   `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55), generators in
-  ASY-1 (§15.60). Modules, `async/await` and `Proxy` remain a separate large
-  stage; do not try to catch up with all of ES2020.
+  ASY-1 (§15.60), `async/await` in ASY-2 (§15.61) and async iteration in
+  ASY-3a (§15.62), async generators — ASY-3b (§15.63). Modules and `Proxy`
+  remain a separate large stage; do not try to catch up with all of ES2020.
 
 Rule for this section: an item is moved to `[x]` only after
 verification in a clean environment and updating README/manual.
@@ -3500,20 +3590,21 @@ verification in a clean environment and updating README/manual.
   (ES2019–ES2026 syntax/library/iterators), `69e4b58` (ES2018–ES2026 roadmap).
 - Roadmap Waves 0/1 and `ASY-1` are closed for the practical scope. All standard runs are
   green: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269), and
-  the curated ES2015–ES2017 slice 1902/1902 (3725/3725).
+  the curated ES2015–ES2017 slice 2424/2424 (4736/4736).
 - Unicode RegExp data: `src/jsunicode.pas`, regenerated with
   `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
   (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
 
-### 24.2. ASY-1: generators (implemented), next is ASY-2
+### 24.2. ASY-1…ASY-3b: generators, async/await, async iteration and async generators (implemented)
 
-`ASY-1` (generators) is complete and opens the path to `async/await`, async
-iteration, top-level await and `await using`. Implementation: resumable
-`RunFrameCore` in `jsvm.pas`, `TJSFrame.SuspendedStack`, the generator object,
-`opGeneratorStart`/`opYield`/`opYieldStar`/`opYieldCheckReturn`, and
-`%GeneratorPrototype%`/`%GeneratorFunction%`; details in §15.60. The suspended
-frame is GC-traced and the debugger restores it on resume. Async functions
-remain the next stage.
+`ASY-1` (generators), `ASY-2` (`async`/`await`), `ASY-3a` (async iteration) and
+`ASY-3b` (async generators) are complete. Implementation: resumable
+`RunFrameCore`, `TJSFrame.SuspendedStack`, `TJSGenerator`/`TJSAsyncContext`/
+`TJSAsyncGenerator`, `opGeneratorStart`/`opYield`/`opYieldStar`/
+`opAsyncYieldStar`/`opYieldCheckReturn`/`opAwait`, `%GeneratorPrototype%`/
+`%GeneratorFunction%`, `%AsyncFunction%`, `%AsyncGeneratorFunction%`, a
+Promise host and microtask resume; details in §15.60–15.63 and §24.6–24.7.
+Next is modules (MOD-1), then ASY-4.
 
 Options considered:
 
@@ -3547,7 +3638,7 @@ expressions, object/class methods), `yield`/`yield*`, `next/return/throw`,
 `Symbol.iterator`, `for-of`, `try/catch/finally` across yield, forwarding
 `return()`/`throw()` to the delegated iterator and closing it correctly. The
 debugger supports pauses/steps inside a generator and resume without losing the
-frame. Async functions and async generators remain subsequent stages.
+frame. Async functions and async generators are implemented in §15.61/§15.63.
 
 ### 24.3. Known RegExp limitations (optimization deferred)
 
@@ -3715,3 +3806,49 @@ indices and named groups.
   tests before and after the rewrite.
 - Limits must not be global: only per-engine fields, no singletons or shared
   state.
+
+### 24.6. ASY-2: async/await (implemented)
+
+**Status:** implemented after ASY-1. Async generators, `for await...of` and
+top-level await is the next stage ASY-4 (after modules) and must not be
+mixed into ASY-2/ASY-3a.
+
+**Execution model.** An async function reuses the resumable `RunFrameCore` from
+generators, but the body starts synchronously at call time and immediately
+returns a Promise. `await` is a new suspension point (`opAwait`): the operand
+value is passed to a Promise, the frame leaves `FFrames`, and resumption runs
+from a Promise reaction through the microtask queue. On fulfillment `await`
+returns the value; on rejection it injects an exception at the `await` point;
+`try/catch/finally` use the ordinary VM handlers. `TJSFrame`/`TJSAsyncContext`
+are GC-traced; the context holds the frame and result Promise, and reactions
+hold the context.
+
+**Promise integration.** `jsvm` does not depend on `jspromise`: introduce a
+`TJSAsyncHost` (create Promise, resolve/resolve-value, add reaction, settle)
+implemented by `TJSPromiseSupport`. This preserves the module order and
+per-engine state. `await` on a non-Promise value still goes through a microtask
+according to Promise reaction rules.
+
+**Syntax/early errors.** Async function declarations/expressions,
+object/class/static async methods, async arrows (`async x =>`,
+`async (x) =>`); `await` only inside an async body, forbidden in parameters and
+nested non-async functions; async generators are implemented in §15.63.
+Async functions are not constructors and have no own `prototype`.
+
+**Implementation/tests.** Async functions/arrows/methods, `await` as a
+suspension point, fulfilled/rejected resume, `try/catch/finally`, await in
+loops, Promise return/adoption, `%AsyncFunction%`, microtasks,
+`this`/`arguments`, GC and debugger are supported. Tests:
+`tests/cases/async_await.js`, `gc_test`, `debug_test`; the curated Test262
+slice now includes async paths (2424/2424 files, 4736/4736 runs). Early
+`super` errors in async functions/arrows and generated `dstr` remain general
+parser gaps excluded from the slice.
+
+### 24.7. ASY-3a: async iteration (implemented)
+
+`for await...of` compiles to a hidden iterator variable, `await next()` and a
+normal assignment/pattern; break/return/exiting outer loops perform
+`await iterator.return()`. `Symbol.asyncIterator` is added to the heap; when
+it is absent, a sync iterable is wrapped in an Async-from-Sync iterator that
+awaits each result `value`. Async generators (`async function*`) are
+implemented in §15.63. Next is modules (MOD-1), then ASY-4 (top-level await).

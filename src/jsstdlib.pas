@@ -1380,6 +1380,8 @@ begin
     Pointer(PtrInt(Ord(ssoKeyFor))));
   SymCtor.DefineDataProperty('iterator', FHeap.SymbolIterator, False, False,
     False);
+  SymCtor.DefineDataProperty('asyncIterator', FHeap.SymbolAsyncIterator, False,
+    False, False);
   SymCtor.DefineDataProperty('toPrimitive', FHeap.SymbolToPrimitive, False,
     False, False);
   SymCtor.DefineDataProperty('toStringTag', FHeap.SymbolToStringTag, False,

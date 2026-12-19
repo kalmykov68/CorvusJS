@@ -1,0 +1,32 @@
+AG AsyncGeneratorFunction
+proto [object AsyncGenerator]
+tag [object AsyncGenerator]
+new TypeError
+self true
+n1 {"value":1,"done":false}
+log called;start;start;
+r1 1
+finally
+t1 1
+caught X
+obj 10
+box 11
+static 12
+finally2
+d1 6
+dynamic 14
+t2 2
+queued q1q2:true
+n2 {"value":2,"done":false}
+queue w:r:true
+r2 {"value":9,"done":true}
+t3 {"value":5,"done":true}
+d2 7
+consume 12
+n3 {"value":3,"done":true}
+r3 {"done":true}
+delegated inner
+n4 {"done":true}
+d3 8
+d4 9
+d5 {"done":true}

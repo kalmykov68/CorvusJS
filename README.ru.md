@@ -11,8 +11,8 @@ ES6-подмножество. Используется как CLI-интерпр
 ## Состояние
 
 - ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2017-срез Test262: **1902/1902 файлов,
-  3725/3725 запусков** (поддерживаемое подмножество; неподдерживаемые
+- Курируемый ES2015–ES2017-срез Test262: **2424/2424 файлов,
+  4736/4736 запусков** (поддерживаемое подмножество; неподдерживаемые
   возможности исключены и перечислены в `docs/ARCHITECTURE.md` §22.2).
 - Сборка и `tests/run_tests.sh` зелёные.
 - ES2015–ES2017-подмножество: `let/const`, классы (`extends/super`, поля,
@@ -21,7 +21,10 @@ ES6-подмножество. Используется как CLI-интерпр
   accessor-ами, `Symbol`/well-known символы (включая wrapper-объекты и
   `description`), итераторы со стандартными прототипами и `for...of`,
   генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
-  methods и интринсики), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
+  methods и интринсики), `async`/`await` (async functions/arrows/methods,
+  интеграция с Promise и порядок микрозадач), async iteration
+  (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync wrapper),
+  async generators (`async function*`, async `yield`/`yield*`), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
@@ -37,7 +40,9 @@ ES6-подмножество. Используется как CLI-интерпр
   и Symbol dispatch.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap).
-- Пока нет `import/export`, `async/await`, typed arrays,
+- JSON helpers для хоста: `ParseJSON`, `StringifyJSON` (`UnicodeString`) и
+  `StringifyJSONValue` (`TJSValue`) с `toJSON`, проверкой циклов и `LastError`.
+- Пока нет `import/export`, typed arrays,
   `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`,
   worker-потоков и символов в качестве weak-ключей. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties);

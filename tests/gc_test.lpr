@@ -2,7 +2,7 @@ program gc_test;
 {$mode objfpc
   EN: gc_test — GC, Protect/Unprotect, and prototype lifetime stress check.
   Purpose: public TJSEngine API, auto/manual collection, value protection,
-  closure survival after prototype release, bound functions, suspended generator
+  closure survival after prototype release, bound functions, suspended generator/async
   frames, deferred collection in native callback, and unknown token handling.
   Links: uses jsengine/jscore; run from tests/run_tests.sh.}{$H+}
 
@@ -10,7 +10,7 @@ program gc_test;
   EN: Public TJSEngine API, automatic mark-sweep safe points, GCThreshold, object/function lifetime including prototype chains.
   Назначение: публичный API TJSEngine, авто/ручная сборка, защита значений,
   выживание замыканий после освобождения прототипа, bound-функции,
-  приостановленные generator-кадры, отложенная сборка в нативном callback и
+  приостановленные generator/async-кадры, отложенная сборка в нативном callback и
   обработка неизвестного токена.
   Связи: использует jsengine/jscore; запускается из tests/run_tests.sh.
   EN: Purpose: public TJSEngine API, auto/manual GC, protected values, closure survival
@@ -210,6 +210,41 @@ begin
     E.Evaluate('genKeep=null; genJunk=null;', 'generator-drop');
     E.CollectGarbage;
     Check(E.GCLastCollectedCount > 0, 'generator frame collected');
+
+    // Приостановленная async-функция удерживает кадр и локальные значения
+    // через реакции Promise; после resolve кадр возобновляется.
+    // EN: A suspended async function retains its frame and locals through
+    // Promise reactions; after resolve the frame resumes.
+    E.Evaluate('var asyncResolve, asyncResult; ' +
+      'async function asyncG(){ var o={x:42}; ' +
+      'await new Promise(function(r){ asyncResolve=r; }); return o.x; } ' +
+      'asyncG().then(function(v){ asyncResult=v; }); 1;', 'async-suspend');
+    E.Evaluate(
+      'var asyncJunk=[]; for (var ai=0; ai<3000; ai++){ asyncJunk.push({q:ai}); } 1;',
+      'async-junk');
+    E.CollectGarbage;
+    E.Evaluate('asyncResolve(); 1;', 'async-resolve');
+    V := E.Evaluate('asyncResult;', 'async-result');
+    Check(V.IsNumber and (V.NumberValue = 42), 'async frame survived GC');
+    E.Evaluate('asyncJunk=null;', 'async-drop');
+    E.CollectGarbage;
+
+    // Приостановленный async generator удерживает кадр через await-реакцию.
+    // EN: A suspended async generator retains its frame through the await reaction.
+    E.Evaluate('var agResolve, agResult; ' +
+      'async function* ag(){ var o={x:42}; ' +
+      'await new Promise(function(r){ agResolve=r; }); yield o.x; } ' +
+      'ag().next().then(function(r){ agResult=r.value; }); 1;',
+      'async-gen-suspend');
+    E.Evaluate(
+      'var agJunk=[]; for (var gi2=0; gi2<3000; gi2++){ agJunk.push({w:gi2}); } 1;',
+      'async-gen-junk');
+    E.CollectGarbage;
+    E.Evaluate('agResolve(); 1;', 'async-gen-resolve');
+    V := E.Evaluate('agResult;', 'async-gen-result');
+    Check(V.IsNumber and (V.NumberValue = 42), 'async generator frame survived GC');
+    E.Evaluate('agJunk=null;', 'async-gen-drop');
+    E.CollectGarbage;
 
     // WeakMap не удерживает ключи: после потери внешних ссылок GC должен
     // удалить записи и освободить ключевые объекты.

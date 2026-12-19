@@ -10,7 +10,8 @@ unit jscompiler;
   try/catch/finally (finally дублируется инлайн на путях return/break/continue);
   создаёт вложенные прототипы функций, lexical scopes для let/const, lowering
   классов/arrows/генераторов (`opGeneratorStart`/`opYield`/`opYieldStar`,
-  return-путь через активные finally), parameter prologue/pattern-binding, уникальные private
+  return-путь через активные finally) и async (`opAwait`, `IsAsync`),
+  parameter prologue/pattern-binding, уникальные private
   storage/brand-ключи и lexical private-scope; экспортирует private mapping в
   прототип для debug eval; проксирует ошибки через EJSCompileError.
   Identifier-assignment/update в функциях без with/direct eval компилируются
@@ -141,6 +142,7 @@ type
     function CompileStaticBlock(AElement: TJSClassElement): TJSFunctionProto;
     procedure CompileExpression(ANode: TJSNode);
     procedure CompileYield(ANode: TJSYieldExpression);
+    procedure CompileAwait(ANode: TJSAwaitExpression);
     procedure CompileBinary(ANode: TJSBinaryExpression);
     procedure CompileLogical(ANode: TJSLogicalExpression);
     procedure CompileAssignment(ANode: TJSAssignmentExpression);
@@ -180,6 +182,7 @@ type
     procedure CompileTry(ANode: TJSTryStatement);
     procedure CompileSwitch(ANode: TJSSwitchStatement);
     procedure CompileForIn(ANode: TJSForInStatement);
+    procedure CompileForAwait(ANode: TJSForInStatement);
     procedure CompileForOf(ANode: TJSForInStatement);
     procedure CompileWithNode(ANode: TJSWithStatement);
     procedure CompileLabeled(ANode: TJSLabeledStatement);
@@ -187,6 +190,7 @@ type
     procedure CompileFinallyRethrow(ABody: TJSNode);
     procedure EmitActiveFinallys(ATargetDepth: Integer);
     procedure EmitIteratorExit(ATarget: TObject; AIncludeTarget: Boolean);
+    procedure EmitAsyncIteratorClose(const AName: UnicodeString);
     procedure CompileForInLeft(ALeft: TJSNode);
     function MapBinaryOp(const AOp: UnicodeString): TJSOPCode;
     function MapCompoundOp(const AOp: UnicodeString): TJSOPCode;
@@ -216,6 +220,8 @@ type
     ContinueScopeDepth: Integer;
     PushesIterator: Boolean;
     IsForOf: Boolean;
+    IsForAwait: Boolean;
+    AsyncIteratorName: UnicodeString;
     constructor Create(const ALabelName: UnicodeString; AIsLoop: Boolean);
     destructor Destroy; override;
   end;
@@ -723,6 +729,8 @@ begin
         Self.NodeHasDynamicScope(TJSTaggedTemplateExpression(ANode).Template);
     nkYield:
       Result := Self.NodeHasDynamicScope(TJSYieldExpression(ANode).Argument);
+    nkAwait:
+      Result := Self.NodeHasDynamicScope(TJSAwaitExpression(ANode).Argument);
   else
     // Листовые узлы (identifier/literal/this/super/new.target, break,
     // continue, debugger) и empty expressions не содержат окружений.
@@ -910,6 +918,8 @@ begin
         Self.NodeAllowsLocalSlots(TJSTaggedTemplateExpression(ANode).Template);
     nkYield:
       Result := Self.NodeAllowsLocalSlots(TJSYieldExpression(ANode).Argument);
+    nkAwait:
+      Result := Self.NodeAllowsLocalSlots(TJSAwaitExpression(ANode).Argument);
   else
     Result := True;
   end;
@@ -1408,6 +1418,7 @@ begin
       FunctionParamLength(AFunction), AFunction.IsStrict);
     C.FProto.IsArrow := AFunction.IsArrow;
     C.FProto.IsGenerator := AFunction.IsGenerator;
+    C.FProto.IsAsync := AFunction.IsAsync;
     C.FProto.HasComplexParams := not Simple;
     C.FProto.HasDynamicScope :=
       C.ListHasDynamicScope(AFunction.Params) or
@@ -1808,7 +1819,10 @@ begin
     nkSwitch:
       Self.CompileSwitch(TJSSwitchStatement(ANode));
     nkForIn:
-      Self.CompileForIn(TJSForInStatement(ANode));
+      if TJSForInStatement(ANode).IsAwait then
+        Self.CompileForAwait(TJSForInStatement(ANode))
+      else
+        Self.CompileForIn(TJSForInStatement(ANode));
     nkWith:
       Self.CompileWithNode(TJSWithStatement(ANode));
     nkLabeled:
@@ -2438,10 +2452,32 @@ begin
         Self.CompileMemberGet(TJSMemberExpression(ANode));
     nkYield:
       Self.CompileYield(TJSYieldExpression(ANode));
+    nkAwait:
+      Self.CompileAwait(TJSAwaitExpression(ANode));
   else
     raise EJSCompileError.Create('unsupported expression', ANode.Line,
       ANode.Column);
   end;
+end;
+
+// await: операнд вычисляется и уходит в Promise; кадр приостанавливается.
+// При fulfillment VM кладёт значение на стек, при rejection вводит исключение
+// в точку await. Специального return-пути нет: async-функция не принимает
+// внешний return().
+// EN: await: the operand is evaluated and passed to a Promise; the frame
+// suspends. On fulfillment the VM pushes the value; on rejection it injects an
+// exception at the await point. There is no special return path: async
+// functions do not accept an external return().
+procedure TJSCompiler.CompileAwait(ANode: TJSAwaitExpression);
+begin
+  if not FProto.IsAsync then
+    raise EJSCompileError.Create('await outside of async function', ANode.Line,
+      ANode.Column);
+  if ANode.Argument <> nil then
+    Self.CompileExpression(ANode.Argument)
+  else
+    Emit(opLoadUndefined);
+  Emit(opAwait);
 end;
 
 // yield/yield*: при normal-resume операндный стек получает значение из
@@ -2465,7 +2501,12 @@ begin
   else
     Emit(opLoadUndefined);
   if ANode.Delegate then
-    RetPatch := Self.EmitJump(opYieldStar)
+  begin
+    if FProto.IsAsync then
+      RetPatch := Self.EmitJump(opAsyncYieldStar)
+    else
+      RetPatch := Self.EmitJump(opYieldStar);
+  end
   else
   begin
     Emit(opYield);
@@ -3887,6 +3928,14 @@ end;
 // EN: return/break/continue paths). Closes/removes loop iterators on break/continue/return.
 // EN: Executes all active finally blocks from current level down to ATargetDepth (used on
 // EN: return/break/continue paths). Closes/removes loop iterators on break/continue/return.
+procedure TJSCompiler.EmitAsyncIteratorClose(const AName: UnicodeString);
+begin
+  Emit(opLoadName, AddName(AName));
+  Emit(opAsyncIteratorClose);
+  Emit(opAwait);
+  Emit(opRequireObject);
+end;
+
 procedure TJSCompiler.EmitIteratorExit(ATarget: TObject; AIncludeTarget: Boolean);
 var
   I: Integer;
@@ -3899,7 +3948,9 @@ begin
     begin
       if AIncludeTarget and Ctx.PushesIterator then
       begin
-        if Ctx.IsForOf then
+        if Ctx.IsForAwait then
+          Self.EmitAsyncIteratorClose(Ctx.AsyncIteratorName)
+        else if Ctx.IsForOf then
           Emit(opForOfClose)
         else
           Emit(opPop);
@@ -3908,7 +3959,9 @@ begin
     end;
     if Ctx.PushesIterator then
     begin
-      if Ctx.IsForOf then
+      if Ctx.IsForAwait then
+        Self.EmitAsyncIteratorClose(Ctx.AsyncIteratorName)
+      else if Ctx.IsForOf then
         Emit(opForOfClose)
       else
         Emit(opPop);
@@ -4164,6 +4217,98 @@ begin
   end;
   AfterLoop := Here;
   Patch(EndJump, AfterLoop);
+  Self.PatchAll(Ctx.BreakPatches, Cleanup);
+  Self.PatchAll(Ctx.ContinuePatches, LoopStart);
+  Self.PopLoop;
+end;
+
+// for await-of: hidden iterator + await next(); поддерживает async iterables
+// и sync iterables через Async-from-Sync обёртку. Закрытие на break/return
+// выполняет await iterator.return().
+// EN: for await-of: hidden iterator + await next(); supports async iterables
+// and sync iterables through the Async-from-Sync wrapper. Closing on
+// break/return awaits iterator.return().
+procedure TJSCompiler.CompileForAwait(ANode: TJSForInStatement);
+var
+  LoopStart, EndJump, NormalDone, Cleanup, AfterLoop: Integer;
+  Ctx: TLoopContext;
+  HasLexScope: Boolean;
+  VS: TJSVariableStatement;
+  D: TJSVariableDeclarator;
+  Names: TJSNameList;
+  I: Integer;
+  IterName: UnicodeString;
+begin
+  HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
+    (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  if HasLexScope then
+  begin
+    Emit(opPushLexScope);
+    Inc(FScopeDepth);
+    VS := TJSVariableStatement(ANode.Left);
+    D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+    begin
+      Names := TJSNameList.Create;
+      try
+        CollectPatternNames(D.Target, Names, VS.DeclarationKind = dkConst);
+        for I := 0 to Names.Count - 1 do
+          if VS.DeclarationKind = dkConst then
+            Emit(opDeclareConst, AddName(Names.NameAt(I)))
+          else
+            Emit(opDeclareLet, AddName(Names.NameAt(I)));
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end
+    else if VS.DeclarationKind = dkConst then
+      Emit(opDeclareConst, AddName(D.Name))
+    else
+      Emit(opDeclareLet, AddName(D.Name));
+  end;
+  Inc(FTempCounter);
+  IterName := UnicodeString('$ait') + UnicodeString(IntToStr(FTempCounter));
+  Emit(opDeclareVar, AddName(IterName));
+  Self.CompileExpression(ANode.Right);
+  Emit(opGetAsyncIterator);
+  Emit(opStoreName, AddName(IterName));
+  Emit(opPop);
+  LoopStart := Here;
+  Emit(opLoadName, AddName(IterName));
+  Emit(opDup);
+  Emit(opGetProp, AddName('next'));
+  Emit(opCall, 0);
+  Emit(opAwait);
+  Emit(opDup);
+  Emit(opGetProp, AddName('done'));
+  EndJump := Self.EmitJump(opJumpIfTrue);
+  Emit(opGetProp, AddName('value'));
+  if HasLexScope then
+    Emit(opRenewLexScope);
+  Self.CompileForInLeft(ANode.Left);
+  Ctx := TLoopContext(Self.PushLoop(''));
+  Ctx.ScopeDepth := FScopeDepth;
+  Ctx.ContinueScopeDepth := FScopeDepth;
+  Ctx.ContinueTarget := LoopStart;
+  Ctx.PushesIterator := True;
+  Ctx.IsForOf := False;
+  Ctx.IsForAwait := True;
+  Ctx.AsyncIteratorName := IterName;
+  Emit(opResetCompletion);
+  Self.CompileStatement(ANode.Body);
+  Emit(opJump, LoopStart);
+  NormalDone := Here;
+  Emit(opPop);
+  Cleanup := Here;
+  if HasLexScope then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
+  AfterLoop := Here;
+  Patch(EndJump, NormalDone);
   Self.PatchAll(Ctx.BreakPatches, Cleanup);
   Self.PatchAll(Ctx.ContinuePatches, LoopStart);
   Self.PopLoop;

@@ -24,8 +24,10 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   validation;
 - `Symbol`/iterator protocol, `for...of`, generators (`function*`,
   `yield`/`yield*`, `next/return/throw`, generator methods,
-  `%GeneratorPrototype%`, `%GeneratorFunction%`), template literals (including
-  tagged templates and `strings.raw`), well-known symbols (`toPrimitive`,
+  `%GeneratorPrototype%`, `%GeneratorFunction%`), `async`/`await` (async
+  functions/arrows/methods, `%AsyncFunction%`, Promise/microtask integration,
+  `for await...of`, `Symbol.asyncIterator`, Async-from-Sync iterator),
+  async generators (`async function*`, async `yield`/`yield*`), template literals (including tagged templates and `strings.raw`), well-known symbols (`toPrimitive`,
   `toStringTag`, `hasInstance`, `match/replace/search/split`, `species`, ...);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak keys are pruned by GC; the
   constructor calls `set`/`add` and closes the iterator on their error;
@@ -57,8 +59,7 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   inline modifiers and Symbol dispatch;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import/export`, `async/await`,
-typed arrays, `Proxy`, `BigInt`, `Intl`,
+The following are **not yet implemented**: `import/export`, typed arrays, `Proxy`, `BigInt`, `Intl`,
 `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
 full-fledged modules and worker threads. The backlog for large stages is in
 `docs/FUTURE_ES_FEATURES.md`.
@@ -158,6 +159,95 @@ end;
 The classes `EJSSyntaxError`/`EJSCompileError` are declared in `jslexer`/`jscompiler`;
 include those units if you want to catch them separately. `EJSThrow` is in
 `jscore`.
+
+### JSON helpers
+
+```pascal
+function ParseJSON(const AJson: UnicodeString): TJSValue;
+function StringifyJSON(const AValue: TJSValue;
+  ASpaces: Integer = 0): UnicodeString;
+function StringifyJSONValue(const AValue: TJSValue;
+  ASpaces: Integer = 0): TJSValue;
+```
+
+- `ParseJSON` is `JSON.parse` without a reviver: it returns a JS value;
+  invalid JSON raises `EJSThrow` and fills `LastError`.
+- `StringifyJSON` is `JSON.stringify` without a replacer; `ASpaces` selects
+  numeric indentation (negative -> 0, greater than 10 -> 10). It invokes
+  `toJSON`, detects cycles, and may execute user JS.
+- `StringifyJSON` returns `''` when `JSON.stringify` produced `undefined`
+  (for example, a top-level `undefined` or function). `StringifyJSONValue`
+  returns the canonical `undefined` in that case and a string `TJSValue`
+  otherwise.
+- Both stringify methods run under the execution budget and drain microtasks
+  after `toJSON`; `toJSON`/cycle errors propagate as `EJSThrow`.
+- All three methods are rejected while the debugger is paused (`EInvalidOp`).
+  `StringifyJSON*` accepts values from the same `TJSEngine` only. Returned
+  values follow the general `Protect` lifetime contract.
+
+#### `ParseJSON` example
+
+```pascal
+var
+  V, Name: TJSValue;
+  Arr: TJSArray;
+begin
+  V := E.ParseJSON('{"name":"CorvusJS","versions":[5,6],"enabled":true}');
+  Name := V.AsObject.Get('name');
+  Arr := TJSArray(V.AsObject.Get('versions'));
+  WriteLn(Name.ToString);          // CorvusJS
+  WriteLn(Arr.LengthValue);        // 2
+  WriteLn(V.AsObject.Get('enabled').ToBoolean); // TRUE
+end;
+```
+
+`ParseJSON` does not accept a reviver. Invalid JSON:
+
+```pascal
+try
+  E.ParseJSON('{"name":');
+except
+  on Ex: EJSThrow do
+    WriteLn('JSON error: ', Ex.Message, ' / ', E.LastError);
+end;
+```
+
+#### `StringifyJSON` (`UnicodeString`) example
+
+```pascal
+var
+  V: TJSValue;
+  Compact, Pretty: UnicodeString;
+begin
+  V := E.ParseJSON('{"a":[1,2],"ok":true}');
+  Compact := E.StringifyJSON(V);       // {"a":[1,2],"ok":true}
+  Pretty := E.StringifyJSON(V, 2);    // two-space indentation
+  WriteLn(Compact);
+  WriteLn(Pretty);
+  WriteLn(E.StringifyJSON(V, 100));   // clamped to 10 spaces
+end;
+```
+
+For a top-level `undefined`/function, `StringifyJSON` returns an empty string:
+`E.StringifyJSON(E.UndefinedValue) = ''`.
+
+#### `StringifyJSONValue` (`TJSValue`) example
+
+```pascal
+var
+  V, S: TJSValue;
+begin
+  V := E.ParseJSON('{"a":1}');
+  S := E.StringifyJSONValue(V);
+  if not S.IsUndefined then
+    WriteLn(S.ToString);
+  if E.StringifyJSONValue(E.UndefinedValue).IsUndefined then
+    WriteLn('JSON.stringify(undefined) -> undefined');
+end;
+```
+
+`StringifyJSONValue` preserves exact JS semantics: top-level `undefined`/
+function yields `undefined`, otherwise a `TJSValue` string.
 
 ## 3. `TJSValue` values
 

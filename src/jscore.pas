@@ -279,6 +279,7 @@ type
     ParamCount: Integer;
     IsStrict: Boolean;
     IsGenerator: Boolean;
+    IsAsync: Boolean;
     constructor Create;
     destructor Destroy; override;
     procedure AddRef;
@@ -647,6 +648,7 @@ type
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
     FSymbolIterator: TJSValue;
+    FSymbolAsyncIterator: TJSValue;
     FSymbolToPrimitive: TJSValue;
     FSymbolToStringTag: TJSValue;
     FSymbolHasInstance: TJSValue;
@@ -760,6 +762,7 @@ type
 
     property Names: TJSNameTable read FNames;
     property SymbolIterator: TJSValue read FSymbolIterator;
+    property SymbolAsyncIterator: TJSValue read FSymbolAsyncIterator;
     property SymbolToPrimitive: TJSValue read FSymbolToPrimitive;
     property SymbolToStringTag: TJSValue read FSymbolToStringTag;
     property SymbolHasInstance: TJSValue read FSymbolHasInstance;
@@ -2376,6 +2379,7 @@ begin
   inherited Create;
   FRefCount := 1;
   IsGenerator := False;
+  IsAsync := False;
 end;
 
 destructor TJSFunctionCode.Destroy;
@@ -2459,7 +2463,8 @@ begin
   FIsEval := False;
   FIsArrow := AIsArrow;
   FIsConstructor := (not AIsArrow) and (not AIsMethod) and
-    ((AProto = nil) or (not AProto.IsGenerator));
+    ((AProto = nil) or (not AProto.IsGenerator)) and
+    ((AProto = nil) or (not AProto.IsAsync));
   FIsClassConstructor := False;
   FIsMethod := AIsMethod;
   FIsDefaultDerived := False;
@@ -2480,7 +2485,8 @@ begin
     DefineDataProperty('name', AHeap.NewString(AProto.Name), False, False,
       True);
   end;
-  if (not AIsArrow) and (not AIsMethod) then
+  if (not AIsArrow) and (not AIsMethod) and
+    ((AProto = nil) or (not AProto.IsAsync) or AProto.IsGenerator) then
   begin
     ProtoObj := AHeap.NewObject(AHeap.ObjectPrototype);
     // У generator-функции prototype-объект не имеет own-свойств; его
@@ -2491,7 +2497,8 @@ begin
       ProtoObj.DefineDataProperty('constructor', Self, True, False, True);
     DefineDataProperty('prototype', ProtoObj, True, False, False);
   end;
-  if FStrictMode and ((AProto = nil) or (not AProto.IsGenerator)) then
+  if FStrictMode and ((AProto = nil) or (not AProto.IsGenerator)) and
+    ((AProto = nil) or (not AProto.IsAsync)) then
   begin
     DefineAccessorProperty('caller',
       AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
@@ -3967,6 +3974,7 @@ begin
   FNextPrivateId := 0;
   FNextSymbolId := 0;
   FSymbolIterator := nil;
+  FSymbolAsyncIterator := nil;
   FSymbolToPrimitive := nil;
   FSymbolToStringTag := nil;
   FSymbolHasInstance := nil;
@@ -3997,6 +4005,7 @@ begin
   FUsedMemory := 0;
   FPeakMemory := 0;
   FSymbolIterator := NewSymbol('Symbol.iterator');
+  FSymbolAsyncIterator := NewSymbol('Symbol.asyncIterator');
   FSymbolToPrimitive := NewSymbol('Symbol.toPrimitive');
   FSymbolToStringTag := NewSymbol('Symbol.toStringTag');
   FSymbolHasInstance := NewSymbol('Symbol.hasInstance');
@@ -4402,6 +4411,7 @@ begin
   MarkValue(FBooleanPrototype);
   MarkValue(FRegExpPrototype);
   MarkValue(FSymbolIterator);
+  MarkValue(FSymbolAsyncIterator);
   MarkValue(FSymbolToPrimitive);
   MarkValue(FSymbolToStringTag);
   MarkValue(FSymbolHasInstance);

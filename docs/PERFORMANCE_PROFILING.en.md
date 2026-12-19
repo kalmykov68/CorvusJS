@@ -739,7 +739,7 @@ memory leaks by a script.
   The allocation-heavy benchmark slowed by 4…6%, but a script can no longer
   grow the JS-heap indefinitely. memory_test, run_tests, and Test262 green.
 - 2026-12-18: the major optimization stage is frozen until the roadmap is
-  complete (Waves 0/1 and ASY-1 generators are done; the next stage is async/await,
+  complete (Waves 0/1 and ASY-1…ASY-3b are done; the next stage is modules/ASY-4,
   `ARCHITECTURE.md` §24). Known RegExp robustness debt: the continuation
   matcher is recursive and can overflow the stack on a subject with millions
   of code units (`+`/`*`); heavy generated Test262 property tests

@@ -79,12 +79,14 @@ type
     opEq, opNe, opStrictEq, opStrictNe, opLt, opGt, opLe, opGe,
     opIn, opInstanceOf,
     opForInInit, opForInNext, opForOfInit, opForOfNext, opForOfClose,
+    opGetAsyncIterator, opAsyncIteratorClose, opRequireObject,
     opJump, opJumpIfFalse, opJumpIfTrue,
     opCall, opCallEval, opCallSuper, opCallSpread, opConstruct,
     opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
     opClearCompletion,
     opLoadCompletion,
-    opGeneratorStart, opYield, opYieldStar, opYieldCheckReturn,
+    opGeneratorStart, opYield, opYieldStar, opAsyncYieldStar,
+    opYieldCheckReturn, opAwait,
     opReturn, opThrow
   );
 
@@ -354,6 +356,9 @@ begin
     opForOfInit: Result := 'for_of_init';
     opForOfNext: Result := 'for_of_next';
     opForOfClose: Result := 'for_of_close';
+    opGetAsyncIterator: Result := 'get_async_iterator';
+    opAsyncIteratorClose: Result := 'async_iterator_close';
+    opRequireObject: Result := 'require_object';
     opJump: Result := 'jump';
     opJumpIfFalse: Result := 'jump_if_false';
     opJumpIfTrue: Result := 'jump_if_true';
@@ -371,7 +376,9 @@ begin
     opGeneratorStart: Result := 'generator_start';
     opYield: Result := 'yield';
     opYieldStar: Result := 'yield_star';
+    opAsyncYieldStar: Result := 'async_yield_star';
     opYieldCheckReturn: Result := 'yield_check_return';
+    opAwait: Result := 'await';
     opReturn: Result := 'return';
     opThrow: Result := 'throw';
   else

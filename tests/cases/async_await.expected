@@ -1,0 +1,21 @@
+sync function
+proto undefined
+tag [object AsyncFunction]
+new TypeError
+rejected boom
+finally1
+arrow2 3
+order acbp
+basic 6
+log start;after;got:5;
+caught:bad
+finally2
+obj 5
+box 6
+static 7
+arrow 8
+args 3
+adopt 9
+dynamic 11
+finally-result 1
+sum 6

@@ -7,6 +7,8 @@ unit jsjson;
   Устройство: Parse использует собственный рекурсивный разборщик строки с
   проверкой JSON-грамматики; Stringify рекурсивно сериализует значения, следит
   за циклами через стек объектов, экранирует строки и форматирует отступы.
+  Публичные helper-методы ParseJSON/StringifyJSON/StringifyJSONValue
+  используются TJSEngine; reviver/replacer не поддерживаются в host-API.
   Связи: регистрируется в jsengine через TJSJson.Setup; использует jscore/jsvm.
   EN: Purpose: JSON.parse (optional reviver) and JSON.stringify (replacer/spacing/toJSON).
   EN: Design: custom recursive JSON parser with grammar checks; stringify tracks cycles and escapes/formats.
@@ -44,6 +46,13 @@ type
   public
     constructor Create(AHeap: TJSHeap; AVM: TJSVM; AGlobal: TJSObject);
     procedure Setup;
+    // Публичные helper-методы для TJSEngine: без reviver/replacer.
+    // EN: Public helpers for TJSEngine: no reviver/replacer.
+    function ParseJSON(const AJson: UnicodeString): TJSValue;
+    function StringifyJSON(const AValue: TJSValue;
+      ASpaces: Integer = 0): UnicodeString;
+    function StringifyJSONValue(const AValue: TJSValue;
+      ASpaces: Integer = 0): TJSValue;
   end;
 
 implementation
@@ -719,6 +728,61 @@ begin
     RootObj.Put('', Result, False);
     Result := ParseRevive('', Result, RootObj);
   end;
+end;
+
+
+// Host API: JSON.parse без reviver.
+// EN: Host API: JSON.parse without a reviver.
+function TJSJson.ParseJSON(const AJson: UnicodeString): TJSValue;
+var
+  Parser: TJsonParser;
+begin
+  Parser := TJsonParser.Create(AJson, FHeap, FVM, nil);
+  try
+    Result := Parser.Parse;
+  finally
+    Parser.Free;
+  end;
+end;
+
+// Host API: JSON.stringify с числовыми отступами 0..10.
+// EN: Host API: JSON.stringify with 0..10 numeric indentation.
+function TJSJson.StringifyJSON(const AValue: TJSValue;
+  ASpaces: Integer): UnicodeString;
+var
+  Stack: TList;
+  Gap: UnicodeString;
+  V: TJSValue;
+begin
+  if AValue = nil then
+    V := FHeap.Undefined
+  else
+    V := AValue;
+  if ASpaces < 0 then
+    ASpaces := 0;
+  if ASpaces > 10 then
+    ASpaces := 10;
+  Gap := StringOfChar(' ', ASpaces);
+  Stack := TList.Create;
+  try
+    Result := Serialize(V, '', nil, nil, Stack, Gap, '', nil);
+  finally
+    Stack.Free;
+  end;
+end;
+
+// Точная JS-семантика: undefined/function на верхнем уровне дают undefined.
+// EN: Exact JS semantics: a top-level undefined/function yields undefined.
+function TJSJson.StringifyJSONValue(const AValue: TJSValue;
+  ASpaces: Integer): TJSValue;
+var
+  S: UnicodeString;
+begin
+  S := StringifyJSON(AValue, ASpaces);
+  if S = '' then
+    Result := FHeap.Undefined
+  else
+    Result := FHeap.NewString(S);
 end;
 
 end.

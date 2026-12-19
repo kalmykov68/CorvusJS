@@ -22,7 +22,11 @@
   validation;
 - `Symbol`/iterator protocol, `for...of`, генераторы (`function*`,
   `yield`/`yield*`, `next/return/throw`, generator methods, `%GeneratorPrototype%`,
-  `%GeneratorFunction%`), template literals (включая tagged templates и
+  `%GeneratorFunction%`), `async`/`await` (async functions/arrows/methods,
+  `%AsyncFunction%`, Promise/microtask integration, `for await...of`,
+  `Symbol.asyncIterator`, Async-from-Sync iterator), async generators
+  (`async function*`, async `yield`/`yield*`), template literals
+  (включая tagged templates и
   `strings.raw`), well-known символы (`toPrimitive`, `toStringTag`,
   `hasInstance`, `match/replace/search/split`, `species`, ...);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak-ключи чистятся GC; конструктор
@@ -55,7 +59,7 @@
   inline modifiers и Symbol dispatch;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
-Пока **не реализованы**: `import/export`, `async/await`, typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
+Пока **не реализованы**: `import/export`, typed arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
 `WeakRef`/`FinalizationRegistry`, полноценные модули и worker-потоки.
 Backlog крупных этапов — `docs/FUTURE_ES_FEATURES.md`.
 
@@ -154,6 +158,96 @@ end;
 Классы `EJSSyntaxError`/`EJSCompileError` объявлены в `jslexer`/`jscompiler`;
 подключите эти юниты, если хотите ловить их отдельно. `EJSThrow` находится в
 `jscore`.
+
+### JSON helpers
+
+```pascal
+function ParseJSON(const AJson: UnicodeString): TJSValue;
+function StringifyJSON(const AValue: TJSValue;
+  ASpaces: Integer = 0): UnicodeString;
+function StringifyJSONValue(const AValue: TJSValue;
+  ASpaces: Integer = 0): TJSValue;
+```
+
+- `ParseJSON` — это `JSON.parse` без `reviver`: возвращает JS-значение;
+  невалидный JSON даёт `EJSThrow` и заполняет `LastError`.
+- `StringifyJSON` — `JSON.stringify` без `replacer`; `ASpaces` задаёт
+  числовой отступ (отрицательный → 0, больше 10 → 10). Вызывает `toJSON`,
+  проверяет циклы и может исполнять пользовательский JS.
+- `StringifyJSON` возвращает `''`, если `JSON.stringify` дал `undefined`
+  (например, на верхнем уровне передан `undefined` или функция).
+  `StringifyJSONValue` в этом случае возвращает канонический `undefined`,
+  а иначе — строку как `TJSValue`.
+- Оба stringify-метода работают под execution budget и опустошают
+  микрозадачи после `toJSON`; ошибки `toJSON`/циклов пробрасываются как
+  `EJSThrow`.
+- Все три метода запрещены во время паузы отладчика (`EInvalidOp`).
+  `StringifyJSON*` принимает значения только этого же `TJSEngine`.
+  Возвращённые значения подчиняются общему контракту `Protect`.
+
+#### Пример `ParseJSON`
+
+```pascal
+var
+  V, Name: TJSValue;
+  Arr: TJSArray;
+begin
+  V := E.ParseJSON('{"name":"CorvusJS","versions":[5,6],"enabled":true}');
+  Name := V.AsObject.Get('name');
+  Arr := TJSArray(V.AsObject.Get('versions'));
+  WriteLn(Name.ToString);          // CorvusJS
+  WriteLn(Arr.LengthValue);        // 2
+  WriteLn(V.AsObject.Get('enabled').ToBoolean); // TRUE
+end;
+```
+
+`ParseJSON` не принимает `reviver`. Невалидный JSON:
+
+```pascal
+try
+  E.ParseJSON('{"name":');
+except
+  on Ex: EJSThrow do
+    WriteLn('JSON error: ', Ex.Message, ' / ', E.LastError);
+end;
+```
+
+#### Пример `StringifyJSON` (`UnicodeString`)
+
+```pascal
+var
+  V: TJSValue;
+  Compact, Pretty: UnicodeString;
+begin
+  V := E.ParseJSON('{"a":[1,2],"ok":true}');
+  Compact := E.StringifyJSON(V);       // {"a":[1,2],"ok":true}
+  Pretty := E.StringifyJSON(V, 2);    // отступ 2 пробела
+  WriteLn(Compact);
+  WriteLn(Pretty);
+  WriteLn(E.StringifyJSON(V, 100));   // как 10 пробелов, clamp
+end;
+```
+
+Для top-level `undefined`/function `StringifyJSON` возвращает пустую строку:
+`E.StringifyJSON(E.UndefinedValue) = ''`.
+
+#### Пример `StringifyJSONValue` (`TJSValue`)
+
+```pascal
+var
+  V, S: TJSValue;
+begin
+  V := E.ParseJSON('{"a":1}');
+  S := E.StringifyJSONValue(V);
+  if not S.IsUndefined then
+    WriteLn(S.ToString);
+  if E.StringifyJSONValue(E.UndefinedValue).IsUndefined then
+    WriteLn('JSON.stringify(undefined) -> undefined');
+end;
+```
+
+`StringifyJSONValue` сохраняет точную JS-семантику: `undefined`/function на
+верхнем уровне дают `undefined`, иначе — `TJSValue`-строку.
 
 ## 3. Значения `TJSValue`
 

@@ -10,6 +10,7 @@ unit jspromise;
   payload нативного callback (promise/реакция/агрегатор) в traced StateObj.
   `all`/`race` вызывают constructor.resolve и then с прототипа/конструктора,
   а при ошибке закрывают итератор и отклоняют result promise.
+  Дополнительно реализует TJSAsyncHost для async/await (реакции без species).
   Связи: создаётся jsengine после jsstdlib; использует jscore/jsvm; без
   фоновых потоков и глобального состояния.
   EN: Purpose: ES2015 Promise constructor, then/catch, Promise.resolve/reject/
@@ -113,7 +114,7 @@ type
   TJSCollectionsPromise = class
   end;
 
-  TJSPromiseSupport = class
+  TJSPromiseSupport = class(TJSAsyncHost)
   private
     FHeap: TJSHeap;
     FGlobal: TJSObject;
@@ -202,6 +203,12 @@ type
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
     procedure Setup;
+    function AsyncNewPromise: TJSValue; override;
+    function AsyncResolveValue(const AValue: TJSValue): TJSValue; override;
+    function AsyncThen(const APromise, AOnFulfilled,
+      AOnRejected: TJSValue): TJSValue; override;
+    procedure AsyncSettle(const APromise, AValue: TJSValue;
+      ARejected: Boolean); override;
   end;
 
 function PromiseArgAt(AArgs: TJSValueList; AIndex: Integer;
@@ -1712,6 +1719,46 @@ begin
   FGlobal.DefineDataProperty('queueMicrotask',
     FHeap.NewNativeFunction('queueMicrotask', 1, @QueueMicrotaskCallback, nil),
     True, False, True);
+end;
+
+
+function TJSPromiseSupport.AsyncNewPromise: TJSValue;
+begin
+  Result := NewPromise;
+end;
+
+function TJSPromiseSupport.AsyncResolveValue(
+  const AValue: TJSValue): TJSValue;
+begin
+  Result := ResolveValue(AValue);
+end;
+
+// Await-реакция не должна зависеть от пользовательского species: создаём
+// внутренний result Promise и обычную реакцию, результат игнорируется.
+// EN: The await reaction must not depend on user species: create an internal
+// result Promise and a regular reaction; its result is ignored.
+function TJSPromiseSupport.AsyncThen(const APromise, AOnFulfilled,
+  AOnRejected: TJSValue): TJSValue;
+var
+  P: TJSPromiseObject;
+  R: TJSPromiseReaction;
+begin
+  P := TJSPromiseObject(APromise);
+  Result := NewPromise;
+  R := NewReaction(P, AOnFulfilled, AOnRejected, Result);
+  if P.State = jpsPending then
+    P.Reactions.AddReaction(R)
+  else
+    EnqueueReaction(R);
+end;
+
+procedure TJSPromiseSupport.AsyncSettle(const APromise, AValue: TJSValue;
+  ARejected: Boolean);
+begin
+  if ARejected then
+    Settle(TJSPromiseObject(APromise), jpsRejected, AValue)
+  else
+    Settle(TJSPromiseObject(APromise), jpsFulfilled, AValue);
 end;
 
 end.
