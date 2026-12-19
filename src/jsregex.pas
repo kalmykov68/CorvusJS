@@ -5,13 +5,13 @@ unit jsregex;
   Назначение: разбор шаблона, backtracking-матчер и объект TJSRegExp с
   exec/test/toString, свойствами source/global/ignoreCase/multiline/lastIndex.
   Устройство: шаблон компилируется в дерево alternation/sequence/term/node;
-  матчер рекурсивно перебирает варианты, поддерживает классы, группы, backrefs,
-  lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m/y (sticky);
+  матчер рекурсивно перебирает варианты, поддерживает классы, группы,
+  числовые/именованные backrefs, lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m/y (sticky);
   захваты хранятся в фиксированном массиве TRegCaps (до 31 группы).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
   replace/split использует jsstdlib.
   EN: Purpose: pattern parser, backtracking matcher, TJSRegExp with exec/test/toString/properties.
-  EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/backrefs/lookahead/
+  EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/named backrefs/lookahead/
   EN: anchors/greedy-lazy quantifiers and g/i/m/y (sticky) flags; captures in
   EN: fixed TRegCaps (up to 31 groups).
   EN: Links: literals created by jsvm; string match/search/replace/split used by jsstdlib.
@@ -953,9 +953,9 @@ end;
 function TRegParser.ParseEscape(AInClass: Boolean): TRegNode;
 var
   C: WideChar;
-  N, N2, Count, Digits, SaveIndex, Id, D: Integer;
-  Prop, Val: UnicodeString;
-  InValue: Boolean;
+  N, N2, Count, Digits, SaveIndex, Id, D, GroupIndex: Integer;
+  Prop, Val, Name: UnicodeString;
+  InValue, HasNamed: Boolean;
 begin
   Advance;
   if FIndex > Length(FPattern) then
@@ -1051,6 +1051,72 @@ begin
         end
         else
           Result := TRegNode.Create(rnNotWordBoundary);
+      end;
+    'k':
+      begin
+        if AInClass then
+        begin
+          Result := TRegNode.Create(rnChar);
+          Result.Code := Ord('k');
+        end
+        else
+        begin
+          SaveIndex := FIndex;
+          if Peek = '<' then
+          begin
+            Advance;
+            Name := '';
+            while (Peek <> #0) and (Peek <> '>') do
+            begin
+              Name := Name + Peek;
+              Advance;
+            end;
+            if (Name = '') or (Peek <> '>') then
+            begin
+              if FUnicode then
+                Error('invalid named backreference');
+              FIndex := SaveIndex;
+              Result := TRegNode.Create(rnChar);
+              Result.Code := Ord('k');
+              Exit;
+            end;
+            Advance;
+            GroupIndex := 0;
+            for Id := 0 to FGroupNames.Count - 1 do
+              if FGroupNames[Id] = Name then
+              begin
+                GroupIndex := Id + 1;
+                Break;
+              end;
+            HasNamed := False;
+            for Id := 0 to FGroupNames.Count - 1 do
+              if FGroupNames[Id] <> '' then
+              begin
+                HasNamed := True;
+                Break;
+              end;
+            if GroupIndex = 0 then
+            begin
+              if FUnicode or HasNamed then
+                Error('invalid named backreference');
+              FIndex := SaveIndex;
+              Result := TRegNode.Create(rnChar);
+              Result.Code := Ord('k');
+            end
+            else
+            begin
+              Result := TRegNode.Create(rnBackref);
+              Result.GroupIndex := GroupIndex;
+            end;
+          end
+          else if FUnicode then
+            Error('invalid escape')
+          else
+          begin
+            Result := TRegNode.Create(rnChar);
+            Result.Code := Ord('k');
+          end;
+        end;
       end;
     'n':
       begin Result := TRegNode.Create(rnChar); Result.Code := 10; end;
@@ -1745,6 +1811,8 @@ begin
   FUnicode := False;
   FUnicodeSets := False;
   FGroupNames := nil;
+  if (Pos('u', AFlags) > 0) and (Pos('v', AFlags) > 0) then
+    raise EJSThrow.Create('SyntaxError: invalid flag combination', nil, 0, 0);
   for I := 1 to Length(AFlags) do
   begin
     C := AFlags[I];

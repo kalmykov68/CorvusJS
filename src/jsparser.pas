@@ -13,6 +13,7 @@ unit jsparser;
   смешивания с `||`/`&&`, логические присваивания и optional chaining
   (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
   присваивания/update; module goal (`TJSProgram.IsModule`) с import/export
+  и top-level await (ASY-4)
   только на top-level.
   Устройство: один токен текущего просмотра плюс буферы FNext/FNext2 (для
   async arrows); выражения
@@ -66,6 +67,8 @@ type
     FArgumentsTrailingComma: Boolean;
     FFunctionDepth: Integer;
     FModuleGoal: Boolean;
+    FHasTopLevelAwait: Boolean;
+    FInClassInitializerDepth: Integer;
     function IsPunct(const AText: UnicodeString): Boolean;
     function IsKeyword(const AText: UnicodeString): Boolean;
     function IsIdentifierToken: Boolean;
@@ -199,6 +202,8 @@ begin
   FLastIdentifierEscaped := False;
   FArgumentsTrailingComma := False;
   FFunctionDepth := 0;
+  FHasTopLevelAwait := False;
+  FInClassInitializerDepth := 0;
 end;
 
 destructor TJSParser.Destroy;
@@ -232,6 +237,8 @@ begin
   FInGeneratorParams := False;
   FInAsync := False;
   FInAsyncParams := False;
+  FHasTopLevelAwait := False;
+  FInClassInitializerDepth := 0;
   FLastIdentifierEscaped := False;
   FArgumentsTrailingComma := False;
   FCurrent := FLexer.NextToken;
@@ -239,6 +246,7 @@ begin
   FNext2 := nil;
   BodyList := ParseDirectiveStatementList('', SawStrict, FModuleGoal);
   Result.Body := BodyList;
+  Result.HasTopLevelAwait := FHasTopLevelAwait;
   Result.IsStrict := FStrictMode;
   if FCurrent.Kind <> tkEOF then
     Error('unexpected token');
@@ -1595,7 +1603,12 @@ begin
   end;
   if IsStatic and IsPunct('{') then
   begin
-    Body := ParseBlockStatement;
+    Inc(FInClassInitializerDepth);
+    try
+      Body := ParseBlockStatement;
+    finally
+      Dec(FInClassInitializerDepth);
+    end;
     Exit(TJSClassElement(Track(TJSClassElement.Create(L, C, cekStaticBlock,
       '', nil, True, nil, nil, Body))));
   end;
@@ -1669,7 +1682,12 @@ begin
     if IsPunct('=') then
     begin
       Advance;
-      FieldInit := ParseAssignmentExpression;
+      Inc(FInClassInitializerDepth);
+      try
+        FieldInit := ParseAssignmentExpression;
+      finally
+        Dec(FInClassInitializerDepth);
+      end;
     end
     else
       FieldInit := nil;
@@ -1815,8 +1833,11 @@ begin
     (not FCurrent.HasEscape);
   if IsAwait then
   begin
-    if not FInAsync then
-      Error('for await is only allowed in async functions');
+    if not (FInAsync or (FModuleGoal and (FFunctionDepth = 0) and
+    (not FInAsyncParams) and (FInClassInitializerDepth = 0))) then
+      Error('for await is only allowed in async functions and module top level');
+    if FModuleGoal and (not FInAsync) and (FFunctionDepth = 0) then
+      FHasTopLevelAwait := True;
     Advance;
   end;
   ExpectPunct('(');
@@ -2701,10 +2722,19 @@ begin
     Arg := Self.ParseUnaryExpression;
     Exit(Track(TJSAwaitExpression.Create(L, C, Arg)));
   end;
-  if FModuleGoal and (not FInAsync) and
+  if FModuleGoal and (not FInAsync) and (not FInAsyncParams) and
     (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'await') and
     (not FCurrent.HasEscape) then
-    Error('await is only valid in async functions and module top level is ASY-4');
+  begin
+    if (FFunctionDepth = 0) and (FInClassInitializerDepth = 0) then
+    begin
+      FHasTopLevelAwait := True;
+      Advance;
+      Arg := Self.ParseUnaryExpression;
+      Exit(Track(TJSAwaitExpression.Create(L, C, Arg)));
+    end;
+    Error('await is only valid at module top level or inside async functions');
+  end;
   if (FCurrent.Kind = tkPunctuator) and
     ((FCurrent.Text = '+') or (FCurrent.Text = '-') or
      (FCurrent.Text = '~') or (FCurrent.Text = '!') or

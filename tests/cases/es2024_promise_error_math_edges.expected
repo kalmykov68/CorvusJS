@@ -1,0 +1,7 @@
+causeType null false true
+aggIterable 1,2 agg
+aggDefaults  0
+f16Special NaN Infinity -Infinity true
+sumPreciseEmpty 0 NaN NaN
+allSettledEmpty 0
+anyEmpty AggregateError 0 true All promises were rejected

@@ -1477,6 +1477,8 @@ var
 begin
   FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
   FProto.IsModule := FIsModule;
+  if FIsModule and AProgram.HasTopLevelAwait then
+    FProto.IsAsync := True;
   FProto.HasDynamicScope := Self.ListHasDynamicScope(AProgram.Body);
   FHeap.NoteAllocation;
   FProto.SourceName := FSourceName;

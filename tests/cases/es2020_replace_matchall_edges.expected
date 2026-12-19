@@ -1,0 +1,10 @@
+replaceAllFn 0:abab2:aba
+replaceAllDollar a[b]c
+replaceAllRegex 1-a12-a2
+replaceAllNamed 1:x 2:y
+replaceAllNoG TypeError
+matchAllFirst 1 1 a1a2 1 1-2
+matchAllRest 2 3
+matchAllLastIndex 1 1 1
+matchAllNoG TypeError
+matchAllEmpty 0,1,2

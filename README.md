@@ -5,7 +5,7 @@ Forum discussion: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.h
 # CorvusJS
 
 A JavaScript engine on Free Pascal: base **ECMA-262 5.1** plus the implemented
-ES6 subset. Used as a CLI interpreter and as an embeddable engine
+ES2015–ES2026 subset. Used as a CLI interpreter and as an embeddable engine
 in Lazarus/FPC applications through the public class `TJSEngine`.
 
 ## Status
@@ -26,7 +26,8 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   integration and microtask ordering), async iteration (`for await...of`,
   `Symbol.asyncIterator`, Async-from-Sync wrapper), async generators
   (`async function*`, async `yield`/`yield*`), ES2015 modules
-  (`import`/`export`, live bindings, loader callbacks), template literals,
+  (`import`/`export`, live bindings, loader callbacks, top-level await with
+  Promise<namespace>), template literals,
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
@@ -44,9 +45,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `MemoryLimit` (approximate JS-heap limit).
 - Host JSON helpers: `ParseJSON`, `StringifyJSON` (`UnicodeString`) and
   `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
-- Not yet available: `import/export`, typed arrays,
-  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`, worker
-  threads, and symbols as weak keys. Unicode RegExp is implemented in the
+- Not yet available: `import()`/`import.meta`, typed arrays, `Proxy`, `BigInt`,
+  `Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
+  worker threads, and symbols as weak keys. Unicode RegExp is implemented in the
   practical scope (UCD 15.1, no emoji string properties); the continuation
   matcher may overflow the stack on very long subjects. Rework R-1 requires an
   analysis of options and a choice of a fast, error-free fix; see

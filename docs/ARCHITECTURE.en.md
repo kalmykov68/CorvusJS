@@ -12,12 +12,13 @@ ES2015–ES2017 library statics), implemented
 ES2019–ES2026 syntax/library features (`?.`, `??`, logical assignment,
 numeric separators, optional catch binding, hashbang, `globalThis`,
 Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
-`String.matchAll`) and Unicode RegExp (`s`, named groups, lookbehind, `d`,
-`u`, `v`, `\p{...}`) with bytecode, a stack VM and mark & sweep GC; build and
+`String.matchAll`), module top-level await (ASY-4), and Unicode RegExp
+(`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`) with bytecode, a
+stack VM and mark & sweep GC; build and
 tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
 ES2015–ES2017 — 2424/2424 (4736/4736). The public API is a single class
-`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: ASY-2 (`async`/`await`),
-ASY-1 (generators), `5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
+`TJSEngine` (`src/jsengine.pas`). Latest checkpoints: ASY-4 (top-level await),
+ASY-2 (`async`/`await`), ASY-1 (generators), `5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
 (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
 
 **Verification:**
@@ -28,7 +29,7 @@ ASY-1 (generators), `5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp
 `run_tests.sh` builds the CLI, runs `tests/cases/*.js` against `.expected`,
 REPL/debug_cli pipe sessions, and launches `thread_test`, `gc_test`, `host_test`,
 `deferred_test`, `debug_test`, `budget_test`, `events_test`, `protect_test`,
-`fs_test`, `memory_test`. Test262 is run separately:
+`fs_test`, `memory_test`, `modules_test`. Test262 is run separately:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` and
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
 (curated ES2015–ES2017 slice; reports `tests/test262/report-es5.json`,
@@ -52,8 +53,8 @@ exact absolute microbenchmark numbers are not a goal of the project.
 **Immediate tasks:** Roadmap Waves 0/1 (ES2019–ES2026 syntax/library,
 Iterator helpers, Unicode RegExp), `ASY-1` (generators) and `ASY-2`
 (`async`/`await`), ASY-3a (`for await...of`/`Symbol.asyncIterator`) and
-ASY-3b (async generators) and modules (MOD-1/MOD-2/MOD-3) are complete. The next
-stage is ASY-4 (top-level await), then `Proxy`, typed arrays/BigInt and
+ASY-3b (async generators), modules (MOD-1/MOD-2/MOD-3), and top-level await
+(ASY-4) are complete. The next stage is `Proxy`, typed arrays/BigInt and
 `Intl`/`WeakRef` (§24). Major optimizations are
 deferred until the plans are complete; the known RegExp continuation-matcher
 recursion limit is documented in §22, and R-1 requires an analysis of options
@@ -2375,15 +2376,16 @@ core refactor.
   `size`/`has`/`keys` are supported.
 - JSON: U+2028/U+2029 string literals and well-formed `stringify`
   (lone surrogates are escaped as `\uXXXX`).
-- **Test**: `es2019_2026_library.js`.
+- **Test**: `es2019_2026_library.js`, `es2024_promise_error_math_edges.js`,
+  `es2020_replace_matchall_edges.js`, `es2025_iterator_set_edges.js`.
 - **Deferred to the next package:** `Float16Array`, import attributes,
-  `using`/`await using`, RegExp `v`/modifiers,
-  `Atomics`/`SharedArrayBuffer`.
+  `using`/`await using`, `Atomics`/`SharedArrayBuffer`.
 - **Limitations:** `Math.sumPrecise` uses compensated floating-point
   summation, not exact rational arithmetic; `Promise.finally` uses an internal
   Promise to await a thenable `onFinally` result, so exotic species scenarios
-  may differ; `String.matchAll` does not call a custom `@@matchAll` and builds
-  the built-in RegExp String Iterator instead.
+  may differ; `String.matchAll` calls a custom `@@matchAll`; for a RegExp
+  without an override it builds a clone with a copied `lastIndex` and the
+  built-in RegExp String Iterator, without the full species path.
 
 ### 15.58. RegExp: dotAll, named groups and hasIndices (implemented)
 
@@ -2392,7 +2394,8 @@ First slice of Wave 1 RegExp conformance.
 - `s` flag (`dotAll`): `.` matches line terminators;
   `RegExp.prototype.dotAll` and literal/constructor flag parsing added.
 - Named groups `(?<name>...)`: names are stored per capture number;
-  duplicates are rejected; `exec`/`match` results get a `groups`
+  duplicates are allowed in alternatives (see §15.59); `exec`/`match`
+  results get a `groups`
   (null-prototype object), and `groups === undefined` without named groups.
 - `d` flag (`hasIndices`): `RegExp.prototype.hasIndices`, an `indices` array
   of `[start,end]` per capture, and `indices.groups` for named groups.
@@ -2419,6 +2422,10 @@ First slice of Wave 1 RegExp conformance.
 - **Duplicate named groups:** duplicate names are allowed (for alternatives);
   `groups` receives the first matched group. Full static validation (duplicates
   only in disjoint alternatives) is not performed.
+- **Named backrefs and replacements:** `\k<name>` and `$<name>` use named
+  capture groups; an invalid/unknown name in `u` mode is a SyntaxError.
+  Forward references to a group declared later are not resolved yet.
+- **Flags:** `u` and `v` are mutually exclusive; `uv`/`vu` are SyntaxErrors.
 - **Inline modifiers:** `(?ims-ims:...)` with scoped flags on a non-capturing
   group.
 - **Symbol dispatch:** `String.prototype.match/search/replace/split/matchAll`
@@ -2426,11 +2433,13 @@ First slice of Wave 1 RegExp conformance.
   `Array.prototype.concat` honors `Symbol.isConcatSpreadable`, and `with`
   honors `Symbol.unscopables` (including the Array.prototype set).
 - **`String.fromCodePoint`** added for the Test262 harness.
-- **Test:** `regexp_unicode.js`.
+- **Test:** `regexp_unicode.js`, `regexp_unicode_edges.js`.
 - **Limitations:** Unicode 15.1 data (some Test262 generated tests target newer
   versions); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …) are out of
-  scope; `i` for property escapes uses BMP simple case folding; heavy generated
-  property tests are not part of the curated run.
+  scope; `i` for property escapes uses BMP simple case folding; named
+  backreferences/`$<name>` support groups declared before the reference
+  (forward references are not resolved); `u` and `v` are mutually exclusive;
+  heavy generated property tests are not part of the curated run.
 
 ### 15.60. Generators `function*`/`yield`/`yield*` (ASY-1, implemented)
 
@@ -2491,11 +2500,11 @@ First slice of Wave 1 RegExp conformance.
   frame survival is covered by `gc_test`.
 - **Tests:** `async_await.js`; the Test262 slice includes async functions,
   async arrows/methods and `AsyncFunction` (2424/2424 files, 4736/4736 runs).
-  Async generators are §15.63; top-level await is ASY-4.
+  Async generators are §15.63; top-level await is §15.64/§24.9.
 
 ### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
 
-- **Syntax:** `for await (... of ...)` only inside async functions;
+- **Syntax:** `for await (... of ...)` inside async functions and at module top level;
   `for await` with `in`/ordinary `for` is a SyntaxError.
 - **Iterator protocol:** `Symbol.asyncIterator`; if absent, a sync iterable is
   wrapped in an Async-from-Sync iterator that awaits each result `value`.
@@ -2536,7 +2545,7 @@ First slice of Wave 1 RegExp conformance.
   imports, default/named/namespace imports, local export declarations,
   `export {x as y}`, `export ... from`, `export * from`, and `export default`
   (expression, named/anonymous function, or class). `import()`/`import.meta`
-  remain MOD-4; top-level `await` remains ASY-4. Import/export are allowed
+  remain MOD-4; top-level `await` is implemented (ASY-4, §24.9). Import/export are allowed
   only at the top level of the module goal.
 - **AST.** New `nkImportDeclaration`, `nkExportNamed`, `nkExportDefault`, and
   `nkExportAll` nodes plus import/export specifiers. Anonymous default
@@ -2544,8 +2553,9 @@ First slice of Wave 1 RegExp conformance.
   name.
 - **Module record.** New `jsmodules.pas`: a per-engine cache keyed by resolved
   specifier, holding the source, `TJSFunctionProto`, module environment,
-  namespace, imports/exports, status (`unlinked/linking/linked/evaluating/
-  evaluated/errored`), and requested modules. Module records are GC roots via
+  namespace, imports/exports, status (`jmsLoaded/jmsInstantiating/
+  jmsResolving/jmsEvaluating/jmsEvaluated/jmsErrored`), and requested modules.
+  Module records are GC roots via
   `MarkExtraRoots`; the record's refcount keeps the prototype alive.
 - **Environment and live bindings.** The module environment is a declarative
   env whose outer is the global env; top-level `var` does not become a global
@@ -2564,14 +2574,17 @@ First slice of Wave 1 RegExp conformance.
   `Symbol.toStringTag = "Module"` and non-configurable enumerable properties
   whose values are read from live bindings on access. Writes/redefinitions of
   namespace properties are rejected.
-- **Public API.** `TJSEngine.EvaluateModule(ASource, ASpecifier)` returns the
-  root module namespace. Imports are loaded through the host
-  `OnModuleResolve`/`OnModuleLoad` callbacks (no global state, no engine
-  dependency on the filesystem); the host owns path/policy. Re-evaluating the
-  same specifier uses the per-engine cache.
-- **Errors.** Syntax errors are `EJSSyntaxError`/`EJSCompileError`; a missing
-  module/export or a live-binding violation is `EJSThrow` with `TypeError`/
-  `SyntaxError`; `LastError` is populated at the `EvaluateModule` boundary.
+- **Public API.** `TJSEngine.EvaluateModule(ASource, ASpecifier)` returns a
+  completion Promise fulfilled with the root namespace (ASY-4). Imports are
+  loaded through the host `OnModuleResolve`/`OnModuleLoad` callbacks (no
+  global state, no engine dependency on the filesystem); the host owns
+  path/policy. Re-evaluating the same specifier returns the same cached
+  Promise.
+- **Errors.** Parse/load/link errors are synchronous `EJSSyntaxError`/
+  `EJSCompileError`/`EJSThrow`; a missing module/export or a live-binding
+  violation is `EJSThrow` with `TypeError`/`SyntaxError`. Execution errors and
+  a rejected top-level await arrive as completion-Promise rejection;
+  `LastError` describes only the synchronous boundary.
 - **Implementation/tests.** `jsmodules.pas` (`TJSModuleRecord`,
   `TJSModuleManager`, `TJSModuleNamespace`, `TJSModuleHost`), module branches
   in lexer/parser/compiler, `ModuleFunctionInits`, block-function hoisting for
@@ -2579,10 +2592,11 @@ First slice of Wave 1 RegExp conformance.
   `EvaluateModule`/`OnModuleResolve`/`OnModuleLoad`. `tests/modules_test.lpr`
   covers default/named/namespace imports, `export *`, live bindings, cycles,
   specifier resolution, module namespace/descriptors, block functions, cache,
+  top-level await (resolved/rejected/gated/cycle/GC),
   `this`/top-level var, and import-write rejection. The full `run_tests.sh` is
   green; ES5.1 Test262 8087/8087 (15269/15269), ES2015–ES2017 2424/2424
   (4736/4736). `import()`/`import.meta` are MOD-4, import attributes/JSON
-  modules are MOD-5, and top-level await is ASY-4.
+  modules are MOD-5; top-level await is implemented in §24.9.
 
 ## 16. CLI
 
@@ -2680,12 +2694,22 @@ JScript -h | --help
 - `hashbang.js`: `#!` on the first source line.
 - `regexp_unicode.js`: `u`/`v`, property escapes, duplicate named groups,
   inline modifiers and Symbol dispatch.
+- `regexp_unicode_edges.js`: `u`+`v` rejection, invalid `\p{...}`/`\k`,
+  named backreferences, `$<name>`, indices on optional groups and no-match.
+- `es2020_replace_matchall_edges.js`: replaceAll callback/`$&`/`$1`/`$<name>`,
+  matchAll iterator/index/input/groups/indices/lastIndex.
+- `es2024_promise_error_math_edges.js`: Promise.allSettled/any on empty input,
+  Error.cause `undefined`, AggregateError iterable, f16round/sumPrecise specials.
+- `es2025_iterator_set_edges.js`: Iterator forEach/some/every/find/take/drop,
+  Set-like receiver, NaN/-0 and incompatible receiver.
 - Generated Test262 `property-escapes`/`unicodeSets` are not part of the
   curated runner: some tests build nearly whole-Unicode strings and check
   millions of code points; the recursive continuation matcher can overflow
   the stack on such subjects (see §22/§24).
 - `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
   Math/Promise/Set/JSON, `matchAll` and Iterator helpers from ES2019–ES2026.
+- `tests/modules_test.lpr`: modules, live bindings, namespaces, cache and
+  top-level await (resolved/rejected/gated/cycle/GC).
 - `tests/repl_input.txt` + `repl.expected`: a REPL pipe session with a
   multi-line function, completion value, an error, and `.exit`.
 - `tests/debug_cli_input.txt` + `debug_cli.expected`: a CLI debugger pipe
@@ -2838,8 +2862,9 @@ JScript -h | --help
 - [x] W2/ASY-3a. `for await...of`, `Symbol.asyncIterator`, Async-from-Sync
   iterator — §15.62/§24.7.
 - [x] W2/ASY-3b. Async generators (`async function*`, async `yield`/
-  `yield*`, await, next/return/throw, intrinsics) — §15.63. Next is
-  modules/ASY-4.
+  `yield*`, await, next/return/throw, intrinsics) — §15.63.
+- [x] ASY-4. Top-level await, async module evaluation, completion Promise,
+  and host-gated resume — §15.64/§24.9; test `modules_test`.
 - [ ] R-1 (deferred). RegExp: remove recursion over the subject length and add
   per-engine depth/step limits. This requires an analysis of options and a
   choice of a fast, error-free fix without semantic regressions; explicit
@@ -3261,8 +3286,17 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   a preliminary candidate), with per-engine depth/step limits. Implementation
   is deferred until the roadmap is complete; current tests and benchmark
   numbers are unchanged.
+- 2026-12-19 — ASY-4: top-level await in modules. `EvaluateModule` now returns
+  a completion Promise<namespace>; the module graph awaits dependencies,
+  breaks cycle edges without awaiting, propagates rejection, and resumes a
+  host-gated Promise through `ProcessDeferred`. The async module entry reuses
+  `TJSAsyncContext`; pending frames/Promises are GC roots. Added TLA scenarios
+  to `tests/modules_test.lpr` and ES2019–ES2026 edge tests. Fixed
+  `Error.cause` with `cause: undefined`, `$<name>` in replace, named
+  backreferences, `u`+`v`, and invalid `\k`. Test262: ES5.1 8087/8087,
+  ES2015–ES2017 2424/2424.
 
-## 22. Current implementation state (updated 2026-12-18)
+## 22. Current implementation state (updated 2026-12-19)
 
 Implemented and covered by tests (`tests/run_tests.sh`):
 
@@ -3289,7 +3323,8 @@ Implemented and covered by tests (`tests/run_tests.sh`):
 - Unicode RegExp: `u`/`v`, astral/code-point matching, `\p{...}`/`\P{...}`
   (GC/Script/SCX/binary, Unicode 15.1), `v` set operations and `\q`,
   duplicate named groups, inline modifiers, Symbol dispatch and
-  `String.fromCodePoint`; verified by `regexp_unicode.js`; see §15.59.
+  `String.fromCodePoint`; verified by `regexp_unicode.js` and
+  `regexp_unicode_edges.js`; see §15.59.
 - Template literals: interpolation, raw/cooked, nested, tagged templates with
   `strings.raw` and frozen arrays; verified by `template_es6.js`.
 - Cross-thread `PostCall`/`PostMessage`: queue under a critical section,
@@ -3491,16 +3526,17 @@ Known limitations:
 
 Immediate tasks (in priority order):
 
-1. Roadmap Waves 0/1 and `ASY-1` (generators) are complete. The next stage is
-   `ASY-2` (`async`/`await`), then modules, `Proxy`, typed arrays/BigInt and
+1. Roadmap Waves 0/1, `ASY-1`/`ASY-2`/`ASY-3a`/`ASY-3b`, modules, and `ASY-4`
+   are complete. The next stage is `Proxy`, typed arrays/BigInt and
    `Intl`/`WeakRef` (§24).
 2. After the plans: RegExp R-1 (analysis, then the chosen fast fix), GC/
    allocator, shape/inline caches, call overhead (see §24.3/§24.5).
 3. Maintain ES5.1 and the curated ES2015–ES2017 Test262 in a green state; do
    not tune the timeout.
 4. Debugger/CLI remote/DAP and profiler — as needed.
-6. Further ES features (Promise/async/await, modules, generators) — only
-   after a real need; they remain outside the current subset.
+6. Further ES features (`Proxy`, typed arrays/BigInt, `Intl`/`WeakRef`,
+   `normalize`, tail calls, workers) — only after a real need; they remain
+   outside the current subset.
 
 ### 22.1. Closed embedding gaps
 
@@ -3610,8 +3646,9 @@ embedding, not by code volume.
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
   ES2015–ES2017 slice: **2424/2424 files, 4736/4736 runs** (sloppy/strict,
   harness, `report-es2015.json`). Unsupported features (typed arrays, Proxy,
-  BigInt, Intl, WeakRef; `import()`/top-level await, symbols-as-weakmap-keys
-  and unsupported property/string features) are excluded
+  BigInt, Intl, `String.prototype.normalize`, `WeakRef`/
+  `FinalizationRegistry`, worker threads, symbols-as-weakmap-keys;
+  `import()`/`import.meta` and unsupported property/string features) are excluded
   during selection and reported, not treated as failures of the implemented
   subset. M59–M61 regressions are covered by `es6_builtins_1/2`,
   `collections_es6`, `promise_es6`, `es6_coverage`, `es6_robustness`,
@@ -3623,8 +3660,9 @@ embedding, not by code volume.
   `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55), generators in
   ASY-1 (§15.60), `async/await` in ASY-2 (§15.61) and async iteration in
   ASY-3a (§15.62), async generators — ASY-3b (§15.63), modules — MOD-1/MOD-2/MOD-3
-  (§15.64). `Proxy`, typed arrays/BigInt, and `Intl`/`WeakRef` remain
-  separate stages; do not try to catch up with all of ES2020.
+  (§15.64), and top-level await is ASY-4 (§24.9). `Proxy`, typed
+  arrays/BigInt, and `Intl`/`WeakRef` remain separate stages; do not try to
+  catch up with all of ES2020.
 
 Rule for this section: an item is moved to `[x]` only after
 verification in a clean environment and updating README/manual.
@@ -3647,13 +3685,14 @@ verification in a clean environment and updating README/manual.
 
 ### 24.1. Checkpoint
 
-- Latest checkpoints: ASY-1…ASY-3b, MOD-1/MOD-2/MOD-3 (modules), OBJ-3/RE-10
-  (well-known symbols), `5bd40b9` (docs/handoff), `5a71a9c` (Unicode RegExp),
-  `97bbbd6` (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
-- Roadmap Waves 0/1, ASY-1…ASY-3b, and MOD-1/MOD-2/MOD-3 are closed for the practical
-  scope. All standard runs are green: `./tests/run_tests.sh`, ES5.1 Test262
-  8087/8087 (15269/15269), and the curated ES2015–ES2017 slice 2424/2424
-  (4736/4736).
+- Latest checkpoints: ASY-4 (top-level await), ASY-1…ASY-3b,
+  MOD-1/MOD-2/MOD-3 (modules), OBJ-3/RE-10 (well-known symbols), `5bd40b9`
+  (docs/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
+  (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
+- Roadmap Waves 0/1, ASY-1…ASY-4, and MOD-1/MOD-2/MOD-3 are closed for the
+  practical scope; TLA scenarios and ES2019–ES2026 edge tests were added. All
+  standard runs are green: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087
+  (15269/15269), and the curated ES2015–ES2017 slice 2424/2424 (4736/4736).
 - Unicode RegExp data: `src/jsunicode.pas`, regenerated with
   `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
   (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
@@ -3666,8 +3705,8 @@ verification in a clean environment and updating README/manual.
 `TJSAsyncGenerator`, `opGeneratorStart`/`opYield`/`opYieldStar`/
 `opAsyncYieldStar`/`opYieldCheckReturn`/`opAwait`, `%GeneratorPrototype%`/
 `%GeneratorFunction%`, `%AsyncFunction%`, `%AsyncGeneratorFunction%`, a
-Promise host and microtask resume; details in §15.60–15.63 and §24.6–24.7.
-Next is ASY-4.
+Promise host and microtask resume; details in §15.60–15.63 and §24.6–24.7,
+§24.9.
 
 Options considered:
 
@@ -3731,8 +3770,9 @@ frame. Async functions and async generators are implemented in §15.61/§15.63.
 
 ### 24.5. Deferred stage R-1: RegExp matcher rework
 
-**Status:** not started, deferred until the roadmap is complete (after ASY-2
-and the following large plans). **The option is not finally chosen.** A
+**Status:** not started, deferred until the current roadmap is complete
+(modules/TLA are done; `Proxy`, typed arrays/BigInt, and `Intl`/`WeakRef`
+remain). **The option is not finally chosen.** A
 separate analysis of candidates, prototyping and measurements is required, then
 choose a fast fix that causes no errors or semantic regressions. A preliminary
 candidate is **option B**: an iterative explicit-stack matcher over the current
@@ -3872,9 +3912,9 @@ indices and named groups.
 
 ### 24.6. ASY-2: async/await (implemented)
 
-**Status:** implemented after ASY-1. Async generators, `for await...of` and
-top-level await is the next stage ASY-4 (MOD-1/MOD-2/MOD-3 are complete) and must
-not be mixed into ASY-2/ASY-3a.
+**Status:** implemented after ASY-1. Async generators and `for await...of`
+are implemented; top-level await is implemented in ASY-4 (§24.9) and was not
+mixed into ASY-2/ASY-3a.
 
 **Execution model.** An async function reuses the resumable `RunFrameCore` from
 generators, but the body starts synchronously at call time and immediately
@@ -3914,7 +3954,7 @@ normal assignment/pattern; break/return/exiting outer loops perform
 `await iterator.return()`. `Symbol.asyncIterator` is added to the heap; when
 it is absent, a sync iterable is wrapped in an Async-from-Sync iterator that
 awaits each result `value`. Async generators (`async function*`) are
-implemented in §15.63. Next is ASY-4 (top-level await).
+implemented in §15.63; top-level await is in §24.9.
 
 ### 24.8. MOD-1/MOD-2/MOD-3: ES2015 modules (implemented)
 
@@ -3925,4 +3965,64 @@ implemented; details in §15.64. The test is `tests/modules_test.lpr`
 (default/named/namespace imports, `export *`, live bindings, cycles, namespace
 descriptors, block functions, cache, top-level `this`/var, and import-write
 rejection). `import()`/`import.meta` are MOD-4, import attributes/JSON modules
-are MOD-5, and top-level await is ASY-4.
+are MOD-5; top-level await is implemented in §24.9.
+
+### 24.9. ASY-4: top-level await (implemented)
+
+**Contract decision.** Module evaluation moves to the ECMA asynchronous model:
+`TJSEngine.EvaluateModule(ASource, ASpecifier)` keeps its name and `TJSValue`
+result type, but now returns a **Promise** fulfilled with the root namespace.
+A repeated call with the same specifier returns the same Promise and does not
+restart evaluation. This is a deliberate breaking change; no synchronous
+variant is kept. The Promise is returned for modules without top-level await
+as well, making the contract uniform; parse/load/instantiate/link errors
+remain synchronous (`EJSSyntaxError`/`EJSCompileError`/`EJSThrow`), while
+execution/TLA errors arrive as rejection. `LastError` remains the synchronous
+boundary channel and does not replace rejection.
+
+**VM.** `TJSVM.Execute`/`RunFrame` must not be used for a TLA module:
+`RunFrame` frees the frame in `finally`. An internal async-module entry is
+added following `CreateAsyncCall`/`ResumeAsync`: completion Promise,
+`TJSAsyncContext`, `StartAsyncAwait`, suspend/resume, a traced frame, and a
+Pascal completion callback. No new opcode is needed: `opAwait` already
+suspends a frame when the module proto is marked async. A module without TLA
+uses the same entry and completes synchronously.
+
+**Parser/compiler.** `await` is allowed only at module top level
+(`FModuleGoal` + `FFunctionDepth = 0`), not inside nested non-async functions,
+class field initializers, or the script goal. Top-level `for await` follows
+the same rule. `TJSProgram.HasTopLevelAwait` and the module proto
+`TJSFunctionProto.IsAsync` let `CompileAwait` accept the module.
+
+**Module graph.** `TJSModuleRecord` gets a completion Promise, settled/rejected
+flags, an error value, and a waiter list. DFS starts dependencies first;
+dependencies outside the current cycle stack are awaited through their
+Promises, while cycle edges are not awaited. `jmsEvaluating` no longer means
+"ready": after settlement the record becomes `jmsEvaluated`/`jmsErrored`, and
+waiters resume or reject. The namespace is still created before execution, so
+its identity is stable.
+
+**Execution boundaries.** Evaluation start runs under the current
+`EvaluateModule` budget; continuation after `await` runs in
+`DrainMicrotasks` or `ProcessDeferred`, without background threads. If a
+host-gated Promise has not settled, the module Promise remains pending. A
+paused debugger defers resume; one microtask error does not break the queue.
+Pending contexts/Promises must be GC roots, and the frame is freed only after
+settlement.
+
+**Blockers/risks handled by the implementation.** (1) breaking API and all
+examples/tests must be updated; (2) synchronous `RunFrame` does not survive a
+suspend; (3) cycles + TLA require separating "in progress" from "dependency
+settled"; (4) rejection must not be lost in `LastError`; (5) budget/cancel/
+debugger across boundaries; (6) the host must pump `ProcessDeferred` for
+external Promises; (7) the CLI has no module mode, so TLA tests live in
+`tests/modules_test.lpr`; (8) documented status names must match
+`TJSModuleStatus`.
+
+**ASY-4 tests.** `tests/modules_test.lpr`: resolved/non-Promise await,
+caught/uncaught rejection, graph order, a cycle with await, top-level
+`for await`, a host-gated Promise through `ProcessDeferred`, GC between
+boundaries, repeated call (same Promise), script-goal TLA rejection, nested
+non-async functions, class fields, and static blocks. The same stage also adds compact
+post-ES2017 edge tests for Promise/Error, String matchAll/replaceAll,
+Iterator/Set, and RegExp indices/backreference.
