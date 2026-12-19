@@ -59,7 +59,8 @@ runner-а).
 
 ## F2. `async`/`await` — реализовано
 
-**Статус.** ASY-2 реализован: async functions/arrows/methods, `opAwait`, `TJSAsyncContext`, `TJSAsyncHost`, микрозадачный resume, `%AsyncFunction%`, GC/debugger. Тесты: `async_await.js`, `gc_test`, `debug_test`; Test262-срез 2424/2424 файлов, 4736/4736 запусков. Подробности — `ARCHITECTURE.md` §15.61/§24.6. `for await...of`/`Symbol.asyncIterator` — ASY-3a (реализовано); async generators — ASY-3b (реализовано); top-level await — ASY-4.
+**Статус.** ASY-2 реализован: async functions/arrows/methods, `opAwait`, `TJSAsyncContext`, `TJSAsyncHost`, микрозадачный resume, `%AsyncFunction%`, GC/debugger. Тесты: `async_await.js`, `gc_test`, `debug_test`; Test262-срез 2424/2424 файлов, 4736/4736 запусков. Подробности — `ARCHITECTURE.md` §15.61/§24.6. `for await...of`/`Symbol.asyncIterator` — ASY-3a (реализовано); async generators — ASY-3b (реализовано); top-level await — ASY-4
+(реализовано, §24.9).
 
 **Почему рефакторинг.** `async`-функция — это генератор + Promise: нужна
 приостановка на `await` и возобновление по микрозадаче. Без F1 реализация
@@ -88,7 +89,7 @@ host-API.
 
 **Ключевые вопросы:** static/dynamic import, default/named exports,
 live bindings, циклические графы, кэш модулей per-engine, source name,
-top-level await (после F2), безопасность путей и sandbox.
+top-level await (ASY-4, реализовано), безопасность путей и sandbox.
 
 **Критерии готовности:** host-API загрузки, тесты циклов/ошибок/повторного
 импорта; отсутствие глобального состояния.
@@ -248,15 +249,17 @@ M59–M61 (см. `ARCHITECTURE.md` §15.55) закрыли ES2015–ES2017 бе�
 `0b/0o`, `**`, RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`,
 `Promise`/`queueMicrotask`. Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
 Iterator helpers, Unicode RegExp `u`/`v`/`\p{...}` в практическом объёме)
-также реализованы. Генераторы (F1/ASY-1) закрыты. `async/await`, модули,
+также реализованы. Генераторы (F1/ASY-1), `async/await` (ASY-2),
+async iteration/generators (ASY-3a/3b) и модули (MOD-1/2/3) закрыты;
+top-level await (ASY-4) реализован по плану `ARCHITECTURE.md` §24.9.
 `Proxy`, typed arrays, `BigInt`, `Intl`, `normalize`, `WeakRef` и
 перечисленные выше пункты остаются в этом документе как будущие этапы.
 
 ## Roadmap: ES2018–ES2026+ (дополнение к F1–F12)
 
-Статус: **план/backlog**, не обязательство по срокам. F1–F12 остаются
-стратегическим ядром (генераторы, async, модули, `Proxy`, typed arrays,
-`BigInt`, `normalize`, tail calls, `WeakRef`, `Intl`, worker I/O).
+Статус: **план/backlog**, не обязательство по срокам. Из F1–F12 остаются
+`Proxy`, typed arrays, `BigInt`, `normalize`, tail calls, `WeakRef`, `Intl`
+и worker I/O; генераторы, async и модули закрыты.
 Этот раздел добавляет недостающий **синтаксис и library-слой ES2018–ES2026+**
 и раскладывает всё по волнам с зависимостями, модулями и критериями.
 
@@ -275,8 +278,9 @@ well-formed stringify, `String.matchAll`/`Symbol.matchAll`, Iterator helpers
 `RE-7` (`v`), `RE-8` (duplicate named groups), `RE-9` (inline modifiers) и
 `RE-10` (Symbol dispatch) — в практическом объёме Unicode 15.1 без emoji
 string properties. ASY-1 (генераторы), ASY-2 (`async`/`await`), ASY-3a/3b
-(async iteration/generators) и MOD-1/MOD-2 (модули) реализованы; следующий
-крупный этап — ASY-4 (top-level await); см. `ARCHITECTURE.md` §24.
+(async iteration/generators), MOD-1/MOD-2/MOD-3 (модули) и ASY-4
+(top-level await) реализованы; следующий крупный этап — `Proxy`/typed
+arrays/BigInt/`Intl`; см. `ARCHITECTURE.md` §24.
 
 **Ограничения Unicode RegExp:** данные UCD 15.1; emoji string properties
 (`RGI_Emoji`/`Basic_Emoji`) вне подмножества; `\q` с set-операциями и
@@ -317,7 +321,7 @@ generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) не вхо�
 | ES2019 | да (optional catch binding, `Symbol.description`, `flat/flatMap`, `fromEntries`, `trimStart/trimEnd`, stable sort, JSON superset, well-formed `stringify`) | — |
 | ES2020 | частично (`?.`, `??`, `globalThis`, `Promise.allSettled`, `String.matchAll`) | `BigInt`, `import()`/`import.meta` |
 | ES2021 | частично (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`) | `WeakRef`/`FinalizationRegistry` |
-| ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`) | top-level await |
+| ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`, top-level await) | — |
 | ES2023 | частично (hashbang, `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`) | symbols as WeakMap keys |
 | ES2024 | частично (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp `v`) | resizable/transferable `ArrayBuffer`, `Atomics.waitAsync`, `Float16Array` |
 | ES2025/2026 | частично (Iterator helpers, Set methods, `Promise.try`, `RegExp.escape`, `Error.isError`, `Math.sumPrecise`, duplicate named groups, RegExp modifiers) | import attributes, `Float16Array`, `using`/`await using`, base64/hex `Uint8Array` |
@@ -422,7 +426,7 @@ Test262-набор Unicode 17 не входят.
 | ASY-2 | `async`/`await`, async arrows/methods — **готово** | ES2017 (F2) | ASY-1 | L |
 | ASY-3a | async iteration, `for await...of`, `Symbol.asyncIterator` — **готово** | ES2018 | ASY-2 | L |
 | ASY-3b | async generators `async function*`/`yield`/`yield*` — **готово** | ES2018 | ASY-3a | L |
-| ASY-4 | top-level await | ES2022 | ASY-2 + MOD-1 | M |
+| ASY-4 | top-level await — **готово** (`ARCHITECTURE.md` §24.9) | ES2022 | ASY-2 + MOD-1 | M |
 | ASY-5 | proper tail calls (strict) | ES2015 (F9) | — | M |
 | ASY-6 | unhandled-rejection диагностика и порядок микрозадач по спеке | ES2015+ | — | M |
 
@@ -433,10 +437,10 @@ Test262-набор Unicode 17 не входят.
 - `yield*` — делегирование с корректной обработкой `return`/`throw` у iterator-а.
 - `await` — точка приостановки на микрозадаче; `jspromise` даёт реакции.
 - Отладчик должен корректно шагать внутри генератора и не ломать resume.
-- `ASY-1`, `ASY-2`, `ASY-3a`, `ASY-3b` и `MOD-1`/`MOD-2` реализованы; следующий —
-  `ASY-4`, `HOST-6` и async iterator helpers.
-- `ASY-4` дополнительно требует `MOD-1` (готов); это единственная точка, где
-  async и модули сходятся.
+- `ASY-1`, `ASY-2`, `ASY-3a`, `ASY-3b`, `MOD-1`/`MOD-2`/`MOD-3` и `ASY-4`
+  реализованы; следующий — `ASY-5`/`ASY-6`, `HOST-6` и async iterator helpers.
+- `ASY-4` использует `MOD-1`; top-level await и module graph сходятся в
+  completion Promise (§24.9).
 - `ASY-5` не блокирует остальное; делать по потребности.
 
 ### 6. Волна 3 — модули (XL)
@@ -552,8 +556,8 @@ Test262-набор Unicode 17 не входят.
 
 | Дорожка | Путь | Что разблокирует |
 |---|---|---|
-| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3a` → `ASY-3b` (готовы); `ASY-2` + `MOD-1` → `ASY-4` (MOD-1 готов) | async iteration, top-level await, `await using`, async iterator helpers |
-| B. Модули | `MOD-1`/`MOD-2`/`MOD-3` готовы; `MOD-4`/`MOD-5` → dynamic import/attributes | dynamic import, import attributes, top-level await |
+| A. VM/async | `ASY-1` → `ASY-2` → `ASY-3a` → `ASY-3b` (готовы); `ASY-2` + `MOD-1` → `ASY-4` (готово) | async iteration, top-level await, `await using`, async iterator helpers |
+| B. Модули | `MOD-1`/`MOD-2`/`MOD-3` и `ASY-4` готовы; `MOD-4`/`MOD-5` → dynamic import/attributes | dynamic import, import attributes |
 | C. Объектная модель | `OBJ-3`/`OBJ-4`/`OBJ-5` независимы; `OBJ-1` → `OBJ-2` | Symbol dispatch, species, revocable Proxy |
 | D. Бинарные данные | `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`; `BIN-1` + `F12` → `BIN-3`; `BIN-4` независим | base64/hex, Float16, Atomics, BigInt |
 | E. RegExp | `RE-5` → `RE-4`/`RE-7`; `RE-2` → `RE-8`; `OBJ-3` → `RE-10` | property escapes, `v`, duplicate groups, Symbol dispatch |
@@ -588,7 +592,7 @@ Test262-набор Unicode 17 не входят.
 #### 11.4. Уровень 2 — после async/модулей
 
 - `ASY-3a` и `ASY-3b` реализованы.
-- `ASY-4` (top-level await) — после `ASY-2` + `MOD-1`.
+- `ASY-4` (top-level await) — реализовано после `ASY-2` + `MOD-1`.
 - `HOST-6` (`await using`) — после `HOST-5` + `ASY-2`.
 
 #### 11.5. Уровень 3 — после async iteration
@@ -629,11 +633,11 @@ Test262-набор Unicode 17 не входят.
 ### 12. Затрагиваемые модули (сводка)
 
 - **Лексер/парсер/AST:** новые токены `?.`, `??`, `_` в числах; уже
-  реализованы `function*`/`yield`, узлы generators. Остаются `await`,
-  `import`/`export`, `using`, узлы modules/resource management.
+  реализованы `function*`/`yield`, `await`, `import`/`export` и узлы
+  modules. Остаются `using`, dynamic `import()`, resource management.
 - **Компилятор/опкоды:** short-circuit chaining, logical assignment, suspend/
-  resume, await, module linking, import(), `using`-cleanup; новые опкоды только
-  после замера профиля.
+  resume, await и module linking уже реализованы; новые опкоды только после
+  замера профиля для `import()`/`using`.
 - **VM:** suspension/resume кадров, async/await, internal-method dispatch для
   `Proxy`, модульные окружения, `using`-cleanup на всех путях выхода.
 - **jscore/GC:** `jvkBigInt`, typed-array storage, `Proxy` handler-ы,
@@ -646,7 +650,8 @@ Test262-набор Unicode 17 не входят.
   диагностика rejection.
 - **jscollections:** Set methods, `Map.groupBy`, symbols-as-weak-keys.
 - **jsjson:** JSON superset, well-formed stringify, JSON-модули.
-- **jsengine:** loader модулей, import attributes, top-level await, новые
+- **jsengine:** loader модулей, top-level await (ASY-4) и completion Promise
+  готовы; остаются dynamic `import()`, import attributes, новые
   исключения/лимиты.
 - **Новые юниты:** `jsmodules.pas`, `jstypedarray.pas`, `jsbigint.pas`,
   `jsintl.pas`, `jstemporal.pas`, `jsunidata.pas`.
@@ -672,7 +677,7 @@ Test262-набор Unicode 17 не входят.
 - **RegExp R-1** — устранить stack overflow на длинных subject; требуется
   сравнить варианты и выбрать быстродействующий путь без семантических
   ошибок (explicit-stack — только предварительный кандидат).
-- **Модули** — live bindings, циклы, loader-API и top-level await.
+- **Модули** — live bindings, циклы, loader-API и top-level await реализованы.
 - **`Intl`/`Temporal`/`normalize`** — объём locale/Unicode-данных.
 - **BigInt/typed arrays** — новый primitive-kind и учёт памяти.
 

@@ -9,7 +9,8 @@ unit jsengine;
   встроенными библиотеками (включая jscollections/jspromise); Evaluate/
   ExecuteFile разбирают и компилируют код, исполняют программу, опустошают
   очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
-  на следующей границе;
+  на следующей границе; EvaluateModule запускает module graph и возвращает
+  completion Promise<namespace> (top-level await входит в контракт);
   RegisterFunction/GetGlobal/SetGlobal и JSON helpers (ParseJSON/
   StringifyJSON/StringifyJSONValue) дают хост-доступ. Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
@@ -23,7 +24,8 @@ unit jsengine;
   EN: The instance owns TJSHeap, global object, TJSEnv, TJSVM and built-in
   libraries; Evaluate/ExecuteFile parse/compile/execute code and release
   pending prototypes on the next boundary; EvaluateModule provides the module
-  goal with host loader callbacks; RegisterFunction/GetGlobal/SetGlobal
+  goal with host loader callbacks and returns a completion Promise<namespace>
+  (top-level await is supported); RegisterFunction/GetGlobal/SetGlobal
   provide host access. Protect/Unprotect retain host values, CollectGarbage
   triggers manual collection, GC* properties expose stats. Debugger M14/M57 owns
   TJSDebugger: breakpoints, stepping, frames/variables, call/return/throw/
@@ -1583,10 +1585,14 @@ begin
   end;
 end;
 
-// Публичная точка входа module goal. Namespace корневого модуля является
-// результатом; импорты загружаются через OnModuleResolve/OnModuleLoad.
-// EN: Public module-goal entry point. The root namespace is the result; imports
-// are loaded through OnModuleResolve/OnModuleLoad.
+// Публичная точка входа module goal. Возвращает completion Promise, который
+// fulfills-ится namespace-ом корневого модуля; top-level await и host-gated
+// Promise продолжаются через DrainMicrotasks/ProcessDeferred. Parse/link
+// ошибки синхронны, execution/TLA-ошибки приходят rejection-ом.
+// EN: Public module-goal entry point. Returns a completion Promise fulfilled
+// with the root namespace; top-level await and host-gated Promises continue
+// through DrainMicrotasks/ProcessDeferred. Parse/link errors are synchronous;
+// execution/TLA errors arrive as rejection.
 function TJSEngine.EvaluateModule(const ASource,
   ASpecifier: UnicodeString): TJSValue;
 begin

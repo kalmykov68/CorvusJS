@@ -77,12 +77,14 @@ print(0b1010, 0o755); // 10 493
 - `for await...of`, `Symbol.asyncIterator`, Async-from-Sync iterator и async
   generators (`async function*`, async `yield`/`yield*`) реализованы.
 - ES2015-модули (`import`/`export`, live bindings, namespace, циклы и кэш)
-  реализованы; host-API — `EvaluateModule` и loader-callbacks. `import()`/
-  `import.meta` и top-level await остаются в планах.
+  и top-level await реализованы; host-API — `EvaluateModule`
+  (Promise<namespace>) и loader-callbacks. `import()`/`import.meta` остаются
+  в планах.
 - Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
   `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
-- Пока нет `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize`, `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
+- Пока нет `import()`/`import.meta`, `Proxy`, typed arrays, `BigInt`, `Intl`,
+  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker-потоков
+  и символов как weak-ключей. Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -97,9 +99,12 @@ print(0b1010, 0o755); // 10 493
 Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
 `collections_es6`, `es6_collections_extra`, `promise_es6`,
-`es6_promise_extra`, `es6_coverage`, `es6_robustness`; `gc_test` проверяет
-weak-pruning. Документация: `docs/USER_API_MANUAL.md`,
-`docs/ARCHITECTURE.md`. Обсуждение:
+`es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`,
+`async_await`, `async_iteration`, `async_generator`, `wellknown_symbols`,
+`es2020_replace_matchall_edges`, `es2024_promise_error_math_edges`,
+`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`;
+`gc_test` проверяет weak-pruning и suspended frames. Документация:
+`docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`. Обсуждение:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
 
 ---
@@ -181,12 +186,15 @@ print(0b1010, 0o755); // 10 493
 - `for await...of`, `Symbol.asyncIterator`, the Async-from-Sync iterator and
   async generators (`async function*`, async `yield`/`yield*`) are implemented.
 - ES2015 modules (`import`/`export`, live bindings, namespace, cycles and
-  cache) are implemented; the host API is `EvaluateModule` plus loader
-  callbacks. `import()`/`import.meta` and top-level await remain planned.
+  cache) and top-level await are implemented; the host API is
+  `EvaluateModule` (Promise<namespace>) plus loader callbacks. `import()`/
+  `import.meta` remain planned.
 - Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
   `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
-- `Proxy`, typed arrays, `BigInt`, `Intl`, `String.prototype.normalize` and
-  `WeakRef` are not implemented yet. Plans — `docs/FUTURE_ES_FEATURES.md`.
+- `import()`/`import.meta`, `Proxy`, typed arrays, `BigInt`, `Intl`,
+  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker
+  threads and symbols as weak keys are not implemented yet. Plans —
+  `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification
 
@@ -202,7 +210,10 @@ ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
 `collections_es6`, `es6_collections_extra`, `promise_es6`,
 `es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`,
-`async_await`, `async_iteration`, `async_generator`;
-`gc_test` covers weak pruning and suspended generator frames. Documentation: `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
+`async_await`, `async_iteration`, `async_generator`, `wellknown_symbols`,
+`es2020_replace_matchall_edges`, `es2024_promise_error_math_edges`,
+`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`;
+`gc_test` covers weak pruning and suspended frames. Documentation:
+`docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
 Discussion:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html

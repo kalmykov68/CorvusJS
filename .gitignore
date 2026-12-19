@@ -33,6 +33,7 @@ start.sh
 my-session.json
 opencode.json
 do_commit.sh
+publish_release.sh
 /tests/memory_test
 /tests/modules_test
 /tests/test262/report.json

@@ -4550,12 +4550,12 @@ begin
   if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
     Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(1).ToString),
       True, False, True);
-  if (AArgs.Count > 2) and AArgs.ValueAt(2).IsObject then
+  if (AArgs.Count > 2) and AArgs.ValueAt(2).IsObject and
+    TJSObject(AArgs.ValueAt(2)).HasProperty('cause') then
   begin
     Opt := TJSObject(AArgs.ValueAt(2));
     Cause := Opt.Get('cause');
-    if not Cause.IsUndefined then
-      Obj.DefineDataProperty('cause', Cause, True, False, True);
+    Obj.DefineDataProperty('cause', Cause, True, False, True);
   end;
   Result := Obj;
 end;
@@ -4820,8 +4820,9 @@ end;
 function ExpandReplacement(const Tmpl, S, Match: UnicodeString; R: TJSRegExp;
   MStart, MEnd: Integer): UnicodeString;
 var
-  I, J, GS, GE: Integer;
+  I, J, K, GS, GE: Integer;
   C: WideChar;
+  Name: UnicodeString;
 begin
   Result := '';
   I := 1;
@@ -4844,6 +4845,36 @@ begin
     case C of
       '$': begin Result := Result + '$'; Inc(I); end;
       '&': begin Result := Result + Match; Inc(I); end;
+      '<':
+        begin
+          J := I + 1;
+          while (J <= Length(Tmpl)) and (Tmpl[J] <> '>') do
+            Inc(J);
+          if (R <> nil) and R.HasNamedGroups and (J <= Length(Tmpl)) then
+          begin
+            Name := Copy(Tmpl, I + 1, J - I - 1);
+            GS := 0;
+            for K := 1 to R.GroupCount do
+              if R.GroupName(K) = Name then
+              begin
+                GS := K;
+                Break;
+              end;
+            if GS > 0 then
+            begin
+              GE := R.GroupStart(GS);
+              if GE >= 0 then
+                Result := Result + Copy(S, GE + 1,
+                  R.GroupEnd(GS) - GE);
+            end;
+            I := J + 1;
+          end
+          else
+          begin
+            Result := Result + C;
+            Inc(I);
+          end;
+        end;
       '`': begin Result := Result + Copy(S, 1, MStart); Inc(I); end;
       '''': begin Result := Result + Copy(S, MEnd + 1, MaxInt); Inc(I); end;
       '0'..'9':

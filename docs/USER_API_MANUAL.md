@@ -7,7 +7,7 @@
 
 ### Поддерживаемый JavaScript
 
-База — **ECMA-262 5.1**. Дополнительно реализовано ES6-подмножество:
+База — **ECMA-262 5.1**. Дополнительно реализовано подмножество ES2015–ES2026:
 
 - `let`/`const`, блочные окружения и TDZ;
 - классы: `extends/super`, methods/static/get/set, computed names, поля,
@@ -57,12 +57,14 @@
   well-formed JSON, `String.fromCodePoint` и RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers и Symbol dispatch;
+- top-level await в ES2015-модулях (ASY-4): module evaluation возвращает
+  Promise<namespace>, продолжение — через микрозадачи/`ProcessDeferred`;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
-Пока **не реализованы**: `import()`/`import.meta`, top-level await, typed
-arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`,
-`WeakRef`/`FinalizationRegistry` и worker-потоки. ES2015-модули
-(`import`/`export`) реализованы; backlog крупных этапов —
+Пока **не реализованы**: `import()`/`import.meta`, typed arrays, `Proxy`,
+`BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`/
+`FinalizationRegistry` и worker-потоки. ES2015-модули (`import`/`export`)
+и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`.
 
 ### Быстрый старт
@@ -120,12 +122,14 @@ end;
 ```pascal
 function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
 function EvaluateModule(const Source, Specifier: UnicodeString): TJSValue;
+// TJSValue — Promise; fulfillment value — namespace (см. раздел «Модули»).
 function ExecuteFile(const FileName: UTF8String): TJSValue;
 ```
 
 - Исходник — UTF-16 `UnicodeString`; `ExecuteFile` читает UTF-8 файл и
   использует имя файла как `SourceName`.
-- Возвращается completion value последнего выражения или `undefined`.
+- `Evaluate`/`ExecuteFile` возвращают completion value последнего выражения
+  или `undefined`; `EvaluateModule` возвращает Promise<namespace>.
 - `Evaluate`/`ExecuteFile` могут бросить не только JS-исключения: `ExecuteFile`
   при ошибке доступа к файлу поднимает обычное Pascal IO-исключение
   (`EFOpenError` и т.п.).
@@ -166,6 +170,7 @@ end;
 
 ```pascal
 function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+// TJSValue — Promise<namespace>; см. контракт ниже.
 
 type
   TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
@@ -179,10 +184,12 @@ property OnModuleResolve: TJSModuleResolveEvent;
 property OnModuleLoad: TJSModuleLoadEvent;
 ```
 
-- `EvaluateModule` разбирает `ASource` в module goal и выполняет модуль;
-  возвращает `TJSObject` — namespace корневого модуля.
-- `import`/`export` (default, named, namespace, `export *`, re-export)
-  поддерживаются; `import()`/`import.meta` и top-level `await` пока не входят.
+- `EvaluateModule` разбирает `ASource` в module goal и запускает evaluation;
+  возвращает **Promise** (JS-объект), который fulfills-ится namespace-ом
+  корневого модуля. Promise возвращается и для синхронного графа; повторный
+  вызов с тем же specifier возвращает тот же Promise из per-engine кэша.
+- `import`/`export` (default, named, namespace, `export *`, re-export) и
+  top-level `await` поддерживаются; `import()`/`import.meta` пока не входят.
 - Импорты загружаются только через host-события. `OnModuleResolve` задаёт
   канонический specifier (по умолчанию — исходный), `OnModuleLoad` возвращает
   исходник и `AFound`; путь и sandbox-политика — ответственность хоста.
@@ -193,9 +200,13 @@ property OnModuleLoad: TJSModuleLoadEvent;
 - Namespace имеет null-prototype, `Symbol.toStringTag = "Module"` и
   non-configurable enumerable свойства. Одинаковый specifier повторно не
   вычисляется: используется per-engine кэш.
-- Ошибки разбора — `EJSSyntaxError`/`EJSCompileError`, ошибки линковки и
-  исполнения — `EJSThrow`; `LastError` заполняется на границе вызова.
-  Возвращённый namespace подчиняется общему контракту `Protect`.
+- Ошибки разбора/загрузки/линковки — синхронные `EJSSyntaxError`/
+  `EJSCompileError`/`EJSThrow`; ошибки исполнения и rejected top-level await
+  приходят rejection-ом Promise. `LastError` описывает синхронную границу,
+  а не заменяет rejection; для диагностики подпишитесь на Promise.
+- Ожидание внешнего Promise (host-gated TLA) продолжается только через
+  `ProcessDeferred`/следующую execution-границу; фоновых потоков нет.
+  Namespace и Promise подчиняются общему контракту `Protect`.
 
 Пример:
 
@@ -226,10 +237,11 @@ end;
 
 E.OnModuleResolve := @Host.Resolve;
 E.OnModuleLoad := @Host.Load;
-V := E.EvaluateModule(
+P := E.EvaluateModule(
   'import {answer} from "app.js"; export const result = answer + 1;',
   'main.js');
-WriteLn(V.AsObject.Get('result').ToNumber); // 43
+// P — Promise<namespace>. Подписка на then/catch, затем E.ProcessDeferred.
+// Для асинхронного графа namespace появится после settle Promise.
 ```
 
 ### JSON helpers
@@ -1583,7 +1595,9 @@ symlink-проверка не реализована. Глобальных `requ
 - Unicode RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`,
   `Basic_Emoji`) не входят; `\q` с set-операциями/negated-классами
   отклоняется; duplicate named groups принимаются без полной статической
-  проверки; `i` для property escapes — BMP simple case folding.
+  проверки; именованные backrefs/`$<name>` требуют группы, объявленной
+  раньше; forward-reference не разрешается; `u` и `v` взаимоисключающие;
+  `i` для property escapes — BMP simple case folding.
 - Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
   возможен stack overflow; тяжёлые generated property-тесты Test262 не
   входят в курируемый прогон. Переработка R-1 отложена: требуется анализ
@@ -1591,5 +1605,6 @@ symlink-проверка не реализована. Глобальных `requ
   (explicit-stack — лишь предварительный кандидат) и per-engine лимиты
   глубины/шагов вместо падения; см. `ARCHITECTURE.md` §24.5. Публичные
   свойства лимитов появятся после реализации.
-- Генераторы, `async/await`, модули, `Proxy`, `normalize`, typed arrays,
-  `BigInt`, `Intl` и `WeakRef` остаются вне текущего подмножества.
+- `import()`/`import.meta`, `Proxy`, `String.prototype.normalize`, typed
+  arrays, `BigInt`, `Intl`, `WeakRef`/`FinalizationRegistry`, worker-потоки
+  и символы как weak-ключи остаются вне текущего подмножества.

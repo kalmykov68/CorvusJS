@@ -89,6 +89,7 @@ type
     Arena: TJSNodeList;
     IsStrict: Boolean;
     IsModule: Boolean;
+    HasTopLevelAwait: Boolean;
     SourceName: UnicodeString;
     constructor Create;
     destructor Destroy; override;
@@ -602,6 +603,7 @@ begin
   Arena := TJSNodeList.Create;
   IsStrict := False;
   IsModule := False;
+  HasTopLevelAwait := False;
   SourceName := '';
 end;
 

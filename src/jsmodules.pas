@@ -4,24 +4,30 @@ unit jsmodules;
 { jsmodules — ES2015 modules (MOD-1/MOD-2).
   Назначение: module goal parse/compile, module records, статические
   import/export, live bindings, линковка с циклами, per-engine кэш,
-  module namespace и host-loader callbacks.
+  module namespace, host-loader callbacks и completion Promise (ASY-4).
   Устройство: TJSModuleManager загружает граф через TJSModuleHost, создаёт
   TJSModuleRecord/TJSEnv для каждого модуля, инстанцирует top-level bindings
   (var/function/let/const/class) и разрешает импорты/экспорты по module
   semantics. Импортируемые имена — неизменяемые alias-ы на bindings
   экспортёра; namespace читает их значения live. Top-level module code
   исполняется в declarative env с outer = global env, `this` = undefined.
+  Evaluation асинхронна: зависимости ожидаются через completion Promise,
+  top-level await резюмируется через TJSAsyncContext, запись переходит в
+  jmsEvaluated/jmsErrored после settle.
   Связи: использует jsparser/jscompiler/jsvm/jscore; вызывается из jsengine.
   EN: jsmodules — ES2015 modules (MOD-1/MOD-2).
   Purpose: module-goal parsing/compilation, module records, static
   import/export, live bindings, cyclic linking, per-engine cache, module
-  namespaces and host loader callbacks.
+  namespaces, host loader callbacks, and a completion Promise (ASY-4).
   Design: TJSModuleManager loads the graph through TJSModuleHost, creates a
   TJSModuleRecord/TJSEnv per module, instantiates top-level bindings
   (var/function/let/const/class), and resolves imports/exports by module
   semantics. Imported names are immutable aliases of exporter bindings;
   namespaces read those values live. Top-level module code runs in a
   declarative env with the global env as outer and `this` = undefined.
+  Evaluation is asynchronous: dependencies are awaited through completion
+  Promises, top-level await resumes through TJSAsyncContext, and the record
+  becomes jmsEvaluated/jmsErrored after settlement.
   Links: uses jsparser/jscompiler/jsvm/jscore; called from jsengine. }
 
 interface
@@ -136,6 +142,12 @@ type
     Dependencies: TJSModuleRecordList;
     Status: TJSModuleStatus;
     ErrorText: UnicodeString;
+    EvalPromise: TJSValue;
+    EvalSettled: Boolean;
+    EvalRejected: Boolean;
+    EvalErrorValue: TJSValue;
+    Waiters: TJSModuleRecordList;
+    WaitCount: Integer;
     Instantiated: Boolean;
     Resolved: Boolean;
     constructor Create(const ASpecifier: UnicodeString);
@@ -234,7 +246,14 @@ type
       ANames, ASeen: TJSModuleNameList);
     procedure BuildNamespace(ARecord: TJSModuleRecord);
     procedure PrepareAll;
-    procedure EvaluateRecord(ARecord: TJSModuleRecord);
+    procedure StartEvaluation(ARecord: TJSModuleRecord;
+      AStack: TJSModuleRecordList);
+    procedure StartBody(ARecord: TJSModuleRecord);
+    procedure EvaluationSettled(AContext: TJSAsyncContext;
+      const AValue: TJSValue; ARejected: Boolean);
+    procedure RejectRecord(ARecord: TJSModuleRecord; const AValue: TJSValue;
+      const AText: UnicodeString);
+    procedure NotifyWaiters(ARecord: TJSModuleRecord);
     function ModuleError(const AMessage: UnicodeString;
       const ASpecifier: UnicodeString): EJSThrow;
   public
@@ -459,6 +478,12 @@ begin
   Dependencies := TJSModuleRecordList.Create;
   Status := jmsLoaded;
   ErrorText := '';
+  EvalPromise := nil;
+  EvalSettled := False;
+  EvalRejected := False;
+  EvalErrorValue := nil;
+  Waiters := nil;
+  WaitCount := 0;
   Instantiated := False;
   Resolved := False;
 end;
@@ -472,6 +497,7 @@ begin
   ExportEntries.Free;
   Requested.Free;
   Dependencies.Free;
+  Waiters.Free;
   inherited Destroy;
 end;
 
@@ -1467,44 +1493,177 @@ begin
   end;
 end;
 
-// DFS evaluation: зависимости выполняются до модуля; статус evaluating
-// обрывает цикл, errored сохраняет ошибку для повторного вызова.
-// EN: DFS evaluation: dependencies run before the module; evaluating status
-// breaks cycles and errored preserves the failure for retries.
-procedure TJSModuleManager.EvaluateRecord(ARecord: TJSModuleRecord);
+// Запускает evaluation записи. Зависимости вне текущего cycle-стека
+// ожидаются через completion Promise; cycle-edge не ожидается по module
+// semantics. Повторный вход для evaluated/errored/evaluating записи использует
+// уже созданный Promise.
+// EN: Starts record evaluation. Dependencies outside the current cycle stack
+// are awaited through completion Promises; a cycle edge is not awaited per
+// module semantics. Re-entry for evaluated/errored/evaluating records reuses
+// the existing Promise.
+procedure TJSModuleManager.StartEvaluation(ARecord: TJSModuleRecord;
+  AStack: TJSModuleRecordList);
 var
   I: Integer;
+  Dep: TJSModuleRecord;
 begin
-  if ARecord.Status = jmsEvaluated then
+  if ARecord.Status in [jmsEvaluated, jmsErrored, jmsEvaluating] then
     Exit;
-  if ARecord.Status = jmsEvaluating then
-    Exit;
-  if ARecord.Status = jmsErrored then
-    raise EJSThrow.Create(AnsiString(ARecord.ErrorText), nil, 0, 0);
   if (ARecord.Proto = nil) or (ARecord.Env = nil) then
-    raise ModuleError('module is not instantiated: ' + ARecord.Specifier,
-      ARecord.Specifier);
+  begin
+    ARecord.Status := jmsEvaluating;
+    ARecord.EvalPromise := FVM.AsyncHost.AsyncNewPromise;
+    RejectRecord(ARecord, nil,
+      'module is not instantiated: ' + ARecord.Specifier);
+    Exit;
+  end;
+
   ARecord.Status := jmsEvaluating;
+  ARecord.EvalPromise := FVM.AsyncHost.AsyncNewPromise;
+  ARecord.EvalSettled := False;
+  ARecord.EvalRejected := False;
+  ARecord.EvalErrorValue := nil;
+  ARecord.WaitCount := 0;
+  AStack.AddRecord(ARecord);
   try
     for I := 0 to ARecord.Dependencies.Count - 1 do
-      EvaluateRecord(ARecord.Dependencies.RecordAt(I));
-    FVM.Execute(ARecord.Proto, ARecord.Env, FHeap.Undefined);
-    ARecord.Status := jmsEvaluated;
-  except
-    on E: Exception do
     begin
-      ARecord.Status := jmsErrored;
-      ARecord.ErrorText := UnicodeString(E.Message);
-      raise;
+      Dep := ARecord.Dependencies.RecordAt(I);
+      // Cycle edge: не ждём модуль, который уже находится в текущем DFS.
+      if AStack.IndexOf(Dep) >= 0 then
+        Continue;
+      StartEvaluation(Dep, AStack);
+      if Dep.Status = jmsErrored then
+      begin
+        if Dep.EvalPromise = nil then
+          RejectRecord(ARecord, nil, Dep.ErrorText)
+        else
+          RejectRecord(ARecord, Dep.EvalErrorValue, Dep.ErrorText);
+        Exit;
+      end;
+      if not Dep.EvalSettled then
+      begin
+        Inc(ARecord.WaitCount);
+        if Dep.Waiters = nil then
+          Dep.Waiters := TJSModuleRecordList.Create;
+        Dep.Waiters.AddRecord(ARecord);
+      end
+      else if Dep.EvalRejected then
+      begin
+        RejectRecord(ARecord, Dep.EvalErrorValue, Dep.ErrorText);
+        Exit;
+      end;
     end;
+    if (ARecord.Status = jmsEvaluating) and (not ARecord.EvalSettled) and
+      (ARecord.WaitCount = 0) then
+      StartBody(ARecord);
+  finally
+    I := AStack.IndexOf(ARecord);
+    if I >= 0 then
+      AStack.Delete(I);
   end;
 end;
 
+// Запускает тело модуля через async module entry. Callback EvaluationSettled
+// может выполниться синхронно для модуля без top-level await.
+// EN: Starts the module body through the async module entry. The
+// EvaluationSettled callback may run synchronously for a module without
+// top-level await.
+procedure TJSModuleManager.StartBody(ARecord: TJSModuleRecord);
+begin
+  FVM.CreateAsyncModuleEvaluation(ARecord.Proto, ARecord.Env,
+    ARecord.EvalPromise, ARecord.Namespace, ARecord, @EvaluationSettled);
+end;
+
+// Завершение module body: фиксирует статус и будит/отклоняет зависимые
+// модули. Promise уже settle-нут VM.
+// EN: Module body completion: records status and resumes/rejects dependent
+// modules. The Promise has already been settled by the VM.
+procedure TJSModuleManager.EvaluationSettled(AContext: TJSAsyncContext;
+  const AValue: TJSValue; ARejected: Boolean);
+var
+  Rec: TJSModuleRecord;
+begin
+  Rec := TJSModuleRecord(AContext.Owner);
+  if (Rec = nil) or Rec.EvalSettled then
+    Exit;
+  Rec.EvalSettled := True;
+  Rec.EvalRejected := ARejected;
+  if ARejected then
+  begin
+    Rec.Status := jmsErrored;
+    Rec.EvalErrorValue := AValue;
+    if AValue <> nil then
+      Rec.ErrorText := AValue.ToString
+    else
+      Rec.ErrorText := 'module evaluation failed';
+  end
+  else
+    Rec.Status := jmsEvaluated;
+  NotifyWaiters(Rec);
+end;
+
+// Отклоняет запись без запуска тела: link/evaluation failure, dependency
+// rejection или ошибка инициализации. Сохраняет ошибку для повторных вызовов.
+// EN: Rejects a record without starting its body: link/evaluation failure, a
+// dependency rejection, or initialization error. Preserves the error for
+// repeated calls.
+procedure TJSModuleManager.RejectRecord(ARecord: TJSModuleRecord;
+  const AValue: TJSValue; const AText: UnicodeString);
+begin
+  if ARecord.EvalSettled then
+    Exit;
+  ARecord.EvalSettled := True;
+  ARecord.EvalRejected := True;
+  ARecord.Status := jmsErrored;
+  ARecord.ErrorText := AText;
+  if AValue <> nil then
+    ARecord.EvalErrorValue := AValue
+  else
+    ARecord.EvalErrorValue := FVM.MakeErrorValue(AnsiString(AText));
+  FVM.AsyncHost.AsyncSettle(ARecord.EvalPromise, ARecord.EvalErrorValue, True);
+  NotifyWaiters(ARecord);
+end;
+
+// Будит зависимые записи после settle. При rejection первый же waiter
+// отклоняется с тем же error value; успешный waiter стартует тело только
+// после всех зависимостей.
+// EN: Notifies dependent records after settlement. On rejection the first
+// waiter is rejected with the same error value; a successful waiter starts its
+// body only after all dependencies have settled.
+procedure TJSModuleManager.NotifyWaiters(ARecord: TJSModuleRecord);
+var
+  I: Integer;
+  W: TJSModuleRecord;
+begin
+  if ARecord.Waiters = nil then
+    Exit;
+  for I := 0 to ARecord.Waiters.Count - 1 do
+  begin
+    W := ARecord.Waiters.RecordAt(I);
+    if W.EvalSettled then
+      Continue;
+    if W.WaitCount > 0 then
+      Dec(W.WaitCount);
+    if ARecord.EvalRejected then
+      RejectRecord(W, ARecord.EvalErrorValue, ARecord.ErrorText)
+    else if (W.Status = jmsEvaluating) and (W.WaitCount = 0) then
+      StartBody(W);
+  end;
+end;
+
+// Загружает/линкует граф и возвращает completion Promise корневого модуля.
+// Parse/load/link ошибки пробрасываются синхронно; execution/TLA-ошибки
+// отклоняют Promise. Повторный specifier использует кэш и тот же Promise.
+// EN: Loads/links the graph and returns the root completion Promise.
+// Parse/load/link errors are thrown synchronously; execution/TLA errors reject
+// the Promise. A repeated specifier uses the cache and the same Promise.
 function TJSModuleManager.EvaluateModule(const ASource,
   ASpecifier: UnicodeString): TJSValue;
 var
   Spec: UnicodeString;
   Rec: TJSModuleRecord;
+  Stack: TJSModuleRecordList;
 begin
   Spec := ASpecifier;
   if Spec = '' then
@@ -1531,11 +1690,16 @@ begin
       end;
     end;
   end
-  else if Rec.Status = jmsErrored then
+  else if (Rec.Status = jmsErrored) and (Rec.EvalPromise = nil) then
     raise EJSThrow.Create(AnsiString(Rec.ErrorText), nil, 0, 0);
   try
     PrepareAll;
-    EvaluateRecord(Rec);
+    Stack := TJSModuleRecordList.Create;
+    try
+      StartEvaluation(Rec, Stack);
+    finally
+      Stack.Free;
+    end;
   except
     on E: Exception do
     begin
@@ -1544,7 +1708,10 @@ begin
       raise;
     end;
   end;
-  Result := Rec.Namespace;
+  if Rec.EvalPromise = nil then
+    raise ModuleError('module evaluation did not produce a Promise',
+      Rec.Specifier);
+  Result := Rec.EvalPromise;
 end;
 
 procedure TJSModuleManager.MarkRoots(AHeap: TJSHeap);
@@ -1559,6 +1726,10 @@ begin
       AHeap.MarkEnv(Rec.Env);
     if Rec.Namespace <> nil then
       AHeap.MarkValue(Rec.Namespace);
+    if Rec.EvalPromise <> nil then
+      AHeap.MarkValue(Rec.EvalPromise);
+    if Rec.EvalErrorValue <> nil then
+      AHeap.MarkValue(Rec.EvalErrorValue);
     if Rec.Proto <> nil then
       Rec.Proto.Trace(AHeap);
   end;

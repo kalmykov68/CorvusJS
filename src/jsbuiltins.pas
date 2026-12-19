@@ -515,18 +515,18 @@ begin
   if AArgs.Count > 0 then
     Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(0).ToString),
       True, False, True);
-  // ES2022 Error.cause: options = ToObject(options), cause добавляется только
-  // если он не undefined. Примитив/null игнорируются, как в Node.
-  // EN: ES2022 Error.cause: cause is added only when options is an object and
-  // cause is not undefined. Primitive/null options are ignored, matching Node.
+  // ES2022 Error.cause: options = ToObject(options); own/inherited 'cause'
+  // is installed even when its value is undefined. Primitive/null options are
+  // ignored.
+  // EN: ES2022 Error.cause: options = ToObject(options); a present 'cause'
+  // (even undefined) is installed. Primitive/null options are ignored.
   if AArgs.Count > 1 then
   begin
     Opt := AArgs.ValueAt(1);
-    if Opt.IsObject then
+    if Opt.IsObject and TJSObject(Opt).HasProperty('cause') then
     begin
       Cause := TJSObject(Opt).Get('cause');
-      if not Cause.IsUndefined then
-        Obj.DefineDataProperty('cause', Cause, True, False, True);
+      Obj.DefineDataProperty('cause', Cause, True, False, True);
     end;
   end;
   Result := Obj;

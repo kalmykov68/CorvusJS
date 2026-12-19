@@ -13,7 +13,8 @@ unit jsvm;
   for-in, lexical scopes/TDZ, классы и arrows, default/rest/pattern-параметры,
   destructuring через pattern-opcodes, private brand-checks, генераторы
   (resumable RunFrameCore, TJSGenerator/TJSAsyncContext/TJSAsyncGenerator,
-  SuspendedStack, TJSAsyncHost, очередь async-generator запросов), обработчики
+  SuspendedStack, TJSAsyncHost, очередь async-generator запросов, async
+  module evaluation с completion Promise), обработчики
   исключений (один frame-level try на серию инструкций),
   script-функции
   через TJSFunctionHost, eval и Function constructor; при ошибках поднимает
@@ -174,6 +175,17 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  TJSAsyncContext = class;
+
+  // Вызывается после settle completion Promise. Нужен module evaluation:
+  // менеджер модулей узнаёт о завершении async-кадра без зависимости jsvm от
+  // jsmodules и без фоновых потоков.
+  // EN: Called after the completion Promise settles. Used by module
+  // evaluation so the module manager learns about async-frame completion
+  // without jsvm depending on jsmodules and without background threads.
+  TJSAsyncSettledEvent = procedure(AContext: TJSAsyncContext;
+    const AValue: TJSValue; ARejected: Boolean) of object;
+
   // Хук к Promise без зависимости jsvm от jspromise. Реализация —
   // TJSPromiseSupport; состояние остаётся per-engine.
   // EN: Hook to Promise without making jsvm depend on jspromise. Implemented
@@ -198,8 +210,12 @@ type
     Frame: TJSFrame;
     Promise: TJSValue;
     AwaitPromise: TJSValue;
+    CompletionValue: TJSValue;
+    HasCompletionValue: Boolean;
     VM: TJSVM;
     Running: Boolean;
+    Owner: TObject;
+    OnSettled: TJSAsyncSettledEvent;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       AFrame: TJSFrame; const APromise: TJSValue; AVM: TJSVM);
     destructor Destroy; override;
@@ -379,6 +395,8 @@ type
       AArgs: TJSValueList): TJSValue;
     procedure ResumeAsync(AContext: TJSAsyncContext; const AValue: TJSValue;
       ARejected: Boolean);
+    procedure SettleAsyncContext(AContext: TJSAsyncContext;
+      const AValue: TJSValue; ARejected: Boolean);
     procedure StartAsyncAwait(AContext: TJSAsyncContext);
     function AsyncFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -525,6 +543,9 @@ type
       AFrame: Integer): TJSValue;
     property Debugger: TJSDebugger read FDebugger;
     property AsyncHost: TJSAsyncHost read FAsyncHost write FAsyncHost;
+    function CreateAsyncModuleEvaluation(AProto: TJSFunctionProto;
+      AEnv: TJSEnv; const ACompletionPromise, ACompletionValue: TJSValue;
+      AOwner: TObject; AOnSettled: TJSAsyncSettledEvent): TJSValue;
     property GlobalEnv: TJSEnv read FGlobalEnv;
     property CurrentEnv: TJSEnv read FCurrentEnv;
     property ActiveFrameCount: Integer read GetActiveFrameCount;
@@ -1316,8 +1337,12 @@ begin
   Frame := AFrame;
   Promise := APromise;
   AwaitPromise := nil;
+  CompletionValue := nil;
+  HasCompletionValue := False;
   VM := AVM;
   Running := False;
+  Owner := nil;
+  OnSettled := nil;
 end;
 
 destructor TJSAsyncContext.Destroy;
@@ -1335,6 +1360,8 @@ begin
     AHeap.MarkValue(Promise);
   if AwaitPromise <> nil then
     AHeap.MarkValue(AwaitPromise);
+  if CompletionValue <> nil then
+    AHeap.MarkValue(CompletionValue);
 end;
 
 constructor TJSAsyncGeneratorRequest.Create(AKind: TJSGeneratorResumeKind;
@@ -6275,6 +6302,86 @@ begin
   Result := AThis;
 end;
 
+// Settle completion Promise и, если задан, уведомляет owner (module
+// evaluation). Callback вызывается после AsyncSettle; ошибки callback-а не
+// являются JS-исключениями и не должны попадать в Promise reaction.
+// EN: Settles the completion Promise and notifies the owner (module
+// evaluation) when configured. The callback runs after AsyncSettle; callback
+// failures are not JS exceptions and must not leak into a Promise reaction.
+procedure TJSVM.SettleAsyncContext(AContext: TJSAsyncContext;
+  const AValue: TJSValue; ARejected: Boolean);
+begin
+  if (not ARejected) and AContext.HasCompletionValue then
+    FAsyncHost.AsyncSettle(AContext.Promise, AContext.CompletionValue, False)
+  else
+    FAsyncHost.AsyncSettle(AContext.Promise, AValue, ARejected);
+  if Assigned(AContext.OnSettled) then
+    AContext.OnSettled(AContext, AValue, ARejected);
+end;
+
+// Запускает module body как async-кадр с completion Promise. Для модуля без
+// top-level await кадр завершается сразу; для TLA — через StartAsyncAwait и
+// обычный ResumeAsync. Возвращается Promise, fulfilled namespace-ом.
+// EN: Runs a module body as an async frame with a completion Promise. A module
+// without top-level await completes immediately; a TLA module suspends through
+// StartAsyncAwait and the regular ResumeAsync. The returned Promise fulfils
+// with the namespace.
+function TJSVM.CreateAsyncModuleEvaluation(AProto: TJSFunctionProto;
+  AEnv: TJSEnv; const ACompletionPromise, ACompletionValue: TJSValue;
+  AOwner: TObject; AOnSettled: TJSAsyncSettledEvent): TJSValue;
+var
+  Frame: TJSFrame;
+  Context: TJSAsyncContext;
+  V: TJSValue;
+begin
+  if FAsyncHost = nil then
+    ThrowError('internal: async host is not configured', 0, 0);
+  V := ACompletionPromise;
+  if V = nil then
+    V := FAsyncHost.AsyncNewPromise;
+  Frame := TJSFrame.Create(AProto, nil, AEnv, FHeap.Undefined, nil,
+    FStack.Length, nil);
+  Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
+    Self);
+  Context.Owner := AOwner;
+  Context.CompletionValue := ACompletionValue;
+  Context.HasCompletionValue := True;
+  Context.OnSettled := AOnSettled;
+  FHeap.Register(Context);
+  Frame.AsyncContext := Context;
+  FFrames.AddFrame(Frame);
+  try
+    V := RunFrameCore(Frame, False);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        SettleAsyncContext(Context, E.Value, True)
+      else
+        SettleAsyncContext(Context, ErrorValueForMessage(E.Message), True);
+      Context.Frame := nil;
+      Frame.Free;
+      Result := Context.Promise;
+      Exit;
+    end;
+    on E: Exception do
+    begin
+      Context.Frame := nil;
+      Frame.Free;
+      raise;
+    end;
+  end;
+  if Frame.Suspended then
+    StartAsyncAwait(Context)
+  else
+  begin
+    SettleAsyncContext(Context, ACompletionValue, False);
+    Context.Frame := nil;
+    Frame.Free;
+  end;
+  Result := Context.Promise;
+end;
+
 // Создаёт Promise и сразу запускает тело async-функции до первого await.
 // Параметры/hoisting выполняются при вызове; ошибка на любом этапе
 // отклоняет result Promise, а не выбрасывается наружу.
@@ -6360,10 +6467,9 @@ begin
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        FAsyncHost.AsyncSettle(Context.Promise, E.Value, True)
+        SettleAsyncContext(Context, E.Value, True)
       else
-        FAsyncHost.AsyncSettle(Context.Promise,
-          ErrorValueForMessage(E.Message), True);
+        SettleAsyncContext(Context, ErrorValueForMessage(E.Message), True);
       Context.Frame := nil;
       Frame.Free;
       Result := Context.Promise;
@@ -6380,7 +6486,7 @@ begin
     StartAsyncAwait(Context)
   else
   begin
-    FAsyncHost.AsyncSettle(Context.Promise, V, False);
+    SettleAsyncContext(Context, V, False);
     Context.Frame := nil;
     Frame.Free;
   end;
@@ -6410,10 +6516,9 @@ begin
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        FAsyncHost.AsyncSettle(AContext.Promise, E.Value, True)
+        SettleAsyncContext(AContext, E.Value, True)
       else
-        FAsyncHost.AsyncSettle(AContext.Promise,
-          ErrorValueForMessage(E.Message), True);
+        SettleAsyncContext(AContext, ErrorValueForMessage(E.Message), True);
       AContext.Frame.Free;
       AContext.Frame := nil;
     end;
@@ -6469,10 +6574,9 @@ begin
       on E: EJSThrow do
       begin
         if E.Value <> nil then
-          FAsyncHost.AsyncSettle(AContext.Promise, E.Value, True)
+          SettleAsyncContext(AContext, E.Value, True)
         else
-          FAsyncHost.AsyncSettle(AContext.Promise,
-            ErrorValueForMessage(E.Message), True);
+          SettleAsyncContext(AContext, ErrorValueForMessage(E.Message), True);
         AContext.Frame.Free;
         AContext.Frame := nil;
         Exit;
@@ -6488,7 +6592,7 @@ begin
       StartAsyncAwait(AContext)
     else
     begin
-      FAsyncHost.AsyncSettle(AContext.Promise, V, False);
+      SettleAsyncContext(AContext, V, False);
       AContext.Frame.Free;
       AContext.Frame := nil;
     end;

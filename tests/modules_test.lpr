@@ -1,11 +1,13 @@
 program modules_test;
 {$mode objfpc}{$H+}
 
-{ modules_test — ES2015 modules MOD-1/MOD-2 host checks.
+{ modules_test — ES2015 modules MOD-1/MOD-2 + ASY-4 host checks.
   Проверяет named/default/namespace imports, export *, live bindings,
-  цикл импортов, top-level this/var и запрет записи в import.
+  цикл импортов, top-level this/var, запрет записи в import и top-level
+  await (resolved/rejected/gated/cycle/GC).
   EN: Checks named/default/namespace imports, export *, live bindings,
-  import cycle, top-level this/var rules, and import write rejection. }
+  import cycle, top-level this/var rules, import write rejection, and
+  top-level await (resolved/rejected/gated/cycle/GC). }
 
 uses
   SysUtils, Classes, jscore, jsengine, jsmodules;
@@ -31,10 +33,21 @@ type
   TTestBridge = class
   public
     Host: TTestModuleHost;
+    Engine: TJSEngine;
+    ResultValue: TJSValue;
+    ErrorValue: TJSValue;
+    Settled: Boolean;
+    Rejected: Boolean;
     procedure Resolve(AEngine: TJSEngine; const ASpecifier,
       AReferrer: UnicodeString; var AResolved: UnicodeString);
     procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
       var ASource: UnicodeString; var AFound: Boolean);
+    function CaptureFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function CaptureRejected(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    procedure Attach(const APromise: TJSValue);
+    function Await(const APromise: TJSValue): TJSValue;
   end;
 
 constructor TTestSource.Create(const AName: string; const AText: UnicodeString);
@@ -95,6 +108,69 @@ begin
   ASource := Host.Load(ASpecifier, AFound);
 end;
 
+// Host-side observer for the module completion Promise. The callback only
+// copies values for the immediate assertion; long-lived host values must use
+// TJSEngine.Protect.
+function TTestBridge.CaptureFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Settled := True;
+  Rejected := False;
+  ResultValue := nil;
+  ErrorValue := nil;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    ResultValue := AArgs.ValueAt(0);
+  Result := Engine.GetGlobal('undefined');
+end;
+
+function TTestBridge.CaptureRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Settled := True;
+  Rejected := True;
+  ResultValue := nil;
+  ErrorValue := nil;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    ErrorValue := AArgs.ValueAt(0);
+  Result := Engine.GetGlobal('undefined');
+end;
+
+procedure TTestBridge.Attach(const APromise: TJSValue);
+var
+  ThenValue: TJSValue;
+  Args: TJSValueList;
+begin
+  Settled := False;
+  Rejected := False;
+  ResultValue := nil;
+  ErrorValue := nil;
+  if not (APromise is TJSObject) then
+    raise Exception.Create('module result is not an object');
+  ThenValue := TJSObject(APromise).Get('then');
+  if not (ThenValue is TJSFunction) then
+    raise Exception.Create('module result has no then method');
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(Engine.GetGlobal('__module_ok'));
+    Args.AddValue(Engine.GetGlobal('__module_fail'));
+    TJSFunction(ThenValue).Call(APromise, Args);
+  finally
+    Args.Free;
+  end;
+end;
+
+function TTestBridge.Await(const APromise: TJSValue): TJSValue;
+begin
+  Attach(APromise);
+  Engine.ProcessDeferred;
+  if not Settled then
+    raise Exception.Create('module Promise did not settle');
+  if Rejected then
+    raise Exception.Create('module Promise rejected: ' +
+      ErrorValue.ToString);
+  Result := ResultValue;
+end;
+
 procedure Check(ACondition: Boolean; const AMessage: string);
 begin
   if not ACondition then
@@ -108,14 +184,17 @@ var
   E: TJSEngine;
   Host: TTestModuleHost;
   Bridge: TTestBridge;
-  V: TJSValue;
+  V, P, P2, P3: TJSValue;
   Raised: Boolean;
 begin
   E := TJSEngine.Create;
   Host := TTestModuleHost.Create;
   Bridge := TTestBridge.Create;
   Bridge.Host := Host;
+  Bridge.Engine := E;
   try
+    E.RegisterFunction('__module_ok', @Bridge.CaptureFulfilled, Bridge);
+    E.RegisterFunction('__module_fail', @Bridge.CaptureRejected, Bridge);
     Host.Add('a.js',
       'export let x = 1;' +
       'export function inc(){ x++; }' +
@@ -134,7 +213,7 @@ begin
     E.OnModuleResolve := @Bridge.Resolve;
     E.OnModuleLoad := @Bridge.Load;
 
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import {first, second, value, d, x, y} from "b.js";' +
       'import * as ns from "b.js";' +
       'export let result = first + ":" + second + ":" + value + ":" + d;' +
@@ -144,7 +223,7 @@ begin
       'var moduleLocal = 7;' +
       'export let local = moduleLocal + ":" + (typeof globalThis.moduleLocal);' +
       'export let cached = false;',
-      'root.js');
+      'root.js'));
     Check(V.AsObject.Get('result').ToString = '1:2:42:42', 'live bindings/default');
     Check(V.AsObject.Get('star').ToString = '2:2', 'export star');
     Check(Pos('x', V.AsObject.Get('nskeys').ToString) > 0, 'namespace keys');
@@ -154,7 +233,7 @@ begin
     Check(V.AsObject.Get('result').ToString = '1:2:42:42',
       'module namespace survives GC');
 
-    V := E.EvaluateModule('export let cached = true;', 'root.js');
+    V := Bridge.Await(E.EvaluateModule('export let cached = true;', 'root.js'));
     Check(V.AsObject.Get('cached').ToBoolean = False,
       'root module cache keeps first evaluation');
 
@@ -167,7 +246,7 @@ begin
       'export let b = "b";' +
       'export function getA(){ return a; }' +
       'export function fromB(){ return "B" + fromA(); }');
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import {b} from "cycle_b.js";' +
       'import {fromA} from "cycle_a.js";' +
       'import {fromB} from "cycle_b.js";' +
@@ -175,7 +254,7 @@ begin
       'export let importWrite;' +
       'try { b = "x"; importWrite = "no"; }' +
       'catch (e) { importWrite = e instanceof TypeError ? "TypeError" : "other"; }',
-      'cycle_root.js');
+      'cycle_root.js'));
     Check(V.AsObject.Get('cycle').ToString = 'Aba:BAba', 'import cycle');
     Check(V.AsObject.Get('importWrite').ToString = 'TypeError',
       'import binding is immutable');
@@ -186,22 +265,22 @@ begin
       'export default function(){ return "anon"; }');
     Host.Add('default_class.js',
       'export default class Named { value(){ return "class"; } }');
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import fn from "default_fn.js";' +
       'import anon from "default_anon.js";' +
       'import Cls from "default_class.js";' +
       'export let defaults = fn() + ":" + anon() + ":" + (new Cls()).value();' +
       'export let defaultNames = fn.name + ":" + anon.name + ":" + Cls.name;',
-      'defaults_root.js');
+      'defaults_root.js'));
     Check(V.AsObject.Get('defaults').ToString = 'fn:anon:class',
       'default function/class');
     Check(V.AsObject.Get('defaultNames').ToString = 'named:*default*:Named',
       'default declaration names');
 
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import {x} from "alias.js";' +
       'export let alias = x;',
-      'alias_root.js');
+      'alias_root.js'));
     Check(V.AsObject.Get('alias').NumberValue = 2, 'host resolve alias');
 
     Host.Add('amb_a.js', 'export let same = "a";');
@@ -210,16 +289,16 @@ begin
       'export * from "amb_a.js";' +
       'export * from "amb_b.js";' +
       'export let own = "ok";');
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import * as ambNs from "amb.js";' +
       'export let ambSame = typeof ambNs.same;' +
       'export let ambOwn = ambNs.own;',
-      'amb_root.js');
+      'amb_root.js'));
     Check(V.AsObject.Get('ambSame').ToString = 'undefined',
       'ambiguous star export is excluded');
     Check(V.AsObject.Get('ambOwn').ToString = 'ok', 'explicit star neighbor');
 
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'import * as ns from "b.js";' +
       'export let tag = ns[Symbol.toStringTag];' +
       'export let proto = Object.getPrototypeOf(ns);' +
@@ -232,7 +311,7 @@ begin
       'export let de = desc ? desc.enumerable : "none";' +
       'export let dc = desc ? desc.configurable : "none";' +
       'export let descOk = desc.value === 2 && desc.writable && desc.enumerable && !desc.configurable;',
-      'namespace_root.js');
+      'namespace_root.js'));
     Check(V.AsObject.Get('tag').ToString = 'Module', 'namespace toStringTag');
     Check(V.AsObject.Get('proto').IsNull, 'namespace null prototype');
     Check(V.AsObject.Get('ext').ToBoolean = False, 'namespace not extensible');
@@ -244,11 +323,11 @@ begin
       V.AsObject.Get('de').ToString + ':' +
       V.AsObject.Get('dc').ToString);
 
-    V := E.EvaluateModule(
+    V := Bridge.Await(E.EvaluateModule(
       'let out = "";' +
       '{ function inner(){ return "block"; } out = inner(); }' +
       'export let block = out + ":" + (typeof inner);',
-      'block_root.js');
+      'block_root.js'));
     Check(V.AsObject.Get('block').ToString = 'block:undefined',
       'block function is block-scoped: ' + V.AsObject.Get('block').ToString);
 
@@ -272,14 +351,149 @@ begin
     end;
     Check(Raised, 'export is rejected in nested module code');
 
+    P := E.EvaluateModule(
+      'export let before = "start";' +
+      'let v = await Promise.resolve(5);' +
+      'export let tla = v + 1;' +
+      'export let after = "done";',
+      'tla_success.js');
+    V := Bridge.Await(P);
+    Check(V.AsObject.Get('before').ToString = 'start', 'TLA starts body');
+    Check(V.AsObject.Get('tla').NumberValue = 6, 'TLA resolved await');
+    Check(V.AsObject.Get('after').ToString = 'done', 'TLA resumes body');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'let v = await 7; export let nonPromise = v;', 'tla_value.js'));
+    Check(V.AsObject.Get('nonPromise').NumberValue = 7,
+      'TLA awaits a non-Promise value');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'let caught; try { await Promise.reject("caught"); }' +
+      'catch (e) { caught = e; } export let caughtValue = caught;',
+      'tla_caught.js'));
+    Check(V.AsObject.Get('caughtValue').ToString = 'caught',
+      'TLA caught rejection resumes');
+
+    P2 := E.EvaluateModule(
+      'await Promise.reject("boom"); export let x = 1;', 'tla_reject.js');
+    Bridge.Attach(P2);
+    E.ProcessDeferred;
+    Check(Bridge.Settled and Bridge.Rejected, 'TLA uncaught rejection');
+    Check(Pos('boom', Bridge.ErrorValue.ToString) > 0,
+      'TLA rejection carries the JS error');
+
+    P3 := E.EvaluateModule('export let ignored = true;', 'tla_reject.js');
+    Check(P2 = P3, 'rejected TLA repeated call returns the same Promise');
+
+    Host.Add('tla_bad_dep.js',
+      'await Promise.reject("depbad"); export let bad = 1;');
+    P2 := E.EvaluateModule(
+      'import {bad} from "tla_bad_dep.js"; export let rootBad = bad;',
+      'tla_bad_root.js');
+    Bridge.Attach(P2);
+    E.ProcessDeferred;
+    Check(Bridge.Settled and Bridge.Rejected,
+      'TLA dependency rejection rejects the root');
+    Check(Pos('depbad', Bridge.ErrorValue.ToString) > 0,
+      'TLA dependency rejection carries the error');
+
+    P2 := E.EvaluateModule('export let cachedTla = true;',
+      'tla_success.js');
+    Check(P = P2, 'TLA repeated call returns the same Promise');
+
+    Host.Add('tla_dep.js',
+      'export let dep = "dep";' +
+      'await Promise.resolve();' +
+      'export let depAfter = "after";');
+    Host.Add('tla_root_dep.js',
+      'import {dep, depAfter} from "tla_dep.js";' +
+      'export let order = dep + ":" + depAfter;');
+    V := Bridge.Await(E.EvaluateModule(
+      'import {order} from "tla_root_dep.js"; export {order};',
+      'tla_graph_root.js'));
+    Check(V.AsObject.Get('order').ToString = 'dep:after',
+      'TLA dependency order');
+
+    Host.Add('tla_cycle_a.js',
+      'import {b} from "tla_cycle_b.js";' +
+      'export let a = "A";' +
+      'export function fromA(){ return a + b; }');
+    Host.Add('tla_cycle_b.js',
+      'import {a} from "tla_cycle_a.js";' +
+      'export let b = "B";' +
+      'await Promise.resolve();' +
+      'export function getA(){ return a; }');
+    V := Bridge.Await(E.EvaluateModule(
+      'import {fromA} from "tla_cycle_a.js";' +
+      'import {getA} from "tla_cycle_b.js";' +
+      'export let cycleTla = fromA() + ":" + getA();',
+      'tla_cycle_root.js'));
+    Check(V.AsObject.Get('cycleTla').ToString = 'AB:A',
+      'TLA import cycle');
+
+    Host.Add('tla_forawait.js',
+      'let total = 0;' +
+      'for await (let x of [1, 2, 3]) total += x;' +
+      'export let forAwait = total;');
+    V := Bridge.Await(E.EvaluateModule(
+      'import {forAwait} from "tla_forawait.js"; export {forAwait};',
+      'tla_forawait_root.js'));
+    Check(V.AsObject.Get('forAwait').NumberValue = 6, 'TLA for-await');
+
     Raised := False;
     try
-      E.EvaluateModule('await 1; export let x = 1;', 'tla.js');
+      E.EvaluateModule('class C { x = await 1; }', 'tla_field.js');
     except
       on Ex: Exception do
         Raised := True;
     end;
-    Check(Raised, 'top-level await is rejected until ASY-4');
+    Check(Raised, 'TLA is rejected in a class field initializer');
+
+    Raised := False;
+    try
+      E.EvaluateModule('class C { static { await 1; } }', 'tla_static.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'TLA is rejected in a class static block');
+
+    E.Evaluate('globalThis.__resolveGate = null;', 'gate_pre.js');
+    P := E.EvaluateModule(
+      'await new Promise(function(r){ globalThis.__resolveGate = r; });' +
+      'export let gate = 9;', 'tla_gate.js');
+    Bridge.Attach(P);
+    E.ProcessDeferred;
+    Check(not Bridge.Settled, 'TLA host-gated Promise stays pending');
+    P2 := E.EvaluateModule(
+      'await new Promise(function(r){ globalThis.__resolveGate = r; });' +
+      'export let gate = 9;', 'tla_gate.js');
+    Check(P = P2, 'pending TLA repeated call returns the same Promise');
+    E.CollectGarbage;
+    E.Evaluate('globalThis.__resolveGate(9);', 'gate_resolve.js');
+    E.ProcessDeferred;
+    Check(Bridge.Settled and (not Bridge.Rejected),
+      'TLA host-gated Promise resumes');
+    Check(Bridge.ResultValue.AsObject.Get('gate').NumberValue = 9,
+      'TLA host-gated export');
+
+    Raised := False;
+    try
+      E.Evaluate('await 1;', 'script_await.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'top-level await is rejected in script goal');
+
+    Raised := False;
+    try
+      E.EvaluateModule('function f(){ await 1; }', 'nested_tla.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'await is rejected in nested non-async module function');
 
     Raised := False;
     try

@@ -5,7 +5,7 @@
 # CorvusJS
 
 Движок JavaScript на Free Pascal: база **ECMA-262 5.1** плюс реализованное
-ES6-подмножество. Используется как CLI-интерпретатор и как встраиваемый движок
+ES2015–ES2026-подмножество. Используется как CLI-интерпретатор и как встраиваемый движок
 в приложениях на Lazarus/FPC через публичный класс `TJSEngine`.
 
 ## Состояние
@@ -25,7 +25,8 @@ ES6-подмножество. Используется как CLI-интерпр
   интеграция с Promise и порядок микрозадач), async iteration
   (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync wrapper),
   async generators (`async function*`, async `yield`/`yield*`), ES2015-модули
-  (`import`/`export`, live bindings, loader callbacks), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
+  (`import`/`export`, live bindings, loader callbacks, top-level await с
+  Promise<namespace>), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
@@ -43,8 +44,8 @@ ES6-подмножество. Используется как CLI-интерпр
   `MemoryLimit` (приблизительный лимит JS-heap).
 - JSON helpers для хоста: `ParseJSON`, `StringifyJSON` (`UnicodeString`) и
   `StringifyJSONValue` (`TJSValue`) с `toJSON`, проверкой циклов и `LastError`.
-- Пока нет `import/export`, typed arrays,
-  `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`,
+- Пока нет `import()`/`import.meta`, typed arrays, `Proxy`, `BigInt`, `Intl`,
+  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
   worker-потоков и символов в качестве weak-ключей. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties);
   continuation-матчер может переполнять стек на очень длинных строках.

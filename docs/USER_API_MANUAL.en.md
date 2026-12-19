@@ -9,7 +9,7 @@ the types that explicitly appear in API signatures: `TJSValue`/`TJSObject`/`TJSA
 
 ### Supported JavaScript
 
-The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
+The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemented:
 
 - `let`/`const`, block environments and TDZ;
 - classes: `extends/super`, methods/static/get/set, computed names, fields,
@@ -57,13 +57,15 @@ The base is **ECMA-262 5.1**. In addition, an ES6 subset is implemented:
   well-formed JSON, `String.fromCodePoint` and RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers and Symbol dispatch;
+- top-level await in ES2015 modules (ASY-4): module evaluation returns a
+  Promise<namespace>; continuation runs through microtasks/`ProcessDeferred`;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import()`/`import.meta`,
-top-level await, typed arrays, `Proxy`, `BigInt`, `Intl`,
-`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, and worker
-threads. ES2015 modules (`import`/`export`) are implemented; the backlog for
-large stages is in `docs/FUTURE_ES_FEATURES.md`.
+The following are **not yet implemented**: `import()`/`import.meta`, typed
+arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`/
+`FinalizationRegistry`, worker threads, and symbols as weak keys. ES2015 modules (`import`/`export`)
+and top-level await are implemented; the backlog for large stages is in
+`docs/FUTURE_ES_FEATURES.md`.
 
 ### Quick start
 
@@ -120,12 +122,14 @@ create different `TJSEngine` instances.
 ```pascal
 function Evaluate(const Source, SourceName: UnicodeString): TJSValue;
 function EvaluateModule(const Source, Specifier: UnicodeString): TJSValue;
+// TJSValue is a Promise; its fulfillment value is the namespace (see Modules).
 function ExecuteFile(const FileName: UTF8String): TJSValue;
 ```
 
 - The source is UTF-16 `UnicodeString`; `ExecuteFile` reads a UTF-8 file and
   uses the file name as `SourceName`.
-- Returns the completion value of the last expression or `undefined`.
+- `Evaluate`/`ExecuteFile` return the completion value of the last
+  expression, or `undefined`; `EvaluateModule` returns a Promise<namespace>.
 - `Evaluate`/`ExecuteFile` can throw more than JS exceptions: `ExecuteFile`
   on a file access error raises a regular Pascal IO exception
   (`EFOpenError` and the like).
@@ -166,6 +170,7 @@ include those units if you want to catch them separately. `EJSThrow` is in
 
 ```pascal
 function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+// TJSValue is a Promise<namespace>; see the contract below.
 
 type
   TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
@@ -179,10 +184,12 @@ property OnModuleResolve: TJSModuleResolveEvent;
 property OnModuleLoad: TJSModuleLoadEvent;
 ```
 
-- `EvaluateModule` parses `ASource` with the module goal and evaluates it;
-  it returns the root module namespace as a `TJSObject`.
-- `import`/`export` (default, named, namespace, `export *`, re-export) are
-  supported; `import()`/`import.meta` and top-level `await` are not yet.
+- `EvaluateModule` parses `ASource` with the module goal and starts evaluation;
+  it returns a **Promise** (a JS object) fulfilled with the root namespace.
+  The Promise is returned for a synchronous graph too; a repeated call with
+  the same specifier returns the same per-engine cached Promise.
+- `import`/`export` (default, named, namespace, `export *`, re-export) and
+  top-level `await` are supported; `import()`/`import.meta` are not yet.
 - Imports are loaded only through host events. `OnModuleResolve` supplies the
   canonical specifier (identity by default), `OnModuleLoad` returns the source
   and `AFound`; the host owns path/sandbox policy. Without `OnModuleLoad`, an
@@ -193,9 +200,14 @@ property OnModuleLoad: TJSModuleLoadEvent;
 - A namespace has a null prototype, `Symbol.toStringTag = "Module"`, and
   non-configurable enumerable properties. The same specifier is not evaluated
   twice: the per-engine cache is used.
-- Parse errors are `EJSSyntaxError`/`EJSCompileError`; linking/runtime errors
-  are `EJSThrow`; `LastError` is filled at the call boundary. The returned
-  namespace follows the general `Protect` contract.
+- Parse/load/link errors are synchronous `EJSSyntaxError`/
+  `EJSCompileError`/`EJSThrow`; execution errors and a rejected top-level
+  await arrive as Promise rejection. `LastError` describes the synchronous
+  boundary and does not replace rejection; subscribe to the Promise for
+  diagnostics.
+- Waiting for an external Promise (host-gated TLA) continues only through
+  `ProcessDeferred`/the next execution boundary; there are no background
+  threads. Namespaces and Promises follow the general `Protect` contract.
 
 Example:
 
@@ -225,10 +237,11 @@ end;
 
 E.OnModuleResolve := @Host.Resolve;
 E.OnModuleLoad := @Host.Load;
-V := E.EvaluateModule(
+P := E.EvaluateModule(
   'import {answer} from "app.js"; export const result = answer + 1;',
   'main.js');
-WriteLn(V.AsObject.Get('result').ToNumber); // 43
+// P is a Promise<namespace>. Attach then/catch, then call E.ProcessDeferred.
+// An asynchronous graph produces the namespace after the Promise settles.
 ```
 
 ### JSON helpers
@@ -1562,6 +1575,12 @@ the symlink check is not implemented. There are no global `require`, `process` o
   limitations; fractional `Number.toString` for radix ≠ 10 is
   implementation-defined and limited to 32 digits; `Date.parse` does not accept
   extended/abbreviated non-ES5 ISO forms.
+- Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
+  to be declared before the reference (forward references are not resolved);
+  `u` and `v` are mutually exclusive; emoji string properties are out of scope.
+- `import()`/`import.meta`, `Proxy`, `String.prototype.normalize`, typed
+  arrays, `BigInt`, `Intl`, `WeakRef`/`FinalizationRegistry`, worker threads
+  and symbols as weak keys remain outside the current subset.
 - The recursive RegExp continuation matcher may overflow the stack on very
   long subjects. Rework R-1 is deferred and requires an analysis of options
   and a choice of a fast, error-free fix (explicit stack is only a preliminary
