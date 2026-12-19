@@ -6,8 +6,9 @@ unit jsast;
   массивов, классов, spread, binding patterns, optional chaining
   (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
   `JSHasOptionalChain`), generator-выражений (`TJSYieldExpression`,
-  `TJSFunctionNode.IsGenerator`) и `await` (`TJSAwaitExpression`,
-  `TJSFunctionNode.IsAsync`).
+  `TJSFunctionNode.IsGenerator`), `await` (`TJSAwaitExpression`,
+  `TJSFunctionNode.IsAsync`) и module items (`TJSImportDeclaration`/
+  `TJSExportDeclaration`, `TJSProgram.IsModule`).
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -15,7 +16,8 @@ unit jsast;
   EN: Purpose: AST node classes for statements, expressions, functions, objects,
   EN: arrays, classes, spread, binding patterns and optional chaining
   EN: (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
-  EN: `JSHasOptionalChain`).
+  EN: `JSHasOptionalChain`), plus import/export module items and
+  EN: `TJSProgram.IsModule`.
   EN: Design: each node is a class with Kind/source position/flags; child lists are
   EN: TJSNodeList; TJSProgram owns node arena and frees whole tree in Destroy.
   EN: Links: created by jsparser, traversed by jscompiler; AST is not executed.
@@ -42,7 +44,9 @@ type
     nkArrayLiteral, nkObjectLiteral, nkProperty, nkFunction, nkSequence,
     nkUnary, nkBinary, nkLogical, nkAssignment, nkConditional, nkUpdate,
     nkCall, nkNew, nkMember, nkSpread, nkPrivateIn, nkTemplate,
-    nkTaggedTemplate, nkYield, nkAwait);
+    nkTaggedTemplate, nkYield, nkAwait, nkImportDeclaration,
+    nkImportSpecifier, nkExportNamed, nkExportDefault, nkExportAll,
+    nkExportSpecifier);
 
   TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkString, lkRegExp);
 
@@ -84,6 +88,7 @@ type
     Body: TJSNodeList;
     Arena: TJSNodeList;
     IsStrict: Boolean;
+    IsModule: Boolean;
     SourceName: UnicodeString;
     constructor Create;
     destructor Destroy; override;
@@ -302,6 +307,43 @@ type
     constructor Create(ALine, AColumn: Integer; const AKeyName: UnicodeString;
       AObjKind: TJSObjectPropertyKind; AValue: TJSNode;
       AKeyExpr: TJSNode = nil; AIsMethod: Boolean = False);
+  end;
+
+  TJSImportSpecifier = class(TJSNode)
+  public
+    ImportedName: UnicodeString;
+    LocalName: UnicodeString;
+    constructor Create(ALine, AColumn: Integer; const AImportedName,
+      ALocalName: UnicodeString);
+  end;
+
+  TJSImportDeclaration = class(TJSNode)
+  public
+    Source: UnicodeString;
+    Specifiers: TJSNodeList;
+    constructor Create(ALine, AColumn: Integer; const ASource: UnicodeString);
+    destructor Destroy; override;
+  end;
+
+  TJSExportSpecifier = class(TJSNode)
+  public
+    LocalName: UnicodeString;
+    ExportedName: UnicodeString;
+    constructor Create(ALine, AColumn: Integer; const ALocalName,
+      AExportedName: UnicodeString);
+  end;
+
+  TJSExportDeclaration = class(TJSNode)
+  public
+    Source: UnicodeString;
+    Specifiers: TJSNodeList;
+    Declaration: TJSNode;
+    DefaultExpr: TJSNode;
+    IsDefault: Boolean;
+    IsAll: Boolean;
+    constructor Create(ALine, AColumn: Integer; AIsDefault, AIsAll: Boolean;
+      const ASource: UnicodeString);
+    destructor Destroy; override;
   end;
 
   TJSFunctionNode = class(TJSNode)
@@ -559,6 +601,7 @@ begin
   Body := TJSNodeList.Create;
   Arena := TJSNodeList.Create;
   IsStrict := False;
+  IsModule := False;
   SourceName := '';
 end;
 
@@ -824,6 +867,58 @@ begin
   ObjKind := AObjKind;
   Value := AValue;
   IsMethod := AIsMethod;
+end;
+
+constructor TJSImportSpecifier.Create(ALine, AColumn: Integer;
+  const AImportedName, ALocalName: UnicodeString);
+begin
+  inherited Create(nkImportSpecifier, ALine, AColumn);
+  ImportedName := AImportedName;
+  LocalName := ALocalName;
+end;
+
+constructor TJSImportDeclaration.Create(ALine, AColumn: Integer;
+  const ASource: UnicodeString);
+begin
+  inherited Create(nkImportDeclaration, ALine, AColumn);
+  Source := ASource;
+  Specifiers := TJSNodeList.Create;
+end;
+
+destructor TJSImportDeclaration.Destroy;
+begin
+  Specifiers.Free;
+  inherited Destroy;
+end;
+
+constructor TJSExportSpecifier.Create(ALine, AColumn: Integer;
+  const ALocalName, AExportedName: UnicodeString);
+begin
+  inherited Create(nkExportSpecifier, ALine, AColumn);
+  LocalName := ALocalName;
+  ExportedName := AExportedName;
+end;
+
+constructor TJSExportDeclaration.Create(ALine, AColumn: Integer;
+  AIsDefault, AIsAll: Boolean; const ASource: UnicodeString);
+begin
+  inherited Create(nkExportNamed, ALine, AColumn);
+  if AIsDefault then
+    Kind := nkExportDefault
+  else if AIsAll then
+    Kind := nkExportAll;
+  Specifiers := TJSNodeList.Create;
+  Declaration := nil;
+  DefaultExpr := nil;
+  IsDefault := AIsDefault;
+  IsAll := AIsAll;
+  Source := ASource;
+end;
+
+destructor TJSExportDeclaration.Destroy;
+begin
+  Specifiers.Free;
+  inherited Destroy;
 end;
 
 constructor TJSFunctionNode.Create(ALine, AColumn: Integer;

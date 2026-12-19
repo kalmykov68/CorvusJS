@@ -76,9 +76,12 @@ print(0b1010, 0o755); // 10 493
   микрозадачи, GC/debugger) реализованы; см. §15.61.
 - `for await...of`, `Symbol.asyncIterator`, Async-from-Sync iterator и async
   generators (`async function*`, async `yield`/`yield*`) реализованы.
+- ES2015-модули (`import`/`export`, live bindings, namespace, циклы и кэш)
+  реализованы; host-API — `EvaluateModule` и loader-callbacks. `import()`/
+  `import.meta` и top-level await остаются в планах.
 - Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
   `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
-- Пока нет модулей, `Proxy`, typed arrays, `BigInt`, `Intl`,
+- Пока нет `Proxy`, typed arrays, `BigInt`, `Intl`,
   `String.prototype.normalize`, `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
@@ -177,11 +180,13 @@ print(0b1010, 0o755); // 10 493
   microtasks, GC/debugger) are implemented; see §15.61.
 - `for await...of`, `Symbol.asyncIterator`, the Async-from-Sync iterator and
   async generators (`async function*`, async `yield`/`yield*`) are implemented.
+- ES2015 modules (`import`/`export`, live bindings, namespace, cycles and
+  cache) are implemented; the host API is `EvaluateModule` plus loader
+  callbacks. `import()`/`import.meta` and top-level await remain planned.
 - Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
   `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
-- Modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize` and `WeakRef` are not implemented yet. Plans —
-  `docs/FUTURE_ES_FEATURES.md`.
+- `Proxy`, typed arrays, `BigInt`, `Intl`, `String.prototype.normalize` and
+  `WeakRef` are not implemented yet. Plans — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification
 

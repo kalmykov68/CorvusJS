@@ -1,0 +1,10 @@
+concat-array 0,1,2
+concat-spreadable 0,a,b
+concat-nospread 2 true
+unscopables 10 2
+array-unscopables outer-values
+match M:abc
+search S:abc
+split P:abc:3
+replace R:abc:x
+matchAll A:abc

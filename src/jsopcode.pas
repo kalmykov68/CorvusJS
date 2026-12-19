@@ -178,6 +178,21 @@ type
       ASegStart, ASegEnd: Integer): Boolean;
   end;
 
+  TJSModuleFunctionInit = class
+  public
+    Name: UnicodeString;
+    NameId: Integer;
+    ProtoIndex: Integer;
+    constructor Create(const AName: UnicodeString; ANameId,
+      AProtoIndex: Integer);
+  end;
+
+  TJSModuleFunctionInitList = class(TList)
+  public
+    function InitAt(AIndex: Integer): TJSModuleFunctionInit;
+    procedure AddInit(AInit: TJSModuleFunctionInit);
+  end;
+
   TJSFunctionProto = class(TJSFunctionCode)
   public
     Chunk: TJSChunk;
@@ -215,6 +230,12 @@ type
     SlotNameIds: TList;
     PrivateSources: TJSStringList;
     PrivateTargets: TJSStringList;
+    IsModule: Boolean;
+    // Top-level function declarations, которые module instantiation создаёт
+    // до evaluation. ProtoIndex указывает в Chunk.Constants.
+    // EN: Top-level function declarations created by module instantiation
+    // before evaluation. ProtoIndex points into Chunk.Constants.
+    ModuleFunctionInits: TJSModuleFunctionInitList;
     constructor Create(const AName: UnicodeString; AParamCount: Integer;
       AIsStrict: Boolean);
     destructor Destroy; override;
@@ -735,6 +756,25 @@ begin
   Result := True;
 end;
 
+constructor TJSModuleFunctionInit.Create(const AName: UnicodeString;
+  ANameId, AProtoIndex: Integer);
+begin
+  inherited Create;
+  Name := AName;
+  NameId := ANameId;
+  ProtoIndex := AProtoIndex;
+end;
+
+function TJSModuleFunctionInitList.InitAt(AIndex: Integer): TJSModuleFunctionInit;
+begin
+  Result := TJSModuleFunctionInit(List^[AIndex]);
+end;
+
+procedure TJSModuleFunctionInitList.AddInit(AInit: TJSModuleFunctionInit);
+begin
+  inherited Add(Pointer(AInit));
+end;
+
 constructor TJSFunctionProto.Create(const AName: UnicodeString;
   AParamCount: Integer; AIsStrict: Boolean);
 begin
@@ -762,6 +802,8 @@ begin
   SlotNameIds := TList.Create;
   PrivateSources := TJSStringList.Create;
   PrivateTargets := TJSStringList.Create;
+  IsModule := False;
+  ModuleFunctionInits := TJSModuleFunctionInitList.Create;
 end;
 
 // Живой прототип удерживает свои ckValue-константы; вложенные прототипы
@@ -858,6 +900,12 @@ begin
     PrivateTargets.Delete(0);
   end;
   PrivateTargets.Free;
+  while ModuleFunctionInits.Count > 0 do
+  begin
+    ModuleFunctionInits.InitAt(0).Free;
+    ModuleFunctionInits.Delete(0);
+  end;
+  ModuleFunctionInits.Free;
   inherited Destroy;
 end;
 
