@@ -180,13 +180,10 @@
 
 [b]Что можно делать следующим и что блокирует[/b]
 [list]
-[*][b]MOD-4: dynamic import() и import.meta[/b] — самый дешёвый крупный шаг после ASY-4. Оценка M. После него логично делать import attributes/JSON-модули (MOD-5).
-[*][b]Proxy[/b] — L/XL, высокая сложность, но не зависит от других подсистем. Главный риск — не замедлить обычные объекты.
-[*][b]Typed arrays/ArrayBuffer[/b] — XL, но разблокирует Float16Array, resizable ArrayBuffer, base64/hex Uint8Array, Atomics и частично BigInt.
-[*][b]BigInt[/b] — L; можно начинать независимо, typed-array-часть позже.
-[*][b]Intl и normalize[/b] — большие объёмы данных; normalize дешевле Intl, но требует Unicode-таблиц.
-[*][b]WeakRef/FinalizationRegistry[/b] — L, требует аккуратной post-GC-работы; после этого можно закрыть ES2021.
-[*][b]Workers/Atomics[/b] — XL, внешний блокер для SharedArrayBuffer/Atomics.waitAsync; без event loop и маршалинга значений не начинать.
+[*][b]Этап A, дешёвые независимые задачи:[/b] MOD-4 (dynamic import()/import.meta) → MOD-5; OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5 → HOST-6 (using/await using), ASY-5 (tail calls). Внешних блокеров нет, нужна аккуратная интеграция с готовыми async/модулями.
+[*][b]Этап B, крупные независимые дорожки:[/b] BIN-1 (typed arrays/ArrayBuffer) → BIN-2/BIN-5/BIN-6; BIN-4 (базовый BigInt); OBJ-1 (Proxy) → OBJ-2 (revocable); HOST-3 (normalize), HOST-4 (WeakRef/FinalizationRegistry), HOST-1 (Intl), F12 (workers/event loop). Можно вести параллельно при наличии ресурсов.
+[*][b]Этап C, заблокированные:[/b] BIN-3 (SharedArrayBuffer/Atomics) и Atomics.waitAsync — после BIN-1 + F12; BigInt64Array — после BIN-1 + BIN-4; MOD-5 — после MOD-4; HOST-6 — после HOST-5; Temporal/decorators/source phase imports/Array.fromAsync — после финализации спецификации.
+[*][b]R-1 RegExp[/b] — отдельный отложенный spike по stack overflow на длинных subject; не блокирует feature-roadmap, но ограничивает длинные subject и тяжёлые generated Test262.
 [/list]
 
 [b]Итог[/b]

@@ -49,16 +49,19 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`,
    (`python3 scripts/gen_unicode_regex.py`).
 
 **Ближайшие задачи:** Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
-Iterator helpers, Unicode RegExp), `ASY-1` (генераторы) и `ASY-2`
-(`async`/`await`), ASY-3a (`for await...of`/`Symbol.asyncIterator`) и ASY-3b
-(async generators), модули (MOD-1/MOD-2/MOD-3) и top-level await
-(ASY-4) завершены; следующий этап — `Proxy`, typed arrays/BigInt и
-`Intl`/`WeakRef` (§24). Крупные
-оптимизации отложены до завершения планов; известное ограничение — рекурсивный
-continuation-матчер RegExp может переполнять стек на очень длинных subject
-(см. §22). R-1 требует анализа вариантов и выбора быстродействующей правки без
-ошибок/регрессий; explicit-stack — предварительный кандидат (§24.5).
-Детали — `docs/FUTURE_ES_FEATURES.md` и §22.
+Iterator helpers, Unicode RegExp), `ASY-1`…`ASY-4`, модули
+(MOD-1/MOD-2/MOD-3) и top-level await завершены. Ближайший этап — `MOD-4`
+(dynamic `import()`/`import.meta`, M), затем `MOD-5`. После/параллельно —
+дешёвые независимые `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator helpers,
+`HOST-5` → `HOST-6`. Крупные независимые дорожки: `BIN-1` (typed arrays) →
+`BIN-2`/`BIN-5`/`BIN-6`, `BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy),
+`HOST-3` (normalize), `HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
+Блокеры: `BIN-3`/`Atomics.waitAsync` ждут typed arrays + workers;
+`Float16Array`/resizable buffer/base64 — typed arrays; `BigInt64Array` —
+typed arrays + BigInt; `MOD-5` — MOD-4; `HOST-6` — HOST-5; Stage 3-фичи —
+финализации спецификации. R-1 остаётся отдельным отложенным spike, не
+блокирует feature-roadmap. Полный план и зависимости — §24.10 и
+`docs/FUTURE_ES_FEATURES.md` §11.
 
 **Порядок работы над задачей:** обновить решение/план в этом документе → реализовать
 в `src/` → добавить/обновить тест в `tests/cases/` → `./compile.sh` и
@@ -2858,6 +2861,13 @@ JScript -h | --help
   MOD-1/MOD-2/MOD-3 (§15.64).
 - [x] ASY-4. Top-level await, async module evaluation, completion Promise и
   host-gated resume — §15.64/§24.9; тест `modules_test`.
+- [ ] W3-A (дешёвые независимые). `MOD-4` → `MOD-5`, `OBJ-4`/`OBJ-5`,
+  `ASY-6`, async iterator helpers, `HOST-5` → `HOST-6`, `ASY-5`.
+- [ ] W3-B (крупные дорожки). `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4`,
+  `OBJ-1` → `OBJ-2`, `HOST-3`, `HOST-4`, `HOST-1`, `F12`.
+- [ ] W3-C (зависимости). `BIN-3`/`Atomics.waitAsync` — после `BIN-1` + `F12`;
+  `BigInt64Array` — после `BIN-1` + `BIN-4`; Stage 3-фичи — после
+  финализации спецификации. Полный план — §24.10/FUTURE §11.
 - [ ] R-1 (отложено). RegExp: устранить рекурсию по длине subject и добавить
   per-engine лимиты глубины/шагов. Требуется анализ вариантов и выбор
   быстродействующего решения без ошибок/регрессий; предварительный кандидат —
@@ -3519,9 +3529,10 @@ JScript -h | --help
 
 Ближайшие задачи (в порядке приоритета):
 
-1. Waves 0/1 roadmap, `ASY-1`/`ASY-2`/`ASY-3a`/`ASY-3b`, модули и `ASY-4`
-   закрыты. Следующий этап — `Proxy`, typed arrays/BigInt и `Intl`/`WeakRef`
-   (§24).
+1. Waves 0/1 roadmap, `ASY-1`…`ASY-4` и модули закрыты. Ближайший этап —
+   `MOD-4` → `MOD-5`, затем дешёвые `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator
+   helpers, `HOST-5`/`HOST-6`. Крупные независимые дорожки — `BIN-1`/`BIN-4`,
+   `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, `F12`; зависимости и блокеры — §24.10.
 2. После завершения планов — RegExp R-1 (анализ вариантов, затем выбранная
    быстродействующая правка), GC/allocator, shape/inline caches, call
    overhead (см. §24.3/§24.5).
@@ -3530,9 +3541,10 @@ JScript -h | --help
 4. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
 6. ES2015–ES2017 без крупного рефакторинга (M59–M61) завершён: методы/Symbol/
    Reflect/`**`/RegExp `y`, `Map`/`Set`/weak-коллекции, `Promise`/
-   `queueMicrotask`; границы и ограничения — §15.55. Следующий крупный этап
-   (при потребности): генераторы, `async/await`, модули, `Proxy`, `normalize`,
-   typed arrays; практический Unicode RegExp — §15.59.
+   `queueMicrotask`; генераторы, async/await и модули закрыты. Оставшиеся
+   крупные подсистемы: `Proxy`, typed arrays/BigInt, `Intl`, `normalize`,
+   `WeakRef`/FinalizationRegistry, workers; практический Unicode RegExp —
+   §15.59.
 
 ### 22.1. Закрытые пробелы встраивания
 
@@ -3693,6 +3705,7 @@ JScript -h | --help
 - Unicode-таблицы RegExp: `src/jsunicode.pas`, генератор
   `python3 scripts/gen_unicode_regex.py`; данные UCD 15.1, emoji string
   properties (`RGI_Emoji`/`Basic_Emoji`) намеренно не включены.
+- Актуальный план и блокеры после ASY-4 — §24.10 и `FUTURE_ES_FEATURES.md` §11.
 
 ### 24.2. ASY-1…ASY-3b: генераторы, async/await, async iteration и async generators (реализовано)
 
@@ -4022,3 +4035,50 @@ host-gated Promise через `ProcessDeferred`, GC между boundary, пов�
 class field и static block. Дополнительно в том же этапе — компактные
 post-ES2017 edge-тесты для Promise/Error, String matchAll/replaceAll,
 Iterator/Set и RegExp indices/backreference.
+
+### 24.10. Актуальный план после ASY-4 и блокеры
+
+План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. Приоритет —
+практическая польза, отсутствие внешних блокеров и минимальный риск для
+ES5.1-базы.
+
+**Этап A — дешёвые независимые задачи (рекомендуемый старт):**
+
+1. `MOD-4` — dynamic `import()`/`import.meta` (M), затем `MOD-5`.
+2. `OBJ-5` — symbols как ключи WeakMap/WeakSet (S), `OBJ-4` — полная
+   species-маршрутизация (M).
+3. `ASY-6` — unhandled-rejection диагностика и точный порядок микрозадач (M).
+4. Async iterator helpers (M; sync-часть уже готова).
+5. `HOST-5` → `HOST-6` — `using` и `await using` (M каждая).
+6. `ASY-5` — proper tail calls в strict-режиме (M; отдельный VM-риск).
+
+**Этап B — крупные независимые дорожки (можно вести параллельно):**
+
+- `BIN-1` typed arrays/ArrayBuffer/DataView (XL) → `BIN-2`/`BIN-5`/`BIN-6`.
+- `BIN-4` базовый BigInt (L); `BigInt64Array` — после `BIN-1` + `BIN-4`.
+- `OBJ-1` Proxy (L/XL) → `OBJ-2` revocable Proxy.
+- `HOST-3` normalize (M) — после Unicode-таблиц.
+- `HOST-4` WeakRef/FinalizationRegistry (L) — после GC post-sweep hooks.
+- `HOST-1` Intl (XL) — после locale-данных.
+- `F12` workers/event loop (XL) — после дизайна маршалинга/владения.
+
+**Этап C — заблокированные до зависимостей:**
+
+- `BIN-2`/`BIN-5`/`BIN-6` — после `BIN-1`.
+- `BigInt64Array` — после `BIN-1` + `BIN-4`.
+- `BIN-3` SharedArrayBuffer/Atomics — после `BIN-1` + `F12`.
+- `Atomics.waitAsync` — после `BIN-3`.
+- `MOD-5` — после `MOD-4`; `HOST-6` — после `HOST-5`.
+- `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
+  после финализации спецификации/Stage 4.
+
+**Архитектурные блокеры:** Proxy требует единой диспетчеризации внутренних
+методов и защиты hot-path; typed arrays — нового вида хранения,
+detached/transferable состояния и MemoryLimit; BigInt — нового primitive-kind;
+R-1 — отдельного spike по matcher-у; tail calls — переиспользования кадра;
+workers — event loop и маршалинга значений; dynamic import — referrer,
+rejected Promise на load/link-ошибках и per-module `import.meta`.
+
+**Правило:** этап завершён только при зелёных `./compile.sh`,
+`./tests/run_tests.sh`, соответствующем Test262-срезе и обновлённых
+`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листах.

@@ -180,13 +180,10 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 
 [b]What can be done next and what blocks it[/b]
 [list]
-[*][b]MOD-4: dynamic import() and import.meta[/b] — the cheapest major step after ASY-4. Estimate M. Import attributes/JSON modules (MOD-5) logically follow.
-[*][b]Proxy[/b] — L/XL and high complexity, but independent of other subsystems. The main risk is slowing down ordinary objects.
-[*][b]Typed arrays/ArrayBuffer[/b] — XL, but it unblocks Float16Array, resizable ArrayBuffer, base64/hex Uint8Array, Atomics, and part of BigInt.
-[*][b]BigInt[/b] — L; can start independently, with the typed-array part later.
-[*][b]Intl and normalize[/b] — large data volumes; normalize is cheaper than Intl but still needs Unicode tables.
-[*][b]WeakRef/FinalizationRegistry[/b] — L; requires careful post-GC work; after that ES2021 can be closed.
-[*][b]Workers/Atomics[/b] — XL and an external blocker for SharedArrayBuffer/Atomics.waitAsync; do not start without an event loop and value marshalling.
+[*][b]Stage A, cheap independent tasks:[/b] MOD-4 (dynamic import()/import.meta) → MOD-5; OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5 → HOST-6 (using/await using), ASY-5 (tail calls). No external blockers; careful integration with the existing async/module infrastructure is required.
+[*][b]Stage B, large independent tracks:[/b] BIN-1 (typed arrays/ArrayBuffer) → BIN-2/BIN-5/BIN-6; BIN-4 (base BigInt); OBJ-1 (Proxy) → OBJ-2 (revocable); HOST-3 (normalize), HOST-4 (WeakRef/FinalizationRegistry), HOST-1 (Intl), F12 (workers/event loop). They can run in parallel when resources allow.
+[*][b]Stage C, blocked:[/b] BIN-3 (SharedArrayBuffer/Atomics) and Atomics.waitAsync — after BIN-1 + F12; BigInt64Array — after BIN-1 + BIN-4; MOD-5 — after MOD-4; HOST-6 — after HOST-5; Temporal/decorators/source phase imports/Array.fromAsync — after specification finalization.
+[*][b]R-1 RegExp[/b] — a separate deferred spike for stack overflow on long subjects; it does not block the feature roadmap, but limits long subjects and heavy generated Test262.
 [/list]
 
 [b]Summary[/b]
