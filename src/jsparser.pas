@@ -6,13 +6,15 @@ unit jsparser;
   литералы с get/set, массивы, switch, try/catch/finally, with, метки и for-in;
   дополнительно let/const, class/extends/super, arrow functions, object/array
   spread, default/rest/pattern-параметры, destructuring declarations и
-  генераторы (`function*`, `yield`/`yield*`, generator methods) с ранними
-  ошибками параметров/имени generator-expression.
+  генераторы (`function*`, `yield`/`yield*`, generator methods) и
+  `async`/`await` (async functions/arrows/methods) с ранними ошибками
+  параметров/имени/escaped-contextual-keywords.
   Дополнительно ES2019–ES2021: optional catch binding, `??` с запретом
   смешивания с `||`/`&&`, логические присваивания и optional chaining
   (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
   присваивания/update.
-  Устройство: один токен текущего просмотра плюс буфер FNext; выражения
+  Устройство: один токен текущего просмотра плюс буферы FNext/FNext2 (для
+  async arrows); выражения
   разбираются по приоритетам операторов; директивы "use strict" включают
   строгие проверки (octal, with, delete имени, дубли параметров); regexp-
   литералы при необходимости пересканируются лексером; ASI реализована через
@@ -49,6 +51,7 @@ type
     FLexer: TJSLexer;
     FCurrent: TToken;
     FNext: TToken;
+    FNext2: TToken;
     FArena: TJSNodeList;
     FSourceName: UnicodeString;
     FStrictMode: Boolean;
@@ -56,6 +59,10 @@ type
     FInAllowed: Boolean;
     FInGenerator: Boolean;
     FInGeneratorParams: Boolean;
+    FInAsync: Boolean;
+    FInAsyncParams: Boolean;
+    FLastIdentifierEscaped: Boolean;
+    FArgumentsTrailingComma: Boolean;
     FFunctionDepth: Integer;
     function IsPunct(const AText: UnicodeString): Boolean;
     function IsKeyword(const AText: UnicodeString): Boolean;
@@ -69,6 +76,9 @@ type
     procedure ExpectSemicolon;
     procedure Advance;
     function PeekToken: TToken;
+    function PeekToken2: TToken;
+    function IsAsyncFunctionStart: Boolean;
+    function IsAsyncArrowSingleParamStart: Boolean;
     procedure Error(const AMessage: AnsiString);
     procedure ErrorAt(const AMessage: AnsiString; ALine, AColumn: Integer);
     function Track(ANode: TJSNode): TJSNode;
@@ -91,15 +101,20 @@ type
       AAllowMember: Boolean = False): TJSNode;
     procedure CollectBindingNames(ANode: TJSNode; ANames: TJSNodeList);
     function ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
-    function ParseFunction(AIsDeclaration: Boolean): TJSFunctionNode;
+    function ParseFunction(AIsDeclaration: Boolean;
+      AIsAsync: Boolean = False): TJSFunctionNode;
     function ParseFunctionBody(AFunction: TJSFunctionNode): TJSBlockStatement;
     function ParseClass(AIsDeclaration: Boolean): TJSClassNode;
     function ParseClassElement: TJSClassElement;
     function ParseArrowBody(AParams: TJSNodeList; ALine,
-      AColumn: Integer): TJSFunctionNode;
+      AColumn: Integer; AIsAsync: Boolean = False): TJSFunctionNode;
+    function AsyncCallToParams(ACall: TJSCallExpression): TJSNodeList;
     procedure ArrowParamsFromExpression(AExpr: TJSNode; AParams: TJSNodeList);
     procedure ValidateFunctionStrict(AFunction: TJSFunctionNode);
     procedure ValidateNonSimpleParams(AFunction: TJSFunctionNode);
+    procedure ValidateAsyncParams(AFunction: TJSFunctionNode);
+    procedure ValidateAsyncFunctionEarly(AFunction: TJSFunctionNode);
+    function ContainsAwaitNode(ANode: TJSNode): Boolean;
     function ParseIfStatement: TJSNode;
     function ParseDoWhileStatement: TJSNode;
     function ParseWhileStatement: TJSNode;
@@ -161,6 +176,7 @@ begin
   FLexer := TJSLexer.Create(ASource, ASourceName);
   FCurrent := nil;
   FNext := nil;
+  FNext2 := nil;
   FArena := nil;
   FSourceName := ASourceName;
   FStrictMode := AStrictContext;
@@ -168,6 +184,10 @@ begin
   FInAllowed := True;
   FInGenerator := False;
   FInGeneratorParams := False;
+  FInAsync := False;
+  FInAsyncParams := False;
+  FLastIdentifierEscaped := False;
+  FArgumentsTrailingComma := False;
   FFunctionDepth := 0;
 end;
 
@@ -177,6 +197,8 @@ begin
     FCurrent.Free;
   if FNext <> nil then
     FNext.Free;
+  if FNext2 <> nil then
+    FNext2.Free;
   FLexer.Free;
   inherited Destroy;
 end;
@@ -197,8 +219,13 @@ begin
   FInAllowed := True;
   FInGenerator := False;
   FInGeneratorParams := False;
+  FInAsync := False;
+  FInAsyncParams := False;
+  FLastIdentifierEscaped := False;
+  FArgumentsTrailingComma := False;
   FCurrent := FLexer.NextToken;
   FNext := nil;
+  FNext2 := nil;
   BodyList := ParseDirectiveStatementList('', SawStrict);
   Result.Body := BodyList;
   Result.IsStrict := FStrictMode;
@@ -237,6 +264,9 @@ begin
       IsStrictReservedWord(FCurrent.Text)));
   if Result and (FInGenerator or FInGeneratorParams) and
     (FCurrent.Text = 'yield') then
+    Result := False;
+  if Result and (FInAsync or FInAsyncParams) and
+    (FCurrent.Text = 'await') then
     Result := False;
 end;
 
@@ -301,7 +331,8 @@ begin
   if FNext <> nil then
   begin
     FCurrent := FNext;
-    FNext := nil;
+    FNext := FNext2;
+    FNext2 := nil;
   end
   else
     FCurrent := FLexer.NextToken;
@@ -312,6 +343,36 @@ begin
   if FNext = nil then
     FNext := FLexer.NextToken;
   Result := FNext;
+end;
+
+function TJSParser.PeekToken2: TToken;
+begin
+  if FNext = nil then
+    FNext := FLexer.NextToken;
+  if FNext2 = nil then
+    FNext2 := FLexer.NextToken;
+  Result := FNext2;
+end;
+
+function TJSParser.IsAsyncFunctionStart: Boolean;
+begin
+  Result := (FCurrent <> nil) and (FCurrent.Kind = tkIdentifier) and
+    (FCurrent.Text = 'async') and (not FCurrent.HasEscape);
+  if not Result then
+    Exit;
+  Result := (PeekToken.Kind = tkKeyword) and (PeekToken.Text = 'function') and
+    (not PeekToken.NewlineBefore);
+end;
+
+function TJSParser.IsAsyncArrowSingleParamStart: Boolean;
+begin
+  Result := (FCurrent <> nil) and (FCurrent.Kind = tkIdentifier) and
+    (FCurrent.Text = 'async') and (not FCurrent.HasEscape);
+  if not Result then
+    Exit;
+  Result := (PeekToken.Kind = tkIdentifier) and
+    (not PeekToken.NewlineBefore) and
+    (PeekToken2.Kind = tkPunctuator) and (PeekToken2.Text = '=>');
 end;
 
 procedure TJSParser.Error(const AMessage: AnsiString);
@@ -348,6 +409,7 @@ begin
   if not IsIdentifierToken then
     Error('expected identifier');
   Result := FCurrent.Text;
+  FLastIdentifierEscaped := FCurrent.HasEscape;
   Advance;
 end;
 
@@ -467,6 +529,11 @@ begin
     Exit(ParseVariableStatement(True, dkLet));
   if IsKeyword('const') then
     Exit(ParseVariableStatement(True, dkConst));
+  if IsAsyncFunctionStart then
+  begin
+    Advance;
+    Exit(ParseFunction(True, True));
+  end;
   if IsKeyword('function') then
     Exit(ParseFunction(True));
   if IsKeyword('class') then
@@ -828,12 +895,14 @@ end;
 // strict выполняются как при разборе имён, так и после тела (ValidateFunctionStrict).
 // EN: FunctionDeclaration/FunctionExpression: name, params, and body. Strict checks run both while
 // EN: parsing names and after body (ValidateFunctionStrict).
-function TJSParser.ParseFunction(AIsDeclaration: Boolean): TJSFunctionNode;
+function TJSParser.ParseFunction(AIsDeclaration: Boolean;
+  AIsAsync: Boolean): TJSFunctionNode;
 var
   L, C: Integer;
   Name: UnicodeString;
   ParamNode: TJSNode;
   RestSeen, IsGenerator, OuterGenerator, OuterGeneratorParams: Boolean;
+  OuterAsync, OuterAsyncParams: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -846,8 +915,12 @@ begin
   // body is allowed in sloppy mode.
   OuterGenerator := FInGenerator;
   OuterGeneratorParams := FInGeneratorParams;
+  OuterAsync := FInAsync;
+  OuterAsyncParams := FInAsyncParams;
   FInGenerator := False;
   FInGeneratorParams := False;
+  FInAsync := False;
+  FInAsyncParams := False;
   IsGenerator := IsPunct('*');
   if IsGenerator then
     Advance;
@@ -868,10 +941,14 @@ begin
   end;
   if IsGenerator and (not AIsDeclaration) and (Name = 'yield') then
     ErrorAt('yield is not allowed as generator expression name', L, C);
+  if IsGenerator and AIsAsync and (not AIsDeclaration) and (Name = 'await') then
+    ErrorAt('await is not allowed as async generator expression name', L, C);
   Result := TJSFunctionNode(Track(TJSFunctionNode.Create(L, C, Name,
     AIsDeclaration)));
   Result.IsGenerator := IsGenerator;
+  Result.IsAsync := AIsAsync;
   FInGeneratorParams := IsGenerator;
+  FInAsyncParams := AIsAsync;
   ExpectPunct('(');
   RestSeen := False;
   if not IsPunct(')') then
@@ -900,9 +977,12 @@ begin
   end;
   ExpectPunct(')');
   FInGeneratorParams := False;
+  FInAsyncParams := False;
   ParseFunctionBody(Result);
   FInGenerator := OuterGenerator;
   FInGeneratorParams := OuterGeneratorParams;
+  FInAsync := OuterAsync;
+  FInAsyncParams := OuterAsyncParams;
 end;
 
 // Тело функции имеет собственный strict-контекст и FInAllowed=True;
@@ -913,7 +993,7 @@ function TJSParser.ParseFunctionBody(
   AFunction: TJSFunctionNode): TJSBlockStatement;
 var
   L, C: Integer;
-  OuterStrict, OuterIn, OuterGenerator: Boolean;
+  OuterStrict, OuterIn, OuterGenerator, OuterAsync: Boolean;
   BodyList: TJSNodeList;
   SawStrict: Boolean;
 begin
@@ -923,8 +1003,10 @@ begin
   OuterStrict := FStrictMode;
   OuterIn := FInAllowed;
   OuterGenerator := FInGenerator;
+  OuterAsync := FInAsync;
   FInAllowed := True;
   FInGenerator := AFunction.IsGenerator;
+  FInAsync := AFunction.IsAsync;
   Inc(FFunctionDepth);
   try
     BodyList := ParseDirectiveStatementList('}', SawStrict);
@@ -933,6 +1015,7 @@ begin
     FInAllowed := OuterIn;
     FStrictMode := OuterStrict;
     FInGenerator := OuterGenerator;
+    FInAsync := OuterAsync;
   end;
   ExpectPunct('}');
   Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
@@ -947,6 +1030,155 @@ begin
       ErrorAt('use strict is not allowed with non-simple parameters',
         AFunction.Line, AFunction.Column);
     ValidateNonSimpleParams(AFunction);
+  end;
+  if AFunction.IsAsync then
+    ValidateAsyncFunctionEarly(AFunction);
+end;
+
+// await запрещён в параметрах async-функции/стрелки, включая defaults.
+// EN: await is forbidden in async function/arrow parameters, including defaults.
+function TJSParser.ContainsAwaitNode(ANode: TJSNode): Boolean;
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  Result := False;
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkAwait:
+      Exit(True);
+    nkIdentifier:
+      Exit(TJSIdentifier(ANode).Name = 'await');
+    nkAssignment:
+      Exit(ContainsAwaitNode(TJSAssignmentExpression(ANode).Left) or
+        ContainsAwaitNode(TJSAssignmentExpression(ANode).Right));
+    nkSpread:
+      Exit(ContainsAwaitNode(TJSSpreadExpression(ANode).Argument));
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        if ContainsAwaitNode(TJSArrayLiteral(ANode).Elements.NodeAt(I)) then
+          Exit(True);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        if ContainsAwaitNode(P.KeyExpr) or ContainsAwaitNode(P.Value) then
+          Exit(True);
+      end;
+    nkUnary:
+      Exit(ContainsAwaitNode(TJSUnaryExpression(ANode).Argument));
+    nkBinary:
+      Exit(ContainsAwaitNode(TJSBinaryExpression(ANode).Left) or
+        ContainsAwaitNode(TJSBinaryExpression(ANode).Right));
+    nkLogical:
+      Exit(ContainsAwaitNode(TJSLogicalExpression(ANode).Left) or
+        ContainsAwaitNode(TJSLogicalExpression(ANode).Right));
+    nkConditional:
+      Exit(ContainsAwaitNode(TJSConditionalExpression(ANode).Test) or
+        ContainsAwaitNode(TJSConditionalExpression(ANode).Consequent) or
+        ContainsAwaitNode(TJSConditionalExpression(ANode).Alternate));
+    nkSequence:
+      for I := 0 to TJSSequenceExpression(ANode).Expressions.Count - 1 do
+        if ContainsAwaitNode(TJSSequenceExpression(ANode).Expressions.NodeAt(I)) then
+          Exit(True);
+    nkCall:
+      begin
+        if ContainsAwaitNode(TJSCallExpression(ANode).Callee) then
+          Exit(True);
+        for I := 0 to TJSCallExpression(ANode).Arguments.Count - 1 do
+          if ContainsAwaitNode(TJSCallExpression(ANode).Arguments.NodeAt(I)) then
+            Exit(True);
+      end;
+    nkNew:
+      begin
+        if ContainsAwaitNode(TJSNewExpression(ANode).Callee) then
+          Exit(True);
+        for I := 0 to TJSNewExpression(ANode).Arguments.Count - 1 do
+          if ContainsAwaitNode(TJSNewExpression(ANode).Arguments.NodeAt(I)) then
+            Exit(True);
+      end;
+    nkMember:
+      Exit(ContainsAwaitNode(TJSMemberExpression(ANode).ObjectExpr) or
+        ContainsAwaitNode(TJSMemberExpression(ANode).PropertyExpr));
+    nkFunction:
+      for I := 0 to TJSFunctionNode(ANode).Params.Count - 1 do
+        if ContainsAwaitNode(TJSFunctionNode(ANode).Params.NodeAt(I)) then
+          Exit(True);
+  end;
+end;
+
+procedure TJSParser.ValidateAsyncParams(AFunction: TJSFunctionNode);
+var
+  I: Integer;
+begin
+  for I := 0 to AFunction.Params.Count - 1 do
+    if ContainsAwaitNode(AFunction.Params.NodeAt(I)) then
+      ErrorAt('await is not allowed in async parameters',
+        AFunction.Params.NodeAt(I).Line, AFunction.Params.NodeAt(I).Column);
+end;
+
+// Async functions use UniqueFormalParameters: duplicates and conflicts with
+// top-level let/const/class declarations are SyntaxError even in sloppy mode.
+// EN: Async functions use UniqueFormalParameters: duplicates and conflicts with
+// top-level let/const/class declarations are SyntaxError even in sloppy mode.
+procedure TJSParser.ValidateAsyncFunctionEarly(AFunction: TJSFunctionNode);
+var
+  I, J: Integer;
+  Params, Lex, Temp: TJSStringList;
+  Nodes: TJSNodeList;
+  N, D: TJSNode;
+
+  procedure AddPatternNames(ANode: TJSNode; ATarget: TJSStringList);
+  var
+    K: Integer;
+  begin
+    if ANode = nil then
+      Exit;
+    Nodes.Clear;
+    CollectBindingNames(ANode, Nodes);
+    for K := 0 to Nodes.Count - 1 do
+      ATarget.AddName(TJSIdentifier(Nodes.NodeAt(K)).Name);
+  end;
+
+begin
+  Params := TJSStringList.Create;
+  Lex := TJSStringList.Create;
+  Nodes := TJSNodeList.Create;
+  try
+    for I := 0 to AFunction.Params.Count - 1 do
+      AddPatternNames(AFunction.Params.NodeAt(I), Params);
+    for I := 0 to Params.Count - 1 do
+      for J := 0 to I - 1 do
+        if Params.NameAt(I) = Params.NameAt(J) then
+          ErrorAt('duplicate parameter name', AFunction.Line, AFunction.Column);
+    if (AFunction.Body <> nil) and (AFunction.Body.Kind = nkBlock) then
+    begin
+      for I := 0 to TJSBlockStatement(AFunction.Body).Body.Count - 1 do
+      begin
+        N := TJSBlockStatement(AFunction.Body).Body.NodeAt(I);
+        if (N.Kind = nkVarStatement) and
+          (TJSVariableStatement(N).DeclarationKind in [dkLet, dkConst]) then
+          for J := 0 to TJSVariableStatement(N).Declarations.Count - 1 do
+          begin
+            D := TJSVariableStatement(N).Declarations.NodeAt(J);
+            if TJSVariableDeclarator(D).Target <> nil then
+              AddPatternNames(TJSVariableDeclarator(D).Target, Lex)
+            else
+              Lex.AddName(TJSVariableDeclarator(D).Name);
+          end
+        else if (N.Kind = nkClass) and TJSClassNode(N).IsDeclaration then
+          Lex.AddName(TJSClassNode(N).Name);
+      end;
+    end;
+    for I := 0 to Lex.Count - 1 do
+      if Params.HasName(Lex.NameAt(I)) then
+        ErrorAt('lexical declaration conflicts with parameter',
+          AFunction.Line, AFunction.Column);
+  finally
+    Nodes.Free;
+    Lex.Free;
+    Params.Free;
   end;
 end;
 
@@ -1077,7 +1309,7 @@ end;
 function TJSParser.ParseClassElement: TJSClassElement;
 var
   L, C, PL, PC: Integer;
-  IsStatic, IsAccessor, IsGenerator: Boolean;
+  IsStatic, IsAccessor, IsGenerator, IsAsync: Boolean;
   AccessorKind, KeyName: UnicodeString;
   Peek: TToken;
   Fn: TJSFunctionNode;
@@ -1088,7 +1320,7 @@ var
   Body: TJSBlockStatement;
   IsComputed: Boolean;
   SaveStrict: Boolean;
-  OuterGenerator, OuterGeneratorParams: Boolean;
+  OuterGenerator, OuterGeneratorParams, OuterAsync, OuterAsyncParams: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -1109,12 +1341,25 @@ begin
     Exit(TJSClassElement(Track(TJSClassElement.Create(L, C, cekStaticBlock,
       '', nil, True, nil, nil, Body))));
   end;
+  IsAsync := False;
+  if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'async') and
+    (not FCurrent.HasEscape) then
+  begin
+    Peek := PeekToken;
+    if not ((Peek.Kind = tkPunctuator) and
+      ((Peek.Text = '(') or (Peek.Text = '=') or (Peek.Text = ';') or
+       (Peek.Text = '}'))) then
+    begin
+      IsAsync := True;
+      Advance;
+    end;
+  end;
   IsGenerator := IsPunct('*');
   if IsGenerator then
     Advance;
   IsAccessor := False;
   AccessorKind := '';
-  if (not IsGenerator) and
+  if (not IsGenerator) and (not IsAsync) and
     ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
     ((FCurrent.Text = 'get') or (FCurrent.Text = 'set')) then
   begin
@@ -1142,6 +1387,9 @@ begin
   end
   else
     KeyName := ParsePropertyName;
+  if IsAsync and (not IsStatic) and (not IsComputed) and
+    (KeyName = 'constructor') then
+    Error('constructor cannot be async');
   if IsAccessor then
   begin
     if AccessorKind = 'get' then
@@ -1154,6 +1402,8 @@ begin
     Kind := cekConstructor;
   if IsGenerator and (not IsPunct('(')) then
     Error('generator marker requires a method');
+  if IsAsync and (not IsPunct('(')) then
+    Error('async marker requires a method');
   if (not IsAccessor) and (not IsPunct('(')) then
   begin
     if Kind = cekConstructor then
@@ -1172,10 +1422,15 @@ begin
   end;
   Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(L, C, KeyName, False)));
   Fn.IsGenerator := IsGenerator;
+  Fn.IsAsync := IsAsync;
   OuterGenerator := FInGenerator;
   OuterGeneratorParams := FInGeneratorParams;
+  OuterAsync := FInAsync;
+  OuterAsyncParams := FInAsyncParams;
   FInGenerator := False;
   FInGeneratorParams := IsGenerator;
+  FInAsync := False;
+  FInAsyncParams := IsAsync;
   ExpectPunct('(');
   if IsAccessor and (AccessorKind = 'get') then
   begin
@@ -1219,6 +1474,8 @@ begin
   ExpectPunct(')');
   FInGenerator := OuterGenerator;
   FInGeneratorParams := OuterGeneratorParams;
+  FInAsync := OuterAsync;
+  FInAsyncParams := OuterAsyncParams;
   SaveStrict := FStrictMode;
   FStrictMode := True;
   try
@@ -1289,12 +1546,21 @@ function TJSParser.ParseForStatement: TJSNode;
 var
   L, C: Integer;
   Init, Test, Update, Body, Right: TJSNode;
-  SaveIn: Boolean;
+  ForNode: TJSForInStatement;
+  SaveIn, IsAwait: Boolean;
   I: Integer;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectKeyword('for');
+  IsAwait := (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'await') and
+    (not FCurrent.HasEscape);
+  if IsAwait then
+  begin
+    if not FInAsync then
+      Error('for await is only allowed in async functions');
+    Advance;
+  end;
   ExpectPunct('(');
   Init := nil;
   if IsPunct(';') then
@@ -1330,6 +1596,8 @@ begin
     end;
     if IsKeyword('in') then
     begin
+      if IsAwait then
+        Error('for await requires of');
       Advance;
       if (Init <> nil) and (Init.Kind in [nkArrayLiteral, nkObjectLiteral]) then
         Init := ConvertToPattern(Init, True);
@@ -1342,7 +1610,8 @@ begin
       Body := Self.ParseStatement;
       Exit(Track(TJSForInStatement.Create(L, C, Init, Right, Body)));
     end;
-    if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'of') then
+    if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'of') and
+      (not FCurrent.HasEscape) then
     begin
       Advance;
       if (Init <> nil) and (Init.Kind in [nkArrayLiteral, nkObjectLiteral]) then
@@ -1354,8 +1623,13 @@ begin
       Right := ParseExpression;
       ExpectPunct(')');
       Body := Self.ParseStatement;
-      Exit(Track(TJSForInStatement.Create(L, C, Init, Right, Body, True)));
+      ForNode := TJSForInStatement(Track(TJSForInStatement.Create(L, C, Init,
+        Right, Body, True)));
+      ForNode.IsAwait := IsAwait;
+      Exit(ForNode);
     end;
+    if IsAwait then
+      Error('for await requires of');
     if (Init <> nil) and (Init.Kind = nkVarStatement) and
       (TJSVariableStatement(Init).DeclarationKind = dkConst) then
       for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
@@ -1668,32 +1942,84 @@ begin
   AParams.AddNode(E);
 end;
 
+// Преобразует аргументы вызова `async(...)` в список параметров
+// async-стрелки. Обычный вызов без `=>` остаётся CallExpression.
+// EN: Converts `async(...)` call arguments into async-arrow parameters. A
+// normal call without `=>` remains a CallExpression.
+function TJSParser.AsyncCallToParams(ACall: TJSCallExpression): TJSNodeList;
+var
+  I: Integer;
+  E: TJSNode;
+  RestSeen: Boolean;
+begin
+  Result := TJSNodeList.Create;
+  try
+    RestSeen := False;
+    if ACall.TrailingComma and (ACall.Arguments.Count > 0) and
+      (ACall.Arguments.NodeAt(ACall.Arguments.Count - 1).Kind = nkSpread) then
+      ErrorAt('rest parameter must be last',
+        ACall.Arguments.NodeAt(ACall.Arguments.Count - 1).Line,
+        ACall.Arguments.NodeAt(ACall.Arguments.Count - 1).Column);
+    for I := 0 to ACall.Arguments.Count - 1 do
+    begin
+      E := ACall.Arguments.NodeAt(I);
+      if E.Kind = nkSpread then
+      begin
+        if TJSSpreadExpression(E).Argument.Kind = nkAssignment then
+          ErrorAt('rest parameter cannot have a default', E.Line, E.Column);
+        TJSSpreadExpression(E).Argument := ConvertToPattern(
+          TJSSpreadExpression(E).Argument, False);
+        Result.AddNode(E);
+        RestSeen := True;
+        if I <> ACall.Arguments.Count - 1 then
+          ErrorAt('rest parameter must be last', E.Line, E.Column);
+      end
+      else
+      begin
+        if RestSeen then
+          ErrorAt('rest parameter must be last', E.Line, E.Column);
+        Result.AddNode(ConvertToPattern(E, False));
+      end;
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
 // Текущий токен — `=>`. AParams переходит во владение FunctionNode.
 // EN: Current token is `=>`. AParams ownership is transferred to FunctionNode.
 function TJSParser.ParseArrowBody(AParams: TJSNodeList; ALine,
-  AColumn: Integer): TJSFunctionNode;
+  AColumn: Integer; AIsAsync: Boolean): TJSFunctionNode;
 var
   Fn: TJSFunctionNode;
   Body: TJSBlockStatement;
   Ret: TJSReturnStatement;
   Expr: TJSNode;
-  OuterGenerator: Boolean;
+  OuterGenerator, OuterAsync, OuterAsyncParams: Boolean;
 begin
   ExpectPunct('=>');
   Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(ALine, AColumn, '', False)));
   Fn.Params.Free;
   Fn.Params := AParams;
   Fn.IsArrow := True;
+  Fn.IsAsync := AIsAsync;
   if IsPunct('{') then
     ParseFunctionBody(Fn)
   else
   begin
     OuterGenerator := FInGenerator;
+    OuterAsync := FInAsync;
+    OuterAsyncParams := FInAsyncParams;
     FInGenerator := False;
+    FInAsync := AIsAsync;
+    FInAsyncParams := False;
     try
       Expr := ParseAssignmentExpression;
     finally
       FInGenerator := OuterGenerator;
+      FInAsync := OuterAsync;
+      FInAsyncParams := OuterAsyncParams;
     end;
     Body := TJSBlockStatement(Track(TJSBlockStatement.Create(ALine, AColumn)));
     Ret := TJSReturnStatement(Track(TJSReturnStatement.Create(Expr.Line,
@@ -1701,6 +2027,11 @@ begin
     Body.Body.AddNode(Ret);
     Fn.Body := Body;
     Fn.IsStrict := FStrictMode;
+  end;
+  if Fn.IsAsync then
+  begin
+    ValidateAsyncParams(Fn);
+    ValidateAsyncFunctionEarly(Fn);
   end;
   Result := Fn;
 end;
@@ -1746,6 +2077,14 @@ var
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
+  if IsAsyncArrowSingleParamStart then
+  begin
+    Advance;
+    Params := TJSNodeList.Create;
+    Params.AddNode(Track(TJSIdentifier.Create(FCurrent.Line, FCurrent.Column,
+      ParseIdentifier)));
+    Exit(ParseArrowBody(Params, L, C, True));
+  end;
   if FInGenerator and IsKeyword('yield') then
     Exit(ParseYieldExpression);
   if IsPunct('...') then
@@ -1763,6 +2102,20 @@ begin
   begin
     if FCurrent.NewlineBefore then
       Error('line terminator is not allowed before =>');
+    if (Left.Kind = nkCall) and
+      (not TJSCallExpression(Left).ParenNewline) and
+      (TJSCallExpression(Left).Callee.Kind = nkIdentifier) and
+      (TJSIdentifier(TJSCallExpression(Left).Callee).Name = 'async') and
+      (not TJSIdentifier(TJSCallExpression(Left).Callee).HasEscape) then
+    begin
+      Params := AsyncCallToParams(TJSCallExpression(Left));
+      try
+        Exit(ParseArrowBody(Params, L, C, True));
+      except
+        Params.Free;
+        raise;
+      end;
+    end;
     Params := TJSNodeList.Create;
     try
       ArrowParamsFromExpression(Left, Params);
@@ -2054,12 +2407,18 @@ begin
   Left := ParseUnaryExpression;
   if (FCurrent.Kind = tkPunctuator) and (FCurrent.Text = '**') then
   begin
-    if (Left is TJSUnaryExpression) and (not Left.Parenthesized) then
+    if ((Left is TJSUnaryExpression) or (Left.Kind = nkAwait)) and
+      (not Left.Parenthesized) then
     begin
-      U := TJSUnaryExpression(Left);
-      if (U.Op = '+') or (U.Op = '-') or (U.Op = '~') or (U.Op = '!') or
-        (U.Op = 'delete') or (U.Op = 'void') or (U.Op = 'typeof') then
-        ErrorAt('unary operator is not allowed on the left of **', L, C);
+      if Left is TJSUnaryExpression then
+      begin
+        U := TJSUnaryExpression(Left);
+        if (U.Op = '+') or (U.Op = '-') or (U.Op = '~') or (U.Op = '!') or
+          (U.Op = 'delete') or (U.Op = 'void') or (U.Op = 'typeof') then
+          ErrorAt('unary operator is not allowed on the left of **', L, C);
+      end
+      else
+        ErrorAt('await is not allowed on the left of **', L, C);
     end;
     Advance;
     Right := Self.ParseExponentiationExpression;
@@ -2077,6 +2436,13 @@ var
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
+  if FInAsync and (FCurrent.Kind = tkIdentifier) and
+    (FCurrent.Text = 'await') and (not FCurrent.HasEscape) then
+  begin
+    Advance;
+    Arg := Self.ParseUnaryExpression;
+    Exit(Track(TJSAwaitExpression.Create(L, C, Arg)));
+  end;
   if (FCurrent.Kind = tkPunctuator) and
     ((FCurrent.Text = '+') or (FCurrent.Text = '-') or
      (FCurrent.Text = '~') or (FCurrent.Text = '!') or
@@ -2197,9 +2563,11 @@ begin
     begin
       L := FCurrent.Line;
       C := FCurrent.Column;
-      Args := ParseArguments;
       Expr := TJSCallExpression(Track(TJSCallExpression.Create(L, C, Expr)));
+      TJSCallExpression(Expr).ParenNewline := FCurrent.NewlineBefore;
+      Args := ParseArguments;
       TJSCallExpression(Expr).Arguments := Args;
+      TJSCallExpression(Expr).TrailingComma := FArgumentsTrailingComma;
     end
     else if FCurrent.Kind in [tkTemplateHead, tkNoSubTemplate] then
     begin
@@ -2330,6 +2698,11 @@ begin
       FNext.Free;
       FNext := nil;
     end;
+    if FNext2 <> nil then
+    begin
+      FNext2.Free;
+      FNext2 := nil;
+    end;
     NewToken := FLexer.RescanRegExp(FCurrent);
     FCurrent.Free;
     FCurrent := NewToken;
@@ -2371,8 +2744,17 @@ begin
       end;
     tkIdentifier:
       begin
+        if (FCurrent.Text = 'async') and (not FCurrent.HasEscape) and
+          (PeekToken.Kind = tkKeyword) and (PeekToken.Text = 'function') and
+          (not PeekToken.NewlineBefore) then
+        begin
+          Advance;
+          Exit(ParseFunction(False, True));
+        end;
         Name := ParseIdentifier;
-        Exit(Track(TJSIdentifier.Create(L, C, Name)));
+        Result := Track(TJSIdentifier.Create(L, C, Name));
+        TJSIdentifier(Result).HasEscape := FLastIdentifierEscaped;
+        Exit;
       end;
     tkKeyword:
       begin
@@ -2453,6 +2835,7 @@ var
   ArgL, ArgC: Integer;
 begin
   Result := TJSNodeList.Create;
+  FArgumentsTrailingComma := False;
   ExpectPunct('(');
   if not IsPunct(')') then
   begin
@@ -2468,7 +2851,11 @@ begin
       else
         Result.AddNode(ParseAssignmentExpression);
       if not IsPunct(')') then
+      begin
         ExpectPunct(',');
+        if IsPunct(')') then
+          FArgumentsTrailingComma := True;
+      end;
     until IsPunct(')');
   end;
   ExpectPunct(')');
@@ -2507,6 +2894,11 @@ begin
       begin
         FNext.Free;
         FNext := nil;
+      end;
+      if FNext2 <> nil then
+      begin
+        FNext2.Free;
+        FNext2 := nil;
       end;
       NewToken := FLexer.RescanTemplate(FCurrent);
       FCurrent.Free;
@@ -2598,8 +2990,9 @@ var
   Fn: TJSFunctionNode;
   KeyName: UnicodeString;
   KeyExpr, Value: TJSNode;
-  IsAccessor, IsMethod, IsGenerator, ShorthandPossible, RestSeen: Boolean;
-  OuterGenerator, OuterGeneratorParams: Boolean;
+  IsAccessor, IsMethod, IsGenerator, IsAsync, ShorthandPossible,
+    RestSeen: Boolean;
+  OuterGenerator, OuterGeneratorParams, OuterAsync, OuterAsyncParams: Boolean;
   AccessorKind: UnicodeString;
   Peek: TToken;
   PL, PC: Integer;
@@ -2624,12 +3017,25 @@ begin
         ExpectPunct(',');
       Continue;
     end;
+    IsAsync := False;
+    if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'async') and
+      (not FCurrent.HasEscape) then
+    begin
+      Peek := PeekToken;
+      if not ((Peek.Kind = tkPunctuator) and
+        ((Peek.Text = ':') or (Peek.Text = ',') or (Peek.Text = '}') or
+         (Peek.Text = '(') or (Peek.Text = '='))) then
+      begin
+        IsAsync := True;
+        Advance;
+      end;
+    end;
     IsGenerator := IsPunct('*');
     if IsGenerator then
       Advance;
     IsAccessor := False;
     AccessorKind := '';
-    if (not IsGenerator) and
+    if (not IsGenerator) and (not IsAsync) and
       ((FCurrent.Kind = tkIdentifier) or (FCurrent.Kind = tkKeyword)) and
       ((FCurrent.Text = 'get') or (FCurrent.Text = 'set')) then
     begin
@@ -2659,8 +3065,12 @@ begin
         False)));
       OuterGenerator := FInGenerator;
       OuterGeneratorParams := FInGeneratorParams;
+      OuterAsync := FInAsync;
+      OuterAsyncParams := FInAsyncParams;
       FInGenerator := False;
       FInGeneratorParams := False;
+      FInAsync := False;
+      FInAsyncParams := False;
       ExpectPunct('(');
       if AccessorKind = 'get' then
       begin
@@ -2678,6 +3088,8 @@ begin
       ExpectPunct(')');
       FInGenerator := OuterGenerator;
       FInGeneratorParams := OuterGeneratorParams;
+      FInAsync := OuterAsync;
+      FInAsyncParams := OuterAsyncParams;
       ParseFunctionBody(Fn);
       if AccessorKind = 'get' then
         Prop := TJSPropertyNode(Track(TJSPropertyNode.Create(KL, KC, KeyName,
@@ -2707,6 +3119,8 @@ begin
       begin
         if IsGenerator then
           Error('generator marker requires a method');
+        if IsAsync then
+          Error('async marker requires a method');
         Value := ParseAssignmentExpression;
       end
       else if IsPunct('(') then
@@ -2715,10 +3129,15 @@ begin
         Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(KL, KC, KeyName,
           False)));
         Fn.IsGenerator := IsGenerator;
+        Fn.IsAsync := IsAsync;
         OuterGenerator := FInGenerator;
         OuterGeneratorParams := FInGeneratorParams;
+        OuterAsync := FInAsync;
+        OuterAsyncParams := FInAsyncParams;
         FInGenerator := False;
         FInGeneratorParams := IsGenerator;
+        FInAsync := False;
+        FInAsyncParams := IsAsync;
         ExpectPunct('(');
         if not IsPunct(')') then
         begin
@@ -2748,6 +3167,8 @@ begin
         ExpectPunct(')');
         FInGenerator := OuterGenerator;
         FInGeneratorParams := OuterGeneratorParams;
+        FInAsync := OuterAsync;
+        FInAsyncParams := OuterAsyncParams;
         ParseFunctionBody(Fn);
         Value := Fn;
       end
@@ -2755,8 +3176,12 @@ begin
       begin
         if IsGenerator then
           Error('generator marker requires a method');
+        if IsAsync then
+          Error('async marker requires a method');
         if (not ShorthandPossible) or (KeyExpr <> nil) then
           Error('expected property value');
+        if (FInAsync or FInAsyncParams) and (KeyName = 'await') then
+          Error('await is not a valid shorthand property in async code');
         Value := Track(TJSIdentifier.Create(KL, KC, KeyName));
         // CoverInitializedName: `{a = 1}` допустим только как pattern, но
         // expression parser не может знать контекст до `=>`/`=`.

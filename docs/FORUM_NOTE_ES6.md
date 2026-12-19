@@ -72,7 +72,13 @@ print(0b1010, 0o755); // 10 493
 - Генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
   methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка и
   debugger-resume) реализованы; см. `ARCHITECTURE.md` §15.60.
-- Пока нет `async/await`, модулей, `Proxy`, typed arrays, `BigInt`, `Intl`,
+- `async`/`await` (async functions/arrows/methods, `%AsyncFunction%`, Promise/
+  микрозадачи, GC/debugger) реализованы; см. §15.61.
+- `for await...of`, `Symbol.asyncIterator`, Async-from-Sync iterator и async
+  generators (`async function*`, async `yield`/`yield*`) реализованы.
+- Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
+  `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
+- Пока нет модулей, `Proxy`, typed arrays, `BigInt`, `Intl`,
   `String.prototype.normalize`, `WeakRef`. Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
@@ -82,8 +88,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-Курируемый ES2015–ES2017-срез Test262 зелёный: **1902/1902 файлов,
-3725/3725 запусков** (поддерживаемое подмножество; неподдерживаемые
+Курируемый ES2015–ES2017-срез Test262 зелёный: **2424/2424 файлов,
+4736/4736 запусков** (поддерживаемое подмножество; неподдерживаемые
 возможности исключены). ES5.1-срез: 8087/8087 файлов, 15269/15269 запусков.
 Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
@@ -167,7 +173,13 @@ print(0b1010, 0o755); // 10 493
 - Generators (`function*`, `yield`/`yield*`, `next/return/throw`, generator
   methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC tracing and
   debugger resume) are implemented; see `ARCHITECTURE.md` §15.60.
-- `async/await`, modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
+- `async`/`await` (async functions/arrows/methods, `%AsyncFunction%`, Promise/
+  microtasks, GC/debugger) are implemented; see §15.61.
+- `for await...of`, `Symbol.asyncIterator`, the Async-from-Sync iterator and
+  async generators (`async function*`, async `yield`/`yield*`) are implemented.
+- Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
+  `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
+- Modules, `Proxy`, typed arrays, `BigInt`, `Intl`,
   `String.prototype.normalize` and `WeakRef` are not implemented yet. Plans —
   `docs/FUTURE_ES_FEATURES.md`.
 
@@ -178,13 +190,14 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-The curated ES2015–ES2017 Test262 slice is green: **1902/1902 files,
-3725/3725 runs** (supported subset; unsupported features are excluded). The
+The curated ES2015–ES2017 Test262 slice is green: **2424/2424 files,
+4736/4736 runs** (supported subset; unsupported features are excluded). The
 ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
 `collections_es6`, `es6_collections_extra`, `promise_es6`,
-`es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`;
+`es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`,
+`async_await`, `async_iteration`, `async_generator`;
 `gc_test` covers weak pruning and suspended generator frames. Documentation: `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
 Discussion:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html

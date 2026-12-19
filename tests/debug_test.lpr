@@ -3,13 +3,13 @@ program debug_test;
   EN: debug_test — M14 debugger check.
   Purpose: line/function/conditional/temporary/ignore breakpoints,
   pause/resume, step into/over/out, run-to-line, stack, locals/this, get/set,
-  DebugEvaluate, exception pause and generator resume/step. Test uses only public API.}{$H+}
+  DebugEvaluate, exception pause plus generator/async resume and breakpoints. Test uses only public API.}{$H+}
 
 { debug_test — проверка отладчика M14. / Debugger (M14) tests.
   EN: Breakpoints, pause/resume/stepping, opCall accuracy, scope/eval, VM hooks and debug events.
   Назначение: line/function/conditional/temporary/ignore breakpoint-ы,
   pause/resume, step into/over/out, run-to-line, стек, locals/this, get/set,
-  DebugEvaluate, пауза по исключению и resume/шаг в генераторе. Тест использует
+  DebugEvaluate, пауза по исключению и resume/breakpoint в генераторе/async-функции. Тест использует
   только публичный API.
   EN: Purpose: covers breakpoints/stepping/run-to-line/stack/locals-this/get-set/DebugEvaluate/exception pause.
   EN: Uses only public API. }
@@ -260,6 +260,24 @@ begin
           end;
       else
         Check(False, 'unexpected finally step event');
+      end;
+    18:
+      begin
+        Check(AReason = dprBreakpoint, 'async generator breakpoint reason');
+        Check(AEngine.DebugFrameName(0) = 'ag', 'async generator frame');
+        Check(AEngine.DebugCurrentLine = 5, 'async generator resume line');
+        Check(AEngine.DebugGetVariable('b', 0).NumberValue = 5,
+          'async generator local after resume');
+        AEngine.DebugContinue;
+      end;
+    17:
+      begin
+        Check(AReason = dprBreakpoint, 'async breakpoint reason');
+        Check(AEngine.DebugFrameName(0) = 'af', 'async frame');
+        Check(AEngine.DebugCurrentLine = 4, 'async resume line');
+        Check(AEngine.DebugGetVariable('b', 0).NumberValue = 5,
+          'async local after resume');
+        AEngine.DebugContinue;
       end;
     16:
       case Events of
@@ -714,6 +732,78 @@ begin
   end;
 end;
 
+procedure RunAsyncGenerator;
+var
+  E: TJSEngine;
+  P: TProbe;
+  V: TJSValue;
+  Source: UnicodeString;
+begin
+  E := TJSEngine.Create;
+  P := TProbe.Create;
+  P.Engine := E;
+  P.Mode := 18;
+  P.Events := 0;
+  try
+    E.DebugEnabled := True;
+    E.OnDebugPause := @P.OnPause;
+    E.SetBreakpoint('debug-async-gen', 5);
+    Source :=
+      'var agDbgResult;' + #10 +
+      'async function* ag(a) {' + #10 +
+      '  var b = a + 1;' + #10 +
+      '  await 0;' + #10 +
+      '  b = b + 1;' + #10 +
+      '  yield b;' + #10 +
+      '}' + #10 +
+      'ag(4).next().then(function(r){ agDbgResult = r.value; });' + #10 +
+      '1;';
+    E.Evaluate(Source, 'debug-async-gen');
+    Check(P.Events = 1, 'async generator debug event count');
+    V := E.Evaluate('agDbgResult;', 'debug-async-gen-result');
+    Check(V.NumberValue = 6, 'async generator debug result');
+  finally
+    E.Free;
+    P.Free;
+  end;
+end;
+
+procedure RunAsync;
+var
+  E: TJSEngine;
+  P: TProbe;
+  V: TJSValue;
+  Source: UnicodeString;
+begin
+  E := TJSEngine.Create;
+  P := TProbe.Create;
+  P.Engine := E;
+  P.Mode := 17;
+  P.Events := 0;
+  try
+    E.DebugEnabled := True;
+    E.OnDebugPause := @P.OnPause;
+    E.SetBreakpoint('debug-async', 4);
+    Source :=
+      'var asyncDebugResult;' + #10 +
+      'async function af(a) {' + #10 +
+      '  var b = a + 1;' + #10 +
+      '  await 0;' + #10 +
+      '  b = b + 1;' + #10 +
+      '  return b;' + #10 +
+      '}' + #10 +
+      'af(4).then(function(v){ asyncDebugResult = v; });' + #10 +
+      '1;';
+    E.Evaluate(Source, 'debug-async');
+    Check(P.Events = 1, 'async debug event count');
+    V := E.Evaluate('asyncDebugResult;', 'debug-async-result');
+    Check(V.NumberValue = 6, 'async debug result');
+  finally
+    E.Free;
+    P.Free;
+  end;
+end;
+
 begin
   RunBasic;
   RunSteps;
@@ -727,5 +817,7 @@ begin
   RunFinallyStep;
   RunVariableState;
   RunGenerator;
+  RunAsync;
+  RunAsyncGenerator;
   WriteLn('debug ok');
 end.

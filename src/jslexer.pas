@@ -541,6 +541,7 @@ var
   Code, Digit, I: Integer;
 begin
   Value := '';
+  AToken.HasEscape := False;
   while FIndex <= FLength do
   begin
     C := PeekChar(0);
@@ -564,6 +565,7 @@ begin
       else if not JSIsIdentifierPart(WideChar(Code)) then
         Error('invalid unicode escape in identifier');
       Value := Value + WideChar(Code);
+      AToken.HasEscape := True;
       Continue;
     end;
     if Value = '' then

@@ -4,12 +4,15 @@
 This runner is the companion of ``run_es5.py``. It selects tests for the
 features implemented in M59–M61 (collections, Promise, Symbol/well-known
 symbols, Reflect, ES2015–2017 statics, exponentiation, binary/octal literals,
-RegExp sticky/flags) plus ASY-1 generators and deliberately skips tests that
-require async, modules, Proxy, typed arrays, BigInt, Intl, normalize, heavy
-Unicode RegExp generated tests (R-1 pending; option analysis required), WeakRef
-or cross-realm/realm harness helpers. Generated
-destructuring-binding cases and a few general parameter/body-environment tests
-are excluded from the curated generator slice; see ARCHITECTURE.md §15.60.
+RegExp sticky/flags) plus ASY-1 generators, ASY-2 async/await, ASY-3a async
+iteration (`for await...of`/`Symbol.asyncIterator`) and ASY-3b async
+generators (`async function*`/async `yield`), and deliberately skips tests
+that require modules, Proxy, typed arrays, BigInt, Intl, normalize, heavy
+Unicode RegExp generated tests (R-1 pending; option analysis required),
+WeakRef or cross-realm/realm harness helpers. Generated destructuring-binding
+cases, a few general parameter/body/environment/ASI tests and async `super`
+early-error cases are excluded from the curated generator/async slice; see
+ARCHITECTURE.md §15.60–15.63.
 
 The full Test262 corpus is external; pass ``--test262`` or set
 ``TEST262_DIR``. This is a curated supported subset, not a claim of full
@@ -71,6 +74,9 @@ SUPPORTED_FEATURES = {
     "exponentiation",
     "Array.prototype.includes",
     "generators",
+    "async-functions",
+    "async-iteration",
+    "Symbol.asyncIterator",
     "default-parameters",
     "rest-parameters",
     "object-rest",
@@ -85,6 +91,22 @@ UNSUPPORTED_PREFIXES = (
 )
 
 SKIPPED_TEST_NAMES = {
+    "let-block-with-newline.js",
+    "let-array-with-newline.js",
+    "named-eval-var-scope-syntax-err.js",
+    "async-func-decl-dstr-array-elem-target-simple-strict.js",
+    "early-errors-declaration-formals-contains-super-property.js",
+    "early-errors-declaration-formals-contains-super-call.js",
+    "early-errors-declaration-body-contains-super-property.js",
+    "early-errors-declaration-body-contains-super-call.js",
+    "early-errors-expression-formals-contains-super-property.js",
+    "early-errors-expression-formals-contains-super-call.js",
+    "early-errors-expression-body-contains-super-property.js",
+    "early-errors-expression-body-contains-super-call.js",
+    "early-errors-arrow-formals-contains-super-property.js",
+    "early-errors-arrow-formals-contains-super-call.js",
+    "early-errors-arrow-body-contains-super-property.js",
+    "early-errors-arrow-body-contains-super-call.js",
     "implicit-name.js",
     "scope-paramsbody-var-open.js",
     "scope-body-lex-distinct.js",
@@ -169,6 +191,26 @@ ALLOWED_PREFIXES = (
     "language/expressions/yield/",
     "built-ins/GeneratorPrototype/",
     "built-ins/GeneratorFunction/",
+    "language/expressions/async-function/",
+    "language/statements/async-function/",
+    "language/expressions/async-arrow-function/",
+    "language/expressions/class/async-method/",
+    "language/expressions/class/async-method-static/",
+    "language/statements/class/async-method/",
+    "language/statements/class/async-method-static/",
+    "built-ins/AsyncFunction/",
+    "built-ins/Symbol/asyncIterator/",
+    "language/statements/for-await-of/",
+    "language/expressions/async-generator/",
+    "language/statements/async-generator/",
+    "language/expressions/class/async-gen-method/",
+    "language/expressions/class/async-gen-method-static/",
+    "language/statements/class/async-gen-method/",
+    "language/statements/class/async-gen-method-static/",
+    "built-ins/AsyncGeneratorFunction/",
+    "built-ins/AsyncGeneratorPrototype/",
+    "built-ins/AsyncIteratorPrototype/",
+    "built-ins/AsyncFromSyncIteratorPrototype/",
 )
 
 

@@ -10,7 +10,8 @@ unit jsengine;
   ExecuteFile разбирают и компилируют код, исполняют программу, опустошают
   очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
   на следующей границе;
-  RegisterFunction/GetGlobal/SetGlobal дают хост-доступ. Protect/Unprotect
+  RegisterFunction/GetGlobal/SetGlobal и JSON helpers (ParseJSON/
+  StringifyJSON/StringifyJSONValue) дают хост-доступ. Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
   свойства GC* отдают статистику. Отладчик M14/M57 владеет TJSDebugger:
   breakpoint-ы, шаги, кадры/переменные, call/return/throw/uncaught события,
@@ -184,6 +185,11 @@ type
     destructor Destroy; override;
     function Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
     function ExecuteFile(const AFileName: UTF8String): TJSValue;
+    function ParseJSON(const AJson: UnicodeString): TJSValue;
+    function StringifyJSON(const AValue: TJSValue;
+      ASpaces: Integer = 0): UnicodeString;
+    function StringifyJSONValue(const AValue: TJSValue;
+      ASpaces: Integer = 0): TJSValue;
     procedure RegisterFunction(const AName: UnicodeString;
       ACallback: TJSFunctionCallback; AUserData: Pointer = nil);
     function GetGlobal(const AName: UnicodeString): TJSValue;
@@ -810,6 +816,7 @@ begin
   FCollections.Setup;
   FPromise := TJSPromiseSupport.Create(FHeap, FGlobal, FVM);
   FPromise.Setup;
+  FVM.AsyncHost := FPromise;
   FJson := TJSJson.Create(FHeap, FVM, FGlobal);
   FJson.Setup;
   FDate := TJSDateSupport.Create(FHeap, FGlobal);
@@ -1550,6 +1557,83 @@ var
 begin
   Fn := FHeap.NewNativeFunction(AName, 0, ACallback, AUserData);
   FGlobal.DefineDataProperty(AName, Fn, True, True, True);
+end;
+
+// Host JSON.parse: ошибки парсера приходят как EJSThrow и попадают в LastError.
+// EN: Host JSON.parse: parser errors arrive as EJSThrow and are stored in LastError.
+function TJSEngine.ParseJSON(const AJson: UnicodeString): TJSValue;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('ParseJSON: engine is paused in debugger');
+  FLastError := '';
+  try
+    Result := FJson.ParseJSON(AJson);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        SetLastError(E.Value.ToString)
+      else
+        SetLastError(UnicodeString(E.Message));
+      FVM.ExceptionActive := False;
+      raise;
+    end;
+    on E: Exception do
+    begin
+      SetLastError(UnicodeString(E.Message));
+      raise;
+    end;
+  end;
+end;
+
+// Host JSON.stringify: toJSON может исполнять JS, поэтому работает под
+// execution budget и опустошает микрозадачи на границе вызова.
+// EN: Host JSON.stringify: toJSON may run JS, so it uses the execution budget
+// and drains microtasks at the call boundary.
+function TJSEngine.StringifyJSON(const AValue: TJSValue;
+  ASpaces: Integer): UnicodeString;
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('StringifyJSON: engine is paused in debugger');
+  FLastError := '';
+  try
+    FVM.BeginExecutionBudget;
+    try
+      Result := FJson.StringifyJSON(AValue, ASpaces);
+      DrainMicrotasks;
+    finally
+      FVM.EndExecutionBudget;
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        SetLastError(E.Value.ToString)
+      else
+        SetLastError(UnicodeString(E.Message));
+      FVM.ExceptionActive := False;
+      raise;
+    end;
+    on E: Exception do
+    begin
+      SetLastError(UnicodeString(E.Message));
+      raise;
+    end;
+  end;
+end;
+
+// Точный JS-результат: undefined при top-level undefined/function.
+// EN: Exact JS result: undefined for a top-level undefined/function.
+function TJSEngine.StringifyJSONValue(const AValue: TJSValue;
+  ASpaces: Integer): TJSValue;
+var
+  S: UnicodeString;
+begin
+  S := StringifyJSON(AValue, ASpaces);
+  if S = '' then
+    Result := FHeap.Undefined
+  else
+    Result := FHeap.NewString(S);
 end;
 
 function TJSEngine.GetGlobal(const AName: UnicodeString): TJSValue;

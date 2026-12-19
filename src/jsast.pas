@@ -5,8 +5,9 @@ unit jsast;
   Назначение: классы узлов AST для операторов, выражений, функций, объектов,
   массивов, классов, spread, binding patterns, optional chaining
   (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
-  `JSHasOptionalChain`) и generator-выражений (`TJSYieldExpression`,
-  `TJSFunctionNode.IsGenerator`).
+  `JSHasOptionalChain`), generator-выражений (`TJSYieldExpression`,
+  `TJSFunctionNode.IsGenerator`) и `await` (`TJSAwaitExpression`,
+  `TJSFunctionNode.IsAsync`).
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -41,7 +42,7 @@ type
     nkArrayLiteral, nkObjectLiteral, nkProperty, nkFunction, nkSequence,
     nkUnary, nkBinary, nkLogical, nkAssignment, nkConditional, nkUpdate,
     nkCall, nkNew, nkMember, nkSpread, nkPrivateIn, nkTemplate,
-    nkTaggedTemplate, nkYield);
+    nkTaggedTemplate, nkYield, nkAwait);
 
   TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkString, lkRegExp);
 
@@ -162,6 +163,7 @@ type
     Right: TJSNode;
     Body: TJSNode;
     IsOf: Boolean;
+    IsAwait: Boolean;
     constructor Create(ALine, AColumn: Integer; ALeft, ARight, ABody: TJSNode;
       AIsOf: Boolean = False);
   end;
@@ -239,6 +241,11 @@ type
   TJSIdentifier = class(TJSNode)
   public
     Name: UnicodeString;
+    // Идентификатор записан через Unicode escape; contextual keywords
+    // (async/await/yield) не должны распознаваться.
+    // EN: The identifier was written with a Unicode escape; contextual
+    // keywords (async/await/yield) must not be recognized.
+    HasEscape: Boolean;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString);
   end;
 
@@ -306,6 +313,7 @@ type
     IsStrict: Boolean;
     IsArrow: Boolean;
     IsGenerator: Boolean;
+    IsAsync: Boolean;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString;
       AIsDeclaration: Boolean);
     destructor Destroy; override;
@@ -365,6 +373,14 @@ type
       ADelegate: Boolean);
   end;
 
+  // ES2017 await: приостанавливает async-функцию до settle Promise.
+  // EN: ES2017 await: suspends an async function until the Promise settles.
+  TJSAwaitExpression = class(TJSNode)
+  public
+    Argument: TJSNode;
+    constructor Create(ALine, AColumn: Integer; AArgument: TJSNode);
+  end;
+
   TJSBinaryExpression = class(TJSNode)
   public
     Op: UnicodeString;
@@ -416,6 +432,10 @@ type
     Arguments: TJSNodeList;
     // ES2020: `callee?.(...)`.
     Optional: Boolean;
+    // Был ли перевод строки перед `(`; нужен для отличия async arrow.
+    // EN: Whether a newline preceded `(`; needed to distinguish async arrows.
+    ParenNewline: Boolean;
+    TrailingComma: Boolean;
     constructor Create(ALine, AColumn: Integer; ACallee: TJSNode);
     destructor Destroy; override;
   end;
@@ -643,6 +663,7 @@ begin
   Right := ARight;
   Body := ABody;
   IsOf := AIsOf;
+  IsAwait := False;
 end;
 
 constructor TJSContinueStatement.Create(ALine, AColumn: Integer;
@@ -736,6 +757,7 @@ constructor TJSIdentifier.Create(ALine, AColumn: Integer;
 begin
   inherited Create(nkIdentifier, ALine, AColumn);
   Name := AName;
+  HasEscape := False;
 end;
 
 constructor TJSLiteral.Create(ALine, AColumn: Integer;
@@ -815,6 +837,7 @@ begin
   IsStrict := False;
   IsArrow := False;
   IsGenerator := False;
+  IsAsync := False;
 end;
 
 destructor TJSFunctionNode.Destroy;
@@ -883,6 +906,13 @@ begin
   Delegate := ADelegate;
 end;
 
+constructor TJSAwaitExpression.Create(ALine, AColumn: Integer;
+  AArgument: TJSNode);
+begin
+  inherited Create(nkAwait, ALine, AColumn);
+  Argument := AArgument;
+end;
+
 constructor TJSBinaryExpression.Create(ALine, AColumn: Integer;
   const AOperator: UnicodeString; ALeft, ARight: TJSNode);
 begin
@@ -932,6 +962,8 @@ constructor TJSCallExpression.Create(ALine, AColumn: Integer; ACallee: TJSNode);
 begin
   inherited Create(nkCall, ALine, AColumn);
   Callee := ACallee;
+  ParenNewline := False;
+  TrailingComma := False;
   Arguments := TJSNodeList.Create;
   Optional := False;
 end;

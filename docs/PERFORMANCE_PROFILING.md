@@ -736,7 +736,7 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   Allocation-heavy benchmark замедлился на 4…6%, но скрипт больше не может
   бесконечно наращивать JS-heap. memory_test, run_tests и Test262 зелёные.
 - 2026-12-18: этап крупных оптимизаций заморожен до завершения roadmap
-  (Waves 0/1 и генераторы ASY-1 закрыты, следующий — async/await, `ARCHITECTURE.md` §24).
+  (Waves 0/1, ASY-1…ASY-3b закрыты, следующий — модули/ASY-4, `ARCHITECTURE.md` §24).
   Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
   subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
   generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) поэтому не

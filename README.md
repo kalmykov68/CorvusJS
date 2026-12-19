@@ -11,7 +11,7 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2017 Test262 slice: **1902/1902 files, 3725/3725 runs**
+- Curated ES2015–ES2017 Test262 slice: **2424/2424 files, 4736/4736 runs**
   (supported subset; unsupported features are excluded and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
@@ -21,7 +21,10 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `Symbol`/well-known symbols (including wrappers and `description`),
   iterators with their standard prototypes and `for...of`, generators
   (`function*`, `yield`/`yield*`, `next/return/throw`, generator methods and
-  intrinsics), template literals,
+  intrinsics), `async`/`await` (async functions/arrows/methods, promise
+  integration and microtask ordering), async iteration (`for await...of`,
+  `Symbol.asyncIterator`, Async-from-Sync wrapper), async generators
+  (`async function*`, async `yield`/`yield*`), template literals,
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
@@ -37,7 +40,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   and Symbol dispatch.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit).
-- Not yet available: `import/export`, `async/await`, typed arrays,
+- Host JSON helpers: `ParseJSON`, `StringifyJSON` (`UnicodeString`) and
+  `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
+- Not yet available: `import/export`, typed arrays,
   `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`, worker
   threads, and symbols as weak keys. Unicode RegExp is implemented in the
   practical scope (UCD 15.1, no emoji string properties); the continuation

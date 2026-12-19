@@ -12,7 +12,8 @@ unit jsvm;
   (non-strict) и poison callee (strict), вызовы/конструкторы, with,
   for-in, lexical scopes/TDZ, классы и arrows, default/rest/pattern-параметры,
   destructuring через pattern-opcodes, private brand-checks, генераторы
-  (resumable RunFrameCore, TJSGenerator, SuspendedStack), обработчики
+  (resumable RunFrameCore, TJSGenerator/TJSAsyncContext/TJSAsyncGenerator,
+  SuspendedStack, TJSAsyncHost, очередь async-generator запросов), обработчики
   исключений (один frame-level try на серию инструкций),
   script-функции
   через TJSFunctionHost, eval и Function constructor; при ошибках поднимает
@@ -32,7 +33,7 @@ unit jsvm;
   с подавлением hooks/GC и private mapping из прототипа.
   EN: Design: TJSValueStack operand stack + TJSFrame stack; dynamic name resolution via TJSEnv/NameId,
   EN: cached references; closures/lazy arguments/calls/constructors/with/for-in/lexical scopes/TDZ/
-  EN: classes/arrows/generators/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
+  EN: classes/arrows/generators/async/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
   EN: GC roots from stack/frames/envs/protos; safe points at backjumps and call/construct entry.
   EN: opPow implements **, opInstanceOf honors Symbol.hasInstance, and public
   EN: GetIteratorValue/IteratorStepValue/IteratorCloseValue are reused by
@@ -86,13 +87,15 @@ type
 
   // Причина, по которой кадр покинул ExecuteFrameLoop без завершения.
   // EN: Why a frame left ExecuteFrameLoop without completing.
-  TJSFrameSuspendKind = (fskNone, fskGeneratorStart, fskYield, fskYieldStar);
+  TJSFrameSuspendKind = (fskNone, fskGeneratorStart, fskYield, fskYieldStar,
+    fskAwait, fskAsyncYieldStarYield);
   // Значение, переданное в next()/return()/throw() при возобновлении.
   // EN: Value passed to next()/return()/throw() on resume.
   TJSGeneratorResumeKind = (grkNext, grkReturn, grkThrow);
   TJSGeneratorState = (gsSuspendedStart, gsSuspendedYield, gsExecuting,
     gsCompleted);
   TJSYieldStarResult = (ysrContinue, ysrReturn, ysrSuspend);
+  TJSVM = class;
 
   TJSFrame = class
   public
@@ -134,6 +137,10 @@ type
     SuspendedStack: TJSValueList;
     YieldStarIterator: TJSValue;
     YieldStarNext: TJSValue;
+    AsyncYieldStarAwaiting: Boolean;
+    AsyncYieldStarKind: TJSGeneratorResumeKind;
+    AsyncYieldStarReturnPC: Integer;
+    AsyncContext: TJSValue;
     // Владелец кадра; держит generator-объект корнем, пока кадр активен.
     // EN: Frame owner; keeps the generator object rooted while the frame is active.
     GeneratorObject: TJSValue;
@@ -167,6 +174,95 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  // Хук к Promise без зависимости jsvm от jspromise. Реализация —
+  // TJSPromiseSupport; состояние остаётся per-engine.
+  // EN: Hook to Promise without making jsvm depend on jspromise. Implemented
+  // by TJSPromiseSupport; state remains per-engine.
+  TJSAsyncHost = class
+  public
+    function AsyncNewPromise: TJSValue; virtual; abstract;
+    function AsyncResolveValue(const AValue: TJSValue): TJSValue;
+      virtual; abstract;
+    function AsyncThen(const APromise, AOnFulfilled,
+      AOnRejected: TJSValue): TJSValue; virtual; abstract;
+    procedure AsyncSettle(const APromise, AValue: TJSValue;
+      ARejected: Boolean); virtual; abstract;
+  end;
+
+  // Контекст async-вызова: приостановленный кадр и result Promise. Живёт
+  // между await-ами; GC-трассирует кадр и Promise.
+  // EN: Async-call context: the suspended frame and the result Promise. Lives
+  // between awaits; GC-traces the frame and the Promise.
+  TJSAsyncContext = class(TJSObject)
+  public
+    Frame: TJSFrame;
+    Promise: TJSValue;
+    AwaitPromise: TJSValue;
+    VM: TJSVM;
+    Running: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      AFrame: TJSFrame; const APromise: TJSValue; AVM: TJSVM);
+    destructor Destroy; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Sync iterator, обёрнутый в async iterator для for-await-of.
+  // EN: A sync iterator wrapped into an async iterator for for-await-of.
+  TJSAsyncFromSyncIterator = class(TJSObject)
+  public
+    Source: TJSValue;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const ASource: TJSValue);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Состояние AsyncFromSyncIteratorContinuation: result promise + done flag.
+  // EN: AsyncFromSyncIteratorContinuation state: result promise + done flag.
+  TJSAsyncFromSyncState = class(TJSObject)
+  public
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AResultPromise: TJSValue; ADone: Boolean);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Async generator object: owns a suspended frame and the current method
+  // Promise. A frame can suspend on yield or await.
+  // EN: Async generator object: owns a suspended frame and the current method
+  // Promise. A frame can suspend on yield or await.
+  TJSAsyncGeneratorRequest = class
+  public
+    Kind: TJSGeneratorResumeKind;
+    Value: TJSValue;
+    Promise: TJSValue;
+    constructor Create(AKind: TJSGeneratorResumeKind; const AValue,
+      APromise: TJSValue);
+  end;
+
+  TJSAsyncGeneratorRequestList = class(TList)
+  public
+    function RequestAt(AIndex: Integer): TJSAsyncGeneratorRequest;
+    procedure AddRequest(ARequest: TJSAsyncGeneratorRequest);
+    procedure RemoveFirst;
+  end;
+
+  TJSAsyncGenerator = class(TJSObject)
+  public
+    Frame: TJSFrame;
+    State: TJSGeneratorState;
+    PendingPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    Requests: TJSAsyncGeneratorRequestList;
+    Processing: Boolean;
+    VM: TJSVM;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      AFrame: TJSFrame; AVM: TJSVM);
+    destructor Destroy; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
   TJSVM = class(TJSFunctionHost)
   private
     FHeap: TJSHeap;
@@ -177,6 +273,14 @@ type
     FGeneratorPrototype: TJSObject;
     FGeneratorFunctionPrototype: TJSObject;
     FGeneratorFunction: TJSFunction;
+    FAsyncFunctionPrototype: TJSObject;
+    FAsyncFunction: TJSFunction;
+    FAsyncFromSyncIteratorPrototype: TJSObject;
+    FAsyncIteratorPrototype: TJSObject;
+    FAsyncGeneratorPrototype: TJSObject;
+    FAsyncGeneratorFunctionPrototype: TJSObject;
+    FAsyncGeneratorFunction: TJSFunction;
+    FAsyncHost: TJSAsyncHost;
     FHelperCounter: Integer;
     FExceptionActive: Boolean;
     FDebugger: TJSDebugger;
@@ -244,6 +348,11 @@ type
       APC: Integer);
     procedure RestoreFrameStack(AFrame: TJSFrame);
     procedure EnsureGeneratorPrototype;
+    procedure EnsureAsyncFunctionPrototype;
+    function CreateAsyncFunctionFromSource(const AParams,
+      ABody: UnicodeString): TJSValue;
+    function AsyncFunctionConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function CreateGeneratorFromSource(const AParams,
       ABody: UnicodeString): TJSValue;
     function CreateGenerator(AFunction: TJSFunction; const AThis: TJSValue;
@@ -264,6 +373,61 @@ type
       AUserData: Pointer): TJSValue;
     function GeneratorSelf(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function CreateAsyncCall(AFunction: TJSFunction; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    procedure ResumeAsync(AContext: TJSAsyncContext; const AValue: TJSValue;
+      ARejected: Boolean);
+    procedure StartAsyncAwait(AContext: TJSAsyncContext);
+    function AsyncFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncRejected(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    procedure EnsureAsyncFromSyncPrototype;
+    function GetAsyncIterator(const AValue: TJSValue): TJSValue;
+    function AsyncFromSyncNext(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncReturn(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncThrow(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncSelf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncValue(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncReject(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncFromSyncCall(AIterator: TJSValue; const AMethod: UnicodeString;
+      const AArg: TJSValue; out AResultPromise: TJSValue): TJSValue;
+    procedure EnsureAsyncGeneratorPrototype;
+    function CreateAsyncGeneratorFromSource(const AParams,
+      ABody: UnicodeString): TJSValue;
+    function AsyncGeneratorConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function CreateAsyncGenerator(AFunction: TJSFunction;
+      const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+    function ResumeAsyncGenerator(AGenerator: TJSAsyncGenerator;
+      AKind: TJSGeneratorResumeKind; const AValue: TJSValue): TJSValue;
+    procedure ProcessAsyncGeneratorQueue(AGenerator: TJSAsyncGenerator);
+    procedure StartAsyncGeneratorRequest(AGenerator: TJSAsyncGenerator;
+      ARequest: TJSAsyncGeneratorRequest);
+    procedure CompleteAsyncGeneratorRequest(ARequest: TJSAsyncGeneratorRequest);
+    procedure ResumeAsyncGeneratorFrame(AGenerator: TJSAsyncGenerator);
+    procedure StartAsyncGeneratorAwait(AGenerator: TJSAsyncGenerator);
+    procedure SettleAsyncGeneratorResult(const APromise, AValue: TJSValue);
+    procedure ResumeAsyncGeneratorAwait(AGenerator: TJSAsyncGenerator;
+      const AValue: TJSValue; ARejected: Boolean);
+    function AsyncGeneratorNext(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncGeneratorReturn(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncGeneratorThrow(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncGeneratorSelf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AsyncGeneratorFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncGeneratorRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function EvalInEnvEx(const ASource: UnicodeString; AEnv: TJSEnv;
       const ASourceName: UnicodeString; const AThis: TJSValue;
       AStrict: Boolean = False;
@@ -356,6 +520,7 @@ type
     function DebugEvaluate(const ASource: UnicodeString;
       AFrame: Integer): TJSValue;
     property Debugger: TJSDebugger read FDebugger;
+    property AsyncHost: TJSAsyncHost read FAsyncHost write FAsyncHost;
     property GlobalEnv: TJSEnv read FGlobalEnv;
     property CurrentEnv: TJSEnv read FCurrentEnv;
     property ActiveFrameCount: Integer read GetActiveFrameCount;
@@ -939,6 +1104,10 @@ begin
   SuspendedStack := TJSValueList.Create;
   YieldStarIterator := nil;
   YieldStarNext := nil;
+  AsyncYieldStarAwaiting := False;
+  AsyncYieldStarKind := grkNext;
+  AsyncYieldStarReturnPC := -1;
+  AsyncContext := nil;
   GeneratorObject := nil;
 end;
 
@@ -983,6 +1152,8 @@ begin
     AHeap.MarkValue(YieldStarIterator);
   if YieldStarNext <> nil then
     AHeap.MarkValue(YieldStarNext);
+  if AsyncContext <> nil then
+    AHeap.MarkValue(AsyncContext);
   if GeneratorObject <> nil then
     AHeap.MarkValue(GeneratorObject);
   for I := 0 to SuspendedStack.Count - 1 do
@@ -1126,6 +1297,137 @@ begin
     Frame.Trace(AHeap);
 end;
 
+constructor TJSAsyncContext.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  AFrame: TJSFrame; const APromise: TJSValue; AVM: TJSVM);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncContext');
+  Frame := AFrame;
+  Promise := APromise;
+  AwaitPromise := nil;
+  VM := AVM;
+  Running := False;
+end;
+
+destructor TJSAsyncContext.Destroy;
+begin
+  Frame.Free;
+  inherited Destroy;
+end;
+
+procedure TJSAsyncContext.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Frame <> nil then
+    Frame.Trace(AHeap);
+  if Promise <> nil then
+    AHeap.MarkValue(Promise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+end;
+
+constructor TJSAsyncGeneratorRequest.Create(AKind: TJSGeneratorResumeKind;
+  const AValue, APromise: TJSValue);
+begin
+  inherited Create;
+  Kind := AKind;
+  Value := AValue;
+  Promise := APromise;
+end;
+
+function TJSAsyncGeneratorRequestList.RequestAt(AIndex: Integer):
+  TJSAsyncGeneratorRequest;
+begin
+  Result := TJSAsyncGeneratorRequest(Items[AIndex]);
+end;
+
+procedure TJSAsyncGeneratorRequestList.AddRequest(
+  ARequest: TJSAsyncGeneratorRequest);
+begin
+  inherited Add(Pointer(ARequest));
+end;
+
+procedure TJSAsyncGeneratorRequestList.RemoveFirst;
+begin
+  if Count > 0 then
+    Delete(0);
+end;
+
+constructor TJSAsyncGenerator.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; AFrame: TJSFrame; AVM: TJSVM);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncGenerator');
+  Frame := AFrame;
+  State := gsSuspendedStart;
+  PendingPromise := nil;
+  AwaitPromise := nil;
+  Requests := TJSAsyncGeneratorRequestList.Create;
+  Processing := False;
+  VM := AVM;
+end;
+
+destructor TJSAsyncGenerator.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Requests.Count - 1 do
+    Requests.RequestAt(I).Free;
+  Requests.Free;
+  Frame.Free;
+  inherited Destroy;
+end;
+
+procedure TJSAsyncGenerator.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  R: TJSAsyncGeneratorRequest;
+begin
+  inherited TraceChildren(AHeap);
+  if Frame <> nil then
+    Frame.Trace(AHeap);
+  if PendingPromise <> nil then
+    AHeap.MarkValue(PendingPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+  for I := 0 to Requests.Count - 1 do
+  begin
+    R := Requests.RequestAt(I);
+    if R.Value <> nil then
+      AHeap.MarkValue(R.Value);
+    if R.Promise <> nil then
+      AHeap.MarkValue(R.Promise);
+  end;
+end;
+
+constructor TJSAsyncFromSyncIterator.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; const ASource: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncFromSyncIterator');
+  Source := ASource;
+end;
+
+procedure TJSAsyncFromSyncIterator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Source <> nil then
+    AHeap.MarkValue(Source);
+end;
+
+constructor TJSAsyncFromSyncState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; const AResultPromise: TJSValue; ADone: Boolean);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncFromSyncState');
+  ResultPromise := AResultPromise;
+  AwaitPromise := nil;
+  Done := ADone;
+end;
+
+procedure TJSAsyncFromSyncState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+end;
+
 constructor TJSVM.Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv;
   ADebugger: TJSDebugger);
 begin
@@ -1138,6 +1440,14 @@ begin
   FGeneratorPrototype := nil;
   FGeneratorFunctionPrototype := nil;
   FGeneratorFunction := nil;
+  FAsyncFunctionPrototype := nil;
+  FAsyncFunction := nil;
+  FAsyncFromSyncIteratorPrototype := nil;
+  FAsyncIteratorPrototype := nil;
+  FAsyncGeneratorPrototype := nil;
+  FAsyncGeneratorFunctionPrototype := nil;
+  FAsyncGeneratorFunction := nil;
+  FAsyncHost := nil;
   FHelperCounter := 0;
   FExceptionActive := False;
   FDebugger := ADebugger;
@@ -1292,6 +1602,20 @@ begin
     FHeap.MarkValue(FGeneratorFunctionPrototype);
   if FGeneratorFunction <> nil then
     FHeap.MarkValue(FGeneratorFunction);
+  if FAsyncFunctionPrototype <> nil then
+    FHeap.MarkValue(FAsyncFunctionPrototype);
+  if FAsyncFunction <> nil then
+    FHeap.MarkValue(FAsyncFunction);
+  if FAsyncFromSyncIteratorPrototype <> nil then
+    FHeap.MarkValue(FAsyncFromSyncIteratorPrototype);
+  if FAsyncIteratorPrototype <> nil then
+    FHeap.MarkValue(FAsyncIteratorPrototype);
+  if FAsyncGeneratorPrototype <> nil then
+    FHeap.MarkValue(FAsyncGeneratorPrototype);
+  if FAsyncGeneratorFunctionPrototype <> nil then
+    FHeap.MarkValue(FAsyncGeneratorFunctionPrototype);
+  if FAsyncGeneratorFunction <> nil then
+    FHeap.MarkValue(FAsyncGeneratorFunction);
 end;
 
 // Компилирует и исполняет код в заданном окружении и с заданным this
@@ -2274,8 +2598,12 @@ begin
   Proto := TJSFunctionProto(AFunction.Proto);
   if Proto = nil then
     ThrowError('TypeError: function has no code', 0, 0);
+  if Proto.IsGenerator and Proto.IsAsync then
+    Exit(CreateAsyncGenerator(AFunction, AThis, AArgs));
   if Proto.IsGenerator then
     Exit(CreateGenerator(AFunction, AThis, AArgs));
+  if Proto.IsAsync then
+    Exit(CreateAsyncCall(AFunction, AThis, AArgs));
   if Proto.UseLocalSlots then
     // Locals/params уже лежат в TJSFrame.Slots; локальный env не нужен.
 // EN: Locals/params already live in TJSFrame.Slots; local env is not needed.
@@ -3073,6 +3401,31 @@ begin
         end;
       fskYieldStar:
         PC := Frame.SuspendPC;
+      fskAwait:
+        begin
+          if Frame.ResumeKind = grkThrow then
+          begin
+            PC := Frame.YieldPC;
+            PendingThrow := Frame.ResumeValue;
+            PendingThrowActive := True;
+          end
+          else
+          begin
+            if Frame.ResumeValue <> nil then
+              Push(Frame.ResumeValue)
+            else
+              Push(FHeap.Undefined);
+            PC := Frame.SuspendNextPC;
+          end;
+        end;
+      fskAsyncYieldStarYield:
+        begin
+          if Frame.ResumeValue <> nil then
+            Push(Frame.ResumeValue)
+          else
+            Push(FHeap.Undefined);
+          PC := Frame.SuspendNextPC;
+        end;
     end;
     Frame.SuspendKind := fskNone;
   end;
@@ -3655,7 +4008,19 @@ begin
             Fn.IsMethod := C.FunctionProto.IsMethod;
             Fn.IsDefaultDerived := C.FunctionProto.IsDefaultDerived;
             Fn.IsDerivedConstructor := C.FunctionProto.IsDerivedConstructor;
-            if C.FunctionProto.IsGenerator then
+            if C.FunctionProto.IsGenerator and C.FunctionProto.IsAsync then
+            begin
+              Fn.IsConstructor := False;
+              Self.EnsureAsyncGeneratorPrototype;
+              Fn.Prototype := FAsyncGeneratorFunctionPrototype;
+              if Fn.GetOwnProperty('prototype') <> nil then
+              begin
+                V := Fn.Get('prototype');
+                if V is TJSObject then
+                  TJSObject(V).Prototype := FAsyncGeneratorPrototype;
+              end;
+            end
+            else if C.FunctionProto.IsGenerator then
             begin
               // Generator-функции не конструкторы, а их prototype-объект
               // наследует %GeneratorPrototype% уже при создании функции.
@@ -3676,6 +4041,11 @@ begin
                 if V is TJSObject then
                   TJSObject(V).Prototype := FGeneratorPrototype;
               end;
+            end
+            else if C.FunctionProto.IsAsync then
+            begin
+              Self.EnsureAsyncFunctionPrototype;
+              Fn.Prototype := FAsyncFunctionPrototype;
             end;
             if Fn.IsClassConstructor then
               Fn.HomeObject := Fn
@@ -3835,6 +4205,44 @@ begin
                 end;
               end;
             end;
+          end;
+        opGetAsyncIterator:
+          begin
+            V := Pop;
+            Push(Self.GetAsyncIterator(V));
+          end;
+        opAsyncIteratorClose:
+          begin
+            V := Pop;
+            if V.IsObject then
+            begin
+              V2 := TJSObject(V).Get('return');
+              if V2.IsUndefined or V2.IsNull then
+              begin
+                Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+                TJSObject(Obj).DefineDataProperty('done', FHeap.TrueValue, True,
+                  True, True);
+                Push(Obj);
+              end
+              else if V2 is TJSFunction then
+              begin
+                Args := TJSValueList.Create;
+                try
+                  V3 := CallFunction(TJSFunction(V2), V, Args, False);
+                finally
+                  Args.Free;
+                end;
+                if not V3.IsObject then
+                  ThrowError('TypeError: iterator.return did not return an object',
+                    Line, Col);
+                Push(V3);
+              end
+              else
+                ThrowError('TypeError: iterator.return is not a function',
+                  Line, Col);
+            end
+            else
+              Push(FHeap.Undefined);
           end;
         opPutGetter, opPutSetter:
           begin
@@ -4605,6 +5013,114 @@ begin
             Suspended := True;
             Break;
           end;
+        opAsyncYieldStar:
+          begin
+            if Frame.AsyncYieldStarAwaiting then
+            begin
+              V := Pop;
+              Frame.AsyncYieldStarAwaiting := False;
+              if not V.IsObject then
+                ThrowError('TypeError: async iterator result is not object',
+                  Line, Col);
+              Found := TJSObject(V).Get('done').ToBoolean;
+              V2 := TJSObject(V).Get('value');
+              if Found then
+              begin
+                Frame.YieldStarIterator := nil;
+                Frame.YieldStarNext := nil;
+                Push(V2);
+                if Frame.AsyncYieldStarKind = grkReturn then
+                  PC := Frame.AsyncYieldStarReturnPC
+                else
+                  PC := NextPC;
+                Continue;
+              end;
+              Frame.SuspendValue := V2;
+              Frame.SuspendNextPC := PC;
+              Frame.SuspendKind := fskAsyncYieldStarYield;
+              Frame.PC := PC;
+              Self.SuspendFrame(Frame, fskAsyncYieldStarYield, PC);
+              Result := V2;
+              Suspended := True;
+              Break;
+            end;
+            V := FHeap.Undefined;
+            if Frame.YieldStarIterator = nil then
+            begin
+              V2 := Self.GetAsyncIterator(Pop);
+              V3 := GetPropertyValue(V2, 'next');
+              if not (V3 is TJSFunction) then
+                ThrowError('TypeError: async iterator.next is not a function',
+                  Line, Col);
+              Frame.YieldStarIterator := V2;
+              Frame.YieldStarNext := V3;
+              Frame.AsyncYieldStarKind := grkNext;
+              V := FHeap.Undefined;
+            end
+            else
+            begin
+              Frame.AsyncYieldStarKind := Frame.ResumeKind;
+              if Frame.AsyncYieldStarKind = grkReturn then
+              begin
+                V2 := GetPropertyValue(Frame.YieldStarIterator, 'return');
+                if V2.IsUndefined or V2.IsNull then
+                begin
+                  V := Frame.ResumeValue;
+                  Frame.YieldStarIterator := nil;
+                  Frame.YieldStarNext := nil;
+                  Push(V);
+                  PC := Frame.AsyncYieldStarReturnPC;
+                  Continue;
+                end;
+                if not (V2 is TJSFunction) then
+                  ThrowError('TypeError: async iterator.return is not a function',
+                    Line, Col);
+                V3 := V2;
+                V := Frame.ResumeValue;
+              end
+              else if Frame.AsyncYieldStarKind = grkThrow then
+              begin
+                V2 := GetPropertyValue(Frame.YieldStarIterator, 'throw');
+                if V2.IsUndefined or V2.IsNull then
+                begin
+                  V3 := Frame.YieldStarIterator;
+                  Frame.YieldStarIterator := nil;
+                  Frame.YieldStarNext := nil;
+                  Self.IteratorCloseValue(V3);
+                  ThrowError('TypeError: async iterator does not have a throw method',
+                    Line, Col);
+                end;
+                if not (V2 is TJSFunction) then
+                  ThrowError('TypeError: async iterator.throw is not a function',
+                    Line, Col);
+                V3 := V2;
+                V := Frame.ResumeValue;
+              end
+              else
+              begin
+                V3 := Frame.YieldStarNext;
+                V := Frame.ResumeValue;
+              end;
+            end;
+            Args := TJSValueList.Create;
+            try
+              Args.AddValue(V);
+              V2 := CallFunction(TJSFunction(V3), Frame.YieldStarIterator,
+                Args, False);
+            finally
+              Args.Free;
+            end;
+            Frame.AsyncYieldStarAwaiting := True;
+            Frame.AsyncYieldStarReturnPC := A;
+            Frame.SuspendValue := V2;
+            Frame.SuspendNextPC := PC;
+            Frame.SuspendKind := fskAwait;
+            Frame.PC := PC;
+            Self.SuspendFrame(Frame, fskAwait, PC);
+            Result := V2;
+            Suspended := True;
+            Break;
+          end;
         opYieldStar:
           begin
             if Frame.YieldStarIterator = nil then
@@ -4645,6 +5161,28 @@ begin
               PC := A;
               Continue;
             end;
+          end;
+        opAwait:
+          begin
+            if not AProto.IsAsync then
+              ThrowError('internal: await outside async function', Line, Col);
+            V := Pop;
+            Frame.YieldPC := PC;
+            Frame.SuspendNextPC := NextPC;
+            Frame.PC := NextPC;
+            Frame.SuspendValue := V;
+            Frame.SuspendIsResult := False;
+            Self.SuspendFrame(Frame, fskAwait, PC);
+            Result := V;
+            Suspended := True;
+            Break;
+          end;
+        opRequireObject:
+          begin
+            V := Pop;
+            if not V.IsObject then
+              ThrowError('TypeError: iterator.return did not return an object',
+                Line, Col);
           end;
         opReturn:
           begin
@@ -4720,6 +5258,7 @@ end;
 procedure TJSVM.EnsureGeneratorPrototype;
 var
   Base: TJSObject;
+  Ctor: TJSValue;
 begin
   if FGeneratorPrototype <> nil then
     Exit;
@@ -4749,20 +5288,18 @@ begin
   FGeneratorFunction := FHeap.NewNativeFunction('GeneratorFunction', 1,
     @GeneratorFunctionConstructor, nil);
   FGeneratorFunction.IsConstructor := True;
+  if FHeap.Global <> nil then
+  begin
+    Ctor := FHeap.Global.Get('Function');
+    if Ctor is TJSObject then
+      FGeneratorFunction.Prototype := TJSObject(Ctor);
+  end;
   FGeneratorFunction.DefineDataProperty('prototype',
     FGeneratorFunctionPrototype, False, False, False);
   FGeneratorFunctionPrototype.DefineDataProperty('constructor',
     FGeneratorFunction, False, False, True);
   FGeneratorFunctionPrototype.DefineDataProperty('prototype',
     FGeneratorPrototype, False, False, True);
-  FGeneratorFunctionPrototype.DefineAccessorProperty('caller',
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    False, False);
-  FGeneratorFunctionPrototype.DefineAccessorProperty('arguments',
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    False, False);
   FGeneratorFunctionPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('GeneratorFunction'),
     False, False, True);
@@ -4776,6 +5313,371 @@ end;
 // EN: Dynamic GeneratorFunction: the source is wrapped in a generator function
 // expression, compiled through the eval path and gets the regular
 // %GeneratorFunction.prototype% chain.
+// %AsyncFunction.prototype% и %AsyncFunction%: async-функции наследуют
+// restricted caller/arguments и Symbol.toStringTag. AsyncFunction не глобальный.
+// EN: %AsyncFunction.prototype% and %AsyncFunction%: async functions inherit
+// restricted caller/arguments and Symbol.toStringTag. AsyncFunction is not global.
+// Intrinsics async generators: %AsyncIteratorPrototype%,
+// %AsyncGeneratorPrototype%, %AsyncGeneratorFunctionPrototype% и
+// %AsyncGeneratorFunction%. Последний не является глобальным.
+// EN: Async generator intrinsics: %AsyncIteratorPrototype%,
+// %AsyncGeneratorPrototype%, %AsyncGeneratorFunctionPrototype% and
+// %AsyncGeneratorFunction%. The latter is not global.
+procedure TJSVM.EnsureAsyncGeneratorPrototype;
+var
+  Ctor: TJSValue;
+begin
+  if FAsyncGeneratorPrototype <> nil then
+    Exit;
+  FAsyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FAsyncIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolAsyncIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0,
+      @AsyncGeneratorSelf, nil), True, False, True);
+  FAsyncGeneratorPrototype := FHeap.NewObject(FAsyncIteratorPrototype);
+  FAsyncGeneratorPrototype.DefineDataProperty('next',
+    FHeap.NewNativeFunction('next', 1, @AsyncGeneratorNext, nil),
+    True, False, True);
+  FAsyncGeneratorPrototype.DefineDataProperty('return',
+    FHeap.NewNativeFunction('return', 1, @AsyncGeneratorReturn, nil),
+    True, False, True);
+  FAsyncGeneratorPrototype.DefineDataProperty('throw',
+    FHeap.NewNativeFunction('throw', 1, @AsyncGeneratorThrow, nil),
+    True, False, True);
+  FAsyncGeneratorPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncGenerator'),
+    False, False, True);
+  FAsyncGeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FAsyncGeneratorFunction := FHeap.NewNativeFunction('AsyncGeneratorFunction',
+    1, @AsyncGeneratorConstructor, nil);
+  FAsyncGeneratorFunction.IsConstructor := True;
+  if FHeap.Global <> nil then
+  begin
+    Ctor := FHeap.Global.Get('Function');
+    if Ctor is TJSObject then
+      FAsyncGeneratorFunction.Prototype := TJSObject(Ctor);
+  end;
+  FAsyncGeneratorFunction.DefineDataProperty('prototype',
+    FAsyncGeneratorFunctionPrototype, False, False, False);
+  FAsyncGeneratorFunctionPrototype.DefineDataProperty('prototype',
+    FAsyncGeneratorPrototype, False, False, True);
+  FAsyncGeneratorFunctionPrototype.DefineDataProperty('constructor',
+    FAsyncGeneratorFunction, False, False, True);
+  FAsyncGeneratorFunctionPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncGeneratorFunction'),
+    False, False, True);
+  FAsyncGeneratorPrototype.DefineDataProperty('constructor',
+    FAsyncGeneratorFunctionPrototype, False, False, True);
+end;
+
+function TJSVM.CreateAsyncGeneratorFromSource(const AParams,
+  ABody: UnicodeString): TJSValue;
+var
+  Name: UnicodeString;
+  Source: UnicodeString;
+begin
+  Inc(FHelperCounter);
+  Name := '$asyncgenfn' + UnicodeString(IntToStr(FHelperCounter));
+  Source := 'var ' + Name + ' = async function* anonymous(' + AParams + ') {' +
+    ABody + '};';
+  EvalInEnv(Source, FGlobalEnv, '<AsyncGeneratorFunction>');
+  Result := FHeap.Global.Get(Name);
+  FHeap.Global.DeleteProperty(Name, False);
+end;
+
+function TJSVM.AsyncGeneratorConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  I: Integer;
+  Params, BodyText: UnicodeString;
+begin
+  Params := '';
+  BodyText := '';
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+  begin
+    for I := 0 to AArgs.Count - 2 do
+    begin
+      if I > 0 then
+        Params := Params + ',';
+      Params := Params + AArgs.ValueAt(I).ToString;
+    end;
+    BodyText := AArgs.ValueAt(AArgs.Count - 1).ToString;
+  end;
+  Result := CreateAsyncGeneratorFromSource(Params, BodyText);
+end;
+
+procedure TJSVM.EnsureAsyncFunctionPrototype;
+var
+  Ctor: TJSValue;
+begin
+  if FAsyncFunctionPrototype <> nil then
+    Exit;
+  FAsyncFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FAsyncFunction := FHeap.NewNativeFunction('AsyncFunction', 1,
+    @AsyncFunctionConstructor, nil);
+  FAsyncFunction.IsConstructor := True;
+  if FHeap.Global <> nil then
+  begin
+    Ctor := FHeap.Global.Get('Function');
+    if Ctor is TJSObject then
+      FAsyncFunction.Prototype := TJSObject(Ctor);
+  end;
+  FAsyncFunction.DefineDataProperty('prototype', FAsyncFunctionPrototype,
+    False, False, False);
+  FAsyncFunctionPrototype.DefineDataProperty('constructor', FAsyncFunction,
+    False, False, True);
+  FAsyncFunctionPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncFunction'),
+    False, False, True);
+end;
+
+function TJSVM.CreateAsyncFunctionFromSource(const AParams,
+  ABody: UnicodeString): TJSValue;
+var
+  Name: UnicodeString;
+  Source: UnicodeString;
+begin
+  Inc(FHelperCounter);
+  Name := '$asyncfn' + UnicodeString(IntToStr(FHelperCounter));
+  Source := 'var ' + Name + ' = async function anonymous(' + AParams + ') {' +
+    ABody + '};';
+  EvalInEnv(Source, FGlobalEnv, '<AsyncFunction>');
+  Result := FHeap.Global.Get(Name);
+  FHeap.Global.DeleteProperty(Name, False);
+end;
+
+function TJSVM.AsyncFunctionConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  I: Integer;
+  Params, BodyText: UnicodeString;
+begin
+  Params := '';
+  BodyText := '';
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+  begin
+    for I := 0 to AArgs.Count - 2 do
+    begin
+      if I > 0 then
+        Params := Params + ',';
+      Params := Params + AArgs.ValueAt(I).ToString;
+    end;
+    BodyText := AArgs.ValueAt(AArgs.Count - 1).ToString;
+  end;
+  Result := CreateAsyncFunctionFromSource(Params, BodyText);
+end;
+
+procedure TJSVM.EnsureAsyncFromSyncPrototype;
+begin
+  if FAsyncFromSyncIteratorPrototype <> nil then
+    Exit;
+  FAsyncFromSyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FAsyncFromSyncIteratorPrototype.DefineDataProperty('next',
+    FHeap.NewNativeFunction('next', 1, @AsyncFromSyncNext, nil), True, False, True);
+  FAsyncFromSyncIteratorPrototype.DefineDataProperty('return',
+    FHeap.NewNativeFunction('return', 1, @AsyncFromSyncReturn, nil), True, False, True);
+  FAsyncFromSyncIteratorPrototype.DefineDataProperty('throw',
+    FHeap.NewNativeFunction('throw', 1, @AsyncFromSyncThrow, nil), True, False, True);
+  FAsyncFromSyncIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolAsyncIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0, @AsyncFromSyncSelf, nil),
+    True, False, True);
+  FAsyncFromSyncIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Async-from-Sync Iterator'),
+    False, False, True);
+end;
+
+function TJSVM.GetAsyncIterator(const AValue: TJSValue): TJSValue;
+var
+  M, Iter: TJSValue;
+  Args: TJSValueList;
+  Wrapper: TJSAsyncFromSyncIterator;
+begin
+  if AValue.IsUndefined or AValue.IsNull then
+    ThrowError('TypeError: cannot iterate null/undefined', 0, 0);
+  M := GetPropertyValue(AValue, FHeap.SymbolAsyncIterator.StringValue);
+  if (not M.IsUndefined) and (not M.IsNull) and (not (M is TJSFunction)) then
+    ThrowError('TypeError: Symbol.asyncIterator is not a function', 0, 0);
+  if M is TJSFunction then
+  begin
+    Args := TJSValueList.Create;
+    try
+      Result := CallFunction(TJSFunction(M), AValue, Args, False);
+    finally
+      Args.Free;
+    end;
+    if not Result.IsObject then
+      ThrowError('TypeError: async iterator is not object', 0, 0);
+    Exit;
+  end;
+  M := GetPropertyValue(AValue, FHeap.SymbolIterator.StringValue);
+  if (not M.IsUndefined) and (not M.IsNull) and (not (M is TJSFunction)) then
+    ThrowError('TypeError: Symbol.iterator is not a function', 0, 0);
+  if not (M is TJSFunction) then
+    ThrowError('TypeError: value is not async or sync iterable', 0, 0);
+  Args := TJSValueList.Create;
+  try
+    Iter := CallFunction(TJSFunction(M), AValue, Args, False);
+  finally
+    Args.Free;
+  end;
+  if not Iter.IsObject then
+    ThrowError('TypeError: iterator is not object', 0, 0);
+  EnsureAsyncFromSyncPrototype;
+  Wrapper := TJSAsyncFromSyncIterator.Create(FHeap,
+    FAsyncFromSyncIteratorPrototype, Iter);
+  FHeap.Register(Wrapper);
+  Result := Wrapper;
+end;
+
+function TJSVM.AsyncFromSyncCall(AIterator: TJSValue;
+  const AMethod: UnicodeString; const AArg: TJSValue;
+  out AResultPromise: TJSValue): TJSValue;
+var
+  Source, M, R, Value: TJSValue;
+  Args: TJSValueList;
+  State: TJSAsyncFromSyncState;
+  OnValue, OnReject: TJSFunction;
+begin
+  AResultPromise := FAsyncHost.AsyncNewPromise;
+  if not (AIterator is TJSAsyncFromSyncIterator) then
+  begin
+    FAsyncHost.AsyncSettle(AResultPromise,
+      ErrorValueForMessage('TypeError: incompatible async iterator'), True);
+    Exit(AResultPromise);
+  end;
+  Source := TJSAsyncFromSyncIterator(AIterator).Source;
+  M := GetPropertyValue(Source, AMethod);
+  if M.IsUndefined or M.IsNull then
+  begin
+    if AMethod = 'return' then
+    begin
+      R := FHeap.NewObject(FHeap.ObjectPrototype);
+      R.AsObject.DefineDataProperty('value', AArg, True, True, True);
+      R.AsObject.DefineDataProperty('done', FHeap.TrueValue, True, True, True);
+      FAsyncHost.AsyncSettle(AResultPromise, R, False);
+    end
+    else
+      FAsyncHost.AsyncSettle(AResultPromise,
+        ErrorValueForMessage('TypeError: iterator method is not a function'), True);
+    Exit(AResultPromise);
+  end;
+  if not (M is TJSFunction) then
+  begin
+    FAsyncHost.AsyncSettle(AResultPromise,
+      ErrorValueForMessage('TypeError: iterator method is not a function'), True);
+    Exit(AResultPromise);
+  end;
+  Args := TJSValueList.Create;
+  try
+    if AMethod <> 'next' then
+      Args.AddValue(AArg);
+    try
+      R := CallFunction(TJSFunction(M), Source, Args, False);
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          FAsyncHost.AsyncSettle(AResultPromise, E.Value, True)
+        else
+          FAsyncHost.AsyncSettle(AResultPromise,
+            ErrorValueForMessage(E.Message), True);
+        Exit(AResultPromise);
+      end;
+    end;
+  finally
+    Args.Free;
+  end;
+  if not R.IsObject then
+  begin
+    FAsyncHost.AsyncSettle(AResultPromise,
+      ErrorValueForMessage('TypeError: iterator result is not object'), True);
+    Exit(AResultPromise);
+  end;
+  State := TJSAsyncFromSyncState.Create(FHeap, FHeap.ObjectPrototype,
+    AResultPromise, R.AsObject.Get('done').ToBoolean);
+  FHeap.Register(State);
+  OnValue := FHeap.NewNativeFunction('', 1, @AsyncFromSyncValue, Pointer(State));
+  OnValue.DefineDataProperty('@@async', State, False, False, False);
+  OnReject := FHeap.NewNativeFunction('', 1, @AsyncFromSyncReject, Pointer(State));
+  OnReject.DefineDataProperty('@@async', State, False, False, False);
+  Value := FAsyncHost.AsyncResolveValue(R.AsObject.Get('value'));
+  State.AwaitPromise := Value;
+  FAsyncHost.AsyncThen(Value, OnValue, OnReject);
+  Result := AResultPromise;
+end;
+
+function TJSVM.AsyncFromSyncNext(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  P: TJSValue;
+begin
+  Result := AsyncFromSyncCall(AThis, 'next', FHeap.Undefined, P);
+end;
+
+function TJSVM.AsyncFromSyncReturn(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value, P: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := AsyncFromSyncCall(AThis, 'return', Value, P);
+end;
+
+function TJSVM.AsyncFromSyncThrow(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value, P: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := AsyncFromSyncCall(AThis, 'throw', Value, P);
+end;
+
+function TJSVM.AsyncFromSyncSelf(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
+function TJSVM.AsyncFromSyncValue(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncFromSyncState;
+  Value, R: TJSValue;
+  Obj: TJSObject;
+begin
+  State := TJSAsyncFromSyncState(AUserData);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Obj := FHeap.NewObject(FHeap.ObjectPrototype);
+  Obj.DefineDataProperty('value', Value, True, True, True);
+  Obj.DefineDataProperty('done', FHeap.NewBoolean(State.Done), True, True, True);
+  R := Obj;
+  State.AwaitPromise := nil;
+  FAsyncHost.AsyncSettle(State.ResultPromise, R, False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSVM.AsyncFromSyncReject(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncFromSyncState;
+  Value: TJSValue;
+begin
+  State := TJSAsyncFromSyncState(AUserData);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  State.AwaitPromise := nil;
+  FAsyncHost.AsyncSettle(State.ResultPromise, Value, True);
+  Result := FHeap.Undefined;
+end;
+
 function TJSVM.CreateGeneratorFromSource(const AParams,
   ABody: UnicodeString): TJSValue;
 var
@@ -4913,6 +5815,648 @@ begin
   end;
   FHeap.Register(Gen);
   Result := Gen;
+end;
+
+// Вызов async generator-функции: параметры/hoisting выполняются сразу,
+// тело стартует на первом next(). Возвращается объект-асинхронный генератор.
+// EN: Async generator function call: parameters/hoisting run immediately, the
+// body starts on the first next(). Returns an async generator object.
+function TJSVM.CreateAsyncGenerator(AFunction: TJSFunction;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  Proto: TJSFunctionProto;
+  Env: TJSEnv;
+  B: TJSBinding;
+  I: Integer;
+  ArgsObj: TJSArray;
+  ThisValue: TJSValue;
+  HasArgumentsParam: Boolean;
+  Frame: TJSFrame;
+  Gen: TJSAsyncGenerator;
+  Prototype: TJSObject;
+  ProtoVal: TJSValue;
+begin
+  Prototype := FAsyncGeneratorPrototype;
+  Proto := TJSFunctionProto(AFunction.Proto);
+  if Proto.UseLocalSlots then
+    Env := AFunction.Env
+  else
+  begin
+    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    FHeap.RegisterEnv(Env);
+    HasArgumentsParam := False;
+    for I := 0 to Proto.ParamNames.Count - 1 do
+    begin
+      if Proto.ParamNames.NameAt(I) = 'arguments' then
+        HasArgumentsParam := True;
+      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
+      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
+        B.Value := AArgs.ValueAt(I)
+      else
+        B.Value := FHeap.Undefined;
+      B.Initialized := not Proto.HasComplexParams;
+    end;
+    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
+      (Proto.NeedsArguments or Self.DebugActive) then
+    begin
+      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
+      B := Env.CreateMutableBinding('arguments', False);
+      B.Value := ArgsObj;
+      B.Initialized := True;
+    end;
+  end;
+  if AFunction.IsArrow then
+    ThisValue := AFunction.ArrowThis
+  else
+  begin
+    ThisValue := AThis;
+    if not AFunction.StrictMode then
+    begin
+      if ThisValue.IsUndefined or ThisValue.IsNull then
+        ThisValue := FHeap.Global
+      else if ThisValue.IsString then
+        ThisValue := FHeap.NewStringObject(ThisValue.StringValue)
+      else if ThisValue.IsNumber then
+        ThisValue := FHeap.NewNumberObject(ThisValue.NumberValue)
+      else if ThisValue.IsBoolean then
+        ThisValue := FHeap.NewBooleanObject(ThisValue.BoolValue);
+    end;
+  end;
+  Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue,
+    AFunction.ArrowNewTarget, FStack.Length, AArgs);
+  FFrames.AddFrame(Frame);
+  try
+    RunFrameCore(Frame, True);
+  except
+    Frame.Free;
+    raise;
+  end;
+  EnsureAsyncGeneratorPrototype;
+  ProtoVal := AFunction.Get('prototype');
+  if ProtoVal is TJSObject then
+    Prototype := TJSObject(ProtoVal);
+  Gen := TJSAsyncGenerator.Create(FHeap, Prototype, Frame, Self);
+  FHeap.Register(Gen);
+  Frame.GeneratorObject := Gen;
+  if not Frame.Suspended then
+  begin
+    Gen.State := gsCompleted;
+    Gen.Frame := nil;
+    Frame.Free;
+  end;
+  Result := Gen;
+end;
+
+function TJSVM.ResumeAsyncGenerator(AGenerator: TJSAsyncGenerator;
+  AKind: TJSGeneratorResumeKind; const AValue: TJSValue): TJSValue;
+var
+  P: TJSValue;
+  R: TJSAsyncGeneratorRequest;
+begin
+  P := FAsyncHost.AsyncNewPromise;
+  // Caller-visible Promise roots the generator while a request is pending.
+  // EN: The caller-visible Promise roots the generator while a request is pending.
+  TJSObject(P).DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
+  R := TJSAsyncGeneratorRequest.Create(AKind, AValue, P);
+  AGenerator.Requests.AddRequest(R);
+  if AGenerator.State <> gsExecuting then
+    ProcessAsyncGeneratorQueue(AGenerator);
+  Result := P;
+end;
+
+procedure TJSVM.CompleteAsyncGeneratorRequest(ARequest: TJSAsyncGeneratorRequest);
+begin
+  if ARequest.Kind = grkThrow then
+    FAsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True)
+  else if ARequest.Kind = grkReturn then
+    SettleAsyncGeneratorResult(ARequest.Promise, ARequest.Value)
+  else
+    SettleAsyncGeneratorResult(ARequest.Promise, FHeap.Undefined);
+  ARequest.Free;
+end;
+
+procedure TJSVM.ProcessAsyncGeneratorQueue(AGenerator: TJSAsyncGenerator);
+var
+  R: TJSAsyncGeneratorRequest;
+begin
+  if AGenerator.Processing or (AGenerator.State = gsExecuting) then
+    Exit;
+  AGenerator.Processing := True;
+  try
+    while (AGenerator.State <> gsExecuting) and
+      (AGenerator.Requests.Count > 0) do
+    begin
+      R := AGenerator.Requests.RequestAt(0);
+      AGenerator.Requests.RemoveFirst;
+      StartAsyncGeneratorRequest(AGenerator, R);
+    end;
+  finally
+    AGenerator.Processing := False;
+  end;
+end;
+
+procedure TJSVM.StartAsyncGeneratorRequest(AGenerator: TJSAsyncGenerator;
+  ARequest: TJSAsyncGeneratorRequest);
+var
+  Frame: TJSFrame;
+begin
+  if AGenerator.State = gsCompleted then
+  begin
+    CompleteAsyncGeneratorRequest(ARequest);
+    Exit;
+  end;
+  if AGenerator.State = gsExecuting then
+  begin
+    AGenerator.Requests.AddRequest(ARequest);
+    Exit;
+  end;
+  Frame := AGenerator.Frame;
+  AGenerator.PendingPromise := ARequest.Promise;
+  if (AGenerator.State = gsSuspendedStart) and
+    ((ARequest.Kind = grkReturn) or (ARequest.Kind = grkThrow)) then
+  begin
+    AGenerator.State := gsCompleted;
+    AGenerator.Frame := nil;
+    AGenerator.PendingPromise := nil;
+    Frame.Free;
+    if ARequest.Kind = grkReturn then
+      SettleAsyncGeneratorResult(ARequest.Promise, ARequest.Value)
+    else
+      FAsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True);
+    ARequest.Free;
+    Exit;
+  end;
+  AGenerator.State := gsExecuting;
+  Frame.ResumeKind := ARequest.Kind;
+  Frame.ResumeValue := ARequest.Value;
+  ARequest.Free;
+  FFrames.AddFrame(Frame);
+  ResumeAsyncGeneratorFrame(AGenerator);
+end;
+
+procedure TJSVM.ResumeAsyncGeneratorFrame(AGenerator: TJSAsyncGenerator);
+var
+  V, P: TJSValue;
+  Frame: TJSFrame;
+begin
+  Frame := AGenerator.Frame;
+  if Frame = nil then
+    Exit;
+  try
+    V := RunFrameCore(Frame, False);
+  except
+    on E: EJSThrow do
+    begin
+      AGenerator.State := gsCompleted;
+      AGenerator.Frame := nil;
+      P := AGenerator.PendingPromise;
+      AGenerator.PendingPromise := nil;
+      Frame.Free;
+      if P <> nil then
+      begin
+        if E.Value <> nil then
+          FAsyncHost.AsyncSettle(P, E.Value, True)
+        else
+          FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
+      end;
+      ProcessAsyncGeneratorQueue(AGenerator);
+      Exit;
+    end;
+    on E: Exception do
+    begin
+      AGenerator.State := gsCompleted;
+      AGenerator.Frame := nil;
+      Frame.Free;
+      ProcessAsyncGeneratorQueue(AGenerator);
+      raise;
+    end;
+  end;
+  if Frame.Suspended then
+  begin
+    case Frame.SuspendKind of
+      fskAwait:
+        StartAsyncGeneratorAwait(AGenerator);
+      fskYield, fskYieldStar, fskAsyncYieldStarYield:
+        begin
+          AGenerator.State := gsSuspendedYield;
+          P := AGenerator.PendingPromise;
+          AGenerator.PendingPromise := nil;
+          if P <> nil then
+            FAsyncHost.AsyncSettle(P,
+              MakeGeneratorResult(Frame.SuspendValue, False), False);
+          ProcessAsyncGeneratorQueue(AGenerator);
+        end;
+    end;
+  end
+  else
+  begin
+    AGenerator.State := gsCompleted;
+    AGenerator.Frame := nil;
+    P := AGenerator.PendingPromise;
+    AGenerator.PendingPromise := nil;
+    Frame.Free;
+    if P <> nil then
+      SettleAsyncGeneratorResult(P, V);
+    ProcessAsyncGeneratorQueue(AGenerator);
+  end;
+end;
+
+// Завершение async generator: значение await-ится, затем result promise
+// получает {value, done:true}; rejected value отклоняет result.
+// EN: Async generator completion: the value is awaited, then the result
+// promise receives {value, done:true}; a rejected value rejects the result.
+procedure TJSVM.SettleAsyncGeneratorResult(const APromise, AValue: TJSValue);
+var
+  ValuePromise: TJSValue;
+  State: TJSAsyncFromSyncState;
+  OnValue, OnReject: TJSFunction;
+begin
+  try
+    ValuePromise := FAsyncHost.AsyncResolveValue(AValue);
+    State := TJSAsyncFromSyncState.Create(FHeap, FHeap.ObjectPrototype,
+      APromise, True);
+    FHeap.Register(State);
+    State.AwaitPromise := ValuePromise;
+    OnValue := FHeap.NewNativeFunction('', 1, @AsyncFromSyncValue,
+      Pointer(State));
+    OnValue.DefineDataProperty('@@async', State, False, False, False);
+    OnReject := FHeap.NewNativeFunction('', 1, @AsyncFromSyncReject,
+      Pointer(State));
+    OnReject.DefineDataProperty('@@async', State, False, False, False);
+    FAsyncHost.AsyncThen(ValuePromise, OnValue, OnReject);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FAsyncHost.AsyncSettle(APromise, E.Value, True)
+      else
+        FAsyncHost.AsyncSettle(APromise,
+          ErrorValueForMessage(E.Message), True);
+    end;
+  end;
+end;
+
+procedure TJSVM.StartAsyncGeneratorAwait(AGenerator: TJSAsyncGenerator);
+var
+  AwaitPromise: TJSValue;
+  OnValue, OnReject: TJSFunction;
+  P: TJSValue;
+begin
+  try
+    AwaitPromise := FAsyncHost.AsyncResolveValue(
+      AGenerator.Frame.SuspendValue);
+    AGenerator.AwaitPromise := AwaitPromise;
+    OnValue := FHeap.NewNativeFunction('', 1, @AsyncGeneratorFulfilled,
+      Pointer(AGenerator));
+    OnValue.DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
+    OnReject := FHeap.NewNativeFunction('', 1, @AsyncGeneratorRejected,
+      Pointer(AGenerator));
+    OnReject.DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
+    FAsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
+  except
+    on E: EJSThrow do
+    begin
+      P := AGenerator.PendingPromise;
+      AGenerator.PendingPromise := nil;
+      AGenerator.State := gsCompleted;
+      AGenerator.Frame.Free;
+      AGenerator.Frame := nil;
+      if P <> nil then
+      begin
+        if E.Value <> nil then
+          FAsyncHost.AsyncSettle(P, E.Value, True)
+        else
+          FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
+      end;
+      ProcessAsyncGeneratorQueue(AGenerator);
+    end;
+  end;
+end;
+
+procedure TJSVM.ResumeAsyncGeneratorAwait(AGenerator: TJSAsyncGenerator;
+  const AValue: TJSValue; ARejected: Boolean);
+begin
+  if AGenerator.Frame = nil then
+    Exit;
+  AGenerator.AwaitPromise := nil;
+  AGenerator.Frame.ResumeKind := grkNext;
+  if ARejected then
+    AGenerator.Frame.ResumeKind := grkThrow;
+  AGenerator.Frame.ResumeValue := AValue;
+  FFrames.AddFrame(AGenerator.Frame);
+  ResumeAsyncGeneratorFrame(AGenerator);
+end;
+
+function TJSVM.AsyncGeneratorFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  ResumeAsyncGeneratorAwait(TJSAsyncGenerator(AUserData), Value, False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSVM.AsyncGeneratorRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  ResumeAsyncGeneratorAwait(TJSAsyncGenerator(AUserData), Value, True);
+  Result := FHeap.Undefined;
+end;
+
+function TJSVM.AsyncGeneratorNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Value, P: TJSValue;
+begin
+  if not (AThis is TJSAsyncGenerator) then
+  begin
+    P := FAsyncHost.AsyncNewPromise;
+    FAsyncHost.AsyncSettle(P,
+      ErrorValueForMessage('TypeError: incompatible async generator receiver'),
+      True);
+    Exit(P);
+  end;
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeAsyncGenerator(TJSAsyncGenerator(AThis), grkNext, Value);
+end;
+
+function TJSVM.AsyncGeneratorReturn(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Value, P: TJSValue;
+begin
+  if not (AThis is TJSAsyncGenerator) then
+  begin
+    P := FAsyncHost.AsyncNewPromise;
+    FAsyncHost.AsyncSettle(P,
+      ErrorValueForMessage('TypeError: incompatible async generator receiver'),
+      True);
+    Exit(P);
+  end;
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeAsyncGenerator(TJSAsyncGenerator(AThis), grkReturn, Value);
+end;
+
+function TJSVM.AsyncGeneratorThrow(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Value, P: TJSValue;
+begin
+  if not (AThis is TJSAsyncGenerator) then
+  begin
+    P := FAsyncHost.AsyncNewPromise;
+    FAsyncHost.AsyncSettle(P,
+      ErrorValueForMessage('TypeError: incompatible async generator receiver'),
+      True);
+    Exit(P);
+  end;
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  Result := ResumeAsyncGenerator(TJSAsyncGenerator(AThis), grkThrow, Value);
+end;
+
+function TJSVM.AsyncGeneratorSelf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSAsyncGenerator) then
+    ThrowError('TypeError: [Symbol.asyncIterator] called on incompatible receiver',
+      0, 0);
+  Result := AThis;
+end;
+
+// Создаёт Promise и сразу запускает тело async-функции до первого await.
+// Параметры/hoisting выполняются при вызове; ошибка на любом этапе
+// отклоняет result Promise, а не выбрасывается наружу.
+// EN: Creates a Promise and immediately starts the async body until the first
+// await. Parameters/hoisting run at call time; an error at any stage rejects
+// the result Promise instead of throwing outward.
+function TJSVM.CreateAsyncCall(AFunction: TJSFunction; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Proto: TJSFunctionProto;
+  Env: TJSEnv;
+  B: TJSBinding;
+  I: Integer;
+  ArgsObj: TJSArray;
+  ThisValue: TJSValue;
+  HasArgumentsParam: Boolean;
+  Frame: TJSFrame;
+  Context: TJSAsyncContext;
+  V: TJSValue;
+begin
+  if FAsyncHost = nil then
+    ThrowError('internal: async host is not configured', 0, 0);
+  Proto := TJSFunctionProto(AFunction.Proto);
+  V := FAsyncHost.AsyncNewPromise;
+  if Proto.UseLocalSlots then
+    Env := AFunction.Env
+  else
+  begin
+    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    FHeap.RegisterEnv(Env);
+    HasArgumentsParam := False;
+    for I := 0 to Proto.ParamNames.Count - 1 do
+    begin
+      if Proto.ParamNames.NameAt(I) = 'arguments' then
+        HasArgumentsParam := True;
+      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
+      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
+        B.Value := AArgs.ValueAt(I)
+      else
+        B.Value := FHeap.Undefined;
+      B.Initialized := not Proto.HasComplexParams;
+    end;
+    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
+      (Proto.NeedsArguments or Self.DebugActive) then
+    begin
+      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
+      B := Env.CreateMutableBinding('arguments', False);
+      B.Value := ArgsObj;
+      B.Initialized := True;
+    end;
+  end;
+  if AFunction.IsArrow then
+    ThisValue := AFunction.ArrowThis
+  else
+  begin
+    ThisValue := AThis;
+    if not AFunction.StrictMode then
+    begin
+      if ThisValue.IsUndefined or ThisValue.IsNull then
+        ThisValue := FHeap.Global
+      else if ThisValue.IsString then
+        ThisValue := FHeap.NewStringObject(ThisValue.StringValue)
+      else if ThisValue.IsNumber then
+        ThisValue := FHeap.NewNumberObject(ThisValue.NumberValue)
+      else if ThisValue.IsBoolean then
+        ThisValue := FHeap.NewBooleanObject(ThisValue.BoolValue);
+    end;
+  end;
+  if AFunction.IsArrow then
+    Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue,
+      AFunction.ArrowNewTarget, FStack.Length, AArgs)
+  else
+    Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
+      FStack.Length, AArgs);
+  Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
+    Self);
+  FHeap.Register(Context);
+  Frame.AsyncContext := Context;
+  FFrames.AddFrame(Frame);
+  try
+    V := RunFrameCore(Frame, False);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FAsyncHost.AsyncSettle(Context.Promise, E.Value, True)
+      else
+        FAsyncHost.AsyncSettle(Context.Promise,
+          ErrorValueForMessage(E.Message), True);
+      Context.Frame := nil;
+      Frame.Free;
+      Result := Context.Promise;
+      Exit;
+    end;
+    on E: Exception do
+    begin
+      Context.Frame := nil;
+      Frame.Free;
+      raise;
+    end;
+  end;
+  if Frame.Suspended then
+    StartAsyncAwait(Context)
+  else
+  begin
+    FAsyncHost.AsyncSettle(Context.Promise, V, False);
+    Context.Frame := nil;
+    Frame.Free;
+  end;
+  Result := Context.Promise;
+end;
+
+// Подписывает приостановленный кадр на Promise, полученный из await-значения.
+// Функции-реакции держат контекст через скрытое traced-свойство.
+// EN: Subscribes the suspended frame to the Promise produced from the awaited
+// value. Reaction functions keep the context via a hidden traced property.
+procedure TJSVM.StartAsyncAwait(AContext: TJSAsyncContext);
+var
+  AwaitPromise: TJSValue;
+  OnFulfilled, OnRejected: TJSFunction;
+begin
+  try
+    AwaitPromise := FAsyncHost.AsyncResolveValue(AContext.Frame.SuspendValue);
+    AContext.AwaitPromise := AwaitPromise;
+    OnFulfilled := FHeap.NewNativeFunction('', 1, @AsyncFulfilled,
+      Pointer(AContext));
+    OnFulfilled.DefineDataProperty('@@async', AContext, False, False, False);
+    OnRejected := FHeap.NewNativeFunction('', 1, @AsyncRejected,
+      Pointer(AContext));
+    OnRejected.DefineDataProperty('@@async', AContext, False, False, False);
+    FAsyncHost.AsyncThen(AwaitPromise, OnFulfilled, OnRejected);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FAsyncHost.AsyncSettle(AContext.Promise, E.Value, True)
+      else
+        FAsyncHost.AsyncSettle(AContext.Promise,
+          ErrorValueForMessage(E.Message), True);
+      AContext.Frame.Free;
+      AContext.Frame := nil;
+    end;
+  end;
+end;
+
+function TJSVM.AsyncFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  ResumeAsync(TJSAsyncContext(AUserData), Value, False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSVM.AsyncRejected(const AThis: TJSValue; AArgs: TJSValueList;
+  AUserData: Pointer): TJSValue;
+var
+  Value: TJSValue;
+begin
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  ResumeAsync(TJSAsyncContext(AUserData), Value, True);
+  Result := FHeap.Undefined;
+end;
+
+// Возобновляет async-кадр после settle Promise. Ошибка тела отклоняет result
+// Promise; следующее await подписывает кадр на новый Promise.
+// EN: Resumes the async frame after Promise settlement. A body error rejects
+// the result Promise; the next await subscribes the frame to a new Promise.
+procedure TJSVM.ResumeAsync(AContext: TJSAsyncContext;
+  const AValue: TJSValue; ARejected: Boolean);
+var
+  V: TJSValue;
+begin
+  if AContext.Running or (AContext.Frame = nil) then
+    Exit;
+  AContext.AwaitPromise := nil;
+  AContext.Running := True;
+  try
+    AContext.Frame.ResumeKind := grkNext;
+    if ARejected then
+      AContext.Frame.ResumeKind := grkThrow;
+    AContext.Frame.ResumeValue := AValue;
+    FFrames.AddFrame(AContext.Frame);
+    try
+      V := RunFrameCore(AContext.Frame, False);
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          FAsyncHost.AsyncSettle(AContext.Promise, E.Value, True)
+        else
+          FAsyncHost.AsyncSettle(AContext.Promise,
+            ErrorValueForMessage(E.Message), True);
+        AContext.Frame.Free;
+        AContext.Frame := nil;
+        Exit;
+      end;
+      on E: Exception do
+      begin
+        AContext.Frame.Free;
+        AContext.Frame := nil;
+        raise;
+      end;
+    end;
+    if AContext.Frame.Suspended then
+      StartAsyncAwait(AContext)
+    else
+    begin
+      FAsyncHost.AsyncSettle(AContext.Promise, V, False);
+      AContext.Frame.Free;
+      AContext.Frame := nil;
+    end;
+  finally
+    AContext.Running := False;
+  end;
 end;
 
 // Возобновление/завершение генератора. Все переходы состояния выполняются

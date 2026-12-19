@@ -177,6 +177,14 @@ begin
 
   FnProto := FHeap.NewNativeFunction('', 0, @EmptyFunction, nil);
   FnProto.Prototype := ObjProto;
+  FnProto.DefineAccessorProperty('caller',
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    False, True);
+  FnProto.DefineAccessorProperty('arguments',
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
+    False, True);
   FHeap.FunctionPrototype := FnProto;
 
   DefineMethod(ObjProto, 'toString', @ObjectToString, 0);
