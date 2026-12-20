@@ -14,7 +14,8 @@ unit jsvm;
   destructuring через pattern-opcodes, private brand-checks, генераторы
   (resumable RunFrameCore, TJSGenerator/TJSAsyncContext/TJSAsyncGenerator,
   SuspendedStack, TJSAsyncHost, очередь async-generator запросов, async
-  module evaluation с completion Promise), обработчики
+  module evaluation с completion Promise, opImport/opImportMeta через
+  TJSImportEvent/TJSImportMetaEvent), обработчики
   исключений (один frame-level try на серию инструкций),
   script-функции
   через TJSFunctionHost, eval и Function constructor; при ошибках поднимает
@@ -186,6 +187,15 @@ type
   TJSAsyncSettledEvent = procedure(AContext: TJSAsyncContext;
     const AValue: TJSValue; ARejected: Boolean) of object;
 
+  // Dynamic import/import.meta без зависимости jsvm от jsmodules: модульный
+  // менеджер назначает обработчики на VM и полностью владеет загрузкой.
+  // EN: Dynamic import/import.meta without a jsvm dependency on jsmodules: the
+  // module manager installs VM handlers and owns module loading.
+  TJSImportEvent = function(const ASpecifier, AReferrer: UnicodeString;
+    const AOptions: TJSValue): TJSValue of object;
+  TJSImportMetaEvent = function(const AModuleSpecifier: UnicodeString):
+    TJSValue of object;
+
   // Хук к Promise без зависимости jsvm от jspromise. Реализация —
   // TJSPromiseSupport; состояние остаётся per-engine.
   // EN: Hook to Promise without making jsvm depend on jspromise. Implemented
@@ -244,6 +254,18 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  // Состояние async dispose: pending body-error, result/external Promise.
+  // EN: Async-dispose state: pending body error and result/external Promises.
+  TJSAsyncDisposeState = class(TJSObject)
+  public
+    ResultPromise: TJSValue;
+    PendingError: TJSValue;
+    AwaitPromise: TJSValue;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AResultPromise, APendingError: TJSValue);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
   // Async generator object: owns a suspended frame and the current method
   // Promise. A frame can suspend on yield or await.
   // EN: Async generator object: owns a suspended frame and the current method
@@ -297,7 +319,10 @@ type
     FAsyncGeneratorFunctionPrototype: TJSObject;
     FAsyncGeneratorFunction: TJSFunction;
     FAsyncHost: TJSAsyncHost;
+    FOnDynamicImport: TJSImportEvent;
+    FOnImportMeta: TJSImportMetaEvent;
     FHelperCounter: Integer;
+    FTailFrame: TJSFrame;
     FExceptionActive: Boolean;
     FDebugger: TJSDebugger;
     FDebugSuppress: Integer;
@@ -343,6 +368,8 @@ type
     procedure RunFieldInitializer(AFunction: TJSFunction;
       const AThis: TJSValue);
     procedure ExpandArgs(const AValue: TJSValue; AArgs: TJSValueList);
+    function CreateScriptFrame(AFunction: TJSFunction; const AThis: TJSValue;
+      AArgs: TJSValueList; ABase: Integer): TJSFrame;
     function CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList; AConstructing: Boolean = False;
       const ANewTarget: TJSValue = nil): TJSValue;
@@ -416,6 +443,12 @@ type
       AUserData: Pointer): TJSValue;
     function AsyncFromSyncReject(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function MakeSuppressedError(const AError,
+      ASuppressed: TJSValue): TJSValue;
+    function AsyncDisposeFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposeRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function AsyncFromSyncCall(AIterator: TJSValue; const AMethod: UnicodeString;
       const AArg: TJSValue; out AResultPromise: TJSValue): TJSValue;
     procedure EnsureAsyncGeneratorPrototype;
@@ -502,6 +535,8 @@ type
     // EN: rejecting a promise when EJSThrow.Value is absent.
     function MakeErrorValue(const AMessage: AnsiString): TJSValue;
     function GetIteratorValue(const AValue: TJSValue): TJSValue;
+    function GetAsyncIteratorValue(const AValue: TJSValue): TJSValue;
+    function GetAsyncIteratorPrototype: TJSObject;
     function IteratorStepValue(const AIterator: TJSValue;
       out ADone: Boolean): TJSValue;
     // Вызывает iterator.return() и проверяет, что он вернул объект.
@@ -543,6 +578,10 @@ type
       AFrame: Integer): TJSValue;
     property Debugger: TJSDebugger read FDebugger;
     property AsyncHost: TJSAsyncHost read FAsyncHost write FAsyncHost;
+    property OnDynamicImport: TJSImportEvent read FOnDynamicImport
+      write FOnDynamicImport;
+    property OnImportMeta: TJSImportMetaEvent read FOnImportMeta
+      write FOnImportMeta;
     function CreateAsyncModuleEvaluation(AProto: TJSFunctionProto;
       AEnv: TJSEnv; const ACompletionPromise, ACompletionValue: TJSValue;
       AOwner: TObject; AOnSettled: TJSAsyncSettledEvent): TJSValue;
@@ -1467,6 +1506,26 @@ begin
     AHeap.MarkValue(ResultPromise);
 end;
 
+constructor TJSAsyncDisposeState.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AResultPromise, APendingError: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncDisposeState');
+  ResultPromise := AResultPromise;
+  PendingError := APendingError;
+  AwaitPromise := nil;
+end;
+
+procedure TJSAsyncDisposeState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if PendingError <> nil then
+    AHeap.MarkValue(PendingError);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+end;
+
 constructor TJSVM.Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv;
   ADebugger: TJSDebugger);
 begin
@@ -1487,6 +1546,9 @@ begin
   FAsyncGeneratorFunctionPrototype := nil;
   FAsyncGeneratorFunction := nil;
   FAsyncHost := nil;
+  FOnDynamicImport := nil;
+  FOnImportMeta := nil;
+  FTailFrame := nil;
   FHelperCounter := 0;
   FExceptionActive := False;
   FDebugger := ADebugger;
@@ -2573,6 +2635,75 @@ begin
     ThrowError('TypeError: value is not iterable', 0, 0);
 end;
 
+// Создаёт кадр обычной script-функции для tail call: параметры/arguments/
+// this/arrow-this настраиваются так же, как в CallFunction, но без нового
+// рекурсивного вызова.
+// EN: Creates an ordinary script frame for a tail call: parameters/arguments/
+// this/arrow-this are prepared like CallFunction, without recursive invocation.
+function TJSVM.CreateScriptFrame(AFunction: TJSFunction;
+  const AThis: TJSValue; AArgs: TJSValueList; ABase: Integer): TJSFrame;
+var
+  Proto: TJSFunctionProto;
+  Env: TJSEnv;
+  B: TJSBinding;
+  I: Integer;
+  ArgsObj: TJSArray;
+  ThisValue: TJSValue;
+  HasArgumentsParam: Boolean;
+begin
+  Proto := TJSFunctionProto(AFunction.Proto);
+  if Proto.UseLocalSlots then
+    Env := AFunction.Env
+  else
+  begin
+    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    FHeap.RegisterEnv(Env);
+    HasArgumentsParam := False;
+    for I := 0 to Proto.ParamNames.Count - 1 do
+    begin
+      if Proto.ParamNames.NameAt(I) = 'arguments' then
+        HasArgumentsParam := True;
+      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
+      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
+        B.Value := AArgs.ValueAt(I)
+      else
+        B.Value := FHeap.Undefined;
+      B.Initialized := not Proto.HasComplexParams;
+    end;
+    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
+      (Proto.NeedsArguments or Self.DebugActive) then
+    begin
+      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
+      B := Env.CreateMutableBinding('arguments', False);
+      B.Value := ArgsObj;
+      B.Initialized := True;
+    end;
+  end;
+  if AFunction.IsArrow then
+    ThisValue := AFunction.ArrowThis
+  else
+  begin
+    ThisValue := AThis;
+    if not AFunction.StrictMode then
+    begin
+      if ThisValue.IsUndefined or ThisValue.IsNull then
+        ThisValue := FHeap.Global
+      else if ThisValue.IsString then
+        ThisValue := FHeap.NewStringObject(ThisValue.StringValue)
+      else if ThisValue.IsNumber then
+        ThisValue := FHeap.NewNumberObject(ThisValue.NumberValue)
+      else if ThisValue.IsBoolean then
+        ThisValue := FHeap.NewBooleanObject(ThisValue.BoolValue);
+    end;
+  end;
+  if AFunction.IsArrow then
+    Result := TJSFrame.Create(Proto, AFunction, Env, ThisValue,
+      AFunction.ArrowNewTarget, ABase, AArgs)
+  else
+    Result := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil, ABase,
+      AArgs);
+end;
+
 // Script-вызов получает собственный TJSFrame; native/bound вызовы выполняются
 // с ненулевой глубиной нативных вызовов heap, поэтому GC внутри них откладывается.
 // Диспетчер вызова: native/bound выполняются с native-depth, script получает
@@ -2829,9 +2960,73 @@ begin
   Result := ErrorValueForMessage(AMessage);
 end;
 
+function TJSVM.MakeSuppressedError(const AError,
+  ASuppressed: TJSValue): TJSValue;
+var
+  Ctor: TJSValue;
+  Args: TJSValueList;
+begin
+  Ctor := nil;
+  if FHeap.Global <> nil then
+    Ctor := FHeap.Global.Get('SuppressedError');
+  if Ctor is TJSFunction then
+  begin
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(AError);
+      Args.AddValue(ASuppressed);
+      Exit(CallFunction(TJSFunction(Ctor), FHeap.Undefined, Args, False));
+    finally
+      Args.Free;
+    end;
+  end;
+  Result := MakeErrorValue('Error: suppressed error');
+end;
+
+function TJSVM.AsyncDisposeFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncDisposeState;
+begin
+  State := TJSAsyncDisposeState(AUserData);
+  State.AwaitPromise := nil;
+  FAsyncHost.AsyncSettle(State.ResultPromise, FHeap.Undefined, False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSVM.AsyncDisposeRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncDisposeState;
+  Value: TJSValue;
+begin
+  State := TJSAsyncDisposeState(AUserData);
+  Value := FHeap.Undefined;
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Value := AArgs.ValueAt(0);
+  State.AwaitPromise := nil;
+  if (State.PendingError = nil) or State.PendingError.IsUndefined then
+    FAsyncHost.AsyncSettle(State.ResultPromise, Value, True)
+  else
+    FAsyncHost.AsyncSettle(State.ResultPromise,
+      MakeSuppressedError(Value, State.PendingError), True);
+  Result := FHeap.Undefined;
+end;
+
 function TJSVM.GetIteratorValue(const AValue: TJSValue): TJSValue;
 begin
   Result := GetIterator(AValue);
+end;
+
+function TJSVM.GetAsyncIteratorValue(const AValue: TJSValue): TJSValue;
+begin
+  Result := GetAsyncIterator(AValue);
+end;
+
+function TJSVM.GetAsyncIteratorPrototype: TJSObject;
+begin
+  EnsureAsyncGeneratorPrototype;
+  Result := FAsyncIteratorPrototype;
 end;
 
 function TJSVM.IteratorStepValue(const AIterator: TJSValue;
@@ -3455,6 +3650,9 @@ var
   Suspended: Boolean;
   PendingThrow: TJSValue;
   PendingThrowActive: Boolean;
+  DisposeState: TJSAsyncDisposeState;
+  DisposeR: TJSFunction;
+  PromiseVal: TJSValue;
 begin
   Frame := AFrame;
   AProto := Frame.Proto;
@@ -4944,6 +5142,39 @@ begin
               Args.Free;
             end;
           end;
+        opTailCall:
+          begin
+            MaybeCollect;
+            Argc := A;
+            Args := TJSValueList.Create;
+            try
+              for I := 0 to Argc - 1 do
+                Args.AddValue(nil);
+              for I := Argc - 1 downto 0 do
+                Args.SetValueAt(I, Pop);
+              V := Pop;
+              V2 := Pop;
+              if not (V is TJSFunction) then
+                ThrowError('TypeError: value is not a function', Line, Col);
+              // PTC only for ordinary sync script functions; other callables use
+              // the normal path and return their result as this frame's result.
+              if (TJSFunction(V).FunctionKind = jfkScript) and
+                (TJSFunction(V).Proto <> nil) and
+                (not TJSFunction(V).IsClassConstructor) and
+                (not TJSFunctionProto(TJSFunction(V).Proto).IsGenerator) and
+                (not TJSFunctionProto(TJSFunction(V).Proto).IsAsync) then
+              begin
+                FTailFrame := CreateScriptFrame(TJSFunction(V), V2, Args,
+                  Frame.Base);
+                Result := FHeap.Undefined;
+              end
+              else
+                Result := CallFunction(TJSFunction(V), V2, Args, False);
+            finally
+              Args.Free;
+            end;
+            Break;
+          end;
         opCallSpread:
           begin
             MaybeCollect;
@@ -5241,6 +5472,147 @@ begin
             Result := V;
             Suspended := True;
             Break;
+          end;
+        opImport:
+          begin
+            if not Assigned(FOnDynamicImport) then
+              ThrowError('internal: dynamic import is not configured',
+                Line, Col);
+            V2 := Pop;
+            V := Pop;
+            if V.IsSymbol then
+              ThrowError('TypeError: cannot convert Symbol to string',
+                Line, Col);
+            Push(FOnDynamicImport(V.ToString, AProto.ModuleSpecifier, V2));
+          end;
+        opImportMeta:
+          begin
+            if not Assigned(FOnImportMeta) then
+              ThrowError('internal: import.meta is not configured',
+                Line, Col);
+            Push(FOnImportMeta(AProto.ModuleSpecifier));
+          end;
+        opUsingCheck:
+          begin
+            V := Pop;
+            if (V <> nil) and (not V.IsUndefined) and (not V.IsNull) and
+              (not V.IsObject) then
+              ThrowError('TypeError: using resource is not an object', Line, Col);
+          end;
+        opUsingDispose:
+          begin
+            V := Pop; // resource
+            V2 := Pop; // pending error or undefined
+            if (V <> nil) and (not V.IsUndefined) and (not V.IsNull) then
+            begin
+              try
+                if not V.IsObject then
+                  ThrowError('TypeError: using resource is not an object',
+                    Line, Col);
+                V3 := TJSObject(V).Get(FHeap.SymbolDispose.StringValue);
+                if (not V3.IsUndefined) and (not V3.IsNull) then
+                begin
+                  if not (V3 is TJSFunction) then
+                    ThrowError('TypeError: Symbol.dispose is not a function',
+                      Line, Col);
+                  Args := TJSValueList.Create;
+                  try
+                    V3 := CallFunction(TJSFunction(V3), V, Args, False);
+                  finally
+                    Args.Free;
+                  end;
+                end;
+              except
+                on Ex: EJSThrow do
+                begin
+                  if (V2 = nil) or V2.IsUndefined then
+                    raise;
+                  if Ex.Value <> nil then
+                    V3 := Ex.Value
+                  else
+                    V3 := ErrorValueForMessage(Ex.Message);
+                  Fn := nil;
+                  if (FHeap.Global <> nil) and
+                    (FHeap.Global.Get('SuppressedError') is TJSFunction) then
+                    Fn := TJSFunction(FHeap.Global.Get('SuppressedError'));
+                  if Fn <> nil then
+                  begin
+                    Args := TJSValueList.Create;
+                    try
+                      Args.AddValue(V3);
+                      Args.AddValue(V2);
+                      V3 := CallFunction(Fn, FHeap.Undefined, Args, False);
+                    finally
+                      Args.Free;
+                    end;
+                  end;
+                  raise EJSThrow.Create('uncaught exception', V3, Line, Col);
+                end;
+              end;
+            end;
+          end;
+        opUsingDisposeAsync:
+          begin
+            V := Pop; // resource
+            V2 := Pop; // pending error or undefined
+            if (V = nil) or V.IsUndefined or V.IsNull then
+              Push(FHeap.Undefined)
+            else
+            begin
+              try
+                if not V.IsObject then
+                  ThrowError('TypeError: using resource is not an object',
+                    Line, Col);
+                V3 := TJSObject(V).Get(FHeap.SymbolAsyncDispose.StringValue);
+                if V3.IsUndefined or V3.IsNull then
+                  V3 := TJSObject(V).Get(FHeap.SymbolDispose.StringValue);
+                if V3.IsUndefined or V3.IsNull then
+                  Push(FHeap.Undefined)
+                else
+                begin
+                  if not (V3 is TJSFunction) then
+                    ThrowError('TypeError: Symbol.asyncDispose/dispose is not a function',
+                      Line, Col);
+                  Args := TJSValueList.Create;
+                  try
+                    Obj := CallFunction(TJSFunction(V3), V, Args, False);
+                  finally
+                    Args.Free;
+                  end;
+                  PromiseVal := FAsyncHost.AsyncNewPromise;
+                  DisposeState := TJSAsyncDisposeState.Create(FHeap,
+                    FHeap.ObjectPrototype, PromiseVal, V2);
+                  FHeap.Register(DisposeState);
+                  Src := FAsyncHost.AsyncResolveValue(Obj);
+                  DisposeState.AwaitPromise := Src;
+                  Fn := FHeap.NewNativeFunction('', 1, @AsyncDisposeFulfilled,
+                    DisposeState);
+                  Fn.DefineDataProperty('@@async', DisposeState, False, False,
+                    False);
+                  DisposeR := FHeap.NewNativeFunction('', 1,
+                    @AsyncDisposeRejected, DisposeState);
+                  DisposeR.DefineDataProperty('@@async', DisposeState, False,
+                    False, False);
+                  FAsyncHost.AsyncThen(Src, Fn, DisposeR);
+                  Push(PromiseVal);
+                end;
+              except
+                on Ex: EJSThrow do
+                begin
+                  if Ex.Value <> nil then
+                    Obj := Ex.Value
+                  else
+                    Obj := ErrorValueForMessage(Ex.Message);
+                  PromiseVal := FAsyncHost.AsyncNewPromise;
+                  if (V2 = nil) or V2.IsUndefined then
+                    FAsyncHost.AsyncSettle(PromiseVal, Obj, True)
+                  else
+                    FAsyncHost.AsyncSettle(PromiseVal,
+                      MakeSuppressedError(Obj, V2), True);
+                  Push(PromiseVal);
+                end;
+              end;
+            end;
           end;
         opRequireObject:
           begin
@@ -6084,6 +6456,7 @@ begin
         else
           FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
       end;
+      FExceptionActive := False;
       ProcessAsyncGeneratorQueue(AGenerator);
       Exit;
     end;
@@ -6359,6 +6732,7 @@ begin
         SettleAsyncContext(Context, E.Value, True)
       else
         SettleAsyncContext(Context, ErrorValueForMessage(E.Message), True);
+      FExceptionActive := False;
       Context.Frame := nil;
       Frame.Free;
       Result := Context.Promise;
@@ -6470,6 +6844,7 @@ begin
         SettleAsyncContext(Context, E.Value, True)
       else
         SettleAsyncContext(Context, ErrorValueForMessage(E.Message), True);
+      FExceptionActive := False;
       Context.Frame := nil;
       Frame.Free;
       Result := Context.Promise;
@@ -6577,6 +6952,7 @@ begin
           SettleAsyncContext(AContext, E.Value, True)
         else
           SettleAsyncContext(AContext, ErrorValueForMessage(E.Message), True);
+        FExceptionActive := False;
         AContext.Frame.Free;
         AContext.Frame := nil;
         Exit;
@@ -6816,14 +7192,29 @@ function TJSVM.RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
   const ANewTarget: TJSValue; AArgs: TJSValueList): TJSValue;
 var
   Frame: TJSFrame;
+  Base: Integer;
 begin
+  Base := FStack.Length;
   Frame := TJSFrame.Create(AProto, AFunction, AEnv, AThis, ANewTarget,
-    FStack.Length, AArgs);
-  try
-    FFrames.AddFrame(Frame);
-    Result := RunFrameCore(Frame, False);
-  finally
+    Base, AArgs);
+  while True do
+  begin
+    try
+      FFrames.AddFrame(Frame);
+      Result := RunFrameCore(Frame, False);
+    except
+      Frame.Free;
+      raise;
+    end;
+    if FTailFrame <> nil then
+    begin
+      Frame.Free;
+      Frame := FTailFrame;
+      FTailFrame := nil;
+      Continue;
+    end;
     Frame.Free;
+    Exit;
   end;
 end;
 

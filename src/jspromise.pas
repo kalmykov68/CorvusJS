@@ -34,6 +34,11 @@ type
   TJSPromiseSupport = class;
   TJSPromiseObject = class;
 
+  // per-engine diagnostic: rejected Promise remained unhandled at checkpoint.
+  // EN: per-engine diagnostic: a rejected Promise remained unhandled at the
+  // checkpoint.
+  TJSPromiseUnhandledEvent = procedure(const AReason: TJSValue) of object;
+
   TJSPromiseReaction = class(TJSObject)
   public
     Source: TJSPromiseObject;
@@ -58,6 +63,7 @@ type
     State: TJSPromiseState;
     Value: TJSValue;
     Reactions: TJSPromiseReactionList;
+    UnhandledQueued: Boolean;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     destructor Destroy; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
@@ -121,6 +127,10 @@ type
     FVM: TJSVM;
     FPromisePrototype: TJSObject;
     FCtor: TJSFunction;
+    FUnhandled: TJSValueList;
+    FOnUnhandledRejection: TJSPromiseUnhandledEvent;
+    function SpeciesGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function PromiseConstructor(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ThenCallback(const AThis: TJSValue; AArgs: TJSValueList;
@@ -188,6 +198,8 @@ type
       ACallback: TJSFunctionCallback; ALength: Integer = 1): TJSFunction;
     procedure EnqueueReaction(AReaction: TJSPromiseReaction);
     procedure RunReaction(AReaction: TJSPromiseReaction);
+    procedure TrackUnhandled(APromise: TJSPromiseObject);
+    procedure MarkHandled(APromise: TJSPromiseObject);
     procedure Settle(APromise: TJSPromiseObject; AState: TJSPromiseState;
       const AValue: TJSValue);
     function ThenInternal(APromise: TJSPromiseObject;
@@ -202,7 +214,12 @@ type
     function MakeAggregateError(const AErrors: TJSValue): TJSValue;
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
+    destructor Destroy; override;
     procedure Setup;
+    procedure CheckUnhandledRejections;
+    procedure MarkRoots(AHeap: TJSHeap);
+    property OnUnhandledRejection: TJSPromiseUnhandledEvent
+      read FOnUnhandledRejection write FOnUnhandledRejection;
     function AsyncNewPromise: TJSValue; override;
     function AsyncResolveValue(const AValue: TJSValue): TJSValue; override;
     function AsyncThen(const APromise, AOnFulfilled,
@@ -272,6 +289,7 @@ begin
   State := jpsPending;
   Value := nil;
   Reactions := TJSPromiseReactionList.Create;
+  UnhandledQueued := False;
 end;
 
 destructor TJSPromiseObject.Destroy;
@@ -381,6 +399,14 @@ begin
   FHeap := AHeap;
   FGlobal := AGlobal;
   FVM := AVM;
+  FUnhandled := TJSValueList.Create;
+  FOnUnhandledRejection := nil;
+end;
+
+destructor TJSPromiseSupport.Destroy;
+begin
+  FUnhandled.Free;
+  inherited Destroy;
 end;
 
 procedure TJSPromiseSupport.DefineNative(AObject: TJSObject;
@@ -505,6 +531,33 @@ begin
     Settle(TJSPromiseObject(AReaction.ResultPromise), jpsFulfilled, V);
 end;
 
+// Rejected Promise без реакций сохраняется как корень до checkpoint; после
+// отчёта/добавления обработчика запись снимается.
+// EN: A rejected Promise without reactions is kept as a root until the
+// checkpoint; after reporting or attaching a handler the entry is removed.
+procedure TJSPromiseSupport.TrackUnhandled(APromise: TJSPromiseObject);
+begin
+  if APromise.UnhandledQueued then
+    Exit;
+  APromise.UnhandledQueued := True;
+  FUnhandled.AddValue(APromise);
+end;
+
+procedure TJSPromiseSupport.MarkHandled(APromise: TJSPromiseObject);
+var
+  I: Integer;
+begin
+  if not APromise.UnhandledQueued then
+    Exit;
+  APromise.UnhandledQueued := False;
+  for I := 0 to FUnhandled.Count - 1 do
+    if FUnhandled.ValueAt(I) = APromise then
+    begin
+      FUnhandled.Delete(I);
+      Exit;
+    end;
+end;
+
 // Разрешение promise. Если value — другой promise, target принимает его
 // состояние (adoption); иначе состояние фиксируется и ставятся реакции.
 // EN: Promise settlement. If value is another promise, target adopts its
@@ -530,6 +583,7 @@ begin
       Exit;
     end;
     R := NewReaction(TJSPromiseObject(AValue), nil, nil, APromise);
+    MarkHandled(TJSPromiseObject(AValue));
     if TJSPromiseObject(AValue).State = jpsPending then
       TJSPromiseObject(AValue).Reactions.AddReaction(R)
     else
@@ -587,6 +641,8 @@ begin
   end;
   APromise.State := AState;
   APromise.Value := AValue;
+  if (AState = jpsRejected) and (APromise.Reactions.Count = 0) then
+    TrackUnhandled(APromise);
   for I := 0 to APromise.Reactions.Count - 1 do
     EnqueueReaction(APromise.Reactions.ReactionAt(I));
   APromise.Reactions.Clear;
@@ -619,6 +675,7 @@ begin
     raise EJSThrow.Create('TypeError: promise constructor is not a function',
       nil, 0, 0);
   ResultPromise := NewCapability(Ctor, Cap);
+  MarkHandled(APromise);
   R := NewReaction(APromise, AOnFulfilled, AOnRejected, ResultPromise);
   R.ResultResolve := Cap.Resolve;
   R.ResultReject := Cap.Reject;
@@ -1694,6 +1751,12 @@ begin
   Result := P;
 end;
 
+function TJSPromiseSupport.SpeciesGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
 procedure TJSPromiseSupport.Setup;
 var
   Proto: TJSObject;
@@ -1707,6 +1770,9 @@ begin
     FHeap.NewString('Promise'), False, False, True);
   FCtor := NewConstructor('Promise', @PromiseConstructor, Proto, 1);
   FCtor.DeferPrototypeLookup := True;
+  FCtor.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
+    FHeap.NewNativeFunction('get [Symbol.species]', 0,
+      @SpeciesGetter, nil), nil, False, True);
   DefineNative(FCtor, 'resolve', @ResolveCallback, 1, nil);
   DefineNative(FCtor, 'reject', @RejectCallback, 1, nil);
   DefineNative(FCtor, 'all', @AllCallback, 1, nil);
@@ -1721,6 +1787,42 @@ begin
     True, False, True);
 end;
 
+
+// Вызывается engine после опустошения микрозадач. Каждый rejected Promise
+// репортится один раз; host-event получает reason synchronously.
+// EN: Called by the engine after the microtask queue drains. Each rejected
+// Promise is reported once; the host event receives the reason synchronously.
+procedure TJSPromiseSupport.CheckUnhandledRejections;
+var
+  I: Integer;
+  P: TJSPromiseObject;
+begin
+  I := 0;
+  while I < FUnhandled.Count do
+  begin
+    P := TJSPromiseObject(FUnhandled.ValueAt(I));
+    if not P.UnhandledQueued then
+    begin
+      FUnhandled.Delete(I);
+      Continue;
+    end;
+    P.UnhandledQueued := False;
+    if Assigned(FOnUnhandledRejection) then
+      FOnUnhandledRejection(P.Value);
+    if (I < FUnhandled.Count) and (FUnhandled.ValueAt(I) = P) then
+      FUnhandled.Delete(I)
+    else
+      Inc(I);
+  end;
+end;
+
+procedure TJSPromiseSupport.MarkRoots(AHeap: TJSHeap);
+var
+  I: Integer;
+begin
+  for I := 0 to FUnhandled.Count - 1 do
+    AHeap.MarkValue(FUnhandled.ValueAt(I));
+end;
 
 function TJSPromiseSupport.AsyncNewPromise: TJSValue;
 begin
@@ -1745,6 +1847,7 @@ var
 begin
   P := TJSPromiseObject(APromise);
   Result := NewPromise;
+  MarkHandled(P);
   R := NewReaction(P, AOnFulfilled, AOnRejected, Result);
   if P.State = jpsPending then
     P.Reactions.AddReaction(R)

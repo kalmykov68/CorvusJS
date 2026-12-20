@@ -16,7 +16,8 @@ unit jsopcode;
   кэширует PPointerList и проверяет соседние записи перед бинарным поиском.
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
-  SlotNames для frame-slot locals и params.
+  SlotNames для frame-slot locals и params, а ModuleSpecifier — для динамического
+  import/import.meta.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
   EN: Purpose: opcodes, packed instruction stream, const pool, line/column table, handlers, function proto.
   EN: Design: 1-byte opcode + int32 operand in TMemoryStream; constants in TJSConstantList;
@@ -38,7 +39,8 @@ unit jsopcode;
   for each PC (important for breakpoints); line lookup caches PPointerList and
   checks neighbors before binary search. Instruction format stays 5 bytes;
   superinstructions are added as separate opcodes with one operand.
-  TJSFunctionProto stores UseLocalSlots/SlotNames for frame-slot locals/params.
+  TJSFunctionProto stores UseLocalSlots/SlotNames for frame-slot locals/params
+  and ModuleSpecifier for dynamic import/import.meta.
   Links: produced by jscompiler, read by jsvm, jsdebug, and jsdisasm. }
 
 interface
@@ -81,12 +83,12 @@ type
     opForInInit, opForInNext, opForOfInit, opForOfNext, opForOfClose,
     opGetAsyncIterator, opAsyncIteratorClose, opRequireObject,
     opJump, opJumpIfFalse, opJumpIfTrue,
-    opCall, opCallEval, opCallSuper, opCallSpread, opConstruct,
+    opCall, opCallEval, opCallSuper, opCallSpread, opTailCall, opConstruct,
     opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
     opClearCompletion,
     opLoadCompletion,
     opGeneratorStart, opYield, opYieldStar, opAsyncYieldStar,
-    opYieldCheckReturn, opAwait,
+    opYieldCheckReturn, opAwait, opImport, opImportMeta, opUsingCheck, opUsingDispose, opUsingDisposeAsync,
     opReturn, opThrow
   );
 
@@ -231,6 +233,11 @@ type
     PrivateSources: TJSStringList;
     PrivateTargets: TJSStringList;
     IsModule: Boolean;
+    // Specifier модуля, которому принадлежит proto; пусто для script/eval.
+    // Используется dynamic import (referrer) и import.meta.
+    // EN: Specifier of the module owning this proto; empty for script/eval.
+    // EN: Used by dynamic import (referrer) and import.meta.
+    ModuleSpecifier: UnicodeString;
     // Top-level function declarations, которые module instantiation создаёт
     // до evaluation. ProtoIndex указывает в Chunk.Constants.
     // EN: Top-level function declarations created by module instantiation
@@ -387,6 +394,7 @@ begin
     opCallEval: Result := 'call_eval';
     opCallSuper: Result := 'call_super';
     opCallSpread: Result := 'call_spread';
+    opTailCall: Result := 'tail_call';
     opConstruct: Result := 'construct';
     opConstructSpread: Result := 'construct_spread';
     opSaveTryDepth: Result := 'save_try_depth';
@@ -400,6 +408,11 @@ begin
     opAsyncYieldStar: Result := 'async_yield_star';
     opYieldCheckReturn: Result := 'yield_check_return';
     opAwait: Result := 'await';
+    opImport: Result := 'import';
+    opImportMeta: Result := 'import_meta';
+    opUsingCheck: Result := 'using_check';
+    opUsingDispose: Result := 'using_dispose';
+    opUsingDisposeAsync: Result := 'using_dispose_async';
     opReturn: Result := 'return';
     opThrow: Result := 'throw';
   else
@@ -803,6 +816,7 @@ begin
   PrivateSources := TJSStringList.Create;
   PrivateTargets := TJSStringList.Create;
   IsModule := False;
+  ModuleSpecifier := '';
   ModuleFunctionInits := TJSModuleFunctionInitList.Create;
 end;
 

@@ -11,6 +11,8 @@ unit jsengine;
   очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
   на следующей границе; EvaluateModule запускает module graph и возвращает
   completion Promise<namespace> (top-level await входит в контракт);
+  OnModuleImportMeta наполняет стабильный import.meta модуля; JSON-модули
+  парсятся через engine JSON parser;
   RegisterFunction/GetGlobal/SetGlobal и JSON helpers (ParseJSON/
   StringifyJSON/StringifyJSONValue) дают хост-доступ. Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
@@ -25,7 +27,9 @@ unit jsengine;
   libraries; Evaluate/ExecuteFile parse/compile/execute code and release
   pending prototypes on the next boundary; EvaluateModule provides the module
   goal with host loader callbacks and returns a completion Promise<namespace>
-  (top-level await is supported); RegisterFunction/GetGlobal/SetGlobal
+  (top-level await is supported); OnModuleImportMeta populates the module's
+  stable import.meta; JSON modules use the engine JSON parser;
+  RegisterFunction/GetGlobal/SetGlobal
   provide host access. Protect/Unprotect retain host values, CollectGarbage
   triggers manual collection, GC* properties expose stats. Debugger M14/M57 owns
   TJSDebugger: breakpoints, stepping, frames/variables, call/return/throw/
@@ -69,6 +73,10 @@ type
   TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
     const ASpecifier: UnicodeString; var ASource: UnicodeString;
     var AFound: Boolean) of object;
+  TJSModuleImportMetaEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; AMeta: TJSValue) of object;
+  TJSUnhandledRejectionEvent = procedure(AEngine: TJSEngine;
+    const AReason: TJSValue) of object;
   TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
   TJSDebugEvent = procedure(AEngine: TJSEngine;
     AReason: TJSDebugPauseReason) of object;
@@ -130,6 +138,10 @@ type
     FModuleHost: TJSModuleHost;
     FOnModuleResolve: TJSModuleResolveEvent;
     FOnModuleLoad: TJSModuleLoadEvent;
+    FOnModuleImportMeta: TJSModuleImportMetaEvent;
+    FOnUnhandledRejection: TJSUnhandledRejectionEvent;
+    FUnhandledRejectionCount: Int64;
+    procedure PromiseUnhandled(const AReason: TJSValue);
     procedure SetLastError(const AMessage: UnicodeString);
     procedure DebugPauseNotify(AReason: TJSDebugPauseReason);
     function GetDebugEnabled: Boolean;
@@ -299,6 +311,11 @@ type
       write FOnModuleResolve;
     property OnModuleLoad: TJSModuleLoadEvent read FOnModuleLoad
       write FOnModuleLoad;
+    property OnModuleImportMeta: TJSModuleImportMetaEvent
+      read FOnModuleImportMeta write FOnModuleImportMeta;
+    property OnUnhandledRejection: TJSUnhandledRejectionEvent
+      read FOnUnhandledRejection write FOnUnhandledRejection;
+    property UnhandledRejectionCount: Int64 read FUnhandledRejectionCount;
 
     function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
       AArgs: TJSValueList): Int64;
@@ -815,6 +832,9 @@ type
       override;
     function Load(const ASpecifier: UnicodeString;
       out AFound: Boolean): UnicodeString; override;
+    procedure PopulateImportMeta(const ASpecifier: UnicodeString;
+      const AMeta: TJSValue); override;
+    function ParseJSON(const ASource: UnicodeString): TJSValue; override;
   end;
 
 constructor TEngineModuleHost.Create(AEngine: TJSEngine);
@@ -838,6 +858,18 @@ begin
   AFound := False;
   if Assigned(FEngine.FOnModuleLoad) then
     FEngine.FOnModuleLoad(FEngine, ASpecifier, Result, AFound);
+end;
+
+procedure TEngineModuleHost.PopulateImportMeta(
+  const ASpecifier: UnicodeString; const AMeta: TJSValue);
+begin
+  if Assigned(FEngine.FOnModuleImportMeta) then
+    FEngine.FOnModuleImportMeta(FEngine, ASpecifier, AMeta);
+end;
+
+function TEngineModuleHost.ParseJSON(const ASource: UnicodeString): TJSValue;
+begin
+  Result := FEngine.FJson.ParseJSON(ASource);
 end;
 
 constructor TJSEngine.Create;
@@ -880,6 +912,10 @@ begin
   FRegExp.Setup;
   FOnModuleResolve := nil;
   FOnModuleLoad := nil;
+  FOnModuleImportMeta := nil;
+  FOnUnhandledRejection := nil;
+  FUnhandledRejectionCount := 0;
+  FPromise.OnUnhandledRejection := @PromiseUnhandled;
   FModuleHost := TEngineModuleHost.Create(Self);
   FModules := TJSModuleManager.Create(FHeap, FVM, FGlobalEnv, FModuleHost);
   SetupTimerFunctions;
@@ -931,6 +967,17 @@ end;
 // затем управление передаётся хосту. Пока callback активен, DebugPaused=True.
 // EN: Synchronous VM callback: breakpoint condition error goes to LastError, then control is
 // EN: passed to host. While callback is active, DebugPaused=True.
+// Хост-диагностика unhandled rejection: значение валидно только во время
+// callback-а; для хранения используйте Protect.
+// EN: Host unhandled-rejection diagnostic: the value is valid only during the
+// callback; use Protect to retain it.
+procedure TJSEngine.PromiseUnhandled(const AReason: TJSValue);
+begin
+  Inc(FUnhandledRejectionCount);
+  if Assigned(FOnUnhandledRejection) then
+    FOnUnhandledRejection(Self, AReason);
+end;
+
 procedure TJSEngine.DebugPauseNotify(AReason: TJSDebugPauseReason);
 begin
   if FDebugger.LastConditionError <> '' then
@@ -1066,6 +1113,8 @@ begin
     FVM.MarkRoots;
   if FModules <> nil then
     FModules.MarkRoots(AHeap);
+  if FPromise <> nil then
+    FPromise.MarkRoots(AHeap);
   if FFileSystem <> nil then
     FFileSystem.Trace(AHeap);
   MarkDeferredRoots(AHeap);
@@ -1157,6 +1206,8 @@ begin
         Job.Free;
       end;
     end;
+    if FPromise <> nil then
+      FPromise.CheckUnhandledRejections;
   finally
     Dec(FMicrotaskDepth);
   end;

@@ -668,6 +668,8 @@ type
     FSymbolSpecies: TJSValue;
     FSymbolIsConcatSpreadable: TJSValue;
     FSymbolUnscopables: TJSValue;
+    FSymbolDispose: TJSValue;
+    FSymbolAsyncDispose: TJSValue;
     FSymbolPrototype: TJSObject;
     FGlobalSymbols: TJSGlobalSymbolList;
     FMicrotasks: TJSJobList;
@@ -709,6 +711,11 @@ type
       AHasDescription: Boolean = True): TJSValue;
     function SymbolByKey(const AKey: UnicodeString): TJSValue;
     function SymbolFor(const ADescription: UnicodeString): TJSValue;
+    // CanBeHeldWeakly: object или незарегистрированный symbol. Symbol.for
+    // живёт в глобальном реестре и не может быть weak-ключом.
+    // EN: CanBeHeldWeakly: an object or a non-registered symbol. Symbol.for
+    // lives in the global registry and cannot be a weak key.
+    function CanBeHeldWeakly(const AValue: TJSValue): Boolean;
     function GlobalSymbolName(const AValue: TJSValue): UnicodeString;
     procedure EnqueueMicrotask(const ACallback, AThis: TJSValue;
       AArgs: TJSValueList);
@@ -782,6 +789,8 @@ type
     property SymbolSpecies: TJSValue read FSymbolSpecies;
     property SymbolIsConcatSpreadable: TJSValue read FSymbolIsConcatSpreadable;
     property SymbolUnscopables: TJSValue read FSymbolUnscopables;
+    property SymbolDispose: TJSValue read FSymbolDispose;
+    property SymbolAsyncDispose: TJSValue read FSymbolAsyncDispose;
     property SymbolPrototype: TJSObject read FSymbolPrototype
       write FSymbolPrototype;
     property Undefined: TJSValue read FUndefined;
@@ -4053,6 +4062,8 @@ begin
   FSymbolSpecies := nil;
   FSymbolIsConcatSpreadable := nil;
   FSymbolUnscopables := nil;
+  FSymbolDispose := nil;
+  FSymbolAsyncDispose := nil;
   FSymbolPrototype := nil;
   FGlobalSymbols := TJSGlobalSymbolList.Create;
   FMicrotasks := TJSJobList.Create;
@@ -4084,6 +4095,8 @@ begin
   FSymbolSpecies := NewSymbol('Symbol.species');
   FSymbolIsConcatSpreadable := NewSymbol('Symbol.isConcatSpreadable');
   FSymbolUnscopables := NewSymbol('Symbol.unscopables');
+  FSymbolDispose := NewSymbol('Symbol.dispose');
+  FSymbolAsyncDispose := NewSymbol('Symbol.asyncDispose');
 end;
 
 // Уникальный идентификатор private-класса в пределах heap: нужен для
@@ -4333,6 +4346,20 @@ begin
   end;
 end;
 
+function TJSHeap.CanBeHeldWeakly(const AValue: TJSValue): Boolean;
+var
+  I: Integer;
+begin
+  if (AValue = nil) or (not AValue.IsObject and not AValue.IsSymbol) then
+    Exit(False);
+  if AValue.IsObject then
+    Exit(True);
+  for I := 0 to FGlobalSymbols.Count - 1 do
+    if FGlobalSymbols.EntryAt(I).Value = AValue then
+      Exit(False);
+  Result := True;
+end;
+
 function TJSHeap.GlobalSymbolName(const AValue: TJSValue): UnicodeString;
 var
   I: Integer;
@@ -4490,6 +4517,8 @@ begin
   MarkValue(FSymbolSpecies);
   MarkValue(FSymbolIsConcatSpreadable);
   MarkValue(FSymbolUnscopables);
+  MarkValue(FSymbolDispose);
+  MarkValue(FSymbolAsyncDispose);
   MarkValue(FSymbolPrototype);
   for I := 0 to FGlobalSymbols.Count - 1 do
     MarkValue(FGlobalSymbols.EntryAt(I).Value);

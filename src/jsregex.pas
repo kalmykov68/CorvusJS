@@ -190,6 +190,8 @@ type
   private
     FHeap: TJSHeap;
     FGlobal: TJSObject;
+    function SpeciesGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function RegExpConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ExecCallback(const AThis: TJSValue; AArgs: TJSValueList;
@@ -3146,6 +3148,12 @@ begin
     False, True);
 end;
 
+function TRegExpSupport.SpeciesGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
 procedure TRegExpSupport.Setup;
 var
   Proto, Ctor: TJSObject;
@@ -3182,6 +3190,9 @@ begin
   DefineAccessor(Proto, 'flags', @ProtoFlags);
   Fn := FHeap.NewNativeFunction('RegExp', 2, @RegExpConstructor, nil);
   Fn.IsConstructor := True;
+  Fn.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
+    FHeap.NewNativeFunction('get [Symbol.species]', 0,
+      @SpeciesGetter, nil), nil, False, True);
   Fn.DefineDataProperty('prototype', Proto, False, False, False);
   Proto.DefineDataProperty('constructor', Fn, True, False, True);
   Fn.DefineDataProperty('escape',

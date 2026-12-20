@@ -1,13 +1,15 @@
 program modules_test;
 {$mode objfpc}{$H+}
 
-{ modules_test — ES2015 modules MOD-1/MOD-2 + ASY-4 host checks.
+{ modules_test — ES2015 modules MOD-1/MOD-2 + ASY-4/MOD-4 host checks.
   Проверяет named/default/namespace imports, export *, live bindings,
-  цикл импортов, top-level this/var, запрет записи в import и top-level
-  await (resolved/rejected/gated/cycle/GC).
+  цикл импортов, top-level this/var, запрет записи в import, top-level
+  await (resolved/rejected/gated/cycle/GC), dynamic import()/referrer/reject,
+  import.meta identity/host-populate и import attributes/JSON-модули.
   EN: Checks named/default/namespace imports, export *, live bindings,
-  import cycle, top-level this/var rules, import write rejection, and
-  top-level await (resolved/rejected/gated/cycle/GC). }
+  import cycle, top-level this/var rules, import write rejection, top-level
+  await (resolved/rejected/gated/cycle/GC), dynamic import()/referrer/reject,
+  import.meta identity/host population, and import attributes/JSON modules. }
 
 uses
   SysUtils, Classes, jscore, jsengine, jsmodules;
@@ -38,10 +40,15 @@ type
     ErrorValue: TJSValue;
     Settled: Boolean;
     Rejected: Boolean;
+    LastReferrer: UnicodeString;
+    MetaCalls: Integer;
+    MetaSpecifier: UnicodeString;
     procedure Resolve(AEngine: TJSEngine; const ASpecifier,
       AReferrer: UnicodeString; var AResolved: UnicodeString);
     procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
       var ASource: UnicodeString; var AFound: Boolean);
+    procedure ImportMeta(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      AMeta: TJSValue);
     function CaptureFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function CaptureRejected(const AThis: TJSValue; AArgs: TJSValueList;
@@ -96,6 +103,7 @@ end;
 procedure TTestBridge.Resolve(AEngine: TJSEngine; const ASpecifier,
   AReferrer: UnicodeString; var AResolved: UnicodeString);
 begin
+  LastReferrer := AReferrer;
   if ASpecifier = 'alias.js' then
     AResolved := 'a.js'
   else
@@ -106,6 +114,15 @@ procedure TTestBridge.Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
   var ASource: UnicodeString; var AFound: Boolean);
 begin
   ASource := Host.Load(ASpecifier, AFound);
+end;
+
+procedure TTestBridge.ImportMeta(AEngine: TJSEngine;
+  const ASpecifier: UnicodeString; AMeta: TJSValue);
+begin
+  Inc(MetaCalls);
+  MetaSpecifier := ASpecifier;
+  TJSObject(AMeta).DefineDataProperty('url',
+    AEngine.NewString('test:' + ASpecifier), True, True, True);
 end;
 
 // Host-side observer for the module completion Promise. The callback only
@@ -212,6 +229,7 @@ begin
 
     E.OnModuleResolve := @Bridge.Resolve;
     E.OnModuleLoad := @Bridge.Load;
+    E.OnModuleImportMeta := @Bridge.ImportMeta;
 
     V := Bridge.Await(E.EvaluateModule(
       'import {first, second, value, d, x, y} from "b.js";' +
@@ -332,6 +350,263 @@ begin
       'block function is block-scoped: ' + V.AsObject.Get('block').ToString);
 
     Check(E.LastError = '', 'LastError must be empty');
+
+    Host.Add('dyn.js',
+      'export let value = "dynamic";' +
+      'export function getValue(){ return value; }');
+    Host.Add('dyn_gate.js',
+      'await new Promise(function(r){ globalThis.__dynGate = r; });' +
+      'export let gated = "ok";');
+
+    Bridge.LastReferrer := 'sentinel';
+    E.Evaluate('globalThis.__dynP = import("dyn.js");', 'dyn_script.js');
+    Check(Bridge.LastReferrer = '', 'dynamic import script referrer is empty');
+    P := E.GetGlobal('__dynP');
+    Check(P is TJSObject, 'dynamic import returns an object Promise');
+    V := Bridge.Await(P);
+    Check(V.AsObject.Get('value').ToString = 'dynamic',
+      'dynamic import resolves namespace');
+    Check(V.AsObject.Get('getValue').IsObject,
+      'dynamic import exposes exports');
+
+    Host.Add('dyn_order.js',
+      'globalThis.__order.push("module"); export let x = 1;');
+    E.Evaluate('globalThis.__order = [];' +
+      'import("dyn_order.js"); __order.push("after");', 'dyn_order_script.js');
+    Check(E.Evaluate('__order.join(",")', 'dyn_order_check.js').ToString =
+      'after,module', 'dynamic import evaluates in a microtask');
+
+    E.Evaluate(
+      'globalThis.__dynA = null; globalThis.__dynB = null;' +
+      'import("dyn.js").then(function(ns){ __dynA = ns; });' +
+      'import("dyn.js").then(function(ns){ __dynB = ns; });',
+      'dyn_same.js');
+    Check(E.Evaluate(
+      '__dynA === __dynB && __dynA.value === "dynamic"', 'dyn_same_check.js')
+      .ToBoolean, 'dynamic import reuses the namespace');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'export let p = import("dyn.js");', 'dyn_module.js'));
+    Check(Bridge.LastReferrer = 'dyn_module.js',
+      'dynamic import module referrer');
+    V := Bridge.Await(V.AsObject.Get('p'));
+    Check(V.AsObject.Get('value').ToString = 'dynamic',
+      'dynamic import from module resolves namespace');
+
+    Host.Add('dyn_await.js',
+      'let ns = await import("dyn.js"); export let awaited = ns.value;');
+    V := Bridge.Await(E.EvaluateModule(
+      'export * from "dyn_await.js";', 'dyn_await_root.js'));
+    Check(V.AsObject.Get('awaited').ToString = 'dynamic',
+      'top-level await dynamic import');
+
+    E.Evaluate(
+      'globalThis.__dynErr = null;' +
+      'import("missing.js").then(function(){}, function(e){ __dynErr = e; });',
+      'dyn_missing.js');
+    Check(E.Evaluate(
+      '__dynErr !== null && __dynErr.message.indexOf("missing.js") >= 0',
+      'dyn_missing_check.js').ToBoolean,
+      'dynamic import missing module rejects');
+
+    Host.Add('dyn_throw.js', 'throw new Error("dyn boom");');
+    E.Evaluate(
+      'globalThis.__dynErr = null;' +
+      'import("dyn_throw.js").then(function(){}, function(e){ __dynErr = e; });',
+      'dyn_throw_check.js');
+    Check(E.Evaluate(
+      '__dynErr !== null && __dynErr.message.indexOf("dyn boom") >= 0',
+      'dyn_throw_result.js').ToBoolean,
+      'dynamic import evaluation throw rejects');
+
+    Host.Add('dyn_syntax.js', 'export let = ;');
+    E.Evaluate(
+      'globalThis.__dynErr = null;' +
+      'import("dyn_syntax.js").then(function(){}, function(e){ __dynErr = e; });',
+      'dyn_syntax_check.js');
+    Check(E.Evaluate(
+      '__dynErr !== null && __dynErr.name === "SyntaxError"',
+      'dyn_syntax_result.js').ToBoolean,
+      'dynamic import parse failure rejects with SyntaxError');
+
+    Host.Add('dyn_link.js',
+      'import {missing} from "dyn.js"; export let x = 1;');
+    E.Evaluate(
+      'globalThis.__dynErr = null;' +
+      'import("dyn_link.js").then(function(){}, function(e){ __dynErr = e; });',
+      'dyn_link_check.js');
+    Check(E.Evaluate('__dynErr !== null', 'dyn_link_result.js').ToBoolean,
+      'dynamic import link failure rejects');
+
+    Host.Add('data.json', '{"a":1,"b":[true,null,"x"]}');
+    V := Bridge.Await(E.EvaluateModule(
+      'import data from "data.json" with { type: "json" };' +
+      'export let jsonA = data.a;' +
+      'export let jsonB = data.b[2];' +
+      'export let jsonNull = data.b[1] === null;' +
+      'export let jsonKeys = Object.keys(data).join(",");',
+      'json_root.js'));
+    Check(V.AsObject.Get('jsonA').NumberValue = 1, 'JSON default import');
+    Check(V.AsObject.Get('jsonB').ToString = 'x', 'JSON array value');
+    Check(V.AsObject.Get('jsonNull').ToBoolean, 'JSON null value');
+    Check(V.AsObject.Get('jsonKeys').ToString = 'a,b', 'JSON object keys');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'import * as jsonNs from "data.json" with { type: "json" };' +
+      'export let jsonDefault = jsonNs.default.a;' +
+      'export let jsonNsKeys = Object.keys(jsonNs).join(",");',
+      'json_ns_root.js'));
+    Check(V.AsObject.Get('jsonDefault').NumberValue = 1,
+      'JSON namespace default');
+    Check(V.AsObject.Get('jsonNsKeys').ToString = 'default',
+      'JSON namespace only default');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'export { default as data } from "data.json" with { type: "json" };',
+      'json_reexport.js'));
+    Check(V.AsObject.Get('data').AsObject.Get('a').NumberValue = 1,
+      'JSON re-export');
+
+    V := Bridge.Await(E.EvaluateModule(
+      'export let p = import("data.json", { with: { type: "json" } });',
+      'json_dynamic_root.js'));
+    V := Bridge.Await(V.AsObject.Get('p'));
+    Check(V.AsObject.Get('default').AsObject.Get('a').NumberValue = 1,
+      'dynamic JSON import');
+
+    Host.Add('bad.json', '{"x": }');
+    E.Evaluate('globalThis.__jsonErr = null;' +
+      'import("bad.json", { with: { type: "json" } })' +
+      '.then(function(){}, function(e){ __jsonErr = e; });', 'json_bad.js');
+    Check(E.Evaluate('__jsonErr !== null && __jsonErr.name === "SyntaxError"',
+      'json_bad_check.js').ToBoolean, 'invalid JSON rejects with SyntaxError');
+
+    E.Evaluate('globalThis.__jsonErr = null;' +
+      'import("data.json", { with: { type: "text" } })' +
+      '.then(function(){}, function(e){ __jsonErr = e; });', 'json_type.js');
+    Check(E.Evaluate('__jsonErr !== null && __jsonErr.name === "TypeError"',
+      'json_type_check.js').ToBoolean, 'unknown dynamic module type rejects');
+
+    E.Evaluate('globalThis.__jsonErr = null;' +
+      'import("data.json", "x")' +
+      '.then(function(){}, function(e){ __jsonErr = e; });', 'json_opts.js');
+    Check(E.Evaluate('__jsonErr !== null && __jsonErr.name === "TypeError"',
+      'json_opts_check.js').ToBoolean, 'non-object import options reject');
+
+    Raised := False;
+    try
+      E.EvaluateModule(
+        'import data from "data.json" with { type: "text" };' +
+        'export let x = data;', 'json_bad_type_static.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'unknown static module type is rejected');
+
+    Raised := False;
+    try
+      E.EvaluateModule(
+        'import data from "data.json" with { foo: "bar" };' +
+        'export let x = data;', 'json_bad_attr_static.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'unknown static import attribute is rejected');
+
+    Raised := False;
+    try
+      E.EvaluateModule(
+        'import data from "bad.json" with { type: "json" };' +
+        'export let x = data;', 'json_bad_static.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'invalid static JSON import throws');
+
+    Host.Add('using_mod.js',
+      'globalThis.__usingLog = [];' +
+      'using a = { [Symbol.dispose]: function(){ __usingLog.push("a"); } };' +
+      'using b = { [Symbol.dispose]: function(){ __usingLog.push("b"); } };' +
+      '__usingLog.push("body");' +
+      'export let usingOk = 1;');
+    V := Bridge.Await(E.EvaluateModule(
+      'export * from "using_mod.js";', 'using_mod_root.js'));
+    Check(V.AsObject.Get('usingOk').NumberValue = 1, 'module using export');
+    Check(E.GetGlobal('__usingLog').ToString = 'body,b,a',
+      'module using disposes at end');
+
+    Host.Add('using_async_mod.js',
+      'globalThis.__usingAsyncLog = [];' +
+      'await using a = { [Symbol.asyncDispose]: async function(){' +
+      '  await Promise.resolve(); __usingAsyncLog.push("a"); } };' +
+      '__usingAsyncLog.push("body");' +
+      'export let usingAsyncOk = 2;');
+    V := Bridge.Await(E.EvaluateModule(
+      'export * from "using_async_mod.js";', 'using_async_mod_root.js'));
+    Check(V.AsObject.Get('usingAsyncOk').NumberValue = 2,
+      'module await using export');
+    Check(E.GetGlobal('__usingAsyncLog').ToString = 'body,a',
+      'module await using disposes asynchronously');
+
+    Host.Add('meta.js',
+      'export let m1 = import.meta;' +
+      'export let m2 = import.meta;' +
+      'export function getMeta(){ return import.meta; }' +
+      'export let nestedSame = getMeta() === import.meta;' +
+      'export let url = import.meta.url;' +
+      'export let protoNull = Object.getPrototypeOf(import.meta) === null;' +
+      'export let extensible = Object.isExtensible(import.meta);' +
+      'export class MetaHolder {' +
+      '  field = import.meta;' +
+      '  static field = import.meta;' +
+      '  static { this.block = import.meta; }' +
+      '}' +
+      'export let fieldSame = new MetaHolder().field === import.meta;' +
+      'export let staticSame = MetaHolder.field === import.meta;' +
+      'export let blockSame = MetaHolder.block === import.meta;');
+    V := Bridge.Await(E.EvaluateModule(
+      'export * from "meta.js";', 'meta_root.js'));
+    Check(V.AsObject.Get('m1') = V.AsObject.Get('m2'),
+      'import.meta identity is stable');
+    Check(V.AsObject.Get('nestedSame').ToBoolean,
+      'import.meta is stable inside functions');
+    Check(V.AsObject.Get('url').ToString = 'test:meta.js',
+      'host populates import.meta');
+    Check(V.AsObject.Get('protoNull').ToBoolean,
+      'import.meta has null prototype');
+    Check(V.AsObject.Get('extensible').ToBoolean,
+      'import.meta is extensible');
+    Check(V.AsObject.Get('fieldSame').ToBoolean,
+      'import.meta is stable in class fields');
+    Check(V.AsObject.Get('staticSame').ToBoolean,
+      'import.meta is stable in static fields');
+    Check(V.AsObject.Get('blockSame').ToBoolean,
+      'import.meta is stable in static blocks');
+    Check((Bridge.MetaCalls = 1) and (Bridge.MetaSpecifier = 'meta.js'),
+      'import.meta host hook is called once per module');
+
+    E.Evaluate('globalThis.__dynGate = null;' +
+      'globalThis.__dynGateP = import("dyn_gate.js");', 'dyn_gate_pre.js');
+    Check(E.Evaluate('typeof __dynGate === "function"', 'dyn_gate_check.js')
+      .ToBoolean, 'dynamic import starts gated module');
+    E.CollectGarbage;
+    E.Evaluate('__dynGate("go");', 'dyn_gate_resolve.js');
+    P := E.GetGlobal('__dynGateP');
+    V := Bridge.Await(P);
+    Check(V.AsObject.Get('gated').ToString = 'ok',
+      'dynamic import survives GC while gated');
+
+    Raised := False;
+    try
+      E.Evaluate('import.meta;', 'meta_script.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'import.meta is rejected in script goal');
 
     Raised := False;
     try

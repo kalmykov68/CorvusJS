@@ -1,0 +1,10 @@
+scope body,b,a
+multi body,b,a
+return ret x
+throw boom q
+suppressed true dispose body
+nested A true B body
+empty ok
+bad true
+loop body0,i0,body1,i1
+script object

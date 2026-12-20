@@ -77,3 +77,17 @@ print("tags", Object.prototype.toString.call(new WeakMap()),
   Object.prototype.toString.call(new WeakSet()));
 print("weakctorbad", badWeak(function () { new WeakMap([1]); }),
   badWeak(function () { new WeakSet([1]); }));
+var symKey = Symbol("wk");
+var symOther = Symbol("wk");
+var wmSym = new WeakMap();
+print("weakmapsymset", wmSym.set(symKey, 1) === wmSym,
+  wmSym.get(symKey), wmSym.has(symKey), wmSym.has(symOther));
+print("weakmapsymdelete", wmSym.delete(symKey), wmSym.has(symKey));
+var wsSym = new WeakSet();
+print("weaksetsymadd", wsSym.add(symKey) === wsSym, wsSym.has(symKey),
+  wsSym.has(symOther), wsSym.delete(symKey), wsSym.has(symKey));
+var wmSymCtor = new WeakMap([[symKey, 3]]);
+var wsSymCtor = new WeakSet([symKey]);
+print("weakmapsymctor", wmSymCtor.get(symKey), wsSymCtor.has(symKey));
+print("weakregistered", badWeak(function () { wm2.set(Symbol.for("r"), 1); }),
+  badWeak(function () { ws2.add(Symbol.for("r")); }));

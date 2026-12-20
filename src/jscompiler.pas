@@ -4,7 +4,11 @@ unit jscompiler;
 { jscompiler — компилятор AST в байт-код. / Compiler from AST to bytecode.
   Назначение: обход TJSProgram/TJSNode и генерация TJSFunctionProto для VM;
   module goal пропускает top-level lexical scope, экспортирует function-init
-  metadata и поддерживает block function hoisting.
+  metadata, поддерживает block function hoisting и компилирует dynamic
+  `import()`/`import.meta` в opImport/opImportMeta с module specifier-ом и
+  options для import attributes.
+  EN: the module goal also compiles dynamic `import()`/`import.meta` into
+  opImport/opImportMeta with the owning module specifier.
   EN: Purpose: walks TJSProgram/TJSNode and generates TJSFunctionProto for the
   VM; the module goal skips the top-level lexical scope, records function-init
   metadata, and handles block function hoisting.
@@ -103,6 +107,7 @@ type
     FSourceName: UnicodeString;
     FLoops: TList;
     FFinallyStack: TList;
+    FCurrentFinallyErrorName: UnicodeString;
     FLabelStack: TStringList;
     FTempCounter: Integer;
     FClassKeyCounter: Integer;
@@ -139,6 +144,12 @@ type
     procedure EmitVarDeclarations(ABody: TJSNodeList);
     procedure EmitFunctionHoists(ABody: TJSNodeList);
     procedure CompileStatements(ABody: TJSNodeList);
+    procedure CompileStatementsFrom(ABody: TJSNodeList; AStart: Integer);
+    procedure CompileUsingStatement(ABody: TJSNodeList; AIndex: Integer);
+    procedure CompileUsingDecl(ABody: TJSNodeList; AIndex, ADeclIndex: Integer);
+    procedure CompileUsingTry(ABody: TJSNodeList; const AHiddenName: UnicodeString;
+      AIsAwait: Boolean);
+    procedure CompileUsingDispose(ANode: TJSUsingDisposeStatement);
     procedure CompileStatement(ANode: TJSNode);
     procedure CompileExportDeclaration(ANode: TJSExportDeclaration);
     procedure CollectLexicalDecls(ABody: TJSNodeList; ANames: TJSNameList);
@@ -159,6 +170,8 @@ type
     procedure CompileLogicalAssignment(ANode: TJSAssignmentExpression);
     procedure CompileUpdate(ANode: TJSUpdateExpression);
     procedure CompileCall(ANode: TJSCallExpression);
+    function IsTailCallCandidate(ANode: TJSNode): Boolean;
+    procedure CompileTailCall(ANode: TJSCallExpression);
     procedure CompileNew(ANode: TJSNewExpression);
     procedure CompileMemberGet(ANode: TJSMemberExpression);
     procedure CompileChainValue(ANode: TJSNode);
@@ -342,6 +355,7 @@ begin
   FSourceName := ASourceName;
   FLoops := TList.Create;
   FFinallyStack := TList.Create;
+  FCurrentFinallyErrorName := '';
   FLabelStack := TStringList.Create;
   FTempCounter := 0;
   FClassKeyCounter := 0;
@@ -1477,6 +1491,8 @@ var
 begin
   FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
   FProto.IsModule := FIsModule;
+  if FIsModule then
+    FProto.ModuleSpecifier := FSourceName;
   if FIsModule and AProgram.HasTopLevelAwait then
     FProto.IsAsync := True;
   FProto.HasDynamicScope := Self.ListHasDynamicScope(AProgram.Body);
@@ -1552,6 +1568,8 @@ begin
     C.FProto.IsArrow := AFunction.IsArrow;
     C.FProto.IsGenerator := AFunction.IsGenerator;
     C.FProto.IsAsync := AFunction.IsAsync;
+    if FProto <> nil then
+      C.FProto.ModuleSpecifier := FProto.ModuleSpecifier;
     C.FProto.HasComplexParams := not Simple;
     C.FProto.HasDynamicScope :=
       C.ListHasDynamicScope(AFunction.Params) or
@@ -1660,10 +1678,145 @@ end;
 
 procedure TJSCompiler.CompileStatements(ABody: TJSNodeList);
 var
+  I, J: Integer;
+  N: TJSNode;
+  D: TJSVariableDeclarator;
+begin
+  // Hidden disposer vars живут в текущем block env и доступны finalizer-у.
+  // EN: Hidden disposer vars live in the current block env and are visible to
+  // the finalizer.
+  for I := 0 to ABody.Count - 1 do
+  begin
+    N := ABody.NodeAt(I);
+    if (N.Kind = nkVarStatement) and TJSVariableStatement(N).IsUsing then
+      for J := 0 to TJSVariableStatement(N).Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(TJSVariableStatement(N).Declarations.NodeAt(J));
+        if D.HiddenName = '' then
+        begin
+          Inc(FTempCounter);
+          D.HiddenName := UnicodeString('$using') +
+            UnicodeString(IntToStr(FTempCounter));
+          Emit(opDeclareVar, AddName(D.HiddenName));
+        end;
+      end;
+  end;
+  Self.CompileStatementsFrom(ABody, 0);
+end;
+
+procedure TJSCompiler.CompileStatementsFrom(ABody: TJSNodeList;
+  AStart: Integer);
+var
   I: Integer;
 begin
-  for I := 0 to ABody.Count - 1 do
+  I := AStart;
+  while I < ABody.Count do
+  begin
+    if (ABody.NodeAt(I).Kind = nkVarStatement) and
+      TJSVariableStatement(ABody.NodeAt(I)).IsUsing then
+    begin
+      Self.CompileUsingStatement(ABody, I);
+      Exit;
+    end;
     Self.CompileStatement(ABody.NodeAt(I));
+    Inc(I);
+  end;
+end;
+
+procedure TJSCompiler.CompileUsingTry(ABody: TJSNodeList;
+  const AHiddenName: UnicodeString; AIsAwait: Boolean);
+var
+  Block, FinBlock: TJSBlockStatement;
+  TryNode: TJSTryStatement;
+  DisposeNode: TJSUsingDisposeStatement;
+begin
+  Block := TJSBlockStatement.Create(0, 0);
+  Block.NoLexicalScope := True;
+  Block.Body := ABody;
+  FinBlock := TJSBlockStatement.Create(0, 0);
+  FinBlock.NoLexicalScope := True;
+  FinBlock.Body := TJSNodeList.Create;
+  DisposeNode := TJSUsingDisposeStatement.Create(0, 0, AHiddenName, AIsAwait);
+  FinBlock.Body.AddNode(DisposeNode);
+  TryNode := TJSTryStatement.Create(0, 0, Block);
+  TryNode.FinallyBlock := FinBlock;
+  try
+    Self.CompileTry(TryNode);
+  finally
+    TryNode.Block := nil;
+    TryNode.FinallyBlock := nil;
+    TryNode.Free;
+    Block.Free;
+    FinBlock.Free;
+    DisposeNode.Free;
+  end;
+end;
+
+procedure TJSCompiler.CompileUsingDispose(ANode: TJSUsingDisposeStatement);
+begin
+  if FCurrentFinallyErrorName <> '' then
+    Emit(opLoadName, AddName(FCurrentFinallyErrorName))
+  else
+    Emit(opLoadUndefined);
+  Emit(opLoadName, AddName(ANode.HiddenName));
+  if ANode.IsAwait then
+  begin
+    Emit(opUsingDisposeAsync);
+    Emit(opAwait);
+  end
+  else
+    Emit(opUsingDispose);
+end;
+
+procedure TJSCompiler.CompileUsingDecl(ABody: TJSNodeList;
+  AIndex, ADeclIndex: Integer);
+var
+  U: TJSVariableStatement;
+  Decl: TJSVariableDeclarator;
+  SynthU: TJSVariableStatement;
+  Rest: TJSNodeList;
+  I: Integer;
+begin
+  U := TJSVariableStatement(ABody.NodeAt(AIndex));
+  Decl := TJSVariableDeclarator(U.Declarations.NodeAt(ADeclIndex));
+  if Decl.Target <> nil then
+    raise EJSCompileError.Create('using destructuring is not supported',
+      Decl.Line, Decl.Column);
+  if Decl.Init = nil then
+    raise EJSCompileError.Create('using declaration requires an initializer',
+      Decl.Line, Decl.Column);
+  Self.CompileExpression(Decl.Init);
+  Emit(opDup);
+  Emit(opUsingCheck);
+  Emit(opDup);
+  Emit(opStoreName, AddName(Decl.HiddenName));
+  Emit(opInitializeName, AddName(Decl.Name));
+
+  Rest := TJSNodeList.Create;
+  SynthU := nil;
+  try
+    if ADeclIndex + 1 < U.Declarations.Count then
+    begin
+      SynthU := TJSVariableStatement.Create(U.Line, U.Column);
+      SynthU.DeclarationKind := dkConst;
+      SynthU.IsUsing := True;
+      SynthU.IsAwaitUsing := U.IsAwaitUsing;
+      for I := ADeclIndex + 1 to U.Declarations.Count - 1 do
+        SynthU.Declarations.AddNode(U.Declarations.NodeAt(I));
+      Rest.AddNode(SynthU);
+    end;
+    for I := AIndex + 1 to ABody.Count - 1 do
+      Rest.AddNode(ABody.NodeAt(I));
+    Self.CompileUsingTry(Rest, Decl.HiddenName, U.IsAwaitUsing);
+  finally
+    SynthU.Free;
+  end;
+end;
+
+procedure TJSCompiler.CompileUsingStatement(ABody: TJSNodeList;
+  AIndex: Integer);
+begin
+  Self.CompileUsingDecl(ABody, AIndex, 0);
 end;
 
 // Собирает только direct lexical declarations текущего блока; вложенные
@@ -1808,6 +1961,11 @@ begin
   case ANode.Kind of
     nkBlock:
       begin
+        if TJSBlockStatement(ANode).NoLexicalScope then
+        begin
+          Self.CompileStatements(TJSBlockStatement(ANode).Body);
+          Exit;
+        end;
         UsedScope := BeginLexicalScope(TJSBlockStatement(ANode).Body);
         if FIsModule and (not UsedScope) and
           HasDirectFunctions(TJSBlockStatement(ANode).Body) then
@@ -1821,10 +1979,16 @@ begin
         Self.CompileStatements(TJSBlockStatement(ANode).Body);
         EndLexicalScope(UsedScope);
       end;
+    nkUsingDispose:
+      Self.CompileUsingDispose(TJSUsingDisposeStatement(ANode));
     nkClass:
       Self.CompileClassNode(TJSClassNode(ANode), True);
     nkVarStatement:
       begin
+        if TJSVariableStatement(ANode).IsUsing then
+          raise EJSCompileError.Create(
+            'using declaration must be in a statement list/block',
+            ANode.Line, ANode.Column);
         if TJSVariableStatement(ANode).DeclarationKind in [dkLet, dkConst] then
           Self.CompileLexicalStatement(TJSVariableStatement(ANode))
         else
@@ -1931,14 +2095,21 @@ begin
             HasIter := True;
         if (FFinallyStack.Count = 0) and (not HasIter) then
         begin
-          if TJSReturnStatement(ANode).Argument <> nil then
-            Self.CompileExpression(TJSReturnStatement(ANode).Argument)
+          if FProto.IsStrict and
+            IsTailCallCandidate(TJSReturnStatement(ANode).Argument) then
+            Self.CompileTailCall(TJSCallExpression(
+              TJSReturnStatement(ANode).Argument))
           else
-            Emit(opLoadUndefined);
-          SavedDepth := FScopeDepth;
-          Self.EmitPopScopes(0);
-          Emit(opReturn);
-          FScopeDepth := SavedDepth;
+          begin
+            if TJSReturnStatement(ANode).Argument <> nil then
+              Self.CompileExpression(TJSReturnStatement(ANode).Argument)
+            else
+              Emit(opLoadUndefined);
+            SavedDepth := FScopeDepth;
+            Self.EmitPopScopes(0);
+            Emit(opReturn);
+            FScopeDepth := SavedDepth;
+          end;
         end
         else
         begin
@@ -2342,6 +2513,17 @@ begin
         ANode.Line, ANode.Column);
     nkNewTarget:
       Emit(opLoadNewTarget);
+    nkImportExpression:
+      begin
+        Self.CompileExpression(TJSImportExpression(ANode).Source);
+        if TJSImportExpression(ANode).Options <> nil then
+          Self.CompileExpression(TJSImportExpression(ANode).Options)
+        else
+          Emit(opLoadUndefined);
+        Emit(opImport);
+      end;
+    nkImportMeta:
+      Emit(opImportMeta);
     nkLiteral:
       begin
         Lit := TJSLiteral(ANode);
@@ -3536,6 +3718,63 @@ begin
   end;
 end;
 
+function TJSCompiler.IsTailCallCandidate(ANode: TJSNode): Boolean;
+var
+  C: TJSCallExpression;
+begin
+  Result := False;
+  if (ANode = nil) or (ANode.Kind <> nkCall) then
+    Exit;
+  C := TJSCallExpression(ANode);
+  if JSHasOptionalChain(C) or ArgsHaveSpread(C.Arguments) then
+    Exit;
+  if (C.Callee <> nil) and
+    ((C.Callee.Kind = nkSuper) or
+     ((C.Callee.Kind = nkMember) and
+      (TJSMemberExpression(C.Callee).ObjectExpr.Kind = nkSuper))) then
+    Exit;
+  if (C.Callee <> nil) and (C.Callee.Kind = nkIdentifier) and
+    (TJSIdentifier(C.Callee).Name = 'eval') then
+    Exit;
+  Result := True;
+end;
+
+procedure TJSCompiler.CompileTailCall(ANode: TJSCallExpression);
+var
+  ArgCount: Integer;
+  Name: UnicodeString;
+begin
+  if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkMember) then
+  begin
+    if TJSMemberExpression(ANode.Callee).Computed then
+    begin
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
+      Emit(opDup);
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).PropertyExpr);
+      Emit(opGetPropDyn);
+    end
+    else
+    begin
+      Name := TJSIdentifier(TJSMemberExpression(ANode.Callee).PropertyExpr).Name;
+      Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
+      Emit(opDup);
+      if (Length(Name) > 0) and (Name[1] = '#') then
+        Emit(opPrivateGet, AddName(PrivateTarget(Name, ANode.Line,
+          ANode.Column)))
+      else
+        Emit(opGetProp, AddName(Name));
+    end;
+  end
+  else
+  begin
+    Emit(opLoadUndefined);
+    Self.CompileExpression(ANode.Callee);
+  end;
+  ArgCount := ANode.Arguments.Count;
+  Self.CompileArguments(ANode.Arguments);
+  Emit(opTailCall, ArgCount);
+end;
+
 procedure TJSCompiler.CompileNew(ANode: TJSNewExpression);
 var
   ArgCount: Integer;
@@ -4059,6 +4298,7 @@ begin
     FinallyStart := Here;
     if JmpNormal >= 0 then
       Patch(JmpNormal, FinallyStart);
+    FCurrentFinallyErrorName := '';
     Self.CompileStatement(ANode.FinallyBlock);
     JmpOver := Self.EmitJump(opJump);
     HandlerStart := Here;
@@ -4166,14 +4406,20 @@ end;
 // EN: the stored value.
 procedure TJSCompiler.CompileFinallyRethrow(ABody: TJSNode);
 var
-  Hidden: UnicodeString;
+  Hidden, Saved: UnicodeString;
 begin
   Inc(FTempCounter);
   Hidden := UnicodeString('$exc') + UnicodeString(IntToStr(FTempCounter));
   Emit(opDeclareVar, AddName(Hidden));
   Emit(opStoreName, AddName(Hidden));
   Emit(opPop);
-  Self.CompileStatement(ABody);
+  Saved := FCurrentFinallyErrorName;
+  FCurrentFinallyErrorName := Hidden;
+  try
+    Self.CompileStatement(ABody);
+  finally
+    FCurrentFinallyErrorName := Saved;
+  end;
   Emit(opLoadName, AddName(Hidden));
   Emit(opThrow);
 end;
@@ -4568,6 +4814,8 @@ begin
     CopyPrivateState(C);
     C.FProto := TJSFunctionProto.Create('$fields', 0, True);
     C.FProto.SourceName := FSourceName;
+    if FProto <> nil then
+      C.FProto.ModuleSpecifier := FProto.ModuleSpecifier;
     C.FProto.IsMethod := True;
     C.FArgumentsOwner := C.FProto;
     if ClassHasPrivate(ANode, False) then
@@ -4631,6 +4879,8 @@ begin
     CopyPrivateState(C);
     C.FProto := TJSFunctionProto.Create('$static', 0, True);
     C.FProto.SourceName := FSourceName;
+    if FProto <> nil then
+      C.FProto.ModuleSpecifier := FProto.ModuleSpecifier;
     C.FProto.IsMethod := True;
     C.FArgumentsOwner := C.FProto;
     C.EmitPrologue(AElement.BodyBlock.Body);

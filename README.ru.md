@@ -27,7 +27,9 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   async generators (`async function*`, async `yield`/`yield*`), ES2015-модули
   (`import`/`export`, live bindings, loader callbacks, top-level await с
   Promise<namespace>), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
-  `queueMicrotask` (capabilities, `all/race`, species-aware `then`), `Reflect`,
+  `queueMicrotask` (capabilities, `all/race`, species-aware `then`,
+  unhandled-rejection диагностика, async iterator helpers, `using`/`await using`,
+  `SuppressedError`, proper tail calls в strict mode), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
   логические присваивания `||=`/`&&=`/`??=`, numeric separators,
@@ -35,7 +37,7 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers, `String.fromCodePoint`, `RegExp.escape`,
+  `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`, `RegExp.escape`,
   `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
   finally/allSettled/any/withResolvers/try, Set methods, RegExp
   `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
@@ -44,9 +46,11 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `MemoryLimit` (приблизительный лимит JS-heap).
 - JSON helpers для хоста: `ParseJSON`, `StringifyJSON` (`UnicodeString`) и
   `StringifyJSONValue` (`TJSValue`) с `toJSON`, проверкой циклов и `LastError`.
-- Пока нет `import()`/`import.meta`, typed arrays, `Proxy`, `BigInt`, `Intl`,
+- Dynamic `import()`/`import.meta`, import attributes/JSON-модули и
+  host-заполняемый module metadata.
+- Пока нет typed arrays, `Proxy`, `BigInt`, `Intl`,
   `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  worker-потоков и символов в качестве weak-ключей. Unicode RegExp
+  worker-потоков. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties);
   continuation-матчер может переполнять стек на очень длинных строках.
   Переработка R-1 требует анализа вариантов и выбора быстродействующей правки

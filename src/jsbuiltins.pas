@@ -403,8 +403,20 @@ function TJSBuiltins.ArrayConstructor(const AThis: TJSValue;
 var
   Arr: TJSArray;
   I: Integer;
+  ProtoVal: TJSValue;
+  Proto: TJSObject;
 begin
-  Arr := FHeap.NewArray(FHeap.ArrayPrototype);
+  // Array subclass: NewTarget.prototype выбирает прототип создаваемого array.
+  // EN: Array subclass: NewTarget.prototype selects the created array prototype.
+  Proto := FHeap.ArrayPrototype;
+  if FHeap.NativeConstructing and
+    (FHeap.NativeNewTarget is TJSFunction) then
+  begin
+    ProtoVal := TJSFunction(FHeap.NativeNewTarget).Get('prototype');
+    if ProtoVal.IsObject then
+      Proto := TJSObject(ProtoVal);
+  end;
+  Arr := FHeap.NewArray(Proto);
   if (AArgs.Count = 1) and AArgs.ValueAt(0).IsNumber then
     Arr.SetLengthValue(AArgs.ValueAt(0))
   else

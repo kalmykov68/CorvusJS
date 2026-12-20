@@ -27,3 +27,8 @@ weaksetadd true true
 weakerrors undefined false false true false true false
 tags [object WeakMap] [object WeakSet]
 weakctorbad true true
+weakmapsymset true 1 true false
+weakmapsymdelete true false
+weaksetsymadd true true false true false
+weakmapsymctor 3 true
+weakregistered true true

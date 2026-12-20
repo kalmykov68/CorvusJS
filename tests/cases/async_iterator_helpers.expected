@@ -1,0 +1,15 @@
+map 2,4,6
+filter 2,3
+take 1,2
+drop 3,4
+flatMap 1,11,2,12
+forEach 6
+some true
+every true
+find 2
+reduce 6
+asyncCallback 2,3
+generator 2,3
+takeValue 1
+takeClosed true
+error bad

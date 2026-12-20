@@ -29,13 +29,24 @@
   (включая tagged templates и
   `strings.raw`), well-known символы (`toPrimitive`, `toStringTag`,
   `hasInstance`, `match/replace/search/split`, `species`, ...);
+- `Symbol.species`-маршрутизация Array/Promise/RegExp (Array-subclass,
+  custom/null/invalid species, species-aware `then`);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak-ключи чистятся GC; конструктор
   вызывает `set`/`add` и закрывает итератор при их ошибке; `WeakMap/WeakSet
   get/has/delete` для не-объектов дают `undefined`/`false`, а `set/add`
-  требуют объект);
+  требуют объект или незарегистрированный symbol; `Symbol.for` нельзя
+  weak-ключом);
 - `Promise`/`queueMicrotask` (then/catch, `resolve/reject/all/race`,
   thenable-ассимиляция; `all/race` закрывают итератор при ошибке
   `constructor.resolve`/`then`);
+- proper tail calls в strict mode для прямого `return call(...)`;
+- `using`/`await using` с `Symbol.dispose`/`Symbol.asyncDispose`, reverse-order
+  disposal и `SuppressedError`;
+- `AsyncIterator` и async iterator helpers (`map/filter/take/drop/flatMap`,
+  `toArray/forEach/some/every/find/reduce`, `AsyncIterator.from`);
+- unhandled-rejection диагностика: `OnUnhandledRejection` и
+  `UnhandledRejectionCount`, отчёт после drain микрозадач; reason валиден
+  только во время callback-а (`Protect` для хранения);
 - `Object.setPrototypeOf`/`Reflect.setPrototypeOf` отклоняют циклическую
   prototype-цепочку (`TypeError`);
 - `Reflect` (`get/set/has/ownKeys/defineProperty/apply/construct` и др.);
@@ -59,11 +70,14 @@
   inline modifiers и Symbol dispatch;
 - top-level await в ES2015-модулях (ASY-4): module evaluation возвращает
   Promise<namespace>, продолжение — через микрозадачи/`ProcessDeferred`;
+- dynamic `import()` и `import.meta` (MOD-4): Promise<namespace>, referrer,
+  rejected Promise на load/link/eval-ошибках и host-заполняемый metadata;
+- import attributes/JSON-модули (MOD-5): `with { type: "json" }`, dynamic
+  options и default-export JSON-значения;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
 
-Пока **не реализованы**: `import()`/`import.meta`, typed arrays, `Proxy`,
-`BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`/
-`FinalizationRegistry` и worker-потоки. ES2015-модули (`import`/`export`)
+Пока **не реализованы**: typed arrays, `Proxy`, `BigInt`, `Intl`,
+`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry` и worker-потоки. ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`.
 
@@ -179,21 +193,37 @@ type
   TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
     const ASpecifier: UnicodeString; var ASource: UnicodeString;
     var AFound: Boolean) of object;
+  TJSModuleImportMetaEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; AMeta: TJSValue) of object;
 
 property OnModuleResolve: TJSModuleResolveEvent;
 property OnModuleLoad: TJSModuleLoadEvent;
+property OnModuleImportMeta: TJSModuleImportMetaEvent;
 ```
 
 - `EvaluateModule` разбирает `ASource` в module goal и запускает evaluation;
   возвращает **Promise** (JS-объект), который fulfills-ится namespace-ом
   корневого модуля. Promise возвращается и для синхронного графа; повторный
   вызов с тем же specifier возвращает тот же Promise из per-engine кэша.
-- `import`/`export` (default, named, namespace, `export *`, re-export) и
-  top-level `await` поддерживаются; `import()`/`import.meta` пока не входят.
+- `import`/`export` (default, named, namespace, `export *`, re-export),
+  `import()`, `import.meta`, import attributes/JSON-модули и top-level `await`
+  поддерживаются.
+- JSON-модули: `import data from "./x.json" with { type: "json" };`
+  (и `export ... from`); dynamic форма —
+  `import("./x.json", { with: { type: "json" } })`. Поддерживается только
+  `json`; JSON-значение доступно как `default`, namespace кэшируется.
+- `import(specifier)` сразу возвращает Promise<namespace>; `specifier`
+  вычисляется через ToString. Загрузка/evaluation идут в микрозадаче, поэтому
+  текущий script/module завершает синхронную часть раньше импортированного
+  модуля. Referrer — specifier текущего модуля или `''` для script/eval.
+  Ошибки resolve/load/link/eval приходят rejection-ом, а не синхронным throw. `import.meta` доступен только в module goal; это стабильный
+  null-prototype объект модуля.
 - Импорты загружаются только через host-события. `OnModuleResolve` задаёт
   канонический specifier (по умолчанию — исходный), `OnModuleLoad` возвращает
   исходник и `AFound`; путь и sandbox-политика — ответственность хоста.
-  Без `OnModuleLoad` импорт завершается `EJSThrow`.
+  `OnModuleImportMeta` вызывается один раз для модуля и может наполнить
+  `import.meta`. Без `OnModuleLoad` статический импорт завершается `EJSThrow`,
+  а dynamic import — rejected Promise.
 - Top-level `var` и функции модуля не становятся свойствами глобального
   объекта; `this` на верхнем уровне — `undefined`. Import bindings live и
   неизменяемы: запись в них даёт `TypeError`.
@@ -1583,15 +1613,17 @@ symlink-проверка не реализована. Глобальных `requ
   расширенные/сокращённые non-ES5 ISO-формы.
 - `WeakMap`/`WeakSet` используют упрощённую ephemeron-семантику: значения
   `WeakMap` удерживаются, пока жива сама коллекция, а не только ключ.
+  Незарегистрированные symbol-ключи разрешены и сохраняют identity; в текущей
+  модели heap symbol-ы не собираются, поэтому их записи живут до `delete`/
+  уничтожения коллекции.
 - Symbol-значения не собираются GC: property map хранит внутренний строковый
   ключ, поэтому иначе терялась бы identity в `getOwnPropertySymbols`/
   `Reflect.ownKeys`. `Symbol.for`-реестр также является GC-корнем.
 - `Symbol.match/replace/search/split/matchAll` вызываются соответствующими
-  String-методами; `species`/`isConcatSpreadable`/`unscopables` доступны как
-  well-known символы, но Array/коллекции пока не маршрутизируют через них все
-  встроенные пути.
-- `Promise` не ведёт полноценную диагностику unhandled rejection: последняя
-  ошибка доступна через `LastError`.
+  String-методами; `species` маршрутизирует Array/Promise/RegExp,
+  `isConcatSpreadable`/`unscopables` учитываются встроенными путями.
+- `Promise` репортит unhandled rejection через `OnUnhandledRejection`/счётчик
+  после drain микрозадач; `LastError` остаётся каналом синхронной границы.
 - Unicode RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`,
   `Basic_Emoji`) не входят; `\q` с set-операциями/negated-классами
   отклоняется; duplicate named groups принимаются без полной статической
@@ -1605,6 +1637,6 @@ symlink-проверка не реализована. Глобальных `requ
   (explicit-stack — лишь предварительный кандидат) и per-engine лимиты
   глубины/шагов вместо падения; см. `ARCHITECTURE.md` §24.5. Публичные
   свойства лимитов появятся после реализации.
-- `import()`/`import.meta`, `Proxy`, `String.prototype.normalize`, typed
-  arrays, `BigInt`, `Intl`, `WeakRef`/`FinalizationRegistry`, worker-потоки
-  и символы как weak-ключи остаются вне текущего подмножества.
+- `Proxy`, `String.prototype.normalize`, typed arrays, `BigInt`, `Intl`,
+  `WeakRef`/`FinalizationRegistry` и worker-потоки остаются вне текущего
+  подмножества.

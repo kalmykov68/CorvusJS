@@ -7,8 +7,9 @@ unit jsast;
   (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
   `JSHasOptionalChain`), generator-выражений (`TJSYieldExpression`,
   `TJSFunctionNode.IsGenerator`), `await` (`TJSAwaitExpression`,
-  `TJSFunctionNode.IsAsync`) и module items (`TJSImportDeclaration`/
-  `TJSExportDeclaration`, `TJSProgram.IsModule`).
+  `TJSFunctionNode.IsAsync`), dynamic `import()`/`import.meta`
+  (`TJSImportExpression`/`TJSImportMetaExpression`, options/attributes) и module items
+  (`TJSImportDeclaration`/`TJSExportDeclaration`, `TJSProgram.IsModule`).
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -16,8 +17,8 @@ unit jsast;
   EN: Purpose: AST node classes for statements, expressions, functions, objects,
   EN: arrays, classes, spread, binding patterns and optional chaining
   EN: (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
-  EN: `JSHasOptionalChain`), plus import/export module items and
-  EN: `TJSProgram.IsModule`.
+  EN: `JSHasOptionalChain`), dynamic `import()`/`import.meta` with attributes/
+  EN: options, plus import/export module items and `TJSProgram.IsModule`.
   EN: Design: each node is a class with Kind/source position/flags; child lists are
   EN: TJSNodeList; TJSProgram owns node arena and frees whole tree in Destroy.
   EN: Links: created by jsparser, traversed by jscompiler; AST is not executed.
@@ -39,14 +40,15 @@ type
   TJSNodeKind = (nkProgram, nkBlock, nkVarStatement, nkVariableDeclarator,
     nkEmptyStatement, nkExpressionStatement, nkIf, nkDoWhile, nkWhile, nkFor,
     nkForIn, nkContinue, nkBreak, nkReturn, nkWith, nkSwitch, nkSwitchCase,
-    nkThrow, nkTry, nkDebugger, nkLabeled, nkClass, nkClassElement,
+    nkThrow, nkTry, nkDebugger, nkLabeled, nkUsingDispose, nkClass,
+    nkClassElement,
     nkIdentifier, nkLiteral, nkThis, nkSuper, nkNewTarget,
     nkArrayLiteral, nkObjectLiteral, nkProperty, nkFunction, nkSequence,
     nkUnary, nkBinary, nkLogical, nkAssignment, nkConditional, nkUpdate,
     nkCall, nkNew, nkMember, nkSpread, nkPrivateIn, nkTemplate,
-    nkTaggedTemplate, nkYield, nkAwait, nkImportDeclaration,
-    nkImportSpecifier, nkExportNamed, nkExportDefault, nkExportAll,
-    nkExportSpecifier);
+    nkTaggedTemplate, nkYield, nkAwait, nkImportExpression, nkImportMeta,
+    nkImportDeclaration, nkImportSpecifier, nkExportNamed, nkExportDefault,
+    nkExportAll, nkExportSpecifier);
 
   TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkString, lkRegExp);
 
@@ -98,6 +100,9 @@ type
   TJSBlockStatement = class(TJSNode)
   public
     Body: TJSNodeList;
+    // Синтетический блок для using-lowering не создаёт новый scope.
+    // EN: Synthetic using-lowering block that does not create a new scope.
+    NoLexicalScope: Boolean;
     constructor Create(ALine, AColumn: Integer);
     destructor Destroy; override;
   end;
@@ -106,6 +111,8 @@ type
   public
     Declarations: TJSNodeList;
     DeclarationKind: TJSDeclarationKind;
+    IsUsing: Boolean;
+    IsAwaitUsing: Boolean;
     constructor Create(ALine, AColumn: Integer);
     destructor Destroy; override;
   end;
@@ -115,8 +122,17 @@ type
     Name: UnicodeString;
     Target: TJSNode;
     Init: TJSNode;
+    HiddenName: UnicodeString;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString;
       AInit: TJSNode);
+  end;
+
+  TJSUsingDisposeStatement = class(TJSNode)
+  public
+    HiddenName: UnicodeString;
+    IsAwait: Boolean;
+    constructor Create(ALine, AColumn: Integer; const AHiddenName: UnicodeString;
+      AIsAwait: Boolean = False);
   end;
 
   TJSEmptyStatement = class(TJSNode)
@@ -284,6 +300,23 @@ type
     constructor Create(ALine, AColumn: Integer);
   end;
 
+  // import(expr) — dynamic import. Source is the evaluated specifier.
+  // EN: import(expr) — dynamic import. Source is the evaluated specifier.
+  TJSImportExpression = class(TJSNode)
+  public
+    Source: TJSNode;
+    Options: TJSNode;
+    constructor Create(ALine, AColumn: Integer; ASource: TJSNode;
+      AOptions: TJSNode = nil);
+  end;
+
+  // import.meta — module metadata object; parser permits it only in module goal.
+  // EN: import.meta — module metadata object; parser permits it only in module goal.
+  TJSImportMetaExpression = class(TJSNode)
+  public
+    constructor Create(ALine, AColumn: Integer);
+  end;
+
   TJSArrayLiteral = class(TJSNode)
   public
     Elements: TJSNodeList;
@@ -321,6 +354,7 @@ type
   TJSImportDeclaration = class(TJSNode)
   public
     Source: UnicodeString;
+    ModuleType: UnicodeString;
     Specifiers: TJSNodeList;
     constructor Create(ALine, AColumn: Integer; const ASource: UnicodeString);
     destructor Destroy; override;
@@ -337,6 +371,7 @@ type
   TJSExportDeclaration = class(TJSNode)
   public
     Source: UnicodeString;
+    ModuleType: UnicodeString;
     Specifiers: TJSNodeList;
     Declaration: TJSNode;
     DefaultExpr: TJSNode;
@@ -623,6 +658,7 @@ constructor TJSBlockStatement.Create(ALine, AColumn: Integer);
 begin
   inherited Create(nkBlock, ALine, AColumn);
   Body := TJSNodeList.Create;
+  NoLexicalScope := False;
 end;
 
 destructor TJSBlockStatement.Destroy;
@@ -636,6 +672,8 @@ begin
   inherited Create(nkVarStatement, ALine, AColumn);
   Declarations := TJSNodeList.Create;
   DeclarationKind := dkVar;
+  IsUsing := False;
+  IsAwaitUsing := False;
 end;
 
 destructor TJSVariableStatement.Destroy;
@@ -651,6 +689,15 @@ begin
   Name := AName;
   Target := nil;
   Init := AInit;
+  HiddenName := '';
+end;
+
+constructor TJSUsingDisposeStatement.Create(ALine, AColumn: Integer;
+  const AHiddenName: UnicodeString; AIsAwait: Boolean);
+begin
+  inherited Create(nkUsingDispose, ALine, AColumn);
+  HiddenName := AHiddenName;
+  IsAwait := AIsAwait;
 end;
 
 constructor TJSEmptyStatement.Create(ALine, AColumn: Integer);
@@ -835,6 +882,19 @@ begin
   inherited Create(nkNewTarget, ALine, AColumn);
 end;
 
+constructor TJSImportExpression.Create(ALine, AColumn: Integer;
+  ASource, AOptions: TJSNode);
+begin
+  inherited Create(nkImportExpression, ALine, AColumn);
+  Source := ASource;
+  Options := AOptions;
+end;
+
+constructor TJSImportMetaExpression.Create(ALine, AColumn: Integer);
+begin
+  inherited Create(nkImportMeta, ALine, AColumn);
+end;
+
 constructor TJSArrayLiteral.Create(ALine, AColumn: Integer);
 begin
   inherited Create(nkArrayLiteral, ALine, AColumn);
@@ -884,6 +944,7 @@ constructor TJSImportDeclaration.Create(ALine, AColumn: Integer;
 begin
   inherited Create(nkImportDeclaration, ALine, AColumn);
   Source := ASource;
+  ModuleType := '';
   Specifiers := TJSNodeList.Create;
 end;
 
@@ -915,6 +976,7 @@ begin
   IsDefault := AIsDefault;
   IsAll := AIsAll;
   Source := ASource;
+  ModuleType := '';
 end;
 
 destructor TJSExportDeclaration.Destroy;
