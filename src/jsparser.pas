@@ -12,8 +12,9 @@ unit jsparser;
   Дополнительно ES2019–ES2021: optional catch binding, `??` с запретом
   смешивания с `||`/`&&`, логические присваивания и optional chaining
   (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
-  присваивания/update; module goal (`TJSProgram.IsModule`) с import/export
-  и top-level await (ASY-4)
+  присваивания/update; module goal (`TJSProgram.IsModule`) с import/export,
+  dynamic `import()`/`import.meta` (MOD-4), import attributes/JSON (MOD-5) и
+  top-level await (ASY-4)
   только на top-level.
   Устройство: один токен текущего просмотра плюс буферы FNext/FNext2 (для
   async arrows); выражения
@@ -35,7 +36,9 @@ unit jsparser;
   Also ES2019–ES2021: optional catch binding, `??` (mixing with `||`/`&&`
   without parentheses is rejected), logical assignment and optional chaining
   (`?.`/`?.[]`/`?.()`), including rejection of optional-chain assignment/
-  update targets. The module goal supports top-level import/export.
+  update targets. The module goal supports top-level import/export,
+  dynamic `import()`/`import.meta`, import attributes/JSON modules, and
+  top-level await.
   Design: one lookahead token plus FNext buffer; expressions are parsed by
   operator precedence; "use strict" directives enable strict checks (octal, with,
   delete identifier, duplicate params); regexp literals are rescanned by lexer
@@ -93,6 +96,7 @@ type
     function ParseImportDeclaration: TJSNode;
     function ParseExportDeclaration: TJSNode;
     function ParseModuleSpecifier: UnicodeString;
+    function ParseImportAttributes: UnicodeString;
     function ParseImportSpecifier: TJSNode;
     function ParseExportSpecifier: TJSNode;
     function ParseStatement: TJSNode;
@@ -103,6 +107,8 @@ type
     function ParseVariableStatement(AExpectSemicolon: Boolean;
       AKind: TJSDeclarationKind = dkVar;
       AAllowConstNoInit: Boolean = False): TJSVariableStatement;
+    function IsUsingDeclarationStart: Boolean;
+    function ParseUsingStatement(AIsAwait: Boolean): TJSVariableStatement;
     function ParseVariableDeclarator: TJSVariableDeclarator;
     function ParseBindingPattern: TJSNode;
     function ParseBindingElement: TJSNode;
@@ -536,7 +542,14 @@ end;
 function TJSParser.ParseModuleItem: TJSNode;
 begin
   if IsKeyword('import') then
+  begin
+    // `import(` и `import.meta` — выражения, а не import declaration.
+    // EN: `import(` and `import.meta` are expressions, not import declarations.
+    if (PeekToken.Kind = tkPunctuator) and
+      ((PeekToken.Text = '(') or (PeekToken.Text = '.')) then
+      Exit(ParseStatement);
     Exit(ParseImportDeclaration);
+  end;
   if IsKeyword('export') then
     Exit(ParseExportDeclaration);
   Result := ParseStatement;
@@ -554,6 +567,54 @@ end;
 
 // importSpecifier: IdentifierName [as BindingIdentifier].
 // EN: importSpecifier: IdentifierName [as BindingIdentifier].
+// MOD-5: поддерживается единственный атрибут `with { type: "json" }`.
+// Неизвестный ключ/тип — ранняя SyntaxError; пустой набор допустим.
+// EN: MOD-5 supports only `with { type: "json" }`; an unknown key/type is an
+// early SyntaxError; an empty attribute set is allowed.
+function TJSParser.ParseImportAttributes: UnicodeString;
+var
+  AL, AC: Integer;
+  Key, Value: UnicodeString;
+  Seen: Boolean;
+begin
+  Result := '';
+  if not IsKeyword('with') then
+    Exit;
+  Advance;
+  ExpectPunct('{');
+  Seen := False;
+  if not IsPunct('}') then
+    repeat
+      AL := FCurrent.Line;
+      AC := FCurrent.Column;
+      if IsIdentifierNameToken then
+        Key := ParseIdentifierName
+      else if FCurrent.Kind = tkString then
+      begin
+        Key := FCurrent.StringValue;
+        Advance;
+      end
+      else
+        Error('import attribute name expected');
+      ExpectPunct(':');
+      if FCurrent.Kind <> tkString then
+        Error('import attribute value must be a string');
+      Value := FCurrent.StringValue;
+      Advance;
+      if Key <> 'type' then
+        ErrorAt('unsupported import attribute', AL, AC);
+      if Seen then
+        ErrorAt('duplicate import attribute', AL, AC);
+      if Value <> 'json' then
+        ErrorAt('unsupported module type', AL, AC);
+      Result := Value;
+      Seen := True;
+      if not IsPunct('}') then
+        ExpectPunct(',');
+    until IsPunct('}');
+  ExpectPunct('}');
+end;
+
 function TJSParser.ParseImportSpecifier: TJSNode;
 var
   L, C: Integer;
@@ -608,6 +669,7 @@ begin
   begin
     Source := ParseModuleSpecifier;
     Result := Track(TJSImportDeclaration.Create(L, C, Source));
+    TJSImportDeclaration(Result).ModuleType := ParseImportAttributes;
     ExpectSemicolon;
     Exit;
   end;
@@ -674,6 +736,7 @@ begin
   Advance;
   Source := ParseModuleSpecifier;
   Decl.Source := Source;
+  Decl.ModuleType := ParseImportAttributes;
   ExpectSemicolon;
   Result := Decl;
 end;
@@ -722,6 +785,7 @@ begin
       Error('from expected after export *');
     Advance;
     Decl.Source := ParseModuleSpecifier;
+    Decl.ModuleType := ParseImportAttributes;
     ExpectSemicolon;
     Exit(Decl);
   end;
@@ -742,6 +806,7 @@ begin
     begin
       Advance;
       Decl.Source := ParseModuleSpecifier;
+      Decl.ModuleType := ParseImportAttributes;
     end;
     ExpectSemicolon;
     Exit(Decl);
@@ -783,6 +848,19 @@ begin
     Exit(ParseVariableStatement(True, dkLet));
   if IsKeyword('const') then
     Exit(ParseVariableStatement(True, dkConst));
+  if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'await') and
+    (not FCurrent.HasEscape) and (PeekToken.Kind = tkIdentifier) and
+    (PeekToken.Text = 'using') and (PeekToken2.Kind = tkIdentifier) then
+  begin
+    if not (FInAsync or (FModuleGoal and (FFunctionDepth = 0) and
+      (not FInAsyncParams) and (FInClassInitializerDepth = 0))) then
+      Error('await using is only allowed in async functions and module top level');
+    if FModuleGoal and (not FInAsync) and (FFunctionDepth = 0) then
+      FHasTopLevelAwait := True;
+    Exit(ParseUsingStatement(True));
+  end;
+  if IsUsingDeclarationStart then
+    Exit(ParseUsingStatement(False));
   if IsAsyncFunctionStart then
   begin
     Advance;
@@ -1145,6 +1223,54 @@ begin
     ExpectSemicolon;
 end;
 
+// using [no newline] BindingIdentifier = Initializer [, ...];
+// await using разрешён в async function и module top level.
+// EN: using [no newline] BindingIdentifier = Initializer [, ...]; await using
+// is allowed in async functions and at module top level.
+function TJSParser.IsUsingDeclarationStart: Boolean;
+begin
+  Result := IsIdentifierToken and (FCurrent.Text = 'using') and
+    (not FCurrent.HasEscape) and (PeekToken.Kind = tkIdentifier);
+end;
+
+function TJSParser.ParseUsingStatement(AIsAwait: Boolean): TJSVariableStatement;
+var
+  L, C, DL, DC: Integer;
+  Name: UnicodeString;
+  Init: TJSNode;
+  Decl: TJSVariableDeclarator;
+begin
+  L := FCurrent.Line;
+  C := FCurrent.Column;
+  if AIsAwait then
+  begin
+    Advance;
+    if not (IsIdentifierToken and (FCurrent.Text = 'using') and
+      (not FCurrent.HasEscape)) then
+      Error('using expected after await');
+  end;
+  Advance;
+  Result := TJSVariableStatement(Track(TJSVariableStatement.Create(L, C)));
+  Result.DeclarationKind := dkConst;
+  Result.IsUsing := True;
+  Result.IsAwaitUsing := AIsAwait;
+  repeat
+    DL := FCurrent.Line;
+    DC := FCurrent.Column;
+    if not IsIdentifierToken then
+      Error('using requires a binding identifier');
+    Name := ParseIdentifier;
+    CheckStrictBindingName(Name, DL, DC);
+    if not AcceptPunct('=') then
+      Error('using declaration requires an initializer');
+    Init := ParseAssignmentExpression;
+    Decl := TJSVariableDeclarator(Track(TJSVariableDeclarator.Create(DL, DC,
+      Name, Init)));
+    Result.Declarations.AddNode(Decl);
+  until not AcceptPunct(',');
+  ExpectSemicolon;
+end;
+
 // FunctionDeclaration/FunctionExpression: имя, параметры и тело. Проверки
 // strict выполняются как при разборе имён, так и после тела (ValidateFunctionStrict).
 // EN: FunctionDeclaration/FunctionExpression: name, params, and body. Strict checks run both while
@@ -1316,6 +1442,8 @@ begin
         ContainsAwaitNode(TJSAssignmentExpression(ANode).Right));
     nkSpread:
       Exit(ContainsAwaitNode(TJSSpreadExpression(ANode).Argument));
+    nkImportExpression:
+      Exit(ContainsAwaitNode(TJSImportExpression(ANode).Source));
     nkArrayLiteral:
       for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
         if ContainsAwaitNode(TJSArrayLiteral(ANode).Elements.NodeAt(I)) then
@@ -2894,6 +3022,11 @@ begin
   // EN: `new a?.b()` is forbidden; `new (a?.b)()` is allowed.
   if (not Callee.Parenthesized) and JSHasOptionalChain(Callee) then
     Error('optional chain is not allowed in a new callee');
+  // ImportCall/MetaProperty не являются MemberExpression.
+  // EN: ImportCall/MetaProperty are not MemberExpressions.
+  if (not Callee.Parenthesized) and
+    ((Callee.Kind = nkImportExpression) or (Callee.Kind = nkImportMeta)) then
+    Error('import expression is not allowed in a new callee');
   if IsPunct('(') then
     Args := ParseArguments
   else
@@ -2978,6 +3111,7 @@ var
   Lit: TJSLiteral;
   NewToken: TToken;
   Name: UnicodeString;
+  Options: TJSNode;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -3050,6 +3184,34 @@ begin
       end;
     tkKeyword:
       begin
+        if FCurrent.Text = 'import' then
+        begin
+          Advance;
+          if IsPunct('.') then
+          begin
+            Advance;
+            if ParseIdentifierName <> 'meta' then
+              Error('expected meta after import.');
+            if not FModuleGoal then
+              ErrorAt('import.meta is only valid in modules', L, C);
+            Exit(Track(TJSImportMetaExpression.Create(L, C)));
+          end;
+          if IsPunct('(') then
+          begin
+            Advance;
+            // MOD-4 принимает один expression-аргумент; options добавятся в
+            // MOD-5 вместе с import attributes.
+            // EN: MOD-4 accepts one expression argument; options arrive in
+            // EN: MOD-5 together with import attributes.
+            Expr := ParseAssignmentExpression;
+            Options := nil;
+            if AcceptPunct(',') and (not IsPunct(')')) then
+              Options := ParseAssignmentExpression;
+            ExpectPunct(')');
+            Exit(Track(TJSImportExpression.Create(L, C, Expr, Options)));
+          end;
+          Error('unexpected import');
+        end;
         if FCurrent.Text = 'this' then
         begin
           Advance;

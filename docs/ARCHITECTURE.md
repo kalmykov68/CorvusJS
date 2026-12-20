@@ -50,15 +50,14 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`,
 
 **Ближайшие задачи:** Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
 Iterator helpers, Unicode RegExp), `ASY-1`…`ASY-4`, модули
-(MOD-1/MOD-2/MOD-3) и top-level await завершены. Ближайший этап — `MOD-4`
-(dynamic `import()`/`import.meta`, M), затем `MOD-5`. После/параллельно —
-дешёвые независимые `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator helpers,
-`HOST-5` → `HOST-6`. Крупные независимые дорожки: `BIN-1` (typed arrays) →
-`BIN-2`/`BIN-5`/`BIN-6`, `BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy),
-`HOST-3` (normalize), `HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
+(MOD-1/MOD-2/MOD-3), dynamic `import()`/`import.meta` (MOD-4), import
+attributes/JSON-модули (MOD-5) и top-level await завершены; этап A закрыт.
+Далее крупные дорожки: `BIN-1` (typed arrays) → `BIN-2`/`BIN-5`/`BIN-6`,
+`BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy), `HOST-3` (normalize),
+`HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
 Блокеры: `BIN-3`/`Atomics.waitAsync` ждут typed arrays + workers;
 `Float16Array`/resizable buffer/base64 — typed arrays; `BigInt64Array` —
-typed arrays + BigInt; `MOD-5` — MOD-4; `HOST-6` — HOST-5; Stage 3-фичи —
+typed arrays + BigInt; Stage 3-фичи —
 финализации спецификации. R-1 остаётся отдельным отложенным spike, не
 блокирует feature-roadmap. Полный план и зависимости — §24.10 и
 `docs/FUTURE_ES_FEATURES.md` §11.
@@ -2229,14 +2228,15 @@ RegExp реализован в §15.59.
 - Микрозадачи Promise/`queueMicrotask` выполняются движком на idle-границе:
   в конце `Evaluate`/`ExecuteFile` и после callback-ов `ProcessDeferred`.
   Таймеры по-прежнему прокручивает host; CLI/REPL их не крутят.
-- `Promise` поддерживает ассимиляцию thenable и внутренних promise, но
-  unhandled-rejection-диагностика минимальна (последняя ошибка в `LastError`).
+- `Promise` поддерживает ассимиляцию thenable и внутренних promise;
+  unhandled rejection репортится через `OnUnhandledRejection`/счётчик после
+  drain микрозадач, `LastError` — только синхронная граница.
 - `Symbol.toPrimitive` получает подсказки `string`/`number`/`default`;
   `Symbol.hasInstance` и `Symbol.toStringTag` учитываются встроенными путями.
 - `Symbol.match/replace/search/split/matchAll` вызываются String-методами;
   `Symbol.isConcatSpreadable` учитывается `Array.prototype.concat`, а
-  `Symbol.unscopables` — `with`/object environment. `Symbol.species` пока не
-  маршрутизирует все встроенные пути (OBJ-4).
+  `Symbol.unscopables` — `with`/object environment. `Symbol.species`
+  маршрутизирует Array/Promise/RegExp в объёме OBJ-4 (§15.68).
 - `String.prototype.normalize` не входит; Unicode RegExp реализован в
   практическом объёме §15.59 (Unicode 15.1, без emoji string properties).
 
@@ -2373,8 +2373,8 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   (lone surrogates экранируются как `\uXXXX`).
 - **Тест**: `es2019_2026_library.js`, `es2024_promise_error_math_edges.js`,
   `es2020_replace_matchall_edges.js`, `es2025_iterator_set_edges.js`.
-- **Отложено до следующего пакета:** `Float16Array`, import attributes,
-  `using`/`await using`, `Atomics`/`SharedArrayBuffer`.
+- **Отложено до следующего пакета:** `Float16Array`, `using`/`await using`,
+  `Atomics`/`SharedArrayBuffer`.
 - **Ограничения:** `Math.sumPrecise` использует compensated floating-point
   суммирование, а не точную рациональную арифметику; `Promise.finally`
   использует внутренний Promise для ожидания thenable-результата
@@ -2544,8 +2544,8 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `import 'm'`, default/named/namespace-импорты, `export` локальных
   объявлений, `export {x as y}`, `export ... from`, `export * from`,
   `export default` (выражение, именованная/анонимная функция или класс).
-  `import()`/`import.meta` остаются для MOD-4; top-level `await` реализован
-  (ASY-4, §24.9).
+  `import()`/`import.meta` реализованы в MOD-4 (§15.65); top-level `await`
+  реализован (ASY-4, §24.9).
   Import/export допустимы только на верхнем уровне module goal.
 - **AST.** Новые узлы `nkImportDeclaration`, `nkExportNamed`,
   `nkExportDefault`, `nkExportAll`, спецификаторы импорта/экспорта. Для
@@ -2594,8 +2594,169 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   разрешение specifier-а, module namespace/descriptor, block functions,
   кэш, `this`/top-level var и запрет записи в импорт. Полный `run_tests.sh`
   зелёный; ES5.1 Test262 8087/8087 (15269/15269), ES2015–ES2017
-  2424/2424 (4736/4736). `import()`/`import.meta` — MOD-4, import
-  attributes/JSON-модули — MOD-5; top-level await реализован в §24.9.
+  2424/2424 (4736/4736). Dynamic `import()`/`import.meta` реализованы в
+  §15.65, import attributes/JSON-модули — §15.66; top-level await — §24.9.
+
+### 15.65. Dynamic `import()` и `import.meta` (MOD-4, реализовано)
+
+- **Синтаксис.** `import(expr)` разбирается как expression и доступен в script
+  и module goal; `import.meta` разрешён только в module goal и внутри функций
+  этого модуля. `new import(...)`/`new import.meta` отклоняются парсером.
+  Второй аргумент options реализован в MOD-5 (§15.66).
+- **AST/compiler.** Добавлены `TJSImportExpression`/`TJSImportMetaExpression`
+  (`nkImportExpression`/`nkImportMeta`), компилируемые в `opImport`/
+  `opImportMeta`. `TJSFunctionProto.ModuleSpecifier` хранит referrer и
+  наследуется вложенными функциями, class field initializer и static block.
+- **Runtime.** `TJSModuleManager` назначает VM-хуки `OnDynamicImport`/
+  `OnImportMeta`. Dynamic import сразу возвращает Promise, а загрузку/evaluation
+  выполняет в микрозадаче (`TJSImportJob`), поэтому текущий script/module
+  завершает синхронную часть раньше импортированного модуля. Используется тот
+  же per-engine кэш/граф
+  (`Resolve` → `Load`/`CreateRecord` → `PrepareAll` → `StartEvaluation`),
+  переиспользует completion Promise/namespace и превращает resolve/load/link/
+  parse/eval-ошибки в rejected Promise, не покидая JS синхронным throw.
+  Бюджет/память/lifetime не подменяются Promise.
+- **`import.meta`.** Один null-prototype extensible объект на module record,
+  стабильный при повторном доступе, внутри функций, class fields и static
+  blocks; хранится как GC-корень.
+  Host наполняет его через новый `OnModuleImportMeta` (`TJSModuleHost.
+  PopulateImportMeta`), вызываемый один раз; по умолчанию объект пуст.
+- **Тесты.** `tests/modules_test.lpr` покрывает dynamic import из script и
+  module, referrer, повторный namespace, `await import()`, missing/load/link/
+  eval rejection, порядок evaluation в микрозадаче, `import.meta` identity/
+  prototype/host-populate, class fields/static blocks, запрет в script goal и
+  GC между load и settle. Полный `run_tests.sh` зелёный.
+
+### 15.66. Import attributes и JSON-модули (MOD-5, реализовано)
+
+- **Синтаксис.** Статические `import`/`export ... from` принимают
+  `with { type: "json" }`; dynamic import принимает options:
+  `import(specifier, { with: { type: "json" } })`. Поддерживается только
+  `type: "json"`; неизвестный ключ/тип в статическом коде — ранняя
+  `SyntaxError`, в dynamic options — rejected `TypeError`.
+- **AST/parser.** `TJSImportDeclaration.ModuleType` и
+  `TJSExportDeclaration.ModuleType` хранят проверенный тип; dynamic
+  `TJSImportExpression.Options` компилируется вторым операндом `opImport`.
+  `ParseImportAttributes` разбирает `with`, строковые значения и отклоняет
+  `assert`/неизвестные атрибуты.
+- **Module record.** Запрос/кэш модулей учитывает `ModuleType`: JS и JSON с
+  одним specifier — разные записи. JSON-запись (`json`) не имеет
+  `TJSFunctionProto`: её единственный binding `*default*` инициализируется
+  распарсенным значением, `default` экспортируется в namespace, evaluation
+  завершается fulfilled Promise без запуска VM-кадра.
+- **Host.** `TJSModuleHost.ParseJSON` — мост к JSON-парсеру; engine
+  реализует его через `FJson.ParseJSON`, поэтому JSON-модули не требуют
+  зависимости `jsmodules` от `jsjson`. Ошибки JSON parse — `SyntaxError`;
+  повторный импорт возвращает тот же namespace/Promise.
+- **Тесты.** `tests/modules_test.lpr` покрывает static/default/namespace/
+  re-export JSON, dynamic options, invalid JSON, unknown type/attribute,
+  cached namespace. Полный `run_tests.sh` зелёный.
+
+### 15.67. Symbols (non-registered) как ключи WeakMap/WeakSet (OBJ-5, реализовано)
+
+- WeakMap/WeakSet принимают object- и незарегистрированные symbol-ключи;
+  `Symbol.for` и остальные примитивы для `set`/`add` дают `TypeError`, а
+  `get`/`has`/`delete` возвращают `undefined`/`false`. Это соответствует ES2023 `symbols-as-weakmap-keys`.
+- Symbol хранится в обычном entry-list, identity определяется внутренним
+  ключом (`StringValue`), поэтому два `Symbol("x")` не совпадают.
+- Object-ключи по-прежнему не удерживаются GC и вычищаются
+  `PruneWeakEntries`. Symbol-значения в текущей модели heap не собираются
+  (они всегда GC-корни для сохранения identity), поэтому symbol-записи живут
+  до явного `delete`/уничтожения коллекции; это осознанное ограничение модели
+  символов, а не сильное удержание object-ключей.
+- Тесты: `tests/cases/es6_collections_extra.js` (set/get/has/delete, ctor,
+  разные symbol-ы) и `tests/gc_test.lpr` (symbol-записи переживают GC).
+
+### 15.68. Symbol.species-маршрутизация (OBJ-4, реализовано)
+
+- `Array`, `Promise` и `RegExp` имеют собственный `@@species` getter,
+  возвращающий `this` (`Array[Symbol.species] === Array` и т.д.).
+- `ArraySpeciesCreate` используется в `map/filter/slice/concat/splice/flat/
+  flatMap`: для настоящего Array читается `constructor[@@species]`; `null`
+  означает стандартный Array, не-конструктор — `TypeError`, результат
+  конструктора обязан быть объектом. Generic array-like создаёт обычный
+  Array.
+- Результат species заполняется через CreateDataProperty; длина выставляется
+  с throw-семантикой. Ошибка создания индекса/длины — `TypeError`.
+- Заодно исправлен прототип Array-subclass: `new SubArray()` использует
+  `NewTarget.prototype`, поэтому `instanceof` и species работают корректно.
+- Promise `then` использует species capability; RegExp getter доступен для
+  совместимости (его split/exec не создают derived RegExp).
+- Тест: `tests/cases/species_es6.js` (Array/Promise/RegExp identity,
+  Array-subclass, custom/null/invalid species, Promise subclass).
+
+### 15.69. Unhandled rejection и порядок микрозадач (ASY-6, реализовано)
+
+- `TJSPromiseObject.UnhandledQueued` отмечает rejected Promise без реакций.
+  `TJSPromiseSupport.FUnhandled` — per-engine список-корень; при добавлении
+  любой реакции (`then`/`catch`/await/adoption) `MarkHandled` снимает запись.
+- После опустошения очереди микрозадач `DrainMicrotasks` вызывает
+  `CheckUnhandledRejections`: каждый Promise репортится ровно один раз,
+  reason передаётся синхронно в `TJSEngine.OnUnhandledRejection`, счётчик —
+  `UnhandledRejectionCount`. Значение reason валидно только во время callback;
+  для хранения нужен `Protect`.
+- Promise/`queueMicrotask` jobs остаются FIFO; вложенные реакции добавляются
+  в конец очереди. Async body rejection теперь сбрасывает
+  `TJSVM.ExceptionActive`, поэтому drain/checkpoint не пропускается.
+- Тест `tests/unhandled_test.lpr`: direct/derived/async rejection,
+  synchronous/microtask/late handling, счётчик/event и FIFO-порядок
+  Promise/queueMicrotask.
+
+### 15.70. Async iterator helpers (LIB-19, реализовано)
+
+- `AsyncIterator` (global) и `%AsyncIteratorPrototype%` получили
+  `map/filter/take/drop/flatMap` и потребители
+  `toArray/forEach/some/every/find/reduce`; `AsyncIterator.from` принимает
+  async/sync iterable и оборачивает sync iterator через Async-from-Sync.
+- Helper-объект хранит source/callback/inner/counter; `next()` и `return()`
+  возвращают Promise. Callback/iterator ошибки отклоняют Promise, значения
+  callback-ов await-ятся. `take()` при исчерпании вызывает `return()` source,
+  чтобы закрыть async generator.
+- Состояния шага/потребителя — traced `TJSObject`; цикл идёт через
+  `TJSAsyncHost.AsyncResolveValue/AsyncThen`, без фоновых потоков.
+  `flatMap` принимает sync/async iterable результата.
+- Тест `tests/cases/async_iterator_helpers.js`: map/filter/take/drop/flatMap,
+  все потребители, async callback, async generator, закрытие `take` и
+  rejection callback-а.
+
+### 15.71. Explicit resource management: `using`/`await using` (HOST-5/HOST-6, реализовано)
+
+- Parser понимает `using x = expr;` и `await using x = expr;` в statement
+  list/block, script и module top level; `await using` разрешён в async
+  function и module top level. Несколько declarators допускаются; destructuring
+  и `for (using ...)` не поддерживаются.
+- Compiler понижает `using` в вложенные try/finally в обратном порядке.
+  Инициализатор хранится в скрытой binding-переменной текущего scope; обычная
+  binding создаётся как `let`-подобная (`dkConst`) и видна в остатке блока.
+  `return`/`break`/`continue`/throw проходят через finalizer.
+- Sync finalizer вызывает `Symbol.dispose`; `await using` предпочитает
+  `Symbol.asyncDispose`, затем `Symbol.dispose`, и await-ит результат.
+  Null/undefined — no-op; не-объект — TypeError; отсутствующий
+  dispose-метод — допустим.
+- Ошибки dispose комбинируются с ошибкой тела/предыдущего dispose через
+  новый `SuppressedError(error, suppressed, message?)`; добавлены
+  `Symbol.dispose`/`Symbol.asyncDispose`.
+- Тесты: `using_es2026.js`, `using_async_es2026.js`, `modules_test` (top-level
+  module using/await using). Полный `run_tests.sh` зелёный.
+
+### 15.72. Proper tail calls в strict mode (ASY-5, реализовано)
+
+- Compiler в strict-функциях распознаёт прямой `return call(...)` /
+  `return obj.m(...)` без spread/optional/super/direct eval и вне
+  активного try-finally/iterator-exit. Вместо `opCall` эмитится `opTailCall`.
+- VM выполняет такой вызов через `CreateScriptFrame` с тем же `Base` и
+  переиспользует текущий кадр: `RunFrameCore` завершает старый кадр, а
+  `RunFrame` продолжает новый без роста `FFrames`. Для native/bound/
+  generator/async/class-constructor применяется обычный вызов, его результат
+  становится результатом кадра.
+- Сохраняются `this`, аргументы, closures, `arguments`/strict-this и
+  вычисление callee/args до передачи управления. `try/finally` и
+  `for-of`/`for-await` cleanup по-прежнему выполняются; PTC через них не
+  применяется.
+- Ограничение: PTC распознаётся для прямого CallExpression в return, но не
+  для call внутри conditional/logical expression.
+- Тест: `tests/cases/proper_tail_calls.js` (100k recursion, mutual,
+  member/closure/native call, finally cleanup).
 
 ## 16. CLI
 
@@ -2861,8 +3022,22 @@ JScript -h | --help
   MOD-1/MOD-2/MOD-3 (§15.64).
 - [x] ASY-4. Top-level await, async module evaluation, completion Promise и
   host-gated resume — §15.64/§24.9; тест `modules_test`.
-- [ ] W3-A (дешёвые независимые). `MOD-4` → `MOD-5`, `OBJ-4`/`OBJ-5`,
-  `ASY-6`, async iterator helpers, `HOST-5` → `HOST-6`, `ASY-5`.
+- [x] MOD-4. Dynamic `import()`/`import.meta`, referrer, rejected Promise,
+  host `OnModuleImportMeta` — §15.65; тест `modules_test`.
+- [x] MOD-5. Import attributes/JSON modules, type-aware cache, static and
+  dynamic JSON imports — §15.66; тест `modules_test`.
+- [x] W3-A/OBJ-5. Symbols как ключи WeakMap/WeakSet — §15.67.
+- [x] W3-A/OBJ-4. Symbol.species-маршрутизация — §15.68; тест `species_es6`.
+- [x] W3-A/ASY-6. Unhandled-rejection диагностика и FIFO микрозадач — §15.69;
+  тест `unhandled_test`.
+- [x] W3-A/LIB-19. Async iterator helpers — §15.70; тест
+  `async_iterator_helpers`.
+- [x] W3-A/HOST-5/HOST-6. `using`/`await using`, `Symbol.dispose`/
+  `asyncDispose`, `SuppressedError` — §15.71; тесты `using_es2026`,
+  `using_async_es2026`.
+- [x] W3-A/ASY-5. Proper tail calls в strict mode — §15.72; тест
+  `proper_tail_calls`.
+- [x] W3-A. Дешёвые независимые задачи закрыты; далее W3-B.
 - [ ] W3-B (крупные дорожки). `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4`,
   `OBJ-1` → `OBJ-2`, `HOST-3`, `HOST-4`, `HOST-1`, `F12`.
 - [ ] W3-C (зависимости). `BIN-3`/`Atomics.waitAsync` — после `BIN-1` + `F12`;
@@ -3529,10 +3704,10 @@ JScript -h | --help
 
 Ближайшие задачи (в порядке приоритета):
 
-1. Waves 0/1 roadmap, `ASY-1`…`ASY-4` и модули закрыты. Ближайший этап —
-   `MOD-4` → `MOD-5`, затем дешёвые `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator
-   helpers, `HOST-5`/`HOST-6`. Крупные независимые дорожки — `BIN-1`/`BIN-4`,
-   `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, `F12`; зависимости и блокеры — §24.10.
+1. Waves 0/1 roadmap, `ASY-1`…`ASY-6`, модули, `MOD-4`/`MOD-5`, `OBJ-4`/
+   `OBJ-5`, async iterator helpers, `HOST-5`/`HOST-6` и `ASY-5` закрыты —
+   этап A завершён. Далее крупные дорожки: `BIN-1`/`BIN-4`, `OBJ-1`,
+   `HOST-1`/`HOST-3`/`HOST-4`, `F12`; зависимости и блокеры — §24.10.
 2. После завершения планов — RegExp R-1 (анализ вариантов, затем выбранная
    быстродействующая правка), GC/allocator, shape/inline caches, call
    overhead (см. §24.3/§24.5).
@@ -3655,8 +3830,8 @@ JScript -h | --help
   ES2015–ES2017-срез: **2424/2424 файлов, 4736/4736 запусков** (sloppy/strict,
   harness, отчёт `report-es2015.json`). Неподдерживаемые возможности
   (typed arrays, Proxy, BigInt, Intl, `String.prototype.normalize`,
-  `WeakRef`/`FinalizationRegistry`, worker-потоки, symbols-as-weakmap-keys;
-  `import()`/`import.meta` и неподдерживаемые property/string-возможности)
+  `WeakRef`/`FinalizationRegistry`, worker-потоки и неподдерживаемые
+  property/string-возможности)
   исключаются на этапе отбора и учитываются в отчёте, а не считаются ошибками
   реализованного подмножества. Собственные регрессии M59–M61 —
   `es6_builtins_1/2`, `collections_es6`, `promise_es6`, `es6_coverage`,
@@ -3973,8 +4148,8 @@ host-loader callbacks (`EvaluateModule`/`OnModuleResolve`/`OnModuleLoad`)
 реализованы; подробности — §15.64. Тест — `tests/modules_test.lpr`
 (named/default/namespace, `export *`, live bindings, циклы, namespace
 descriptors, block functions, кэш, top-level `this`/var и запрет записи в
-импорт). `import()`/`import.meta` — MOD-4, import attributes/JSON-модули —
-MOD-5; top-level await реализован в §24.9.
+импорт). Dynamic `import()`/`import.meta` реализованы в MOD-4 (§15.65),
+import attributes/JSON-модули — в MOD-5 (§15.66); top-level await — §24.9.
 
 ### 24.9. ASY-4: top-level await (реализовано)
 
@@ -4035,50 +4210,227 @@ host-gated Promise через `ProcessDeferred`, GC между boundary, пов�
 class field и static block. Дополнительно в том же этапе — компактные
 post-ES2017 edge-тесты для Promise/Error, String matchAll/replaceAll,
 Iterator/Set и RegExp indices/backreference.
-
 ### 24.10. Актуальный план после ASY-4 и блокеры
 
-План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. Приоритет —
-практическая польза, отсутствие внешних блокеров и минимальный риск для
-ES5.1-базы.
+План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. `MOD-4` и `MOD-5`
+уже реализованы; далее дешёвые независимые задачи; затем крупные дорожки
+(typed arrays, BigInt, Proxy, Intl/normalize/WeakRef, workers). Каждый пункт
+завершается только зелёными `./compile.sh`, `./tests/run_tests.sh`,
+соответствующим Test262-срезом и обновлёнными `ARCHITECTURE.md`/
+`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
 
-**Этап A — дешёвые независимые задачи (рекомендуемый старт):**
+#### 24.10.1. MOD-4 — dynamic `import()` и `import.meta` (реализовано)
 
-1. `MOD-4` — dynamic `import()`/`import.meta` (M), затем `MOD-5`.
-2. `OBJ-5` — symbols как ключи WeakMap/WeakSet (S), `OBJ-4` — полная
-   species-маршрутизация (M).
-3. `ASY-6` — unhandled-rejection диагностика и точный порядок микрозадач (M).
-4. Async iterator helpers (M; sync-часть уже готова).
-5. `HOST-5` → `HOST-6` — `using` и `await using` (M каждая).
-6. `ASY-5` — proper tail calls в strict-режиме (M; отдельный VM-риск).
+**Статус.** Реализовано в §15.65; план ниже сохранён как критерий полноты.
 
-**Этап B — крупные независимые дорожки (можно вести параллельно):**
+**Цель.** Дать скриптам и модулям асинхронную загрузку модулей и доступ к
+метаданным модуля через стандартные конструкции ES2020.
 
-- `BIN-1` typed arrays/ArrayBuffer/DataView (XL) → `BIN-2`/`BIN-5`/`BIN-6`.
-- `BIN-4` базовый BigInt (L); `BigInt64Array` — после `BIN-1` + `BIN-4`.
-- `OBJ-1` Proxy (L/XL) → `OBJ-2` revocable Proxy.
-- `HOST-3` normalize (M) — после Unicode-таблиц.
-- `HOST-4` WeakRef/FinalizationRegistry (L) — после GC post-sweep hooks.
-- `HOST-1` Intl (XL) — после locale-данных.
-- `F12` workers/event loop (XL) — после дизайна маршалинга/владения.
+**Семантика.**
+- `import(specifier)` — expression-form, доступна и в script goal, и в module
+  goal. Specifier вычисляется как обычное выражение, строковое значение
+  получается через `ToString` синхронно; ошибка coercion бросается как обычное
+  JS-исключение текущего контекста.
+- Результат `import()` — Promise. Успех резолвит namespace object того же
+  module record, что и static import (`EvaluateModule` cache invariant).
+- Ошибки resolve/load/link/evaluation приводят к reject Promise. Синхронный
+  throw допустим только на фазе вычисления аргументов/текущего syntactic
+  context, не на host-load.
+- `import.meta` — MetaProperty, допустима только в module goal (в script goal
+  — syntax error как для неразрешённого meta-property). Значение — один и тот же
+  объект на module record (null prototype, extensible), наполняемый host-ом.
+- Referrer: для module import — specifier текущего модуля; для script/eval/
+  REPL — пустая строка/host-defined referrer, передаваемый в `OnModuleResolve`.
 
-**Этап C — заблокированные до зависимостей:**
+**Изменения по модулям.**
+- `src/jsast.pas`: `TJSImportExpression`/`nkImportExpression` и
+  `TJSImportMetaExpression`/`nkImportMeta`.
+- `src/jsparser.pas`: разбор `import(` как CallExpression-подобной формы,
+  запрет `import` как обычного идентификатора в неподдерживаемых позициях,
+  разбор `import.meta`; проверка module-goal для `import.meta`.
+- `src/jscompiler.pas`/`src/jsopcode.pas`: `opImport`/`opImportMeta` и
+  `TJSFunctionProto.ModuleSpecifier`, наследуемый вложенными функциями.
+- `src/jsvm.pas`: выполнение dynamic import через engine/module manager API,
+  создание Promise capability в текущем realm/heap; отсутствие фоновых потоков.
+- `src/jsmodules.pas`: `DynamicImport`/`GetImportMeta`, `TJSModuleRecord.
+  ImportMeta`, host-hook `PopulateImportMeta`, общий кэш/граф; ошибки
+  resolve/load/link/parse/eval превращаются в rejected Promise.
+- `src/jsengine.pas`: публичный `OnModuleImportMeta`; bridge вызывает его один
+  раз на module record; referrer-контракт задокументирован.
 
-- `BIN-2`/`BIN-5`/`BIN-6` — после `BIN-1`.
-- `BigInt64Array` — после `BIN-1` + `BIN-4`.
-- `BIN-3` SharedArrayBuffer/Atomics — после `BIN-1` + `F12`.
-- `Atomics.waitAsync` — после `BIN-3`.
-- `MOD-5` — после `MOD-4`; `HOST-6` — после `HOST-5`.
+**Тесты.**
+- `tests/modules_test.lpr`: dynamic import из script и из module, same namespace,
+  rejected Promise на missing module/load error/link error/eval throw, referrer
+  передаётся в resolve, `import.meta` identity/stable object, `import.meta`
+  только в module goal, `await import()`, GC между load и settle,
+  host-gated Promise + `ProcessDeferred`.
+- `tests/cases/` (если CLI/module harness позволит): script-level smoke через
+  существующий механизм; иначе покрыть через `modules_test`/host test.
+- После реализации — прогон ES5.1 и ES2015 subset.
+
+**Риски/блокеры.** Нельзя бросать host-load ошибку синхронно мимо Promise;
+нельзя создавать второй namespace для уже загруженного модуля; нужен корректный
+referrer для относительных specifier-ов; `import.meta` не должен быть доступен
+в обычном script/eval.
+
+**DoD.** `import()` и `import.meta` работают по контракту, ошибки доставки
+модуля видны как rejected Promise, docs/API синхронизированы.
+
+#### 24.10.2. MOD-5 — import attributes / JSON modules (реализовано)
+
+**Статус.** Реализовано в §15.66; план ниже сохранён как критерий полноты.
+
+**Цель.** Поддержать статический и динамический импорт JSON-модулей с явным
+атрибутом типа.
+
+**Семантика.**
+- Синтаксис `with { type: "json" }` для static import/export-from и dynamic
+  `import(specifier, options)`.
+- Поддерживаем только `type: "json"`; неизвестный тип/атрибут — ошибка по
+  текущему выбранному режиму (syntax/load error, явно документировать).
+- JSON module record: parse JSON текста в JS-значение, экспортировать как
+  default export namespace/module record; namespace identity стабильна.
+
+**Изменения.**
+- `jsparser/jsast`: `ModuleType` у import/export-from и `Options` у
+  `TJSImportExpression`; `ParseImportAttributes` валидирует `with`.
+- `jscompiler/jsvm`: dynamic options передаются вторым операндом `opImport`.
+- `jsmodules/jsengine`: type-aware request/cache, synthetic JSON-record с
+  `*default*`, `TJSModuleHost.ParseJSON`/engine JSON parser; host выбирает
+  политику загрузки, небезопасного fallback нет.
+
+**Тесты.** static/default/namespace/re-export JSON, dynamic options, invalid
+JSON, unknown type/attribute и повторный namespace.
+
+**Статус блокера.** MOD-4 готов; `assert` не поддерживается, используется
+только `with`/`type: "json"`.
+
+#### 24.10.3. Дешёвые независимые задачи (после MOD-5)
+
+Этап A завершён; далее крупные дорожки этапа B. Каждый пункт независим от крупных дорожек, кроме
+указанных связок.
+
+**OBJ-5 — symbols as WeakMap/WeakSet keys (S, реализовано в §15.67).**
+- `jscollections.pas`: `set`/`add` принимают object и незарегистрированный
+  symbol (`Symbol.for` — TypeError); `get`/`has`/`delete` для не-ключевых примитивов
+  возвращают undefined/false.
+- Хранение — общий entry-list, identity по внутреннему строковому ключу
+  symbol. Object-ключи по-прежнему не трассируются и чистятся
+  `PruneWeakEntries`; symbols в текущей модели heap не собираются.
+- Тесты: set/get/has/delete для symbol key, symbol в WeakSet, разные symbol-ы,
+  TypeError для `Symbol.for`/string/number, survival в `gc_test`.
+
+**OBJ-4 — полная species-маршрутизация (M, реализовано в §15.68).**
+- Аудит мест создания производных объектов: `Array.prototype.map/filter/
+  slice/concat/splice/flat/flatMap`, typed-array-подобные пути позже, `Promise`
+  уже использует species частично — проверить все точки.
+- Ввести единый helper `SpeciesConstructor`/`ArraySpeciesCreate` в
+  `jsbuiltins.pas`/`jsstdlib.pas`/`jsvalue.pas` по фактической архитектуре.
+- Тесты: `Symbol.species` на Array/Promise subclasses, `undefined`/invalid
+  constructor fallback, отсутствие лишнего чтения species где не требуется.
+
+**ASY-6 — unhandled-rejection диагностика и точный порядок микрозадач (M, реализовано в §15.69).**
+- Добавить per-engine tracking pending Promise rejection: detect unhandled on
+  microtask checkpoint when no handler attached; обработать late `then/catch`.
+- Не ломать существующий `TJSDeferredQueue`/microtask drain; порядок существующих
+  Promise jobs и `queueMicrotask` сохранить.
+- CLI/host API: диагностическое событие/счётчик/коллбек (только через
+  `TJSEngine`, без глобального состояния), документация.
+- Тесты: unhandled rejection, handled later, async/await rejection, порядок
+  microtasks относительно timer/processDeferred.
+
+**Async iterator helpers (M).**
+- Реализовать методы из §11.3 (`Iterator.prototype` async аналоги там, где
+  входят в текущее подмножество: `toAsync` уже есть; проверить недостающие
+  async helper-методы по актуальному списку проекта).
+- Переиспользовать iterator close protocol и Promise/microtask путь; не
+  добавлять фоновые потоки.
+- Тесты: sync iterator -> async helper chain, rejection propagation, close on
+  abrupt completion.
+
+**HOST-5 — `using` / explicit resource management (M, реализовано в §15.71).**
+- Parser/AST/compiler/VM: `using`/`await using` declarations, disposal protocol
+  (`Symbol.dispose`/`Symbol.asyncDispose`), suppressed errors (`SuppressedError`
+  уже есть).
+- Область: block/script/module scopes; корректный порядок dispose в reverse
+  order; ошибки dispose и тело блока комбинируются по спецификации.
+- Тесты: sync dispose success/throw, null/undefined resource, nested disposers,
+  exception suppression.
+
+**HOST-6 — `await using` (M, реализовано в §15.71).**
+- Расширить HOST-5 async dispose путём; в async function/module/TLA-контексте
+  разрешить `await using`.
+- Тесты: async dispose, await in dispose, rejection/suppressed error.
+
+**ASY-5 — proper tail calls в strict mode (M, реализовано в §15.72).**
+- Только strict mode, только calls in tail position по спецификации.
+- Изменение VM/frame: переиспользование текущего кадра вместо роста стека;
+  сохранить stack traces/debugger semantics в разумном документированном виде.
+- Тесты: глубокая рекурсия в strict mode, взаимная рекурсия, отсутствие PTC в
+  non-strict/sloppy contexts, корректные аргументы/this/closure.
+
+#### 24.10.4. Крупные дорожки (после этапа A, можно параллельно)
+
+**BIN-1 — typed arrays / ArrayBuffer / DataView (XL, фундамент).**
+- Новый storage kind для binary data (`TJSArrayBufferData`/byte backing store),
+  `byteLength`, detached state, transfer-list задел не требуется.
+- TypedArray constructors/prototypes, `BYTES_PER_ELEMENT`, indexed access,
+  `%TypedArray%` intrinsic, DataView get/set.
+- GC/MemoryLimit: учитывать backing store в лимите/учёте памяти.
+- Тесты: создание, view offsets, endian/DataView, detach semantics, bounds.
+- Разблокирует BIN-2/5/6, часть BIN-3 и typed-array часть BIN-4.
+
+**BIN-4 — базовый BigInt (L).**
+- Новый primitive kind/string representation/арифметика/сравнения/ToString.
+- Literal parsing (`123n`), unary/binary ops, BigInt() constructor, нельзя
+  смешивать с Number без явных правил.
+- Тесты: arithmetic/comparison/bitwise/TypeError mixing, JSON throws.
+- `BigInt64Array/BigUint64Array` только после BIN-1.
+
+**OBJ-1 — Proxy (L/XL) + OBJ-2 revocable (после OBJ-1).**
+- Внутренние object traps: get/set/ownKeys/defineProperty/deleteProperty/
+  has/apply/construct/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions.
+- Invariant validation по спецификации; запрет proxy-as-prototype exotic loops
+  там, где нужно.
+- Производительность: быстрый путь для обычных `TJSObject` без proxy flag.
+- OBJ-2: `Proxy.revocable`, revoke state.
+- Тесты: traps/invariants/revocation/array/function proxy/Reflect interaction.
+
+**HOST-3 — String.prototype.normalize (M, после Unicode-таблиц).**
+- Нужны таблицы нормализации Unicode 15.1 в отдельном generated модуле.
+- Поддержать NFC/NFD/NFKC/NFKD, reject invalid form.
+- Тесты: нормализация, Hangul/composition, invalid form RangeError.
+
+**HOST-4 — WeakRef/FinalizationRegistry (L, после GC hooks).**
+- Требует post-GC очереди cleanup jobs; нельзя выполнять финализаторы из
+  произвольного места GC.
+- Интеграция с microtask/checkpoint моделью движка, без фоновых потоков.
+- Тесты: cleanup callback вызван после collection, no resurrection guarantees
+  beyond spec, disabled in unsuitable phases.
+
+**HOST-1 — Intl (XL, после locale-данных).**
+- Минимальный practical subset: `Collator`, `NumberFormat`, `DateTimeFormat`,
+  `PluralRules`/`RelativeTimeFormat` по возможности.
+- Требует данных локалей/упаковки и явного решения по размеру бинарника.
+- Тесты: базовые en-US/neutral кейсы, опции, fallback.
+
+**F12 — workers/event loop (XL, отдельный дизайн).**
+- Отдельные engine instances, message passing, structured clone/transfer policy.
+- Не делить mutable JS-объекты между потоками; ownership/marshalling явные.
+- Event loop и таймеры интегрировать с host-driven scheduler; не глобально.
+- Блокирует SharedArrayBuffer/Atomics.waitAsync.
+
+#### 24.10.5. Блокеры и зависимости (сводно)
+
+- `BIN-2`/`BIN-5`/`BIN-6` после `BIN-1`.
+- `BigInt64Array` после `BIN-1` + `BIN-4`.
+- `BIN-3`/`Atomics.waitAsync` после `BIN-1` + `F12`.
 - `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
   после финализации спецификации/Stage 4.
+- R-1 RegExp stack overflow — отдельный spike, не в этом порядке, но не забывать.
 
-**Архитектурные блокеры:** Proxy требует единой диспетчеризации внутренних
-методов и защиты hot-path; typed arrays — нового вида хранения,
-detached/transferable состояния и MemoryLimit; BigInt — нового primitive-kind;
-R-1 — отдельного spike по matcher-у; tail calls — переиспользования кадра;
-workers — event loop и маршалинга значений; dynamic import — referrer,
-rejected Promise на load/link-ошибках и per-module `import.meta`.
+#### 24.10.6. Критерий готовности плана
 
-**Правило:** этап завершён только при зелёных `./compile.sh`,
-`./tests/run_tests.sh`, соответствующем Test262-срезе и обновлённых
-`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листах.
+План считается выполненным по пункту, когда код, тесты, Test262-срез,
+документация и чек-листы синхронизированы; недоделанные ветки/заглушки не
+допускаются.

@@ -22,7 +22,7 @@
 
 [b]Сводка по версиям[/b]
 [list]
-[*][b]ES2015 (ES6)[/b] — [b]ЧАСТИЧНО[/b]. Готовы syntax, классы, стрелки, spread/destructuring, генераторы, статические модули, Map/Set/WeakMap/WeakSet, Promise, Reflect, основные Array/String/Object/Number/Math-методы. Не хватает Proxy, typed arrays, Intl, String.prototype.normalize, proper tail calls, Symbol.species-маршрутизации, dynamic import()/import.meta.
+[*][b]ES2015 (ES6)[/b] — [b]ЧАСТИЧНО[/b]. Готовы syntax, классы, стрелки, spread/destructuring, генераторы, статические модули, Map/Set/WeakMap/WeakSet, Promise, Reflect, основные Array/String/Object/Number/Math-методы. Не хватает Proxy, typed arrays, Intl и String.prototype.normalize.
 [*][b]ES2016[/b] — [b]ГОТОВО[/b]: `**`, `Array.prototype.includes`.
 [*][b]ES2017[/b] — [b]ЧАСТИЧНО[/b]: async/await, Object.values/entries/getOwnPropertyDescriptors, String padding готовы; SharedArrayBuffer/Atomics отсутствуют.
 [*][b]ES2018[/b] — [b]ГОТОВО[/b] в практическом объёме: async iteration, async generators, Promise.finally, RegExp s/named groups/lookbehind/\p{...}, object rest/spread.
@@ -30,9 +30,9 @@
 [*][b]ES2020[/b] — [b]ЧАСТИЧНО[/b]: optional chaining, nullish coalescing, globalThis, Promise.allSettled, String.matchAll готовы; BigInt и import()/import.meta отсутствуют.
 [*][b]ES2021[/b] — [b]ЧАСТИЧНО[/b]: logical assignment, numeric separators, replaceAll, Promise.any/AggregateError готовы; WeakRef/FinalizationRegistry отсутствуют.
 [*][b]ES2022[/b] — [b]ГОТОВО[/b] для заявленного среза: class fields/private/static blocks, Array.at, Object.hasOwn, Error.cause, RegExp d, top-level await.
-[*][b]ES2023[/b] — [b]ЧАСТИЧНО[/b]: hashbang, findLast/findLastIndex, toSorted/toReversed/toSpliced/with готовы; symbols as WeakMap/WeakSet keys отсутствуют.
+[*][b]ES2023[/b] — [b]ЧАСТИЧНО[/b]: hashbang, findLast/findLastIndex, toSorted/toReversed/toSpliced/with и symbols as WeakMap/WeakSet keys готовы.
 [*][b]ES2024[/b] — [b]ЧАСТИЧНО[/b]: groupBy, Promise.withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp v готовы; resizable/transferable ArrayBuffer, Atomics.waitAsync и Float16Array отсутствуют.
-[*][b]ES2025/ES2026[/b] — [b]ЧАСТИЧНО[/b]: Iterator helpers (sync), Set methods, Promise.try, RegExp.escape, Error.isError, Math.sumPrecise, duplicate named groups, inline modifiers готовы; import attributes, using/await using, base64/hex Uint8Array и async iterator helpers отсутствуют.
+[*][b]ES2025/ES2026[/b] — [b]ЧАСТИЧНО[/b]: Iterator helpers (sync/async), Set methods, Promise.try, RegExp.escape, Error.isError, Math.sumPrecise, duplicate named groups, inline modifiers, using/await using готовы; base64/hex Uint8Array отсутствует.
 [/list]
 
 [b]ES2015 (ES6)[/b]
@@ -45,14 +45,14 @@
 [*][b]Default/rest-параметры, destructuring, spread, object/array spread[/b] — [b]ГОТОВО[/b].
 [*][b]Generators: function*, yield, yield*, next/return/throw[/b] — [b]ГОТОВО[/b]. Есть resumable-кадры, GC/debugger-поддержка.
 [*][b]Modules: import/export, live bindings, cycles, namespace, loader callbacks[/b] — [b]ГОТОВО[/b]. Статический module graph, per-engine кэш, host-callbacks Resolve/Load.
-[*][b]Dynamic import() и import.meta[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокеры: нужен expression-синтаксис, отдельный rejection-путь для load/link-ошибок, referrer для script/eval, per-module meta-объект и доступ к нему из вложенных функций.
-[*][b]Proper tail calls (strict)[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокеры: переиспользование кадра в VM, совместимость с arguments/try-finally/отладчиком и бюджетами.
+[*][b]Dynamic import() и import.meta[/b] — [b]ГОТОВО[/b]. Promise<namespace>, общий кэш/граф, reject при load/link/eval, referrer модуля/script, стабильный per-module import.meta и host-хук OnModuleImportMeta.
+[*][b]Proper tail calls (strict)[/b] — [b]ГОТОВО[/b]. Прямой `return call(...)` переиспользует кадр; this/arguments/closures и finally-cleanup проверены.
 [/list]
 
 [b]Стандартная библиотека ES2015[/b]
 [list]
 [*][b]Map, Set, WeakMap, WeakSet[/b] — [b]ГОТОВО[/b]. WeakMap/WeakSet используют упрощённую ephemeron-семантику: значения WeakMap удерживаются, пока жива коллекция, а не только ключ.
-[*][b]Promise, then/catch, resolve/reject/all/race, очередь микрозадач[/b] — [b]ГОТОВО[/b]. Полной диагностики unhandled rejection пока нет (см. ASY-6).
+[*][b]Promise, then/catch, resolve/reject/all/race, очередь микрозадач[/b] — [b]ГОТОВО[/b]. Unhandled-rejection диагностика через OnUnhandledRejection/счётчик и FIFO-порядок микрозадач (ASY-6).
 [*][b]Reflect[/b] — [b]ГОТОВО[/b].
 [*][b]Symbol и well-known symbols[/b] — [b]ЧАСТИЧНО[/b]. Symbol/iterator/toStringTag/hasInstance/matchAll/isConcatSpreadable/unscopables работают; Species-маршрутизация не покрывает все встроенные пути (OBJ-4).
 [*][b]Array.from/of, find/findIndex/fill/copyWithin/keys/values/entries, Symbol.iterator[/b] — [b]ГОТОВО[/b].
@@ -108,7 +108,7 @@
 [*][b]Promise.allSettled[/b] — [b]ГОТОВО[/b].
 [*][b]String.prototype.matchAll и Symbol.matchAll[/b] — [b]ГОТОВО[/b]. Есть итератор, groups, indices при d, проверка g-флага и копия lastIndex.
 [*][b]BigInt: литералы, арифметика, BigInt.asIntN/asUintN, BigInt64Array[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: L (базовый BigInt), typed-array-часть дополнительно зависит от typed arrays. Блокер: новый primitive-kind, произвольная точность, запрет смешивания с Number, интеграция с GC/JSON/typed arrays.
-[*][b]Dynamic import() и import.meta[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокеры: parser/compiler/VM-expression-путь, referrer, rejected Promise на load/link-ошибках, per-module meta и кэш.
+[*][b]Dynamic import() и import.meta[/b] — [b]ГОТОВО[/b]. Реализованы expression-синтаксис, referrer, rejected Promise на load/link/eval-ошибках, per-module import.meta и общий кэш/граф.
 [/list]
 
 [b]ES2021[/b]
@@ -128,7 +128,7 @@
 [*][b]Error.cause (включая cause: undefined)[/b] — [b]ГОТОВО[/b].
 [*][b]RegExp d (hasIndices/indices)[/b] — [b]ГОТОВО[/b].
 [*][b]Top-level await[/b] — [b]ГОТОВО[/b]. EvaluateModule возвращает Promise (namespace); зависимости, циклы, rejection и host-gated Promise через ProcessDeferred работают.
-[*][b]Unhandled-rejection диагностика и точный порядок микрозадач по спеке (ASY-6)[/b] — [b]ЧАСТИЧНО[/b]. Ошибка одной микрозадачи доступна через LastError, полноценного unhandled-rejection канала нет. Реализуемость: M. Блокеры: нужна модель unhandled rejection и аккуратный порядок относительно host-deferred.
+[*][b]Unhandled-rejection диагностика и точный порядок микрозадач по спеке (ASY-6)[/b] — [b]ГОТОВО[/b]. Per-engine tracking, host-event/счётчик, late-handler, async rejection и FIFO Promise/queueMicrotask.
 [/list]
 
 [b]ES2023[/b]
@@ -136,7 +136,7 @@
 [*][b]Hashbang #! в первой строке[/b] — [b]ГОТОВО[/b].
 [*][b]Array.prototype.findLast/findLastIndex[/b] — [b]ГОТОВО[/b].
 [*][b]Array.prototype.toSorted/toReversed/toSpliced/with[/b] — [b]ГОТОВО[/b].
-[*][b]Symbols as WeakMap/WeakSet keys[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: S. Блокер: WeakMap/WeakSet сейчас хранят ключи без трассировки через внутренний строковый ключ; нужна поддержка symbol-ключей и корректная identity/cleanup.
+[*][b]Symbols as WeakMap/WeakSet keys[/b] — [b]ГОТОВО[/b]. Object и незарегистрированные symbol-ключи; Symbol.for отклоняется, identity через внутренний ключ; object-ключи чистятся GC, symbol-ключи живут в текущей модели heap.
 [/list]
 
 [b]ES2024[/b]
@@ -154,7 +154,7 @@
 [b]ES2025/ES2026[/b]
 [list]
 [*][b]Iterator helpers (map/filter/take/drop/flatMap/reduce/toArray/forEach/some/every/find) и глобальный Iterator[/b] — [b]ГОТОВО[/b] для sync-итераторов.
-[*][b]Async iterator helpers[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокер: нужен async-аналог helper-обёрток поверх уже готовых async iterators.
+[*][b]Async iterator helpers[/b] — [b]ГОТОВО[/b]. AsyncIterator/from, map/filter/take/drop/flatMap, toArray/forEach/some/every/find/reduce, async callbacks и закрытие take.
 [*][b]Set methods: union/intersection/difference/symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom[/b] — [b]ГОТОВО[/b], включая Set-like объекты с size/has/keys.
 [*][b]Promise.try[/b] — [b]ГОТОВО[/b].
 [*][b]RegExp.escape[/b] — [b]ГОТОВО[/b].
@@ -162,15 +162,15 @@
 [*][b]Math.sumPrecise[/b] — [b]ГОТОВО[/b]. Используется compensated floating-point суммирование, а не точная рациональная арифметика.
 [*][b]Duplicate named groups[/b] — [b]ГОТОВО[/b] в альтернативах; полная статическая проверка пересечения альтернатив не выполняется.
 [*][b]Inline modifiers (?i:...), (?-i:...)[/b] — [b]ГОТОВО[/b].
-[*][b]Import attributes (with { type: 'json' }) и JSON-модули[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокеры: parser/compiler/module loader, JSON-модули и политика атрибутов; зависит от MOD-4.
-[*][b]using и await using[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M каждая. Блокеры: Symbol.dispose/Symbol.asyncDispose, scope-семантика, cleanup на break/return/throw; await using дополнительно зависит от async/await.
+[*][b]Import attributes (with { type: 'json' }) и JSON-модули[/b] — [b]ГОТОВО[/b]. Static/dynamic JSON imports, type-aware cache, default export и rejected Promise для неверного типа/JSON.
+[*][b]using и await using[/b] — [b]ГОТОВО[/b]. Symbol.dispose/asyncDispose, reverse-order cleanup на break/return/throw, async dispose и SuppressedError.
 [*][b]Uint8Array.fromBase64/toBase64/fromHex/toHex[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: S. Блокер: typed arrays/BIN-1.
 [/list]
 
 [b]Сквозные ограничения и отложенные работы[/b]
 [list]
 [*][b]RegExp R-1: stack overflow на длинных subject[/b] — [b]ОТЛОЖЕНО[/b]. Рекурсивный continuation-matcher может переполнять стек на строках в миллионы code units. Нужен анализ explicit-stack/сегментации/bytecode-VM, замеры и per-engine лимиты глубины/шагов. Это не отсутствующая фича, а robustness-долг; тяжёлые generated Test262 property-тесты исключены из курируемого прогона.
-[*][b]Symbol.species во всех встроенных путях[/b] — [b]ЧАСТИЧНО[/b]. Symbol.species есть, но Array/Promise/RegExp/typed arrays не маршрутизируют через него все пути. Реализуемость: M; зависит от аккуратного внедрения species в конструкторы.
+[*][b]Symbol.species в Array/Promise/RegExp[/b] — [b]ГОТОВО[/b]. ArraySpeciesCreate для map/filter/slice/concat/splice/flat/flatMap, Promise species capability, species getter-ы и Array-subclass prototype.
 [*][b]Temporal[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Реализуемость: XL; включать после финализации спецификации.
 [*][b]Decorators[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Не входит в текущий ES-конформанс.
 [*][b]Source phase imports[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Не входит в текущий ES-конформанс.
@@ -180,11 +180,11 @@
 
 [b]Что можно делать следующим и что блокирует[/b]
 [list]
-[*][b]Этап A, дешёвые независимые задачи:[/b] MOD-4 (dynamic import()/import.meta) → MOD-5; OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5 → HOST-6 (using/await using), ASY-5 (tail calls). Внешних блокеров нет, нужна аккуратная интеграция с готовыми async/модулями.
+[*][b]Этап A, дешёвые независимые задачи:[/b] MOD-4 (dynamic import()/import.meta), MOD-5 (JSON modules), OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5/HOST-6 (using/await using) и ASY-5 (tail calls) готовы. Этап A закрыт.
 [*][b]Этап B, крупные независимые дорожки:[/b] BIN-1 (typed arrays/ArrayBuffer) → BIN-2/BIN-5/BIN-6; BIN-4 (базовый BigInt); OBJ-1 (Proxy) → OBJ-2 (revocable); HOST-3 (normalize), HOST-4 (WeakRef/FinalizationRegistry), HOST-1 (Intl), F12 (workers/event loop). Можно вести параллельно при наличии ресурсов.
-[*][b]Этап C, заблокированные:[/b] BIN-3 (SharedArrayBuffer/Atomics) и Atomics.waitAsync — после BIN-1 + F12; BigInt64Array — после BIN-1 + BIN-4; MOD-5 — после MOD-4; HOST-6 — после HOST-5; Temporal/decorators/source phase imports/Array.fromAsync — после финализации спецификации.
+[*][b]Этап C, заблокированные:[/b] BIN-3 (SharedArrayBuffer/Atomics) и Atomics.waitAsync — после BIN-1 + F12; BigInt64Array — после BIN-1 + BIN-4; Temporal/decorators/source phase imports/Array.fromAsync — после финализации спецификации.
 [*][b]R-1 RegExp[/b] — отдельный отложенный spike по stack overflow на длинных subject; не блокирует feature-roadmap, но ограничивает длинные subject и тяжёлые generated Test262.
 [/list]
 
 [b]Итог[/b]
-CorvusJS уже закрывает большую часть практического ES2015–ES2022: syntax, коллекции, Promise, async/await, генераторы, модули, top-level await, RegExp-подмножество и большинство library-методов ES2019–ES2026. Оставшиеся крупные блоки — это не «мелкие методы», а подсистемы: Proxy, typed arrays/ArrayBuffer, BigInt, Intl, WeakRef/FinalizationRegistry, workers/Atomics, proper tail calls и dynamic import()/import.meta.
+CorvusJS уже закрывает большую часть практического ES2015–ES2022: syntax, коллекции, Promise, async/await, генераторы, модули, top-level await, RegExp-подмножество и большинство library-методов ES2019–ES2026. Оставшиеся крупные блоки — это не «мелкие методы», а подсистемы: Proxy, typed arrays/ArrayBuffer, BigInt, Intl, WeakRef/FinalizationRegistry, workers/Atomics.

@@ -1,0 +1,8 @@
+species true true true
+subclass true true true true true true true 3 2
+custom false 3 3 2 4
+customfilter 0 2
+nospecies 0
+nullspecies true false 2
+badspecies true
+promise true true

@@ -52,15 +52,14 @@ exact absolute microbenchmark numbers are not a goal of the project.
 
 **Immediate tasks:** Roadmap Waves 0/1 (ES2019–ES2026 syntax/library,
 Iterator helpers, Unicode RegExp), `ASY-1`…`ASY-4`, modules
-(MOD-1/MOD-2/MOD-3), and top-level await are complete. The next stage is
-`MOD-4` (dynamic `import()`/`import.meta`, M), then `MOD-5`. After/alongside
-it: cheap independent `OBJ-4`/`OBJ-5`, `ASY-6`, async iterator helpers,
-`HOST-5` → `HOST-6`. Large independent tracks: `BIN-1` (typed arrays) →
+(MOD-1/MOD-2/MOD-3), dynamic `import()`/`import.meta` (MOD-4), import
+attributes/JSON modules (MOD-5), and top-level await are complete; stage A is
+closed. Next are the large tracks: `BIN-1` (typed arrays) →
 `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy),
 `HOST-3` (normalize), `HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
 Blockers: `BIN-3`/`Atomics.waitAsync` need typed arrays + workers;
 `Float16Array`/resizable buffer/base64 need typed arrays; `BigInt64Array`
-needs typed arrays + BigInt; `MOD-5` needs MOD-4; `HOST-6` needs HOST-5;
+needs typed arrays + BigInt;
 Stage 3 features need specification finalization. R-1 remains a separate
 deferred spike and does not block the feature roadmap. Full plan and
 dependencies — §24.10 and `docs/FUTURE_ES_FEATURES.md` §11.
@@ -2246,15 +2245,16 @@ acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 - Promise/`queueMicrotask` microtasks run at engine idle boundaries: at the end
   of `Evaluate`/`ExecuteFile` and after `ProcessDeferred` callbacks. Timers are
   still pumped by the host; the CLI/REPL do not pump them.
-- `Promise` supports thenable/internal-promise assimilation, but
-  unhandled-rejection diagnostics are minimal (last error in `LastError`).
+- `Promise` supports thenable/internal-promise assimilation; unhandled
+  rejections are reported through `OnUnhandledRejection`/the counter after the
+  microtask drain, while `LastError` is only the synchronous boundary.
 - `Symbol.toPrimitive` receives `string`/`number`/`default` hints;
   `Symbol.hasInstance` and `Symbol.toStringTag` are honored by built-in paths.
 - `Symbol.match/replace/search/split/matchAll` are dispatched by the
   corresponding String methods; `Symbol.isConcatSpreadable` is honored by
   `Array.prototype.concat`, and `Symbol.unscopables` by `with`/object
-  environments. `Symbol.species` still does not route every built-in path
-  (OBJ-4).
+  environments. `Symbol.species` routes Array/Promise/RegExp within the OBJ-4
+  scope (§15.68).
 - `String.prototype.normalize` is not included; Unicode RegExp (practical
   scope) is covered by §15.59.
 
@@ -2382,8 +2382,8 @@ core refactor.
   (lone surrogates are escaped as `\uXXXX`).
 - **Test**: `es2019_2026_library.js`, `es2024_promise_error_math_edges.js`,
   `es2020_replace_matchall_edges.js`, `es2025_iterator_set_edges.js`.
-- **Deferred to the next package:** `Float16Array`, import attributes,
-  `using`/`await using`, `Atomics`/`SharedArrayBuffer`.
+- **Deferred to the next package:** `Float16Array`, `using`/`await using`,
+  `Atomics`/`SharedArrayBuffer`.
 - **Limitations:** `Math.sumPrecise` uses compensated floating-point
   summation, not exact rational arithmetic; `Promise.finally` uses an internal
   Promise to await a thenable `onFinally` result, so exotic species scenarios
@@ -2549,7 +2549,8 @@ First slice of Wave 1 RegExp conformance.
   imports, default/named/namespace imports, local export declarations,
   `export {x as y}`, `export ... from`, `export * from`, and `export default`
   (expression, named/anonymous function, or class). `import()`/`import.meta`
-  remain MOD-4; top-level `await` is implemented (ASY-4, §24.9). Import/export are allowed
+  are implemented in MOD-4 (§15.65); top-level `await` is implemented
+  (ASY-4, §24.9). Import/export are allowed
   only at the top level of the module goal.
 - **AST.** New `nkImportDeclaration`, `nkExportNamed`, `nkExportDefault`, and
   `nkExportAll` nodes plus import/export specifiers. Anonymous default
@@ -2599,8 +2600,167 @@ First slice of Wave 1 RegExp conformance.
   top-level await (resolved/rejected/gated/cycle/GC),
   `this`/top-level var, and import-write rejection. The full `run_tests.sh` is
   green; ES5.1 Test262 8087/8087 (15269/15269), ES2015–ES2017 2424/2424
-  (4736/4736). `import()`/`import.meta` are MOD-4, import attributes/JSON
-  modules are MOD-5; top-level await is implemented in §24.9.
+  (4736/4736). Dynamic `import()`/`import.meta` are implemented in §15.65, import
+  attributes/JSON modules are in §15.66; top-level await is in §24.9.
+
+### 15.65. Dynamic `import()` and `import.meta` (MOD-4, implemented)
+
+- **Syntax.** `import(expr)` is an expression available in script and module
+  goals; `import.meta` is allowed only in module goal and inside functions of
+  that module. `new import(...)`/`new import.meta` are rejected by the parser.
+  The optional second options argument is implemented in MOD-5 (§15.66).
+- **AST/compiler.** Added `TJSImportExpression`/`TJSImportMetaExpression`
+  (`nkImportExpression`/`nkImportMeta`), compiled to `opImport`/`opImportMeta`.
+  `TJSFunctionProto.ModuleSpecifier` stores the referrer and is inherited by
+  nested functions, class field initializers, and static blocks.
+- **Runtime.** `TJSModuleManager` installs the VM `OnDynamicImport`/
+  `OnImportMeta` hooks. Dynamic import returns a Promise immediately and runs
+  loading/evaluation in a microtask (`TJSImportJob`), so the current
+  script/module finishes its synchronous part before the imported module.
+  It reuses the same per-engine cache/graph
+  (`Resolve` → `Load`/`CreateRecord` → `PrepareAll` → `StartEvaluation`),
+  reuses the completion Promise/namespace, and converts resolve/load/link/
+  parse/eval errors into a rejected Promise instead of a synchronous throw.
+  Budget/memory/lifetime errors are not converted.
+- **`import.meta`.** One null-prototype extensible object per module record,
+  stable across accesses, inside functions, class fields, and static blocks;
+  kept as a GC root. The host
+  populates it through the new `OnModuleImportMeta` (`TJSModuleHost.
+  PopulateImportMeta`), called once; by default the object is empty.
+- **Tests.** `tests/modules_test.lpr` covers dynamic import from script and
+  module, referrer, namespace reuse, `await import()`, missing/load/link/eval
+  rejection, microtask evaluation order, `import.meta` identity/prototype/
+  host population, class fields/static blocks, script-goal rejection, and GC
+  between load and settle. The full `run_tests.sh` is green.
+
+### 15.66. Import attributes and JSON modules (MOD-5, implemented)
+
+- **Syntax.** Static `import`/`export ... from` accept
+  `with { type: "json" }`; dynamic import accepts options:
+  `import(specifier, { with: { type: "json" } })`. Only `type: "json"` is
+  supported; an unknown static key/type is an early `SyntaxError`, while a
+  dynamic option error rejects with `TypeError`.
+- **AST/parser.** `TJSImportDeclaration.ModuleType` and
+  `TJSExportDeclaration.ModuleType` hold the validated type; dynamic
+  `TJSImportExpression.Options` is compiled as the second `opImport` operand.
+  `ParseImportAttributes` parses `with`, string values, and rejects
+  `assert`/unknown attributes.
+- **Module record.** Requests/cache include `ModuleType`: JS and JSON with one
+  specifier are distinct records. A JSON record (`json`) has no
+  `TJSFunctionProto`: its only binding `*default*` is initialized with the
+  parsed value, `default` is exported into the namespace, and evaluation
+  completes with a fulfilled Promise without running a VM frame.
+- **Host.** `TJSModuleHost.ParseJSON` bridges to the JSON parser; the engine
+  implements it through `FJson.ParseJSON`, so `jsmodules` does not depend on
+  `jsjson`. JSON parse errors are `SyntaxError`; repeated imports reuse the
+  same namespace/Promise.
+- **Tests.** `tests/modules_test.lpr` covers static/default/namespace/
+  re-export JSON, dynamic options, invalid JSON, unknown type/attribute,
+  cached namespace. The full `run_tests.sh` is green.
+
+### 15.67. Symbols (non-registered) as WeakMap/WeakSet keys (OBJ-5, implemented)
+
+- WeakMap/WeakSet accept object and non-registered symbol keys; `Symbol.for`
+  and other primitives throw `TypeError` for `set`/`add`, while
+  `get`/`has`/`delete` return `undefined`/`false`. This matches ES2023 `symbols-as-weakmap-keys`.
+- A symbol lives in the ordinary entry list; identity comes from its internal
+  key (`StringValue`), so two `Symbol("x")` values do not match.
+- Object keys remain untraced by GC and are removed by `PruneWeakEntries`.
+  Symbol values are never collected in the current heap model (they are always
+  GC roots to preserve identity), so symbol entries live until an explicit
+  `delete`/collection destruction; this is a documented symbol-model
+  limitation, not strong retention of object keys.
+- Tests: `tests/cases/es6_collections_extra.js` (set/get/has/delete, ctor,
+  distinct symbols) and `tests/gc_test.lpr` (symbol entries survive GC).
+
+### 15.68. Symbol.species routing (OBJ-4, implemented)
+
+- `Array`, `Promise`, and `RegExp` have their own `@@species` getter returning
+  `this` (`Array[Symbol.species] === Array`, etc.).
+- `ArraySpeciesCreate` is used by `map/filter/slice/concat/splice/flat/
+  flatMap`: for a real Array it reads `constructor[@@species]`; `null` means
+  the standard Array, a non-constructor is `TypeError`, and the constructor
+  result must be an object. A generic array-like creates an ordinary Array.
+- The species result is filled with CreateDataProperty; length assignment uses
+  throw semantics. Failure to create an index/length is `TypeError`.
+- The Array-subclass prototype is also fixed: `new SubArray()` uses
+  `NewTarget.prototype`, so `instanceof` and species work correctly.
+- Promise `then` uses the species capability; the RegExp getter is available
+  for compatibility (its split/exec do not create derived RegExps).
+- Test: `tests/cases/species_es6.js` (Array/Promise/RegExp identity,
+  Array subclass, custom/null/invalid species, Promise subclass).
+
+### 15.69. Unhandled rejection and microtask order (ASY-6, implemented)
+
+- `TJSPromiseObject.UnhandledQueued` marks a rejected Promise without reactions.
+  `TJSPromiseSupport.FUnhandled` is a per-engine root list; adding any reaction
+  (`then`/`catch`/await/adoption) calls `MarkHandled` and removes the entry.
+- After the microtask queue drains, `DrainMicrotasks` calls
+  `CheckUnhandledRejections`: each Promise is reported once, the reason is
+  passed synchronously to `TJSEngine.OnUnhandledRejection`, and
+  `UnhandledRejectionCount` is incremented. The reason is valid only during
+  the callback; use `Protect` to retain it.
+- Promise/`queueMicrotask` jobs stay FIFO; nested reactions append to the queue.
+  Async body rejection now clears `TJSVM.ExceptionActive`, so drain/checkpoint
+  is not skipped.
+- Test `tests/unhandled_test.lpr`: direct/derived/async rejection,
+  synchronous/microtask/late handling, counter/event, and FIFO order of
+  Promise/queueMicrotask.
+
+### 15.70. Async iterator helpers (LIB-19, implemented)
+
+- The global `AsyncIterator` and `%AsyncIteratorPrototype%` now expose
+  `map/filter/take/drop/flatMap` and the consumers
+  `toArray/forEach/some/every/find/reduce`; `AsyncIterator.from` accepts
+  async/sync iterables and wraps a sync iterator through Async-from-Sync.
+- A helper object keeps source/callback/inner/counter; `next()` and `return()`
+  return Promises. Callback/iterator errors reject the Promise and callback
+  values are awaited. `take()` calls source `return()` when exhausted so an
+  async generator is closed.
+- Step/consumer states are traced `TJSObject`s; the loop uses
+  `TJSAsyncHost.AsyncResolveValue/AsyncThen` with no background threads.
+  `flatMap` accepts sync/async iterable results.
+- Test `tests/cases/async_iterator_helpers.js`: map/filter/take/drop/flatMap,
+  all consumers, async callback, async generator, `take` close, and callback
+  rejection.
+
+### 15.71. Explicit resource management: `using`/`await using` (HOST-5/HOST-6, implemented)
+
+- The parser accepts `using x = expr;` and `await using x = expr;` in
+  statement lists/blocks, script, and module top level; `await using` is
+  allowed in async functions and at module top level. Multiple declarators are
+  supported; destructuring and `for (using ...)` are not.
+- The compiler lowers `using` into nested try/finally blocks in reverse order.
+  The initializer is kept in a hidden binding of the current scope; the normal
+  binding is `dkConst`-like and visible in the rest of the block.
+  `return`/`break`/`continue`/throw run the finalizer.
+- The sync finalizer calls `Symbol.dispose`; `await using` prefers
+  `Symbol.asyncDispose`, then `Symbol.dispose`, and awaits the result.
+  Null/undefined is a no-op; a non-object is TypeError; a missing dispose
+  method is allowed.
+- Dispose errors combine with the body/previous-dispose error through the new
+  `SuppressedError(error, suppressed, message?)`; `Symbol.dispose`/
+  `Symbol.asyncDispose` were added.
+- Tests: `using_es2026.js`, `using_async_es2026.js`, and `modules_test`
+  (top-level module using/await using). The full `run_tests.sh` is green.
+
+### 15.72. Proper tail calls in strict mode (ASY-5, implemented)
+
+- The compiler recognizes a direct `return call(...)` / `return obj.m(...)`
+  in strict functions without spread/optional/super/direct eval and outside
+  an active try-finally/iterator-exit, and emits `opTailCall`.
+- The VM invokes it through `CreateScriptFrame` with the same `Base` and reuses
+  the current frame: `RunFrameCore` finishes the old frame and `RunFrame`
+  continues the new one without growing `FFrames`. Native/bound/generator/
+  async/class-constructor targets use the ordinary call and their result
+  becomes the frame result.
+- `this`, arguments, closures, `arguments`/strict this, and callee/args
+  evaluation are preserved. `try/finally` and `for-of`/`for-await` cleanup
+  still run; PTC is not applied through them.
+- Limitation: PTC is recognized for a direct CallExpression in return, not for
+  a call inside a conditional/logical expression.
+- Test: `tests/cases/proper_tail_calls.js` (100k recursion, mutual,
+  member/closure/native call, finally cleanup).
 
 ## 16. CLI
 
@@ -2869,8 +3029,22 @@ JScript -h | --help
   `yield*`, await, next/return/throw, intrinsics) — §15.63.
 - [x] ASY-4. Top-level await, async module evaluation, completion Promise,
   and host-gated resume — §15.64/§24.9; test `modules_test`.
-- [ ] W3-A (cheap independent). `MOD-4` → `MOD-5`, `OBJ-4`/`OBJ-5`,
-  `ASY-6`, async iterator helpers, `HOST-5` → `HOST-6`, `ASY-5`.
+- [x] MOD-4. Dynamic `import()`/`import.meta`, referrer, rejected Promise,
+  host `OnModuleImportMeta` — §15.65; test `modules_test`.
+- [x] MOD-5. Import attributes/JSON modules, type-aware cache, static and
+  dynamic JSON imports — §15.66; test `modules_test`.
+- [x] W3-A/OBJ-5. Symbols as WeakMap/WeakSet keys — §15.67.
+- [x] W3-A/OBJ-4. Symbol.species routing — §15.68; test `species_es6`.
+- [x] W3-A/ASY-6. Unhandled-rejection diagnostics and FIFO microtasks —
+  §15.69; test `unhandled_test`.
+- [x] W3-A/LIB-19. Async iterator helpers — §15.70; test
+  `async_iterator_helpers`.
+- [x] W3-A/HOST-5/HOST-6. `using`/`await using`, `Symbol.dispose`/
+  `asyncDispose`, and `SuppressedError` — §15.71; tests `using_es2026`,
+  `using_async_es2026`.
+- [x] W3-A/ASY-5. Proper tail calls in strict mode — §15.72; test
+  `proper_tail_calls`.
+- [x] W3-A. Cheap independent tasks are complete; next is W3-B.
 - [ ] W3-B (large tracks). `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4`,
   `OBJ-1` → `OBJ-2`, `HOST-3`, `HOST-4`, `HOST-1`, `F12`.
 - [ ] W3-C (dependencies). `BIN-3`/`Atomics.waitAsync` — after `BIN-1` + `F12`;
@@ -3537,11 +3711,11 @@ Known limitations:
 
 Immediate tasks (in priority order):
 
-1. Roadmap Waves 0/1, `ASY-1`…`ASY-4`, and modules are complete. The next
-   stage is `MOD-4` → `MOD-5`, then the cheap `OBJ-4`/`OBJ-5`, `ASY-6`, async
-   iterator helpers, and `HOST-5`/`HOST-6`. Large independent tracks are
-   `BIN-1`/`BIN-4`, `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, and `F12`;
-   dependencies and blockers are in §24.10.
+1. Roadmap Waves 0/1, `ASY-1`…`ASY-6`, modules, `MOD-4`/`MOD-5`, `OBJ-4`/
+   `OBJ-5`, async iterator helpers, `HOST-5`/`HOST-6`, and `ASY-5` are
+   complete — stage A is closed. Next are the large tracks: `BIN-1`/`BIN-4`,
+   `OBJ-1`, `HOST-1`/`HOST-3`/`HOST-4`, and `F12`; dependencies and blockers
+   are in §24.10.
 2. After the plans: RegExp R-1 (analysis, then the chosen fast fix), GC/
    allocator, shape/inline caches, call overhead (see §24.3/§24.5).
 3. Maintain ES5.1 and the curated ES2015–ES2017 Test262 in a green state; do
@@ -3660,8 +3834,8 @@ embedding, not by code volume.
   ES2015–ES2017 slice: **2424/2424 files, 4736/4736 runs** (sloppy/strict,
   harness, `report-es2015.json`). Unsupported features (typed arrays, Proxy,
   BigInt, Intl, `String.prototype.normalize`, `WeakRef`/
-  `FinalizationRegistry`, worker threads, symbols-as-weakmap-keys;
-  `import()`/`import.meta` and unsupported property/string features) are excluded
+  `FinalizationRegistry`, worker threads and unsupported property/string
+  features) are excluded
   during selection and reported, not treated as failures of the implemented
   subset. M59–M61 regressions are covered by `es6_builtins_1/2`,
   `collections_es6`, `promise_es6`, `es6_coverage`, `es6_robustness`,
@@ -3979,8 +4153,9 @@ loader callbacks (`EvaluateModule`/`OnModuleResolve`/`OnModuleLoad`) are
 implemented; details in §15.64. The test is `tests/modules_test.lpr`
 (default/named/namespace imports, `export *`, live bindings, cycles, namespace
 descriptors, block functions, cache, top-level `this`/var, and import-write
-rejection). `import()`/`import.meta` are MOD-4, import attributes/JSON modules
-are MOD-5; top-level await is implemented in §24.9.
+rejection). Dynamic `import()`/`import.meta` are implemented in MOD-4
+(§15.65), import attributes/JSON modules in MOD-5 (§15.66); top-level await
+is in §24.9.
 
 ### 24.9. ASY-4: top-level await (implemented)
 
@@ -4041,50 +4216,227 @@ boundaries, repeated call (same Promise), script-goal TLA rejection, nested
 non-async functions, class fields, and static blocks. The same stage also adds compact
 post-ES2017 edge tests for Promise/Error, String matchAll/replaceAll,
 Iterator/Set, and RegExp indices/backreference.
-
 ### 24.10. Current plan after ASY-4 and blockers
 
-The plan is synchronized with `docs/FUTURE_ES_FEATURES.md` §11. Priority is
-practical value, absence of external blockers, and minimal risk to the ES5.1
-base.
+The plan is synchronized with `docs/FUTURE_ES_FEATURES.md` §11. `MOD-4` and `MOD-5` are implemented; next are cheap independent tasks; then large tracks
+(typed arrays, BigInt, Proxy, Intl/normalize/WeakRef, workers). Every item is
+complete only with green `./compile.sh`, `./tests/run_tests.sh`, the relevant
+Test262 slice, and updated `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/
+checklists.
 
-**Stage A — cheap independent tasks (recommended start):**
+#### 24.10.1. MOD-4 — dynamic `import()` and `import.meta` (implemented)
 
-1. `MOD-4` — dynamic `import()`/`import.meta` (M), then `MOD-5`.
-2. `OBJ-5` — symbols as WeakMap/WeakSet keys (S), `OBJ-4` — complete species
-   routing (M).
-3. `ASY-6` — unhandled-rejection diagnostics and exact microtask order (M).
-4. Async iterator helpers (M; the sync part is already done).
-5. `HOST-5` → `HOST-6` — `using` and `await using` (M each).
-6. `ASY-5` — proper tail calls in strict mode (M; separate VM risk).
+**Status.** Implemented in §15.65; the plan below remains the completeness
+criterion.
 
-**Stage B — large independent tracks (can run in parallel):**
+**Goal.** Provide async module loading for scripts/modules and standard module
+metadata access.
 
-- `BIN-1` typed arrays/ArrayBuffer/DataView (XL) → `BIN-2`/`BIN-5`/`BIN-6`.
-- `BIN-4` base BigInt (L); `BigInt64Array` after `BIN-1` + `BIN-4`.
-- `OBJ-1` Proxy (L/XL) → `OBJ-2` revocable Proxy.
-- `HOST-3` normalize (M) — after Unicode tables.
-- `HOST-4` WeakRef/FinalizationRegistry (L) — after GC post-sweep hooks.
-- `HOST-1` Intl (XL) — after locale data.
-- `F12` workers/event loop (XL) — after marshalling/ownership design.
+**Semantics.**
+- `import(specifier)` is an expression form, allowed in both script and module
+  goals. The specifier is evaluated as a normal expression and converted with
+  `ToString` synchronously; coercion errors throw as normal JS exceptions in the
+  current context.
+- `import()` returns a Promise. Fulfillment resolves to the same namespace
+  object/module record as static import (`EvaluateModule` cache invariant).
+- Resolve/load/link/evaluation errors reject the Promise. Synchronous throws
+  are allowed only while evaluating arguments/current syntactic context, not
+  for host-load failures.
+- `import.meta` is a MetaProperty allowed only in module goal (script goal is a
+  syntax error). Its value is one stable object per module record (null
+  prototype, extensible), populated by the host.
+- Referrer: current module specifier for module imports; empty/host-defined
+  referrer for script/eval/REPL, passed to `OnModuleResolve`.
 
-**Stage C — blocked until dependencies:**
+**Module changes.**
+- `src/jsast.pas`: `TJSImportExpression`/`nkImportExpression` and
+  `TJSImportMetaExpression`/`nkImportMeta`.
+- `src/jsparser.pas`: parse `import(` as a call-like expression form, reject
+  unsupported identifier positions, parse `import.meta`, enforce module goal.
+- `src/jscompiler.pas`/`src/jsopcode.pas`: `opImport`/`opImportMeta` and
+  `TJSFunctionProto.ModuleSpecifier`, inherited by nested functions.
+- `src/jsvm.pas`: execute dynamic import through engine/module manager API,
+  create Promise capability in the current realm/heap; no background threads.
+- `src/jsmodules.pas`: `DynamicImport`/`GetImportMeta`, `TJSModuleRecord.
+  ImportMeta`, the `PopulateImportMeta` host hook, and the shared cache/graph;
+  resolve/load/link/parse/eval errors become rejected Promises.
+- `src/jsengine.pas`: public `OnModuleImportMeta`; the bridge calls it once per
+  module record; the referrer contract is documented.
 
-- `BIN-2`/`BIN-5`/`BIN-6` — after `BIN-1`.
-- `BigInt64Array` — after `BIN-1` + `BIN-4`.
-- `BIN-3` SharedArrayBuffer/Atomics — after `BIN-1` + `F12`.
-- `Atomics.waitAsync` — after `BIN-3`.
-- `MOD-5` — after `MOD-4`; `HOST-6` — after `HOST-5`.
-- `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
-  after specification finalization/Stage 4.
+**Tests.**
+- `tests/modules_test.lpr`: dynamic import from script and module, same
+  namespace, rejected Promise on missing module/load/link/eval failure, referrer
+  passed to resolve, `import.meta` identity/stable object, `import.meta` module
+  goal only, `await import()`, GC between load and settle, host-gated Promise +
+  `ProcessDeferred`.
+- `tests/cases/` smoke where harness allows; otherwise cover via
+  `modules_test`/host tests.
+- Run ES5.1 and ES2015 subset after implementation.
 
-**Architectural blockers:** Proxy needs unified internal-method dispatch and
-hot-path protection; typed arrays need a new storage kind, detached/transferable
-state, and MemoryLimit; BigInt needs a new primitive kind; R-1 needs a separate
-matcher spike; tail calls need frame reuse; workers need an event loop and value
-marshalling; dynamic import needs a referrer, rejected Promises on load/link
-errors, and per-module `import.meta`.
+**Risks/blockers.** Do not throw host-load errors past the Promise; do not
+create a second namespace for an already loaded module; referrers must be
+correct for relative specifiers; `import.meta` must not be available in plain
+script/eval.
 
-**Rule:** a stage is complete only with green `./compile.sh`,
-`./tests/run_tests.sh`, the corresponding Test262 slice, and updated
-`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/checklists.
+**DoD.** `import()` and `import.meta` follow the contract, module delivery
+errors surface as rejected Promises, docs/API are synchronized.
+
+#### 24.10.2. MOD-5 — import attributes / JSON modules (implemented)
+
+**Status.** Implemented in §15.66; the plan below remains the completeness
+criterion.
+
+**Goal.** Support static and dynamic JSON module imports with an explicit type
+attribute.
+
+**Semantics.**
+- `with { type: "json" }` syntax for static import/export-from and dynamic
+  `import(specifier, options)`.
+- Support only `type: "json"`; unknown type/attribute is an error in the
+  selected mode (syntax/load error, explicitly documented).
+- JSON module record: parse JSON text into a JS value and expose it as the
+  module's default export/namespace record; namespace identity is stable.
+
+**Changes.**
+- `jsparser/jsast`: `ModuleType` on import/export-from and `Options` on
+  `TJSImportExpression`; `ParseImportAttributes` validates `with`.
+- `jscompiler/jsvm`: dynamic options are passed as the second `opImport`
+  operand.
+- `jsmodules/jsengine`: type-aware request/cache, synthetic JSON record with
+  `*default*`, `TJSModuleHost.ParseJSON`/engine JSON parser; the host owns the
+  loading policy, with no unsafe fallback.
+
+**Tests.** static/default/namespace/re-export JSON, dynamic options, invalid
+JSON, unknown type/attribute, and repeated namespace.
+
+**Blocker status.** MOD-4 is done; `assert` is not supported, only
+`with`/`type: "json"`.
+
+#### 24.10.3. Cheap independent tasks (after MOD-5)
+
+Stage A is complete; next are the large stage-B tracks. Each item is independent of large tracks except the
+noted links.
+
+**OBJ-5 — symbols as WeakMap/WeakSet keys (S, implemented in §15.67).**
+- `jscollections.pas`: `set`/`add` accept object and non-registered symbols
+  (`Symbol.for` is TypeError); `get`/`has`/`delete` return undefined/false for non-key
+  primitives.
+- Storage uses the ordinary entry list with symbol identity by its internal
+  string key. Object keys remain untraced and are pruned by
+  `PruneWeakEntries`; symbols are never collected in the current heap model.
+- Tests: set/get/has/delete for symbol keys, symbol in WeakSet, distinct
+  symbols, TypeError for `Symbol.for`/string/number, survival in `gc_test`.
+
+**OBJ-4 — complete species routing (M, implemented in §15.68).**
+- Audit derived-object creation sites: `Array.prototype.map/filter/slice/concat/
+  splice/flat/flatMap`, typed-array-like paths later, `Promise` (partially uses
+  species already) — verify all sites.
+- Introduce a single `SpeciesConstructor`/`ArraySpeciesCreate` helper in
+  `jsbuiltins.pas`/`jsstdlib.pas`/`jsvalue.pas` per actual architecture.
+- Tests: `Symbol.species` on Array/Promise subclasses, `undefined`/invalid
+  constructor fallback, no unnecessary species reads where not required.
+
+**ASY-6 — unhandled-rejection diagnostics and exact microtask order (M, implemented in §15.69).**
+- Add per-engine pending Promise rejection tracking: detect unhandled at
+  microtask checkpoints when no handler is attached; handle late `then/catch`.
+- Do not break existing `TJSDeferredQueue`/microtask drain; preserve existing
+  Promise job and `queueMicrotask` ordering.
+- CLI/host API: diagnostic event/counter/callback (through `TJSEngine` only, no
+  global state), documentation.
+- Tests: unhandled rejection, handled later, async/await rejection, microtask
+  order relative to timers/ProcessDeferred.
+
+**Async iterator helpers (M).**
+- Implement missing async helper methods from §11.3 (sync side is done; `toAsync`
+  exists; verify missing async helpers against the current project list).
+- Reuse iterator close protocol and Promise/microtask path; no background
+  threads.
+- Tests: sync iterator -> async helper chain, rejection propagation, close on
+  abrupt completion.
+
+**HOST-5 — `using` / explicit resource management (M, implemented in §15.71).**
+- Parser/AST/compiler/VM: `using`/`await using` declarations, disposal protocol
+  (`Symbol.dispose`/`Symbol.asyncDispose`), suppressed errors (`SuppressedError`
+  already exists).
+- Scope: block/script/module scopes; correct reverse-order dispose; dispose and
+  body errors combine per spec.
+- Tests: sync dispose success/throw, null/undefined resource, nested disposers,
+  exception suppression.
+
+**HOST-6 — `await using` (M, implemented in §15.71).**
+- Extend HOST-5 with async dispose; allow `await using` in async
+  function/module/TLA contexts.
+- Tests: async dispose, await in dispose, rejection/suppressed error.
+
+**ASY-5 — proper tail calls in strict mode (M, implemented in §15.72).**
+- Strict mode only, calls in tail position only per spec.
+- VM/frame change: reuse current frame instead of growing the stack; preserve
+  stack traces/debugger semantics in a reasonable documented form.
+- Tests: deep strict recursion, mutual recursion, no PTC in non-strict/sloppy
+  contexts, correct arguments/this/closure.
+
+#### 24.10.4. Large tracks (after stage A, can run in parallel)
+
+**BIN-1 — typed arrays / ArrayBuffer / DataView (XL, foundation).**
+- New binary storage kind (`TJSArrayBufferData`/byte backing store),
+  `byteLength`, detached state; transfer-list is not required initially.
+- TypedArray constructors/prototypes, `BYTES_PER_ELEMENT`, indexed access,
+  `%TypedArray%` intrinsic, DataView get/set.
+- GC/MemoryLimit: account backing store in memory limit/accounting.
+- Tests: construction, view offsets, endian/DataView, detach semantics, bounds.
+- Unblocks BIN-2/5/6, part of BIN-3, and the typed-array part of BIN-4.
+
+**BIN-4 — base BigInt (L).**
+- New primitive kind/string representation/arithmetic/comparisons/ToString.
+- Literal parsing (`123n`), unary/binary ops, BigInt() constructor, no Number
+  mixing outside explicit rules.
+- Tests: arithmetic/comparison/bitwise/TypeError mixing, JSON throws.
+- `BigInt64Array/BigUint64Array` only after BIN-1.
+
+**OBJ-1 — Proxy (L/XL) + OBJ-2 revocable (after OBJ-1).**
+- Internal object traps: get/set/ownKeys/defineProperty/deleteProperty/has/
+  apply/construct/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions.
+- Invariant validation per spec; prevent proxy-as-prototype exotic loops where
+  required.
+- Performance: fast path for ordinary `TJSObject` without a proxy flag.
+- OBJ-2: `Proxy.revocable`, revoke state.
+- Tests: traps/invariants/revocation/array/function proxy/Reflect interaction.
+
+**HOST-3 — String.prototype.normalize (M, after Unicode tables).**
+- Requires Unicode 15.1 normalization tables in a separate generated module.
+- Support NFC/NFD/NFKC/NFKD, reject invalid form.
+- Tests: normalization, Hangul/composition, invalid form RangeError.
+
+**HOST-4 — WeakRef/FinalizationRegistry (L, after GC hooks).**
+- Requires post-GC cleanup job queue; finalizers must not run from arbitrary GC
+  points.
+- Integrate with engine microtask/checkpoint model, no background threads.
+- Tests: cleanup callback invoked after collection, no resurrection guarantees
+  beyond spec, disabled in unsuitable phases.
+
+**HOST-1 — Intl (XL, after locale data).**
+- Minimal practical subset: `Collator`, `NumberFormat`, `DateTimeFormat`,
+  `PluralRules`/`RelativeTimeFormat` where feasible.
+- Requires locale data/packaging and an explicit binary-size decision.
+- Tests: basic en-US/neutral cases, options, fallback.
+
+**F12 — workers/event loop (XL, separate design).**
+- Separate engine instances, message passing, structured clone/transfer policy.
+- Do not share mutable JS objects across threads; explicit ownership/marshalling.
+- Integrate event loop and timers with a host-driven scheduler; no global state.
+- Blocks SharedArrayBuffer/Atomics.waitAsync.
+
+#### 24.10.5. Blockers and dependencies (summary)
+
+- `BIN-2`/`BIN-5`/`BIN-6` after `BIN-1`.
+- `BigInt64Array` after `BIN-1` + `BIN-4`.
+- `BIN-3`/`Atomics.waitAsync` after `BIN-1` + `F12`.
+- `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` — after
+  specification finalization/Stage 4.
+- R-1 RegExp stack overflow — a separate spike, not in this order, but must not
+  be forgotten.
+
+#### 24.10.6. Plan completion criterion
+
+A plan item is done only when code, tests, the Test262 slice, documentation, and
+checklists are synchronized; unfinished branches/stubs are not allowed.

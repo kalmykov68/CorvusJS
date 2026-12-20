@@ -29,14 +29,16 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   (`import`/`export`, live bindings, loader callbacks, top-level await with
   Promise<namespace>), template literals,
   `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
-  `all/race`, species-aware `then`), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
+  `all/race`, species-aware `then`, unhandled-rejection diagnostics, async
+  iterator helpers, `using`/`await using`, `SuppressedError`, strict-mode
+  proper tail calls), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
 - Also ES2019–ES2021 syntax: optional chaining `?.`, `??`, logical
   assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}` and hashbang.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers, `String.fromCodePoint`, `RegExp.escape`,
+  `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`, `RegExp.escape`,
   `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
   finally/allSettled/any/withResolvers/try, Set methods, RegExp
   `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
@@ -45,9 +47,11 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `MemoryLimit` (approximate JS-heap limit).
 - Host JSON helpers: `ParseJSON`, `StringifyJSON` (`UnicodeString`) and
   `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
-- Not yet available: `import()`/`import.meta`, typed arrays, `Proxy`, `BigInt`,
+- Dynamic `import()`/`import.meta`, import attributes/JSON modules, and
+  host-populated module metadata.
+- Not yet available: typed arrays, `Proxy`, `BigInt`,
   `Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  worker threads, and symbols as weak keys. Unicode RegExp is implemented in the
+  worker threads. Unicode RegExp is implemented in the
   practical scope (UCD 15.1, no emoji string properties); the continuation
   matcher may overflow the stack on very long subjects. Rework R-1 requires an
   analysis of options and a choice of a fast, error-free fix; see

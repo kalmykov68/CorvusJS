@@ -73,6 +73,15 @@ if command -v fpc >/dev/null 2>&1; then
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/unhandled_test" "$ROOT/tests/unhandled_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/unhandled_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: unhandled_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/deferred_test" "$ROOT/tests/deferred_test.lpr" >/dev/null 2>&1; then
     if ! "$ROOT/tests/deferred_test"; then
       FAILED=1

@@ -3,8 +3,8 @@ unit jscollections;
 
 { jscollections — ES2015 Map/Set/WeakMap/WeakSet.
   Назначение: нативные коллекции поверх TList; Map/Set поддерживают
-  SameValueZero, size, forEach и iterator protocol, WeakMap/WeakSet хранят
-  ключи без трассировки и чистятся GC после mark-фазы.
+  SameValueZero, size, forEach и iterator protocol, WeakMap/WeakSet допускают
+  object/symbol-ключи; object-ключи не трассируются и чистятся GC.
   Устройство: TJSCollectionObject хранит TJSMapEntryList; TJSCollectionIterator
   ссылается на коллекцию и индекс. Конструкторы вызывают adder с прототипа
   (`set`/`add`) и закрывают итератор при его ошибке; forEach учитывает
@@ -13,8 +13,8 @@ unit jscollections;
   Связи: создаётся jsengine после jsstdlib; использует jscore/jsvm; weak-pruning
   вызывается из TJSHeap.CollectGarbage через TJSObject.PruneWeakEntries.
   EN: Purpose: native ES2015 collections on TList; Map/Set support SameValueZero,
-  EN: size/forEach/iterator protocol; WeakMap/WeakSet keep keys untraced and are
-  EN: pruned by GC after the mark phase.
+  EN: size/forEach/iterator protocol; WeakMap/WeakSet accept object/symbol
+  keys; object keys are untraced and pruned by GC.
   EN: Design: TJSCollectionObject owns TJSMapEntryList; TJSCollectionIterator
   EN: holds a collection + index. Constructors call the prototype adder
   EN: (`set`/`add`) and close the iterator on its error; forEach tolerates
@@ -227,9 +227,11 @@ begin
   for I := 0 to FEntries.Count - 1 do
   begin
     E := FEntries.EntryAt(I);
-    // Weak-коллекции не удерживают ключи; значения WeakMap удерживаются,
+    // Weak-коллекции не удерживают object-ключи; symbol-ключи всегда живы в
+    // текущей модели heap. Значения WeakMap удерживаются,
     // пока жива сама коллекция (упрощение ephemeron-семантики).
-    // EN: Weak collections do not retain keys; WeakMap values are retained
+    // EN: Weak collections do not retain object keys; symbol keys are always
+    // EN: alive in the current heap model. WeakMap values are retained
     // EN: while the collection itself is alive (simplified ephemeron semantics).
     if (FKind = ckMap) or (FKind = ckSet) then
       AHeap.MarkValue(E.Key);
@@ -1005,12 +1007,15 @@ begin
   C := TJSCollectionObject(AThis);
   Key := ArgAt(AArgs, 0, FHeap.Undefined);
   Op := PtrInt(AUserData);
-  // ES2015: только set требует объектный ключ; get/has/delete для
-  // не-объектов возвращают undefined/false.
-  // EN: ES2015: only set requires an object key; get/has/delete return
-  // EN: undefined/false for non-objects.
-  if (Op = 1) and (not Key.IsObject) then
-    raise EJSThrow.Create('TypeError: WeakMap key is not an object', nil, 0, 0);
+  // WeakMap принимает object и незарегистрированный symbol; остальные
+  // примитивы (включая Symbol.for) не могут быть ключом. get/has/delete для
+  // них возвращают undefined/false.
+  // EN: WeakMap accepts object and non-registered symbol keys; other
+  // primitives (including Symbol.for) cannot be keys. get/has/delete return
+  // undefined/false for them.
+  if (Op = 1) and (not FHeap.CanBeHeldWeakly(Key)) then
+    raise EJSThrow.Create('TypeError: WeakMap key cannot be held weakly',
+      nil, 0, 0);
   case Op of
     0: // get
       begin
@@ -1065,8 +1070,8 @@ begin
   if Op = 0 then
   begin
     Val := ArgAt(AArgs, 0, FHeap.Undefined);
-    if not Val.IsObject then
-      raise EJSThrow.Create('TypeError: WeakSet value is not an object',
+    if not FHeap.CanBeHeldWeakly(Val) then
+      raise EJSThrow.Create('TypeError: WeakSet value cannot be held weakly',
         nil, 0, 0);
   end
   else

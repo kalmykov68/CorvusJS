@@ -99,12 +99,61 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  TJSAsyncHelperKind = (ahMap, ahFilter, ahTake, ahDrop, ahFlatMap, ahWrap);
+  TJSAsyncConsumerKind = (acToArray, acForEach, acSome, acEvery, acFind,
+    acReduce);
+
+  TJSAsyncIteratorHelper = class(TJSObject)
+  public
+    HelperKind: TJSAsyncHelperKind;
+    Source: TJSValue;
+    Callback: TJSValue;
+    Inner: TJSValue;
+    Counter: Int64;
+    Remaining: Int64;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSAsyncHelperStep = class(TJSObject)
+  public
+    Helper: TJSAsyncIteratorHelper;
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    Stage: Integer;
+    Current: TJSValue;
+    Index: Int64;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSAsyncConsumerState = class(TJSObject)
+  public
+    ConsumerKind: TJSAsyncConsumerKind;
+    Source: TJSValue;
+    Callback: TJSValue;
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    Values: TJSValue;
+    Acc: TJSValue;
+    Current: TJSValue;
+    Index: Int64;
+    HasAcc: Boolean;
+    Stage: Integer;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
   TJSStdlib = class
   private
     FHeap: TJSHeap;
     FIteratorPrototype: TJSObject;
     FIteratorHelperPrototype: TJSObject;
     FIteratorCtor: TJSFunction;
+    FAsyncIteratorPrototype: TJSObject;
+    FAsyncIteratorHelperPrototype: TJSObject;
+    FAsyncIteratorCtor: TJSFunction;
     FGlobalEnv: TJSEnv;
     FGlobal: TJSObject;
     FVM: TJSVM;
@@ -153,6 +202,50 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function NewIteratorHelper(AKind: TJSIteratorHelperKind;
       const ASource, ACallback: TJSValue): TJSValue;
+    function AsyncIteratorSelf(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorFrom(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorHelperMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorHelperNext(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorHelperReturn(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncIteratorConsumeMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function NewAsyncIteratorHelper(AKind: TJSAsyncHelperKind;
+      const ASource, ACallback: TJSValue): TJSValue;
+    function NewAsyncHelperStep(AHelper: TJSAsyncIteratorHelper;
+      const APromise: TJSValue): TJSAsyncHelperStep;
+    function NewAsyncConsumer(AKind: TJSAsyncConsumerKind;
+      const ASource, ACallback: TJSValue): TJSAsyncConsumerState;
+    procedure StartAsyncHelperNext(AState: TJSAsyncHelperStep);
+    procedure StartAsyncHelperReturn(AState: TJSAsyncHelperStep; const AValue: TJSValue);
+    procedure StartAsyncConsumerNext(AState: TJSAsyncConsumerState);
+    function AsyncHelperFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncHelperRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncConsumerFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncConsumerRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function CallAsyncIteratorMethod(const AIterator: TJSValue;
+      const AMethod: UnicodeString; const AValue: TJSValue;
+      out AResultPromise: TJSValue): Boolean;
+    procedure AttachAsyncHelperStep(AState: TJSAsyncHelperStep;
+      const APromise: TJSValue; AStage: Integer);
+    procedure AttachAsyncConsumer(AState: TJSAsyncConsumerState;
+      const APromise: TJSValue; AStage: Integer);
+    procedure SettleAsyncHelper(AState: TJSAsyncHelperStep;
+      const AValue: TJSValue; ADone: Boolean);
+    procedure SettleAsyncHelperError(AState: TJSAsyncHelperStep;
+      const AValue: TJSValue);
+    procedure SettleAsyncConsumer(AState: TJSAsyncConsumerState;
+      const AValue: TJSValue; ARejected: Boolean);
     function MakeIteratorResult(const AValue: TJSValue;
       ADone: Boolean): TJSObject;
     function ReflectCallback(const AThis: TJSValue;
@@ -166,6 +259,8 @@ type
     function BooleanConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function AggregateErrorConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SuppressedErrorConstructor(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function FunctionCall(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -190,8 +285,12 @@ type
     function ArrayCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function IsConcatSpreadable(const AValue: TJSValue): Boolean;
-    procedure FlattenArray(const AValue: TJSValue; ADepth: Int64;
-      ATarget: TJSArray);
+    function ArraySpeciesCreate(const AObject: TJSObject;
+      ALength: Int64): TJSObject;
+    procedure AddArrayLikeResult(AObject: TJSObject; AIndex: Int64;
+      AValue: TJSValue);
+    procedure FlattenInto(const AValue: TJSValue; ADepth: Int64;
+      ATarget: TJSObject; var AIndex: Int64);
     function GlobalParseInt(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function GlobalParseFloat(const AThis: TJSValue; AArgs: TJSValueList;
@@ -289,6 +388,90 @@ begin
     AHeap.MarkValue(Callback);
   if Inner <> nil then
     AHeap.MarkValue(Inner);
+end;
+
+constructor TJSAsyncIteratorHelper.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'Async Iterator Helper');
+  HelperKind := ahMap;
+  Source := nil;
+  Callback := nil;
+  Inner := nil;
+  Counter := 0;
+  Remaining := 0;
+  Done := False;
+end;
+
+procedure TJSAsyncIteratorHelper.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Source <> nil then
+    AHeap.MarkValue(Source);
+  if Callback <> nil then
+    AHeap.MarkValue(Callback);
+  if Inner <> nil then
+    AHeap.MarkValue(Inner);
+end;
+
+constructor TJSAsyncHelperStep.Create(AHeap: TJSHeap; APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'Async Iterator Helper Step');
+  Helper := nil;
+  ResultPromise := nil;
+  AwaitPromise := nil;
+  Stage := 0;
+  Current := nil;
+  Index := 0;
+end;
+
+procedure TJSAsyncHelperStep.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Helper <> nil then
+    AHeap.MarkValue(Helper);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+  if Current <> nil then
+    AHeap.MarkValue(Current);
+end;
+
+constructor TJSAsyncConsumerState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'Async Iterator Consumer');
+  ConsumerKind := acToArray;
+  Source := nil;
+  Callback := nil;
+  ResultPromise := nil;
+  AwaitPromise := nil;
+  Values := nil;
+  Acc := nil;
+  Current := nil;
+  Index := 0;
+  HasAcc := False;
+  Stage := 0;
+end;
+
+procedure TJSAsyncConsumerState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Source <> nil then
+    AHeap.MarkValue(Source);
+  if Callback <> nil then
+    AHeap.MarkValue(Callback);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+  if Values <> nil then
+    AHeap.MarkValue(Values);
+  if Acc <> nil then
+    AHeap.MarkValue(Acc);
+  if Current <> nil then
+    AHeap.MarkValue(Current);
 end;
 
 function ArgAt(AArgs: TJSValueList; AIndex: Integer; ADefault: TJSValue): TJSValue; forward;
@@ -1201,8 +1384,9 @@ var
   ObjProto, FnProto, ArrProto: TJSObject;
   StrProto, NumProto, BoolProto, SymProto: TJSObject;
   StrCtor, NumCtor, BoolCtor, FnCtor, EvalFn, SymCtor, Getter: TJSFunction;
-  ArrCtor, ErrCtor, AggCtor: TJSFunction;
-  MathObj, ObjCtor, ReflectObj, ErrProto, AggProto, Unscopables: TJSObject;
+  ArrCtor, ErrCtor, AggCtor, SuppCtor: TJSFunction;
+  MathObj, ObjCtor, ReflectObj, ErrProto, AggProto, SuppProto,
+  Unscopables: TJSObject;
   I: Integer;
   UnscopableNames: array[0..16] of AnsiString;
   Names: array[0..8] of AnsiString;
@@ -1264,6 +1448,58 @@ begin
     False, True);
   DefineNative(FIteratorCtor, 'from', @IteratorFrom, 1, nil);
   FGlobal.DefineDataProperty('Iterator', FIteratorCtor, True, False, True);
+
+  // ES2025 async iterator helpers. %AsyncIteratorPrototype% уже создан VM как
+  // родитель async generator-ов; helper-объекты наследуют его.
+  // EN: ES2025 async iterator helpers. %AsyncIteratorPrototype% is created by
+  // the VM as the async-generator parent; helper objects inherit it.
+  FAsyncIteratorPrototype := FVM.GetAsyncIteratorPrototype;
+  FAsyncIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolAsyncIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0, @AsyncIteratorSelf,
+      nil), True, False, True);
+  DefineNative(FAsyncIteratorPrototype, 'map', @AsyncIteratorHelperMethod, 1,
+    Pointer(PtrInt(Ord(ahMap))));
+  DefineNative(FAsyncIteratorPrototype, 'filter', @AsyncIteratorHelperMethod, 1,
+    Pointer(PtrInt(Ord(ahFilter))));
+  DefineNative(FAsyncIteratorPrototype, 'take', @AsyncIteratorHelperMethod, 1,
+    Pointer(PtrInt(Ord(ahTake))));
+  DefineNative(FAsyncIteratorPrototype, 'drop', @AsyncIteratorHelperMethod, 1,
+    Pointer(PtrInt(Ord(ahDrop))));
+  DefineNative(FAsyncIteratorPrototype, 'flatMap', @AsyncIteratorHelperMethod, 1,
+    Pointer(PtrInt(Ord(ahFlatMap))));
+  DefineNative(FAsyncIteratorPrototype, 'reduce', @AsyncIteratorConsumeMethod, 1,
+    Pointer(PtrInt(Ord(acReduce))));
+  DefineNative(FAsyncIteratorPrototype, 'toArray', @AsyncIteratorConsumeMethod, 0,
+    Pointer(PtrInt(Ord(acToArray))));
+  DefineNative(FAsyncIteratorPrototype, 'forEach', @AsyncIteratorConsumeMethod, 1,
+    Pointer(PtrInt(Ord(acForEach))));
+  DefineNative(FAsyncIteratorPrototype, 'some', @AsyncIteratorConsumeMethod, 1,
+    Pointer(PtrInt(Ord(acSome))));
+  DefineNative(FAsyncIteratorPrototype, 'every', @AsyncIteratorConsumeMethod, 1,
+    Pointer(PtrInt(Ord(acEvery))));
+  DefineNative(FAsyncIteratorPrototype, 'find', @AsyncIteratorConsumeMethod, 1,
+    Pointer(PtrInt(Ord(acFind))));
+  FAsyncIteratorHelperPrototype := FHeap.NewObject(FAsyncIteratorPrototype);
+  FAsyncIteratorHelperPrototype.DefineDataProperty('next',
+    FHeap.NewNativeFunction('next', 0, @AsyncIteratorHelperNext, nil),
+    True, False, True);
+  FAsyncIteratorHelperPrototype.DefineDataProperty('return',
+    FHeap.NewNativeFunction('return', 1, @AsyncIteratorHelperReturn, nil),
+    True, False, True);
+  FAsyncIteratorHelperPrototype.DefineDataProperty(
+    FHeap.SymbolAsyncIterator.StringValue,
+    FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0, @AsyncIteratorSelf,
+      nil), True, False, True);
+  FAsyncIteratorCtor := FHeap.NewNativeFunction('AsyncIterator', 0,
+    @AsyncIteratorConstructor, nil);
+  FAsyncIteratorCtor.DefineDataProperty('prototype', FAsyncIteratorPrototype,
+    False, False, False);
+  FAsyncIteratorPrototype.DefineDataProperty('constructor', FAsyncIteratorCtor,
+    True, False, True);
+  DefineNative(FAsyncIteratorCtor, 'from', @AsyncIteratorFrom, 1, nil);
+  FGlobal.DefineDataProperty('AsyncIterator', FAsyncIteratorCtor, True, False,
+    True);
 
   // String.prototype сам является String-объектом с [[StringData]] = "";
 
@@ -1402,6 +1638,10 @@ begin
   SymCtor.DefineDataProperty('isConcatSpreadable',
     FHeap.SymbolIsConcatSpreadable, False, False, False);
   SymCtor.DefineDataProperty('unscopables', FHeap.SymbolUnscopables, False,
+    False, False);
+  SymCtor.DefineDataProperty('dispose', FHeap.SymbolDispose, False, False,
+    False);
+  SymCtor.DefineDataProperty('asyncDispose', FHeap.SymbolAsyncDispose, False,
     False, False);
   DefineGlobal('Symbol', SymCtor);
   // ES2015 Array.prototype[@@unscopables]: with(array) не должен
@@ -1649,6 +1889,9 @@ begin
   DefineNative(ArrProto, 'values', @ArrayValuesMethod, 0, nil);
   DefineNative(ArrProto, 'entries', @ArrayEntriesMethod, 0, nil);
   ArrCtor := TJSFunction(FGlobal.Get('Array'));
+  ArrCtor.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
+    FHeap.NewNativeFunction('get [Symbol.species]', 0, @IteratorSelf, nil),
+    nil, False, True);
   DefineNative(ArrCtor, 'from', @ArrayStaticCallback, 1,
     Pointer(PtrInt(Ord(asoFrom))));
   DefineNative(ArrCtor, 'of', @ArrayStaticCallback, 0,
@@ -1699,6 +1942,22 @@ begin
   AggProto.DefineDataProperty('constructor', AggCtor, True, False, True);
   AggCtor.Prototype := ErrCtor;
   FGlobal.DefineDataProperty('AggregateError', AggCtor, True, False, True);
+
+  // ES2026 SuppressedError: ошибка dispose, подавленная ошибкой тела/другого
+  // dispose. EN: ES2026 SuppressedError: a dispose error suppressed by the
+  // body/another dispose error.
+  SuppProto := FHeap.NewObject(ErrProto);
+  SuppProto.DefineDataProperty('name', FHeap.NewString('SuppressedError'),
+    True, False, True);
+  SuppProto.DefineDataProperty('message', FHeap.NewString(''), True, False,
+    True);
+  SuppCtor := FHeap.NewNativeFunction('SuppressedError', 3,
+    @SuppressedErrorConstructor, Pointer(SuppProto));
+  SuppCtor.IsConstructor := True;
+  SuppCtor.DefineDataProperty('prototype', SuppProto, False, False, False);
+  SuppProto.DefineDataProperty('constructor', SuppCtor, True, False, True);
+  SuppCtor.Prototype := ErrCtor;
+  FGlobal.DefineDataProperty('SuppressedError', SuppCtor, True, False, True);
 
   // ES2015 Reflect: отдельный namespace-объект, операции — тонкие обёртки.
   // EN: ES2015 Reflect: a separate namespace object, operations are thin wrappers.
@@ -4125,6 +4384,655 @@ begin
   Result := Acc;
 end;
 
+// async iterator helpers: next() каждого helper-а и consumer-а возвращает
+// Promise; состояния шага/потребителя держат source/callback/result и
+// трассируются GC. Ошибки iterator/callback превращаются в rejection.
+// EN: async iterator helpers: every helper/consumer next() returns a Promise;
+// step/consumer state keeps and traces source/callback/result. Iterator/callback
+// errors become rejections.
+function TJSStdlib.CallAsyncIteratorMethod(const AIterator: TJSValue;
+  const AMethod: UnicodeString; const AValue: TJSValue;
+  out AResultPromise: TJSValue): Boolean;
+var
+  M, R: TJSValue;
+  Args: TJSValueList;
+  P: TJSValue;
+begin
+  Result := True;
+  P := FVM.AsyncHost.AsyncNewPromise;
+  AResultPromise := P;
+  if not AIterator.IsObject then
+  begin
+    FVM.AsyncHost.AsyncSettle(P,
+      FVM.MakeErrorValue('TypeError: async iterator is not an object'), True);
+    Exit;
+  end;
+  M := TJSObject(AIterator).Get(AMethod);
+  if not (M is TJSFunction) then
+  begin
+    FVM.AsyncHost.AsyncSettle(P,
+      FVM.MakeErrorValue('TypeError: ' + AnsiString(AMethod) +
+        ' is not a function'), True);
+    Exit;
+  end;
+  Args := TJSValueList.Create;
+  try
+    if AMethod <> 'next' then
+      Args.AddValue(AValue);
+    try
+      R := FVM.CallScript(TJSFunction(M), AIterator, Args);
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          FVM.AsyncHost.AsyncSettle(P, E.Value, True)
+        else
+          FVM.AsyncHost.AsyncSettle(P, FVM.MakeErrorValue(E.Message), True);
+        Exit;
+      end;
+    end;
+  finally
+    Args.Free;
+  end;
+  AResultPromise := FVM.AsyncHost.AsyncResolveValue(R);
+end;
+
+procedure TJSStdlib.AttachAsyncHelperStep(AState: TJSAsyncHelperStep;
+  const APromise: TJSValue; AStage: Integer);
+var
+  OnFulfilled, OnRejected: TJSFunction;
+begin
+  AState.Stage := AStage;
+  AState.AwaitPromise := APromise;
+  OnFulfilled := FHeap.NewNativeFunction('', 1, @AsyncHelperFulfilled, AState);
+  OnFulfilled.DefineDataProperty('@@async', AState, False, False, False);
+  OnRejected := FHeap.NewNativeFunction('', 1, @AsyncHelperRejected, AState);
+  OnRejected.DefineDataProperty('@@async', AState, False, False, False);
+  FVM.AsyncHost.AsyncThen(APromise, OnFulfilled, OnRejected);
+end;
+
+procedure TJSStdlib.AttachAsyncConsumer(AState: TJSAsyncConsumerState;
+  const APromise: TJSValue; AStage: Integer);
+var
+  OnFulfilled, OnRejected: TJSFunction;
+begin
+  AState.Stage := AStage;
+  AState.AwaitPromise := APromise;
+  OnFulfilled := FHeap.NewNativeFunction('', 1, @AsyncConsumerFulfilled, AState);
+  OnFulfilled.DefineDataProperty('@@async', AState, False, False, False);
+  OnRejected := FHeap.NewNativeFunction('', 1, @AsyncConsumerRejected, AState);
+  OnRejected.DefineDataProperty('@@async', AState, False, False, False);
+  FVM.AsyncHost.AsyncThen(APromise, OnFulfilled, OnRejected);
+end;
+
+procedure TJSStdlib.SettleAsyncHelper(AState: TJSAsyncHelperStep;
+  const AValue: TJSValue; ADone: Boolean);
+var
+  R: TJSObject;
+begin
+  R := MakeIteratorResult(AValue, ADone);
+  AState.AwaitPromise := nil;
+  FVM.AsyncHost.AsyncSettle(AState.ResultPromise, R, False);
+end;
+
+procedure TJSStdlib.SettleAsyncHelperError(AState: TJSAsyncHelperStep;
+  const AValue: TJSValue);
+begin
+  AState.AwaitPromise := nil;
+  FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, True);
+end;
+
+function TJSStdlib.NewAsyncHelperStep(AHelper: TJSAsyncIteratorHelper;
+  const APromise: TJSValue): TJSAsyncHelperStep;
+begin
+  Result := TJSAsyncHelperStep.Create(FHeap, FHeap.ObjectPrototype);
+  Result.Helper := AHelper;
+  Result.ResultPromise := APromise;
+  FHeap.Register(Result);
+end;
+
+procedure TJSStdlib.StartAsyncHelperNext(AState: TJSAsyncHelperStep);
+var
+  H: TJSAsyncIteratorHelper;
+  P, M: TJSValue;
+  Args: TJSValueList;
+begin
+  H := AState.Helper;
+  if H.Done then
+  begin
+    SettleAsyncHelper(AState, FHeap.Undefined, True);
+    Exit;
+  end;
+  if (H.HelperKind = ahTake) and (H.Remaining <= 0) then
+  begin
+    H.Done := True;
+    M := TJSObject(H.Source).Get('return');
+    if M is TJSFunction then
+    begin
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(FHeap.Undefined);
+        try
+          P := FVM.AsyncHost.AsyncResolveValue(
+            FVM.CallScript(TJSFunction(M), H.Source, Args));
+        except
+          on E: EJSThrow do
+          begin
+            if E.Value <> nil then
+              SettleAsyncHelperError(AState, E.Value)
+            else
+              SettleAsyncHelperError(AState, FVM.MakeErrorValue(E.Message));
+            Exit;
+          end;
+        end;
+      finally
+        Args.Free;
+      end;
+      AttachAsyncHelperStep(AState, P, 4);
+    end
+    else
+      SettleAsyncHelper(AState, FHeap.Undefined, True);
+    Exit;
+  end;
+  if (H.HelperKind = ahFlatMap) and (H.Inner <> nil) then
+  begin
+    CallAsyncIteratorMethod(H.Inner, 'next', FHeap.Undefined, P);
+    AttachAsyncHelperStep(AState, P, 1);
+    Exit;
+  end;
+  CallAsyncIteratorMethod(H.Source, 'next', FHeap.Undefined, P);
+  AttachAsyncHelperStep(AState, P, 0);
+end;
+
+procedure TJSStdlib.StartAsyncHelperReturn(AState: TJSAsyncHelperStep;
+  const AValue: TJSValue);
+var
+  H: TJSAsyncIteratorHelper;
+  M, R, P: TJSValue;
+  Args: TJSValueList;
+begin
+  H := AState.Helper;
+  H.Done := True;
+  M := TJSObject(H.Source).Get('return');
+  if not (M is TJSFunction) then
+  begin
+    SettleAsyncHelper(AState, FHeap.Undefined, True);
+    Exit;
+  end;
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(AValue);
+    try
+      R := FVM.CallScript(TJSFunction(M), H.Source, Args);
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          SettleAsyncHelperError(AState, E.Value)
+        else
+          SettleAsyncHelperError(AState, FVM.MakeErrorValue(E.Message));
+        Exit;
+      end;
+    end;
+  finally
+    Args.Free;
+  end;
+  P := FVM.AsyncHost.AsyncResolveValue(R);
+  AttachAsyncHelperStep(AState, P, 3);
+end;
+
+function TJSStdlib.AsyncHelperFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncHelperStep;
+  H: TJSAsyncIteratorHelper;
+  V, R, P: TJSValue;
+  Done: Boolean;
+  Args: TJSValueList;
+begin
+  State := TJSAsyncHelperStep(AUserData);
+  H := State.Helper;
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  Result := FHeap.Undefined;
+  case State.Stage of
+    0: // source.next() result
+      begin
+        if not V.IsObject then
+        begin
+          SettleAsyncHelperError(State,
+            FVM.MakeErrorValue('TypeError: iterator result is not an object'));
+          Exit;
+        end;
+        Done := V.AsObject.Get('done').ToBoolean;
+        if Done then
+        begin
+          H.Done := True;
+          SettleAsyncHelper(State, FHeap.Undefined, True);
+          Exit;
+        end;
+        State.Current := V.AsObject.Get('value');
+        case H.HelperKind of
+          ahMap, ahFilter, ahFlatMap:
+            begin
+              State.Index := H.Counter;
+              Inc(H.Counter);
+              Args := TJSValueList.Create;
+              try
+                Args.AddValue(State.Current);
+                Args.AddValue(FHeap.NewNumber(State.Index));
+                try
+                  R := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
+                    Args);
+                except
+                  on E: EJSThrow do
+                  begin
+                    if E.Value <> nil then
+                      SettleAsyncHelperError(State, E.Value)
+                    else
+                      SettleAsyncHelperError(State, FVM.MakeErrorValue(E.Message));
+                    Exit;
+                  end;
+                end;
+              finally
+                Args.Free;
+              end;
+              P := FVM.AsyncHost.AsyncResolveValue(R);
+              AttachAsyncHelperStep(State, P, 2);
+            end;
+          ahTake:
+            begin
+              if H.Remaining > 0 then
+                Dec(H.Remaining);
+              SettleAsyncHelper(State, State.Current, False);
+            end;
+          ahDrop:
+            begin
+              if H.Remaining > 0 then
+              begin
+                Dec(H.Remaining);
+                StartAsyncHelperNext(State);
+              end
+              else
+                SettleAsyncHelper(State, State.Current, False);
+            end;
+          ahWrap: SettleAsyncHelper(State, State.Current, False);
+        end;
+      end;
+    1: // inner.next() result
+      begin
+        if not V.IsObject then
+        begin
+          SettleAsyncHelperError(State,
+            FVM.MakeErrorValue('TypeError: iterator result is not an object'));
+          Exit;
+        end;
+        Done := V.AsObject.Get('done').ToBoolean;
+        if Done then
+        begin
+          H.Inner := nil;
+          StartAsyncHelperNext(State);
+        end
+        else
+          SettleAsyncHelper(State, V.AsObject.Get('value'), False);
+      end;
+    2: // callback result
+      begin
+        case H.HelperKind of
+          ahMap: SettleAsyncHelper(State, V, False);
+          ahFilter:
+            if V.ToBoolean then
+              SettleAsyncHelper(State, State.Current, False)
+            else
+              StartAsyncHelperNext(State);
+          ahFlatMap:
+            begin
+              try
+                H.Inner := FVM.GetAsyncIteratorValue(V);
+              except
+                on E: EJSThrow do
+                begin
+                  if E.Value <> nil then
+                    SettleAsyncHelperError(State, E.Value)
+                  else
+                    SettleAsyncHelperError(State, FVM.MakeErrorValue(E.Message));
+                  Exit;
+                end;
+              end;
+              StartAsyncHelperNext(State);
+            end;
+        end;
+      end;
+    3: // return()
+      begin
+        State.AwaitPromise := nil;
+        FVM.AsyncHost.AsyncSettle(State.ResultPromise, V, False);
+      end;
+    4: // take(): underlying return() completed, now done
+      SettleAsyncHelper(State, FHeap.Undefined, True);
+  end;
+end;
+
+function TJSStdlib.AsyncHelperRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  SettleAsyncHelperError(TJSAsyncHelperStep(AUserData),
+    ArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.NewAsyncIteratorHelper(AKind: TJSAsyncHelperKind;
+  const ASource, ACallback: TJSValue): TJSValue;
+var
+  H: TJSAsyncIteratorHelper;
+begin
+  H := TJSAsyncIteratorHelper.Create(FHeap, FAsyncIteratorHelperPrototype);
+  H.HelperKind := AKind;
+  H.Source := ASource;
+  H.Callback := ACallback;
+  FHeap.Register(H);
+  Result := H;
+end;
+
+function TJSStdlib.AsyncIteratorHelperMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Kind: TJSAsyncHelperKind;
+  Callback: TJSValue;
+  H: TJSAsyncIteratorHelper;
+begin
+  Kind := TJSAsyncHelperKind(PtrInt(AUserData));
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: async iterator helper on non-object', nil, 0, 0);
+  if not (TJSObject(AThis).Get('next') is TJSFunction) then
+    raise EJSThrow.Create('TypeError: async iterator has no next method', nil, 0, 0);
+  Callback := FHeap.Undefined;
+  if Kind in [ahMap, ahFilter, ahFlatMap] then
+  begin
+    Callback := ArgAt(AArgs, 0, FHeap.Undefined);
+    if not (Callback is TJSFunction) then
+      raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  end;
+  H := TJSAsyncIteratorHelper(NewAsyncIteratorHelper(Kind, AThis, Callback));
+  if Kind in [ahTake, ahDrop] then
+  begin
+    H.Remaining := ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0)));
+    if H.Remaining < 0 then
+      H.Remaining := 0;
+  end;
+  Result := H;
+end;
+
+function TJSStdlib.AsyncIteratorHelperNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  H: TJSAsyncIteratorHelper;
+  State: TJSAsyncHelperStep;
+  P: TJSValue;
+begin
+  if not (AThis is TJSAsyncIteratorHelper) then
+    raise EJSThrow.Create('TypeError: async iterator helper next on incompatible receiver',
+      nil, 0, 0);
+  H := TJSAsyncIteratorHelper(AThis);
+  P := FVM.AsyncHost.AsyncNewPromise;
+  State := NewAsyncHelperStep(H, P);
+  StartAsyncHelperNext(State);
+  Result := P;
+end;
+
+function TJSStdlib.AsyncIteratorHelperReturn(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  H: TJSAsyncIteratorHelper;
+  State: TJSAsyncHelperStep;
+  P, V: TJSValue;
+begin
+  if not (AThis is TJSAsyncIteratorHelper) then
+    raise EJSThrow.Create('TypeError: async iterator helper return on incompatible receiver',
+      nil, 0, 0);
+  H := TJSAsyncIteratorHelper(AThis);
+  P := FVM.AsyncHost.AsyncNewPromise;
+  State := NewAsyncHelperStep(H, P);
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  StartAsyncHelperReturn(State, V);
+  Result := P;
+end;
+
+function TJSStdlib.AsyncIteratorSelf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := AThis;
+end;
+
+function TJSStdlib.AsyncIteratorConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  raise EJSThrow.Create('TypeError: AsyncIterator is not a constructor', nil, 0, 0);
+end;
+
+function TJSStdlib.AsyncIteratorFrom(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  V, Iter: TJSValue;
+begin
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  if V.IsUndefined or V.IsNull or (not V.IsObject) then
+    raise EJSThrow.Create('TypeError: AsyncIterator.from argument is not iterable',
+      nil, 0, 0);
+  Iter := FVM.GetAsyncIteratorValue(V);
+  Result := NewAsyncIteratorHelper(ahWrap, Iter, FHeap.Undefined);
+end;
+
+function TJSStdlib.NewAsyncConsumer(AKind: TJSAsyncConsumerKind;
+  const ASource, ACallback: TJSValue): TJSAsyncConsumerState;
+begin
+  Result := TJSAsyncConsumerState.Create(FHeap, FHeap.ObjectPrototype);
+  Result.ConsumerKind := AKind;
+  Result.Source := ASource;
+  Result.Callback := ACallback;
+  FHeap.Register(Result);
+end;
+
+procedure TJSStdlib.StartAsyncConsumerNext(AState: TJSAsyncConsumerState);
+var
+  P: TJSValue;
+begin
+  CallAsyncIteratorMethod(AState.Source, 'next', FHeap.Undefined, P);
+  AttachAsyncConsumer(AState, P, 0);
+end;
+
+procedure TJSStdlib.SettleAsyncConsumer(AState: TJSAsyncConsumerState;
+  const AValue: TJSValue; ARejected: Boolean);
+begin
+  AState.AwaitPromise := nil;
+  FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, ARejected);
+end;
+
+function TJSStdlib.AsyncConsumerFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncConsumerState;
+  V, R, P: TJSValue;
+  Done, Pred: Boolean;
+  Args: TJSValueList;
+  Arr: TJSArray;
+begin
+  State := TJSAsyncConsumerState(AUserData);
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  Result := FHeap.Undefined;
+  if State.Stage = 0 then
+  begin
+    if not V.IsObject then
+    begin
+      SettleAsyncConsumer(State, FVM.MakeErrorValue(
+        'TypeError: iterator result is not an object'), True);
+      Exit;
+    end;
+    Done := V.AsObject.Get('done').ToBoolean;
+    if Done then
+    begin
+      case State.ConsumerKind of
+        acToArray: SettleAsyncConsumer(State, State.Values, False);
+        acForEach, acFind: SettleAsyncConsumer(State, FHeap.Undefined, False);
+        acSome: SettleAsyncConsumer(State, FHeap.FalseValue, False);
+        acEvery: SettleAsyncConsumer(State, FHeap.TrueValue, False);
+        acReduce:
+          if State.HasAcc then
+            SettleAsyncConsumer(State, State.Acc, False)
+          else
+            SettleAsyncConsumer(State, FVM.MakeErrorValue(
+              'TypeError: reduce of empty iterator with no initial value'), True);
+      end;
+      Exit;
+    end;
+    State.Current := V.AsObject.Get('value');
+    case State.ConsumerKind of
+      acToArray:
+        begin
+          Arr := TJSArray(State.Values);
+          AddArrayResult(Arr, State.Index, State.Current);
+          Inc(State.Index);
+          StartAsyncConsumerNext(State);
+        end;
+      acForEach, acSome, acEvery, acFind:
+        begin
+          Args := TJSValueList.Create;
+          try
+            Args.AddValue(State.Current);
+            Args.AddValue(FHeap.NewNumber(State.Index));
+            Inc(State.Index);
+            try
+              R := FVM.CallScript(TJSFunction(State.Callback), FHeap.Undefined,
+                Args);
+            except
+              on E: EJSThrow do
+              begin
+                if E.Value <> nil then
+                  SettleAsyncConsumer(State, E.Value, True)
+                else
+                  SettleAsyncConsumer(State, FVM.MakeErrorValue(E.Message), True);
+                Exit;
+              end;
+            end;
+          finally
+            Args.Free;
+          end;
+          P := FVM.AsyncHost.AsyncResolveValue(R);
+          if State.ConsumerKind = acForEach then
+            AttachAsyncConsumer(State, P, 1)
+          else
+            AttachAsyncConsumer(State, P, 2);
+        end;
+      acReduce:
+        if not State.HasAcc then
+        begin
+          State.Acc := State.Current;
+          State.HasAcc := True;
+          Inc(State.Index);
+          StartAsyncConsumerNext(State);
+        end
+        else
+        begin
+          Args := TJSValueList.Create;
+          try
+            Args.AddValue(State.Acc);
+            Args.AddValue(State.Current);
+            Args.AddValue(FHeap.NewNumber(State.Index));
+            Inc(State.Index);
+            try
+              R := FVM.CallScript(TJSFunction(State.Callback), FHeap.Undefined,
+                Args);
+            except
+              on E: EJSThrow do
+              begin
+                if E.Value <> nil then
+                  SettleAsyncConsumer(State, E.Value, True)
+                else
+                  SettleAsyncConsumer(State, FVM.MakeErrorValue(E.Message), True);
+                Exit;
+              end;
+            end;
+          finally
+            Args.Free;
+          end;
+          P := FVM.AsyncHost.AsyncResolveValue(R);
+          AttachAsyncConsumer(State, P, 3);
+        end;
+    end;
+    Exit;
+  end;
+  case State.Stage of
+    1: StartAsyncConsumerNext(State); // forEach callback
+    2: // predicate
+      begin
+        Pred := V.ToBoolean;
+        case State.ConsumerKind of
+          acSome:
+            if Pred then
+              SettleAsyncConsumer(State, FHeap.TrueValue, False)
+            else
+              StartAsyncConsumerNext(State);
+          acEvery:
+            if not Pred then
+              SettleAsyncConsumer(State, FHeap.FalseValue, False)
+            else
+              StartAsyncConsumerNext(State);
+          acFind:
+            if Pred then
+              SettleAsyncConsumer(State, State.Current, False)
+            else
+              StartAsyncConsumerNext(State);
+        end;
+      end;
+    3: // reduce callback
+      begin
+        State.Acc := V;
+        StartAsyncConsumerNext(State);
+      end;
+  end;
+end;
+
+function TJSStdlib.AsyncConsumerRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  SettleAsyncConsumer(TJSAsyncConsumerState(AUserData),
+    ArgAt(AArgs, 0, FHeap.Undefined), True);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.AsyncIteratorConsumeMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Kind: TJSAsyncConsumerKind;
+  Callback: TJSValue;
+  State: TJSAsyncConsumerState;
+begin
+  Kind := TJSAsyncConsumerKind(PtrInt(AUserData));
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: async iterator consumer on non-object',
+      nil, 0, 0);
+  if not (TJSObject(AThis).Get('next') is TJSFunction) then
+    raise EJSThrow.Create('TypeError: async iterator has no next method',
+      nil, 0, 0);
+  Callback := FHeap.Undefined;
+  if Kind <> acToArray then
+  begin
+    Callback := ArgAt(AArgs, 0, FHeap.Undefined);
+    if not (Callback is TJSFunction) then
+      raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  end;
+  State := NewAsyncConsumer(Kind, AThis, Callback);
+  State.ResultPromise := FVM.AsyncHost.AsyncNewPromise;
+  if Kind = acToArray then
+    State.Values := FHeap.NewArray(FHeap.ArrayPrototype);
+  if Kind = acReduce then
+  begin
+    State.HasAcc := AArgs.Count > 1;
+    State.Acc := ArgAt(AArgs, 1, FHeap.Undefined);
+  end;
+  StartAsyncConsumerNext(State);
+  Result := State.ResultPromise;
+end;
+
 // Reflect: тонкие обёртки над существующими объектными операциями.
 // EN: Reflect: thin wrappers over existing object operations.
 function TJSStdlib.ReflectCallback(const AThis: TJSValue;
@@ -4557,6 +5465,25 @@ begin
     Cause := Opt.Get('cause');
     Obj.DefineDataProperty('cause', Cause, True, False, True);
   end;
+  Result := Obj;
+end;
+
+// ES2026 SuppressedError(error, suppressed, message?).
+// EN: ES2026 SuppressedError(error, suppressed, message?).
+function TJSStdlib.SuppressedErrorConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Proto, Obj: TJSObject;
+begin
+  Proto := TJSObject(AUserData);
+  Obj := FHeap.NewObjectWithClass(Proto, 'Error');
+  Obj.DefineDataProperty('error', ArgAt(AArgs, 0, FHeap.Undefined), True,
+    False, True);
+  Obj.DefineDataProperty('suppressed', ArgAt(AArgs, 1, FHeap.Undefined), True,
+    False, True);
+  if (AArgs.Count > 2) and (not AArgs.ValueAt(2).IsUndefined) then
+    Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(2).ToString),
+      True, False, True);
   Result := Obj;
 end;
 
@@ -5834,8 +6761,59 @@ end;
 // не-массивы добавляются как есть. ADepth=0 означает «не раскрывать».
 // EN: Array.prototype.flat: recursively copies array elements, removing holes;
 // non-arrays are appended as-is. ADepth=0 means "do not flatten".
-procedure TJSStdlib.FlattenArray(const AValue: TJSValue; ADepth: Int64;
-  ATarget: TJSArray);
+// ArraySpeciesCreate: для настоящего Array учитывает constructor[Symbol.species];
+// иначе (generic array-like) создаёт обычный Array. Результат конструктора
+// обязан быть объектом.
+// EN: ArraySpeciesCreate: for a real Array it honors
+// constructor[Symbol.species]; for a generic array-like it creates an ordinary
+// Array. The constructor result must be an object.
+function TJSStdlib.ArraySpeciesCreate(const AObject: TJSObject;
+  ALength: Int64): TJSObject;
+var
+  C, S, V: TJSValue;
+  Args: TJSValueList;
+begin
+  if not AObject.IsArrayObject then
+    Exit(FHeap.NewArray(FHeap.ArrayPrototype));
+  C := AObject.Get('constructor');
+  if (C is TJSFunction) and TJSFunction(C).IsConstructor then
+  begin
+    S := TJSObject(C).Get(FHeap.SymbolSpecies.StringValue);
+    if S.IsNull then
+      C := FHeap.Undefined
+    else
+      C := S;
+  end;
+  if C.IsUndefined then
+    Exit(FHeap.NewArray(FHeap.ArrayPrototype));
+  if (not (C is TJSFunction)) or (not TJSFunction(C).IsConstructor) then
+    raise EJSThrow.Create('TypeError: array species constructor is not a constructor',
+      nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(FHeap.NewNumber(ALength));
+    V := FVM.ConstructScriptFunction(TJSFunction(C), Args);
+  finally
+    Args.Free;
+  end;
+  if not V.IsObject then
+    raise EJSThrow.Create('TypeError: array species constructor returned non-object',
+      nil, 0, 0);
+  Result := TJSObject(V);
+end;
+
+// CreateDataProperty для результата species; не задевает prototype setters.
+// EN: CreateDataProperty for a species result; bypasses prototype setters.
+procedure TJSStdlib.AddArrayLikeResult(AObject: TJSObject; AIndex: Int64;
+  AValue: TJSValue);
+begin
+  if not AObject.DefineDataProperty(IntToStr(AIndex), AValue, True, True, True) then
+    raise EJSThrow.Create('TypeError: cannot create array result property',
+      nil, 0, 0);
+end;
+
+procedure TJSStdlib.FlattenInto(const AValue: TJSValue; ADepth: Int64;
+  ATarget: TJSObject; var AIndex: Int64);
 var
   I, Len: Int64;
   V: TJSValue;
@@ -5843,7 +6821,8 @@ var
 begin
   if not ((AValue is TJSArray) and TJSObject(AValue).IsArrayObject) then
   begin
-    ATarget.Put(IntToStr(ATarget.LengthValue), AValue, False);
+    AddArrayLikeResult(ATarget, AIndex, AValue);
+    Inc(AIndex);
     Exit;
   end;
   O := TJSObject(AValue);
@@ -5854,9 +6833,12 @@ begin
       Continue;
     V := O.Get(IntToStr(I));
     if (ADepth > 0) and (V is TJSArray) and TJSObject(V).IsArrayObject then
-      Self.FlattenArray(V, ADepth - 1, ATarget)
+      Self.FlattenInto(V, ADepth - 1, ATarget, AIndex)
     else
-      ATarget.Put(IntToStr(ATarget.LengthValue), V, False);
+    begin
+      AddArrayLikeResult(ATarget, AIndex, V);
+      Inc(AIndex);
+    end;
   end;
 end;
 
@@ -5880,6 +6862,7 @@ var
   Op: TArrayOp;
   Obj: TJSObject;
   OutArr, OtherArr: TJSArray;
+  OutObj: TJSObject;
   OtherObj: TJSObject;
   OtherLen: Int64;
   Fn, ThisArg, V, V2, Acc, Key: TJSValue;
@@ -6032,11 +7015,13 @@ begin
           Depth := ToIntValue(AArgs.ValueAt(0));
         if Depth < 0 then
           Depth := 0;
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        OutObj := Self.ArraySpeciesCreate(Obj, 0);
+        OutCount := 0;
         for I := 0 to Len - 1 do
           if Obj.HasProperty(IntToStr(I)) then
-            Self.FlattenArray(Obj.Get(IntToStr(I)), Depth, OutArr);
-        Result := OutArr;
+            Self.FlattenInto(Obj.Get(IntToStr(I)), Depth, OutObj, OutCount);
+        OutObj.Put('length', FHeap.NewNumber(OutCount), True);
+        Result := OutObj;
       end;
     aoFlatMap:
       begin
@@ -6044,7 +7029,8 @@ begin
         if not (Fn is TJSFunction) then
           raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
         ThisArg := ArgAt(AArgs, 1, FHeap.Undefined);
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        OutObj := Self.ArraySpeciesCreate(Obj, 0);
+        OutCount := 0;
         for I := 0 to Len - 1 do
         begin
           if not Obj.HasProperty(IntToStr(I)) then
@@ -6060,11 +7046,15 @@ begin
             CallArgs.Free;
           end;
           if (V2 is TJSArray) and TJSObject(V2).IsArrayObject then
-            Self.FlattenArray(V2, 1, OutArr)
+            Self.FlattenInto(V2, 1, OutObj, OutCount)
           else
-            OutArr.Put(IntToStr(OutArr.LengthValue), V2, False);
+          begin
+            Self.AddArrayLikeResult(OutObj, OutCount, V2);
+            Inc(OutCount);
+          end;
         end;
-        Result := OutArr;
+        OutObj.Put('length', FHeap.NewNumber(OutCount), True);
+        Result := OutObj;
       end;
     // ES2023 non-mutating array copies.
     aoToSorted:
@@ -6287,12 +7277,16 @@ begin
         if EndPos < 0 then EndPos := 0;
         if StartPos > Len then StartPos := Len;
         if EndPos > Len then EndPos := Len;
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        OutObj := Self.ArraySpeciesCreate(Obj, EndPos - StartPos);
+        OutCount := 0;
         for I := StartPos to EndPos - 1 do
           if Obj.HasProperty(IntToStr(I)) then
-            OutArr.Put(IntToStr(I - StartPos), Obj.Get(IntToStr(I)), False);
-        OutArr.SetLengthValue(FHeap.NewNumber(EndPos - StartPos));
-        Result := OutArr;
+          begin
+            Self.AddArrayLikeResult(OutObj, I - StartPos, Obj.Get(IntToStr(I)));
+            Inc(OutCount);
+          end;
+        OutObj.Put('length', FHeap.NewNumber(EndPos - StartPos), True);
+        Result := OutObj;
       end;
     aoForEach, aoMap, aoFilter, aoEvery, aoSome:
       begin
@@ -6300,7 +7294,12 @@ begin
         if not (Fn is TJSFunction) then
           raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
         ThisArg := ArgAt(AArgs, 1, FHeap.Undefined);
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        if Op = aoMap then
+          OutObj := Self.ArraySpeciesCreate(Obj, Len)
+        else if Op = aoFilter then
+          OutObj := Self.ArraySpeciesCreate(Obj, 0)
+        else
+          OutObj := nil;
         OutCount := 0;
         if Op = aoEvery then
           Keep := True
@@ -6329,10 +7328,10 @@ begin
               Break;
             end;
             if Op = aoMap then
-              OutArr.Put(IntToStr(I), CallResult, False)
+              Self.AddArrayLikeResult(OutObj, I, CallResult)
             else if (Op = aoFilter) and CallResult.ToBoolean then
             begin
-              AddArrayResult(OutArr, OutCount, V);
+              Self.AddArrayLikeResult(OutObj, OutCount, V);
               Inc(OutCount);
             end;
           end;
@@ -6340,19 +7339,21 @@ begin
           CallArgs.Free;
         end;
         if Op = aoMap then
-          OutArr.SetLengthValue(FHeap.NewNumber(Len));
+          OutObj.Put('length', FHeap.NewNumber(Len), True)
+        else if Op = aoFilter then
+          OutObj.Put('length', FHeap.NewNumber(OutCount), True);
         case Op of
           aoForEach: Result := FHeap.Undefined;
           aoEvery: Result := FHeap.NewBoolean(Keep);
           aoSome: Result := FHeap.NewBoolean(Keep);
-          aoFilter, aoMap: Result := OutArr;
+          aoFilter, aoMap: Result := OutObj;
         else
           Result := FHeap.Undefined;
         end;
       end;
     aoConcat:
       begin
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        OutObj := Self.ArraySpeciesCreate(Obj, 0);
         OutCount := 0;
         // @@isConcatSpreadable имеет приоритет; иначе раскрываются только
         // настоящие Array. Длины вычисляются через ToLength.
@@ -6363,13 +7364,13 @@ begin
           for I := 0 to Len - 1 do
           begin
             if Obj.HasProperty(IntToStr(I)) then
-              OutArr.Put(IntToStr(OutCount), Obj.Get(IntToStr(I)), False);
+              Self.AddArrayLikeResult(OutObj, OutCount, Obj.Get(IntToStr(I)));
             Inc(OutCount);
           end;
         end
         else
         begin
-          OutArr.Put('0', Obj, False);
+          Self.AddArrayLikeResult(OutObj, 0, Obj);
           OutCount := 1;
         end;
         for I := 0 to AArgs.Count - 1 do
@@ -6382,18 +7383,19 @@ begin
             for J := 0 to OtherLen - 1 do
             begin
               if OtherObj.HasProperty(IntToStr(J)) then
-                OutArr.Put(IntToStr(OutCount), OtherObj.Get(IntToStr(J)), False);
+                Self.AddArrayLikeResult(OutObj, OutCount,
+                  OtherObj.Get(IntToStr(J)));
               Inc(OutCount);
             end;
           end
           else
           begin
-            OutArr.Put(IntToStr(OutCount), V, False);
+            Self.AddArrayLikeResult(OutObj, OutCount, V);
             Inc(OutCount);
           end;
         end;
-        OutArr.SetLengthValue(FHeap.NewNumber(OutCount));
-        Result := OutArr;
+        OutObj.Put('length', FHeap.NewNumber(OutCount), True);
+        Result := OutObj;
       end;
     aoReverse:
       begin
@@ -6463,11 +7465,11 @@ begin
         if StartPos + DelCount > Len then DelCount := Len - StartPos;
         ItemCount := AArgs.Count - 2;
         if ItemCount < 0 then ItemCount := 0;
-        OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        OutObj := Self.ArraySpeciesCreate(Obj, DelCount);
         for I := 0 to DelCount - 1 do
           if Obj.HasProperty(IntToStr(StartPos + I)) then
-            OutArr.Put(IntToStr(I), Obj.Get(IntToStr(StartPos + I)), False);
-        OutArr.SetLengthValue(FHeap.NewNumber(DelCount));
+            Self.AddArrayLikeResult(OutObj, I, Obj.Get(IntToStr(StartPos + I)));
+        OutObj.Put('length', FHeap.NewNumber(DelCount), True);
         if ItemCount > DelCount then
         begin
           for I := Len - 1 downto StartPos + DelCount do
@@ -6490,7 +7492,7 @@ begin
           Obj.Put(IntToStr(StartPos + I), AArgs.ValueAt(I + 2), False);
         NewLen := Len - DelCount + ItemCount;
         Obj.Put('length', FHeap.NewNumber(NewLen), False);
-        Result := OutArr;
+        Result := OutObj;
       end;
     aoReduce, aoReduceRight:
       begin

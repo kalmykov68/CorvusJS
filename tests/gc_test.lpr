@@ -264,6 +264,14 @@ begin
     E.CollectGarbage;
     Check(E.GCLiveValueCount < Before, 'weak set values collected');
 
+    E.Evaluate('var weakSym = new WeakMap(); var weakSymKey = Symbol("k"); ' +
+      'weakSym.set(weakSymKey, 42); var weakSymSet = new WeakSet(); ' +
+      'weakSymSet.add(weakSymKey); 1;', 'weak-symbol-init');
+    E.CollectGarbage;
+    V := E.Evaluate('weakSym.get(weakSymKey) + (weakSymSet.has(weakSymKey) ? 1 : 0)',
+      'weak-symbol-check');
+    Check(V.IsNumber and (V.NumberValue = 43), 'symbol weak keys survive GC');
+
     Before := E.GCLiveValueCount;
     for I := 1 to 20 do
       E.Evaluate('(function(){return 1;})', 'many-evaluate');

@@ -29,13 +29,23 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   `for await...of`, `Symbol.asyncIterator`, Async-from-Sync iterator),
   async generators (`async function*`, async `yield`/`yield*`), template literals (including tagged templates and `strings.raw`), well-known symbols (`toPrimitive`,
   `toStringTag`, `hasInstance`, `match/replace/search/split`, `species`, ...);
+- `Symbol.species` routing for Array/Promise/RegExp (Array subclass,
+  custom/null/invalid species, species-aware `then`);
 - `Map`/`Set`/`WeakMap`/`WeakSet` (weak keys are pruned by GC; the
   constructor calls `set`/`add` and closes the iterator on their error;
   `WeakMap/WeakSet get/has/delete` return `undefined`/`false` for non-objects,
-  while `set/add` require an object);
+  while `set/add` require an object or non-registered symbol (`Symbol.for`
+  cannot be a weak key);
 - `Promise`/`queueMicrotask` (`then/catch`, `resolve/reject/all/race`,
   thenable assimilation; `all/race` close the iterator when
   `constructor.resolve`/`then` fail);
+- strict-mode proper tail calls for a direct `return call(...)`;
+- `using`/`await using` with `Symbol.dispose`/`Symbol.asyncDispose`,
+  reverse-order disposal, and `SuppressedError`;
+- `AsyncIterator` and async iterator helpers (`map/filter/take/drop/flatMap`,
+  `toArray/forEach/some/every/find/reduce`, `AsyncIterator.from`);
+- unhandled-rejection diagnostics: `OnUnhandledRejection` and
+  `UnhandledRejectionCount`; the reason is valid only during the callback;
 - `Object.setPrototypeOf`/`Reflect.setPrototypeOf` reject a cyclic prototype
   chain (`TypeError`);
 - `Reflect` (`get/set/has/ownKeys/defineProperty/apply/construct`, etc.);
@@ -59,11 +69,15 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   inline modifiers and Symbol dispatch;
 - top-level await in ES2015 modules (ASY-4): module evaluation returns a
   Promise<namespace>; continuation runs through microtasks/`ProcessDeferred`;
+- dynamic `import()`/`import.meta` (MOD-4): Promise<namespace>, referrer,
+  rejected Promises for load/link/eval failures, and host-populated metadata;
+- import attributes/JSON modules (MOD-5): `with { type: "json" }`, dynamic
+  options, and a JSON value as the default export;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
 
-The following are **not yet implemented**: `import()`/`import.meta`, typed
-arrays, `Proxy`, `BigInt`, `Intl`, `String.prototype.normalize`, `WeakRef`/
-`FinalizationRegistry`, worker threads, and symbols as weak keys. ES2015 modules (`import`/`export`)
+The following are **not yet implemented**: typed arrays, `Proxy`, `BigInt`,
+`Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
+and worker threads. ES2015 modules (`import`/`export`)
 and top-level await are implemented; the backlog for large stages is in
 `docs/FUTURE_ES_FEATURES.md`.
 
@@ -179,21 +193,38 @@ type
   TJSModuleLoadEvent = procedure(AEngine: TJSEngine;
     const ASpecifier: UnicodeString; var ASource: UnicodeString;
     var AFound: Boolean) of object;
+  TJSModuleImportMetaEvent = procedure(AEngine: TJSEngine;
+    const ASpecifier: UnicodeString; AMeta: TJSValue) of object;
 
 property OnModuleResolve: TJSModuleResolveEvent;
 property OnModuleLoad: TJSModuleLoadEvent;
+property OnModuleImportMeta: TJSModuleImportMetaEvent;
 ```
 
 - `EvaluateModule` parses `ASource` with the module goal and starts evaluation;
   it returns a **Promise** (a JS object) fulfilled with the root namespace.
   The Promise is returned for a synchronous graph too; a repeated call with
   the same specifier returns the same per-engine cached Promise.
-- `import`/`export` (default, named, namespace, `export *`, re-export) and
-  top-level `await` are supported; `import()`/`import.meta` are not yet.
+- `import`/`export` (default, named, namespace, `export *`, re-export),
+  `import()`, `import.meta`, import attributes/JSON modules, and top-level
+  `await` are supported.
+- JSON modules: `import data from "./x.json" with { type: "json" };`
+  (and `export ... from`); the dynamic form is
+  `import("./x.json", { with: { type: "json" } })`. Only `json` is
+  supported; the JSON value is available as `default`, and the namespace is
+  cached.
+- `import(specifier)` immediately returns a Promise<namespace>; `specifier`
+  is converted with ToString. Loading/evaluation run in a microtask, so the
+  current script/module finishes its synchronous part before the imported
+  module. The referrer is the current module specifier or `''` for script/
+  eval. Resolve/load/link/eval errors reject the Promise instead of throwing
+  synchronously. `import.meta` is available only in module goal and
+  is a stable null-prototype object per module.
 - Imports are loaded only through host events. `OnModuleResolve` supplies the
   canonical specifier (identity by default), `OnModuleLoad` returns the source
-  and `AFound`; the host owns path/sandbox policy. Without `OnModuleLoad`, an
-  import fails with `EJSThrow`.
+  and `AFound`; the host owns path/sandbox policy. `OnModuleImportMeta` runs
+  once per module and may populate `import.meta`. Without `OnModuleLoad`, a
+  static import fails with `EJSThrow`, while dynamic import rejects.
 - Top-level module `var`/functions do not become global object properties;
   top-level `this` is `undefined`. Import bindings are live and immutable:
   writing one raises `TypeError`.
@@ -1578,9 +1609,9 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
   to be declared before the reference (forward references are not resolved);
   `u` and `v` are mutually exclusive; emoji string properties are out of scope.
-- `import()`/`import.meta`, `Proxy`, `String.prototype.normalize`, typed
-  arrays, `BigInt`, `Intl`, `WeakRef`/`FinalizationRegistry`, worker threads
-  and symbols as weak keys remain outside the current subset.
+- `Proxy`, `String.prototype.normalize`, typed arrays, `BigInt`, `Intl`,
+  `WeakRef`/`FinalizationRegistry` and worker threads remain outside the
+  current subset.
 - The recursive RegExp continuation matcher may overflow the stack on very
   long subjects. Rework R-1 is deferred and requires an analysis of options
   and a choice of a fast, error-free fix (explicit stack is only a preliminary

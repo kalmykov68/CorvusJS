@@ -60,8 +60,8 @@ print(0b1010, 0o755); // 10 493
   `WeakMap` живут, пока жива коллекция, а не только ключ.
 - Symbol-значения не собираются GC (иначе терялась бы identity в
   `getOwnPropertySymbols`/`Reflect.ownKeys`).
-- Promise не ведёт полноценную диагностику unhandled rejection; последняя
-  ошибка доступна через `LastError`.
+- Promise репортит unhandled rejection через `OnUnhandledRejection` и счётчик
+  после drain микрозадач; `LastError` остаётся синхронной границей.
 - Таймеры по-прежнему прокручивает host через `ProcessDeferred`; CLI/REPL
   их не крутят.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
@@ -78,13 +78,13 @@ print(0b1010, 0o755); // 10 493
   generators (`async function*`, async `yield`/`yield*`) реализованы.
 - ES2015-модули (`import`/`export`, live bindings, namespace, циклы и кэш)
   и top-level await реализованы; host-API — `EvaluateModule`
-  (Promise<namespace>) и loader-callbacks. `import()`/`import.meta` остаются
-  в планах.
+  (Promise<namespace>), loader-callbacks, `import.meta`, dynamic `import()` и
+  import attributes/JSON-модули реализованы.
 - Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
   `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
-- Пока нет `import()`/`import.meta`, `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker-потоков
-  и символов как weak-ключей. Планы — `docs/FUTURE_ES_FEATURES.md`.
+- Пока нет `Proxy`, typed arrays, `BigInt`, `Intl`,
+  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker-потоков.
+  Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -169,8 +169,8 @@ print(0b1010, 0o755); // 10 493
   while the collection itself lives, not only while the key lives.
 - Symbol values are never collected (otherwise identity would be lost in
   `getOwnPropertySymbols`/`Reflect.ownKeys`).
-- Promise has minimal unhandled-rejection diagnostics; the last error is
-  available through `LastError`.
+- Promise reports unhandled rejections through `OnUnhandledRejection`/the
+  counter after microtask drain; `LastError` is the synchronous boundary.
 - Timers are still pumped by the host through `ProcessDeferred`; CLI/REPL do
   not pump them.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
@@ -187,13 +187,13 @@ print(0b1010, 0o755); // 10 493
   async generators (`async function*`, async `yield`/`yield*`) are implemented.
 - ES2015 modules (`import`/`export`, live bindings, namespace, cycles and
   cache) and top-level await are implemented; the host API is
-  `EvaluateModule` (Promise<namespace>) plus loader callbacks. `import()`/
-  `import.meta` remain planned.
+  `EvaluateModule` (Promise<namespace>) plus loader callbacks; dynamic
+  `import()`, `import.meta`, and import attributes/JSON modules are implemented.
 - Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
   `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
-- `import()`/`import.meta`, `Proxy`, typed arrays, `BigInt`, `Intl`,
+- `Proxy`, typed arrays, `BigInt`, `Intl`,
   `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker
-  threads and symbols as weak keys are not implemented yet. Plans —
+  threads are not implemented yet. Plans —
   `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification

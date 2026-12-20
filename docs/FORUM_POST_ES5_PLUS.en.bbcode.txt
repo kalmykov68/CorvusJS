@@ -22,7 +22,7 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 
 [b]Version summary[/b]
 [list]
-[*][b]ES2015 (ES6)[/b] — [b]PARTIAL[/b]. Syntax, classes, arrows, spread/destructuring, generators, static modules, Map/Set/WeakMap/WeakSet, Promise, Reflect, and the main Array/String/Object/Number/Math methods are ready. Missing: Proxy, typed arrays, Intl, String.prototype.normalize, proper tail calls, full Symbol.species routing, and dynamic import()/import.meta.
+[*][b]ES2015 (ES6)[/b] — [b]PARTIAL[/b]. Syntax, classes, arrows, spread/destructuring, generators, static modules, Map/Set/WeakMap/WeakSet, Promise, Reflect, and the main Array/String/Object/Number/Math methods are ready. Missing: Proxy, typed arrays, Intl, and String.prototype.normalize.
 [*][b]ES2016[/b] — [b]READY[/b]: `**`, `Array.prototype.includes`.
 [*][b]ES2017[/b] — [b]PARTIAL[/b]: async/await, Object.values/entries/getOwnPropertyDescriptors, and String padding are ready; SharedArrayBuffer/Atomics are missing.
 [*][b]ES2018[/b] — [b]READY[/b] in the practical scope: async iteration, async generators, Promise.finally, RegExp s/named groups/lookbehind/\p{...}, object rest/spread.
@@ -32,7 +32,7 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [*][b]ES2022[/b] — [b]READY[/b] for the declared scope: class fields/private/static blocks, Array.at, Object.hasOwn, Error.cause, RegExp d, and top-level await.
 [*][b]ES2023[/b] — [b]PARTIAL[/b]: hashbang, findLast/findLastIndex, and toSorted/toReversed/toSpliced/with are ready; symbols as WeakMap/WeakSet keys are missing.
 [*][b]ES2024[/b] — [b]PARTIAL[/b]: groupBy, Promise.withResolvers, isWellFormed/toWellFormed, Math.f16round, and RegExp v are ready; resizable/transferable ArrayBuffer, Atomics.waitAsync, and Float16Array are missing.
-[*][b]ES2025/ES2026[/b] — [b]PARTIAL[/b]: sync Iterator helpers, Set methods, Promise.try, RegExp.escape, Error.isError, Math.sumPrecise, duplicate named groups, and inline modifiers are ready; import attributes, using/await using, base64/hex Uint8Array, and async iterator helpers are missing.
+[*][b]ES2025/ES2026[/b] — [b]PARTIAL[/b]: sync/async Iterator helpers, Set methods, Promise.try, RegExp.escape, Error.isError, Math.sumPrecise, duplicate named groups, and inline modifiers, and using/await using are ready; base64/hex Uint8Array is missing.
 [/list]
 
 [b]ES2015 (ES6)[/b]
@@ -45,16 +45,16 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [*][b]Default/rest parameters, destructuring, spread, object/array spread[/b] — [b]READY[/b].
 [*][b]Generators: function*, yield, yield*, next/return/throw[/b] — [b]READY[/b]. Resumable frames, GC, and debugger support are present.
 [*][b]Modules: import/export, live bindings, cycles, namespace, loader callbacks[/b] — [b]READY[/b]. Static module graph, per-engine cache, and host Resolve/Load callbacks.
-[*][b]Dynamic import() and import.meta[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M. Blockers: expression syntax, a separate rejection path for load/link errors, a referrer for script/eval, and a per-module meta object accessible from nested functions.
-[*][b]Proper tail calls (strict mode)[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M. Blockers: frame reuse in the VM, compatibility with arguments/try-finally/the debugger, and execution budgets.
+[*][b]Dynamic import() and import.meta[/b] — [b]READY[/b]. Promise<namespace>, shared cache/graph, rejection on load/link/eval failures, module/script referrer, stable per-module import.meta, and the OnModuleImportMeta host hook.
+[*][b]Proper tail calls (strict mode)[/b] — [b]READY[/b]. A direct `return call(...)` reuses the frame; this/arguments/closures and finally cleanup are covered.
 [/list]
 
 [b]ES2015 standard library[/b]
 [list]
 [*][b]Map, Set, WeakMap, WeakSet[/b] — [b]READY[/b]. WeakMap/WeakSet use simplified ephemeron semantics: WeakMap values are retained while the collection is alive, not only while the key is alive.
-[*][b]Promise, then/catch, resolve/reject/all/race, microtask queue[/b] — [b]READY[/b]. Full unhandled-rejection diagnostics are not implemented yet (see ASY-6).
+[*][b]Promise, then/catch, resolve/reject/all/race, microtask queue[/b] — [b]READY[/b]. Unhandled-rejection diagnostics via OnUnhandledRejection/counter and FIFO microtask order (ASY-6).
 [*][b]Reflect[/b] — [b]READY[/b].
-[*][b]Symbol and well-known symbols[/b] — [b]PARTIAL[/b]. Symbol/iterator/toStringTag/hasInstance/matchAll/isConcatSpreadable/unscopables work; species routing does not cover every built-in path (OBJ-4).
+[*][b]Symbol and well-known symbols[/b] — [b]PARTIAL[/b]. Symbol/iterator/toStringTag/hasInstance/matchAll/isConcatSpreadable/unscopables work; species routing for Array/Promise/RegExp is implemented (OBJ-4).
 [*][b]Array.from/of, find/findIndex/fill/copyWithin/keys/values/entries, Symbol.iterator[/b] — [b]READY[/b].
 [*][b]String: includes/startsWith/endsWith/repeat/codePointAt/raw[/b] — [b]READY[/b].
 [*][b]Object.assign/is/setPrototypeOf/getOwnPropertySymbols[/b] — [b]READY[/b].
@@ -108,7 +108,7 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [*][b]Promise.allSettled[/b] — [b]READY[/b].
 [*][b]String.prototype.matchAll and Symbol.matchAll[/b] — [b]READY[/b]. Iterator, groups, indices with d, g-flag validation, and lastIndex copying are present.
 [*][b]BigInt: literals, arithmetic, BigInt.asIntN/asUintN, BigInt64Array[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: L for base BigInt; the typed-array part additionally depends on typed arrays. Blocker: a new primitive kind, arbitrary precision, no implicit mixing with Number, and GC/JSON/typed-array integration.
-[*][b]Dynamic import() and import.meta[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M. Blockers: parser/compiler/VM expression path, referrer, rejected Promise on load/link errors, per-module meta, and cache integration.
+[*][b]Dynamic import() and import.meta[/b] — [b]READY[/b]. Expression syntax, referrer, rejected Promises on load/link/eval failures, per-module import.meta, and the shared cache/graph are implemented.
 [/list]
 
 [b]ES2021[/b]
@@ -128,7 +128,7 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [*][b]Error.cause (including cause: undefined)[/b] — [b]READY[/b].
 [*][b]RegExp d (hasIndices/indices)[/b] — [b]READY[/b].
 [*][b]Top-level await[/b] — [b]READY[/b]. EvaluateModule returns a Promise (namespace); dependencies, cycles, rejection, and host-gated Promises through ProcessDeferred work.
-[*][b]Unhandled-rejection diagnostics and exact spec microtask order (ASY-6)[/b] — [b]PARTIAL[/b]. An error in one microtask is available through LastError; there is no full unhandled-rejection channel. Feasibility: M. Blockers: an unhandled-rejection model and careful ordering relative to host-deferred callbacks.
+[*][b]Unhandled-rejection diagnostics and exact spec microtask order (ASY-6)[/b] — [b]READY[/b]. Per-engine tracking, host event/counter, late-handler suppression, async rejection, and FIFO Promise/queueMicrotask order.
 [/list]
 
 [b]ES2023[/b]
@@ -154,7 +154,7 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [b]ES2025/ES2026[/b]
 [list]
 [*][b]Iterator helpers (map/filter/take/drop/flatMap/reduce/toArray/forEach/some/every/find) and the global Iterator[/b] — [b]READY[/b] for sync iterators.
-[*][b]Async iterator helpers[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M. Blocker: an async analog of the helper wrappers on top of the already working async iterators.
+[*][b]Async iterator helpers[/b] — [b]READY[/b]. AsyncIterator/from, map/filter/take/drop/flatMap, toArray/forEach/some/every/find/reduce, async callbacks, and take close.
 [*][b]Set methods: union/intersection/difference/symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom[/b] — [b]READY[/b], including Set-like objects with size/has/keys.
 [*][b]Promise.try[/b] — [b]READY[/b].
 [*][b]RegExp.escape[/b] — [b]READY[/b].
@@ -162,15 +162,15 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 [*][b]Math.sumPrecise[/b] — [b]READY[/b]. It uses compensated floating-point summation, not exact rational arithmetic.
 [*][b]Duplicate named groups[/b] — [b]READY[/b] in alternatives; full static validation of disjoint alternatives is not performed.
 [*][b]Inline modifiers (?i:...), (?-i:...)[/b] — [b]READY[/b].
-[*][b]Import attributes (with { type: 'json' }) and JSON modules[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M. Blockers: parser/compiler/module loader, JSON modules, and attribute policy; depends on MOD-4.
-[*][b]using and await using[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: M each. Blockers: Symbol.dispose/Symbol.asyncDispose, scope semantics, and cleanup on break/return/throw; await using additionally depends on async/await.
+[*][b]Import attributes (with { type: 'json' }) and JSON modules[/b] — [b]READY[/b]. Static/dynamic JSON imports, type-aware cache, default export, and rejection for a bad type/JSON.
+[*][b]using and await using[/b] — [b]READY[/b]. Symbol.dispose/asyncDispose, reverse-order cleanup on break/return/throw, async dispose, and SuppressedError.
 [*][b]Uint8Array.fromBase64/toBase64/fromHex/toHex[/b] — [b]NOT STARTED[/b]. Readiness: 0%. Feasibility: S. Blocker: typed arrays/BIN-1.
 [/list]
 
 [b]Cross-cutting limitations and deferred work[/b]
 [list]
 [*][b]RegExp R-1: stack overflow on long subjects[/b] — [b]DEFERRED[/b]. The recursive continuation matcher can overflow the stack on subjects with millions of code units. It needs an analysis of explicit-stack/segmentation/bytecode-VM options, measurements, and per-engine depth/step limits. This is robustness debt rather than a missing feature; heavy generated Test262 property tests are excluded from the curated run.
-[*][b]Symbol.species in all built-in paths[/b] — [b]PARTIAL[/b]. Symbol.species exists, but Array/Promise/RegExp/typed arrays do not route every path through it. Feasibility: M; requires careful species integration in constructors.
+[*][b]Symbol.species in Array/Promise/RegExp[/b] — [b]READY[/b]. ArraySpeciesCreate for map/filter/slice/concat/splice/flat/flatMap, Promise species capability, species getters, and the Array-subclass prototype.
 [*][b]Temporal[/b] — [b]NOT STARTED / Stage 3[/b]. Feasibility: XL; enable after the specification is finalized.
 [*][b]Decorators[/b] — [b]NOT STARTED / Stage 3[/b]. Not part of the current ES conformance scope.
 [*][b]Source phase imports[/b] — [b]NOT STARTED / Stage 3[/b]. Not part of the current ES conformance scope.
@@ -180,11 +180,11 @@ This post summarizes post-ES5 capabilities: what already works, what is partiall
 
 [b]What can be done next and what blocks it[/b]
 [list]
-[*][b]Stage A, cheap independent tasks:[/b] MOD-4 (dynamic import()/import.meta) → MOD-5; OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5 → HOST-6 (using/await using), ASY-5 (tail calls). No external blockers; careful integration with the existing async/module infrastructure is required.
+[*][b]Stage A, cheap independent tasks:[/b] MOD-4 (dynamic import()/import.meta), MOD-5 (JSON modules), OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5/HOST-6 (using/await using), and ASY-5 (tail calls) are done. Stage A is complete.
 [*][b]Stage B, large independent tracks:[/b] BIN-1 (typed arrays/ArrayBuffer) → BIN-2/BIN-5/BIN-6; BIN-4 (base BigInt); OBJ-1 (Proxy) → OBJ-2 (revocable); HOST-3 (normalize), HOST-4 (WeakRef/FinalizationRegistry), HOST-1 (Intl), F12 (workers/event loop). They can run in parallel when resources allow.
-[*][b]Stage C, blocked:[/b] BIN-3 (SharedArrayBuffer/Atomics) and Atomics.waitAsync — after BIN-1 + F12; BigInt64Array — after BIN-1 + BIN-4; MOD-5 — after MOD-4; HOST-6 — after HOST-5; Temporal/decorators/source phase imports/Array.fromAsync — after specification finalization.
+[*][b]Stage C, blocked:[/b] BIN-3 (SharedArrayBuffer/Atomics) and Atomics.waitAsync — after BIN-1 + F12; BigInt64Array — after BIN-1 + BIN-4; Temporal/decorators/source phase imports/Array.fromAsync — after specification finalization.
 [*][b]R-1 RegExp[/b] — a separate deferred spike for stack overflow on long subjects; it does not block the feature roadmap, but limits long subjects and heavy generated Test262.
 [/list]
 
 [b]Summary[/b]
-CorvusJS already covers most of practical ES2015–ES2022: syntax, collections, Promise, async/await, generators, modules, top-level await, the RegExp subset, and most ES2019–ES2026 library methods. The remaining major blocks are not small methods but subsystems: Proxy, typed arrays/ArrayBuffer, BigInt, Intl, WeakRef/FinalizationRegistry, workers/Atomics, proper tail calls, and dynamic import()/import.meta.
+CorvusJS already covers most of practical ES2015–ES2022: syntax, collections, Promise, async/await, generators, modules, top-level await, the RegExp subset, and most ES2019–ES2026 library methods. The remaining major blocks are not small methods but subsystems: Proxy, typed arrays/ArrayBuffer, BigInt, Intl, WeakRef/FinalizationRegistry, workers/Atomics.

@@ -737,7 +737,7 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   бесконечно наращивать JS-heap. memory_test, run_tests и Test262 зелёные.
 - 2026-12-18: этап крупных оптимизаций заморожен до завершения roadmap
   (Waves 0/1, ASY-1…ASY-4, MOD-1/MOD-2/MOD-3 закрыты; ближайший малый этап —
-  MOD-4 `import()`/`import.meta`, затем крупные `Proxy`/typed arrays/BigInt/
+  BIN-1 (typed arrays), затем крупные `Proxy`/typed arrays/BigInt/
   `Intl`; блокеры — `ARCHITECTURE.md` §24.10).
   Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
   subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
