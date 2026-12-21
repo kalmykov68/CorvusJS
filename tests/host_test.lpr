@@ -165,18 +165,19 @@ begin
       'both wrappers detached');
     E.Unprotect(Token1);
     E.Unprotect(Token2);
-    SecondObj.Free;
 
     // Другой объект с собственным wrapper-ом не даёт ложного True.
+    // SecondObj остаётся живым, чтобы сравнение указателей было корректным.
     OtherObj := TTestHostObject.Create;
     OtherObj.Name := 'other';
     OtherWrapper := E.WrapObject(OtherObj);
     Check(E.HasLiveWrapperForObject(OtherObj), 'other object wrapper');
     Check(not E.HasLiveWrapperForObject(SecondObj),
-      'freed object does not match other wrapper');
+      'object without live wrapper does not match other wrapper');
     E.DetachObject(OtherWrapper);
     Check(not E.HasLiveWrapperForObject(OtherObj), 'other wrapper detached');
     OtherObj.Free;
+    SecondObj.Free;
 
     RttiWrapper := E.WrapObject(RttiObj);
     E.BindPublished(RttiWrapper, RttiObj);
