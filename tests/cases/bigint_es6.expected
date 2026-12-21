@@ -1,0 +1,24 @@
+literal 0 123 -45 31 5 15 1000 bigint number
+arith 3 7 42 3 -3 1 -1 256 1
+cmp true true true true true false false true true true false
+bit 2 7 5 -6 3 32 -2
+bool false true true
+str 255 ff -1010 100000000000000000000
+num 123 -1 9007199254740992
+bigint 123 31 1 0 0 -42
+asint -1 -128 255 0 -1
+object 5 [object BigInt] [object BigInt] 5 6
+convert 1x 10 10 5 6
+rel true true true
+signedhex SyntaxError
+mixed TypeError
+unaryplus TypeError
+urshift TypeError
+divzero RangeError
+json TypeError
+jsonobj TypeError
+receiver TypeError
+new TypeError
+fraction RangeError
+badstring SyntaxError
+map one true 1

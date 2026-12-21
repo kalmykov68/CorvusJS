@@ -1,0 +1,11 @@
+get 10 2
+set 6
+has true true
+keys a,b
+del true undefined
+proto true
+ext false
+apply 8
+construct 7
+revoke 1 function
+revoked TypeError

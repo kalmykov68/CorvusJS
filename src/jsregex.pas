@@ -7,13 +7,16 @@ unit jsregex;
   Устройство: шаблон компилируется в дерево alternation/sequence/term/node;
   матчер рекурсивно перебирает варианты, поддерживает классы, группы,
   числовые/именованные backrefs, lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m/y (sticky);
-  захваты хранятся в фиксированном массиве TRegCaps (до 31 группы).
+  захваты хранятся в фиксированном массиве TRegCaps; простые кванторы
+  обходятся итеративно, а глубина/шаги continuation-матчера ограничены
+  per-match (RangeError вместо stack overflow).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
   replace/split использует jsstdlib.
   EN: Purpose: pattern parser, backtracking matcher, TJSRegExp with exec/test/toString/properties.
   EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/named backrefs/lookahead/
   EN: anchors/greedy-lazy quantifiers and g/i/m/y (sticky) flags; captures in
-  EN: fixed TRegCaps (up to 31 groups).
+  EN: fixed TRegCaps. Simple quantifiers use an iterative path; continuation
+  EN: depth/steps are per-match capped (RangeError instead of stack overflow).
   EN: Links: literals created by jsvm; string match/search/replace/split used by jsstdlib.
 
   EN: jsregex — ECMAScript 5 regular expressions.
@@ -129,6 +132,8 @@ type
     FGroupNames: TStringList;
     FSubject: UnicodeString;
     FCaps: TRegCaps;
+    FMatchDepth: Int64;
+    FMatchSteps: Int64;
     procedure ResetCaps;
     function MatchAlt(AAlt: TRegAlternation; APos: Integer;
       out AEndPos: Integer): Boolean;
@@ -168,6 +173,10 @@ type
       AThrow: Boolean); override;
     function ExecAt(const S: UnicodeString; AStart: Integer;
       out AMatchStart, AMatchEnd: Integer): Boolean;
+    function RunCont(ACont: TRegCont; APos: Integer): Boolean;
+    function CurrentDepthLimit: Int64;
+    procedure EnterOldRecursion;
+    procedure LeaveOldRecursion;
     function GroupStart(AGroup: Integer): Integer;
     function GroupEnd(AGroup: Integer): Integer;
     property GroupCount: Integer read FGroupCount;
@@ -190,6 +199,7 @@ type
   private
     FHeap: TJSHeap;
     FGlobal: TJSObject;
+    FHost: TJSFunctionHost;
     function SpeciesGetter(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function RegExpConstructor(const AThis: TJSValue; AArgs: TJSValueList;
@@ -222,16 +232,21 @@ type
       AUserData: Pointer): TJSValue;
     function EscapeCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function SymbolStringCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function RegExpStringIteratorNext(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function RegExpStringIteratorSelf(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure DefineSymbolMethod(AObject: TJSObject; const AName: TJSValue;
+      ACallback: TJSFunctionCallback; ALength: Integer; AUserData: Pointer);
     procedure DefineMethod(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer);
     procedure DefineAccessor(AObject: TJSObject; const AName: AnsiString;
       AGetter: TJSFunctionCallback);
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject);
+    property Host: TJSFunctionHost read FHost write FHost;
     procedure Setup;
   end;
 
@@ -495,6 +510,48 @@ begin
   FRegExp := ARegExp;
 end;
 
+// Continuation recursion guard: depth capped so the native stack cannot
+// overflow; exceeding it throws a catchable RangeError.
+// Для длинных subject лимит ниже: нативный стек не должен переполниться.
+// EN: For long subjects the limit is lower so the native stack cannot overflow.
+function TJSRegExp.CurrentDepthLimit: Int64;
+begin
+  if Length(FSubject) > 2000 then
+    Result := 512
+  else
+    Result := 2400;
+end;
+
+function TJSRegExp.RunCont(ACont: TRegCont; APos: Integer): Boolean;
+begin
+  Inc(FMatchDepth);
+  Inc(FMatchSteps);
+  try
+    if FMatchDepth > CurrentDepthLimit then
+      raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+    if FMatchSteps > 100000000 then
+      raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+    Result := ACont.Run(APos);
+  finally
+    Dec(FMatchDepth);
+  end;
+end;
+
+procedure TJSRegExp.EnterOldRecursion;
+begin
+  Inc(FMatchDepth);
+  Inc(FMatchSteps);
+  if FMatchDepth > CurrentDepthLimit then
+    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+  if FMatchSteps > 100000000 then
+    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+end;
+
+procedure TJSRegExp.LeaveOldRecursion;
+begin
+  Dec(FMatchDepth);
+end;
+
 function TRegFinalCont.Run(APos: Integer): Boolean;
 begin
   EndPos := APos;
@@ -537,7 +594,7 @@ begin
     FRegExp.FCaps[GroupIndex].StartPos := StartPos;
     FRegExp.FCaps[GroupIndex].EndPos := APos;
   end;
-  Result := Outer.Run(APos);
+  Result := FRegExp.RunCont(Outer, APos);
 end;
 
 constructor TRegQuantCont.Create(ARegExp: TJSRegExp;
@@ -582,7 +639,7 @@ end;
 // EN: Positive lookahead: inner captures are preserved, but outer continues from original position.
 function TRegLookCont.Run(APos: Integer): Boolean;
 begin
-  Result := Outer.Run(StartPos);
+  Result := FRegExp.RunCont(Outer, StartPos);
 end;
 
 constructor TRegParser.Create(const APattern: UnicodeString; AUnicode,
@@ -1942,11 +1999,9 @@ begin
   if AName = 'hasIndices' then
     Exit(Heap.NewBoolean(FHasIndices));
   if AName = 'unicode' then
-    Exit(Heap.NewBoolean(FUnicode));
+    Exit(Heap.NewBoolean(FUnicode and (not FUnicodeSets)));
   if AName = 'unicodeSets' then
     Exit(Heap.NewBoolean(FUnicodeSets));
-  if AName = 'flags' then
-    Exit(Heap.NewString(Flags));
   Result := inherited Get(AName);
 end;
 
@@ -2341,9 +2396,16 @@ begin
     begin
       Saved := FCaps;
       if MatchAtom(ATerm.Atom, APos, P1) and
-        ((P1 <> APos) or (ACount = 0)) and
-        TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
-        Exit(True);
+        ((P1 <> APos) or (ACount = 0)) then
+      begin
+        EnterOldRecursion;
+        try
+          if TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
+            Exit(True);
+        finally
+          LeaveOldRecursion;
+        end;
+      end;
       FCaps := Saved;
     end;
     if ACount >= ATerm.Min then
@@ -2358,9 +2420,16 @@ begin
     begin
       Saved := FCaps;
       if MatchAtom(ATerm.Atom, APos, P1) and
-        ((P1 <> APos) or (ACount = 0)) and
-        TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
-        Exit(True);
+        ((P1 <> APos) or (ACount = 0)) then
+      begin
+        EnterOldRecursion;
+        try
+          if TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
+            Exit(True);
+        finally
+          LeaveOldRecursion;
+        end;
+      end;
       FCaps := Saved;
     end;
   end;
@@ -2433,7 +2502,7 @@ var
   Cont: TRegSeqCont;
 begin
   if AIndex >= ASeq.Count then
-    Exit(ACont.Run(APos));
+    Exit(RunCont(ACont, APos));
   Term := ASeq.TermAt(AIndex);
   if not Term.HasQuant then
   begin
@@ -2452,8 +2521,64 @@ function TJSRegExp.MatchQuantCont(ASeq: TRegSequence; AIndex: Integer;
   ATerm: TRegTerm; APos, ACount: Integer; ACont: TRegCont): Boolean;
 var
   Cont: TRegQuantCont;
+  SeqCont: TRegSeqCont;
   Saved: TRegCaps;
+  P, Q, Cnt, I: Integer;
+  PosList: TList;
 begin
+  // Быстрый итеративный путь для простых атомов (char/any/class/property):
+  // не углубляет continuation-стек на длинных subject.
+  // EN: Fast iterative path for simple atoms (char/any/class/property): does
+  // EN: not deepen the continuation stack on long subjects.
+  if (ACount = 0) and
+    (ATerm.Atom.Kind in [rnChar, rnAny, rnClass, rnProperty]) then
+  begin
+    PosList := TList.Create;
+    try
+      P := APos;
+      Cnt := 0;
+      while (ATerm.Max < 0) or (Cnt < ATerm.Max) do
+      begin
+        if not MatchAtom(ATerm.Atom, P, Q) or (Q = P) then
+          Break;
+        PosList.Add(Pointer(PtrInt(Q)));
+        Inc(Cnt);
+        P := Q;
+      end;
+      SeqCont := TRegSeqCont.Create(Self, ASeq, AIndex + 1, ACont);
+      try
+        if ATerm.Greedy then
+        begin
+          if Cnt >= ATerm.Min then
+            for I := Cnt downto ATerm.Min do
+            begin
+              if I = 0 then
+                P := APos
+              else
+                P := Integer(PosList[I - 1]);
+              if RunCont(SeqCont, P) then
+                Exit(True);
+            end;
+        end
+        else if Cnt >= ATerm.Min then
+          for I := ATerm.Min to Cnt do
+          begin
+            if I = 0 then
+              P := APos
+            else
+              P := Integer(PosList[I - 1]);
+            if RunCont(SeqCont, P) then
+              Exit(True);
+          end;
+      finally
+        SeqCont.Free;
+      end;
+      Result := False;
+      Exit;
+    finally
+      PosList.Free;
+    end;
+  end;
   if ATerm.Greedy then
   begin
     if (ATerm.Max < 0) or (ACount < ATerm.Max) then
@@ -2511,11 +2636,11 @@ var
 begin
   case ANode.Kind of
     rnEmpty:
-      Result := ACont.Run(APos);
+      Result := RunCont(ACont, APos);
     rnChar:
       begin
         if SubjectAt(APos, Code, Units) and CodeCharEq(Code, ANode.Code) then
-          Result := ACont.Run(APos + Units)
+          Result := RunCont(ACont, APos + Units)
         else
           Result := False;
       end;
@@ -2524,14 +2649,14 @@ begin
         if SubjectAt(APos, Code, Units) and
           (FDotAll or (Code > $FFFF) or
            (not IsLineTerm(WideChar(Code)))) then
-          Result := ACont.Run(APos + Units)
+          Result := RunCont(ACont, APos + Units)
         else
           Result := False;
       end;
     rnClass:
       begin
         if MatchClass(ANode, APos, P) then
-          Result := ACont.Run(P)
+          Result := RunCont(ACont, P)
         else
           Result := False;
       end;
@@ -2539,7 +2664,7 @@ begin
       begin
         if SubjectAt(APos, Code, Units) and
           PropertyMatch(ANode, Code) then
-          Result := ACont.Run(APos + Units)
+          Result := RunCont(ACont, APos + Units)
         else
           Result := False;
       end;
@@ -2547,7 +2672,7 @@ begin
       begin
         if (APos = 0) or (FMultiline and (APos > 0) and
           IsLineTerm(FSubject[APos])) then
-          Result := ACont.Run(APos)
+          Result := RunCont(ACont, APos)
         else
           Result := False;
       end;
@@ -2555,7 +2680,7 @@ begin
       begin
         if (APos = Length(FSubject)) or (FMultiline and
           (APos < Length(FSubject)) and IsLineTerm(FSubject[APos + 1])) then
-          Result := ACont.Run(APos)
+          Result := RunCont(ACont, APos)
         else
           Result := False;
       end;
@@ -2568,7 +2693,7 @@ begin
         if ANode.Kind = rnNotWordBoundary then
           OK := not OK;
         if OK then
-          Result := ACont.Run(APos)
+          Result := RunCont(ACont, APos)
         else
           Result := False;
       end;
@@ -2600,7 +2725,7 @@ begin
       begin
         if (ANode.GroupIndex < 0) or (ANode.GroupIndex > 200) or
           (not FCaps[ANode.GroupIndex].Valid) then
-          Exit(ACont.Run(APos));
+          Exit(RunCont(ACont, APos));
         I := FCaps[ANode.GroupIndex].StartPos;
         J := FCaps[ANode.GroupIndex].EndPos - I;
         if APos + J > Length(FSubject) then
@@ -2613,7 +2738,7 @@ begin
           Inc(I);
           Inc(P);
         end;
-        Result := ACont.Run(P);
+        Result := RunCont(ACont, P);
       end;
     rnLookbehind:
       begin
@@ -2631,14 +2756,14 @@ begin
           if OK then
             Result := False
           else
-            Result := ACont.Run(APos);
+            Result := RunCont(ACont, APos);
         end
         else
         begin
           if not OK then
             FCaps := Saved;
           if OK then
-            Result := ACont.Run(APos)
+            Result := RunCont(ACont, APos)
           else
             Result := False;
         end;
@@ -2658,7 +2783,7 @@ begin
           if OK then
             Result := False
           else
-            Result := ACont.Run(APos);
+            Result := RunCont(ACont, APos);
         end
         else
         begin
@@ -2677,11 +2802,11 @@ begin
             Result := False;
           end
           else
-            Result := ACont.Run(APos);
+            Result := RunCont(ACont, APos);
         end;
       end;
   else
-    Result := ACont.Run(APos);
+    Result := RunCont(ACont, APos);
   end;
 end;
 
@@ -2714,6 +2839,8 @@ var
   StartPos: Integer;
   Final: TRegFinalCont;
 begin
+  FMatchDepth := 0;
+  FMatchSteps := 0;
   FSubject := S;
   if AStart < 0 then AStart := 0;
   // Sticky-режим (ES2015 `y`) не перебирает стартовые позиции: совпадение
@@ -2978,6 +3105,15 @@ begin
   FGlobal := AGlobal;
 end;
 
+procedure TRegExpSupport.DefineSymbolMethod(AObject: TJSObject;
+  const AName: TJSValue; ACallback: TJSFunctionCallback; ALength: Integer;
+  AUserData: Pointer);
+begin
+  AObject.DefineDataProperty(AName.StringValue,
+    FHeap.NewNativeFunction('', ALength, ACallback, AUserData), True, False,
+    True);
+end;
+
 procedure TRegExpSupport.DefineMethod(AObject: TJSObject;
   const AName: AnsiString; ACallback: TJSFunctionCallback; ALength: Integer);
 begin
@@ -3188,6 +3324,16 @@ begin
   DefineAccessor(Proto, 'unicode', @ProtoUnicode);
   DefineAccessor(Proto, 'unicodeSets', @ProtoUnicodeSets);
   DefineAccessor(Proto, 'flags', @ProtoFlags);
+  DefineSymbolMethod(Proto, FHeap.SymbolMatch, @SymbolStringCallback, 1,
+    Pointer(PtrInt(1)));
+  DefineSymbolMethod(Proto, FHeap.SymbolReplace, @SymbolStringCallback, 2,
+    Pointer(PtrInt(2)));
+  DefineSymbolMethod(Proto, FHeap.SymbolSearch, @SymbolStringCallback, 1,
+    Pointer(PtrInt(3)));
+  DefineSymbolMethod(Proto, FHeap.SymbolSplit, @SymbolStringCallback, 2,
+    Pointer(PtrInt(4)));
+  DefineSymbolMethod(Proto, FHeap.SymbolMatchAll, @SymbolStringCallback, 1,
+    Pointer(PtrInt(5)));
   Fn := FHeap.NewNativeFunction('RegExp', 2, @RegExpConstructor, nil);
   Fn.IsConstructor := True;
   Fn.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
@@ -3225,6 +3371,47 @@ end;
 
 // ES2025 RegExp.escape: экранирует синтаксис шаблона и control-символы.
 // EN: ES2025 RegExp.escape: escapes pattern syntax and control characters.
+
+function TRegExpSupport.SymbolStringCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  S, M, Sym, Old: TJSValue;
+  Args: TJSValueList;
+  Name: AnsiString;
+begin
+  if FHost = nil then
+    raise EJSInternalError.Create('RegExp symbol method requires the VM');
+  case PtrInt(AUserData) of
+    1: begin Name := 'match'; Sym := FHeap.SymbolMatch; end;
+    2: begin Name := 'replace'; Sym := FHeap.SymbolReplace; end;
+    3: begin Name := 'search'; Sym := FHeap.SymbolSearch; end;
+    4: begin Name := 'split'; Sym := FHeap.SymbolSplit; end;
+  else
+    begin Name := 'matchAll'; Sym := FHeap.SymbolMatchAll; end;
+  end;
+  M := FHeap.StringPrototype.Get(UnicodeString(Name));
+  if not (M is TJSFunction) then
+    raise EJSThrow.Create('TypeError: String method is not callable', nil, 0, 0);
+  S := AArgs.ValueAt(0);
+  Old := FHeap.RegExpPrototype.Get(Sym.StringValue);
+  FHeap.RegExpPrototype.DeleteProperty(Sym.StringValue, False);
+  try
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(AThis);
+      if (PtrInt(AUserData) = 2) or (PtrInt(AUserData) = 4) then
+        if AArgs.Count > 1 then
+          Args.AddValue(AArgs.ValueAt(1));
+      Result := FHost.CallScriptFunction(TJSFunction(M), S, Args);
+    finally
+      Args.Free;
+    end;
+  finally
+    FHeap.RegExpPrototype.DefineDataProperty(Sym.StringValue, Old, True, False,
+      True);
+  end;
+end;
+
 function TRegExpSupport.EscapeCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var

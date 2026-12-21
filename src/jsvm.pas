@@ -2,8 +2,10 @@ unit jsvm;
 {$mode objfpc}{$H+}
 
 { jsvm — стековая виртуальная машина. / Stack-based virtual machine.
-  Назначение: исполняет байт-код TJSFunctionProto в изолированном окружении.
-  EN: Executes TJSFunctionProto bytecode in an isolated environment.
+  Назначение: исполняет байт-код TJSFunctionProto в изолированном окружении;
+  арифметика/сравнения/инкремент поддерживают BigInt через jsbigint.
+  EN: Executes TJSFunctionProto bytecode in an isolated environment; arithmetic,
+  EN: comparison, and increment support BigInt through jsbigint.
   Устройство: операндный стек TJSValueStack (TList-буфер с явным FUsed и
   кэшем PPointerList) и явный стек TJSFrame; переменные
   разрешаются динамически через TJSEnv по NameId, а Reference кэширует binding
@@ -49,7 +51,7 @@ interface
 
 uses
   SysUtils, Classes, Math, jscore, jsopcode, jsregex, jslexer, jsast,
-  jsparser, jscompiler, jsdebug;
+  jsparser, jscompiler, jsdebug, jsbigint;
 
 type
   // Бюджет/отмена: не EJSThrow, чтобы JS catch не мог перехватить.
@@ -361,6 +363,15 @@ type
     function ToInt32(const N: Double): LongInt;
     function StrictEquals(A, B: TJSValue): Boolean;
     function AbstractEquals(A, B: TJSValue): Boolean;
+    function NumericFromPrimitive(AValue: TJSValue): TJSValue;
+    function ToNumeric(AValue: TJSValue): TJSValue;
+    procedure ThrowBigIntError(E: EJSBigIntError; ALine, AColumn: Integer);
+    function BigIntBinaryValue(A, B: TJSValue; AOp: TJSBigIntBinaryOp;
+      ALine, AColumn: Integer): TJSValue;
+    function BigIntAddSmall(A: TJSValue; ADelta: Integer;
+      ALine, AColumn: Integer): TJSValue;
+    function CompareBigIntNumber(const ABig: UnicodeString;
+      ANumber: Double): Integer;
     function AddValues(A, B: TJSValue): TJSValue;
     function ModuloValues(A, B: TJSValue): Double;
     function CompareOrdered(A, B: TJSValue): Integer;
@@ -469,6 +480,8 @@ type
     procedure SettleAsyncGeneratorResult(const APromise, AValue: TJSValue);
     procedure ResumeAsyncGeneratorAwait(AGenerator: TJSAsyncGenerator;
       const AValue: TJSValue; ARejected: Boolean);
+    function AsyncIteratorAsyncDispose(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function AsyncGeneratorNext(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function AsyncGeneratorReturn(const AThis: TJSValue; AArgs: TJSValueList;
@@ -526,7 +539,7 @@ type
     // EN: Reflect.construct(target, args, newTarget): newTarget selects the
     // EN: prototype and is passed to the constructor; non-constructor is TypeError.
     function ConstructScriptFunctionEx(AFunction: TJSFunction;
-      AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
+      AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue; override;
     // Публичные обёртки iterator protocol для встроенных коллекций/Array.from.
     // EN: Public iterator-protocol wrappers for built-in collections/Array.from.
     // Создаёт JS-объект ошибки по сообщению вида "TypeError: ..." для
@@ -1074,7 +1087,7 @@ begin
             ANames.AddName(P.Name);
         end;
       end;
-      O := O.Prototype;
+      O := O.GetPrototypeForTraversal;
     end;
   finally
     for I := 0 to Seen.Count - 1 do
@@ -2270,6 +2283,90 @@ begin
     (Cardinal($FFFFFFFF) shl (32 - N)));
 end;
 
+procedure TJSVM.ThrowBigIntError(E: EJSBigIntError; ALine, AColumn: Integer);
+begin
+  case E.Kind of
+    biekSyntax:
+      ThrowError('SyntaxError: ' + E.Message, ALine, AColumn);
+    biekType:
+      ThrowError('TypeError: ' + E.Message, ALine, AColumn);
+  else
+    ThrowError('RangeError: ' + E.Message, ALine, AColumn);
+  end;
+end;
+
+function TJSVM.NumericFromPrimitive(AValue: TJSValue): TJSValue;
+begin
+  if AValue.IsNumber or AValue.IsBigInt then
+    Result := AValue
+  else
+    Result := FHeap.NewNumber(AValue.ToNumber);
+end;
+
+function TJSVM.ToNumeric(AValue: TJSValue): TJSValue;
+begin
+  Result := NumericFromPrimitive(AValue.ToPrimitive(jvkNumber));
+end;
+
+function TJSVM.BigIntBinaryValue(A, B: TJSValue; AOp: TJSBigIntBinaryOp;
+  ALine, AColumn: Integer): TJSValue;
+begin
+  try
+    Result := FHeap.NewBigInt(JSBigIntBinary(A.StringValue, B.StringValue, AOp));
+  except
+    on E: EJSBigIntError do
+      ThrowBigIntError(E, ALine, AColumn);
+  end;
+end;
+
+function TJSVM.BigIntAddSmall(A: TJSValue; ADelta: Integer;
+  ALine, AColumn: Integer): TJSValue;
+begin
+  try
+    Result := FHeap.NewBigInt(JSBigIntAdd(A.StringValue, IntToStr(ADelta)));
+  except
+    on E: EJSBigIntError do
+      ThrowBigIntError(E, ALine, AColumn);
+  end;
+end;
+
+// Сравнение BigInt с Number без потери точности: целая часть Number берётся
+// как точный integer-double, дробная часть уточняет равенство.
+// EN: BigInt-vs-Number comparison without precision loss: the Number integer
+// part is converted exactly; the fractional part breaks equality.
+function TJSVM.CompareBigIntNumber(const ABig: UnicodeString;
+  ANumber: Double): Integer;
+var
+  IntPart: Double;
+  BigIntPart: UnicodeString;
+  C: Integer;
+begin
+  if IsNaN(ANumber) then
+    Exit(2);
+  if IsInfinite(ANumber) then
+  begin
+    if ANumber > 0 then
+      Exit(-1)
+    else
+      Exit(1);
+  end;
+  IntPart := Int(ANumber);
+  try
+    BigIntPart := JSBigIntFromDouble(IntPart);
+  except
+    on E: EJSBigIntError do
+      ThrowBigIntError(E, 0, 0);
+  end;
+  C := JSBigIntCompare(ABig, BigIntPart);
+  if C <> 0 then
+    Exit(C);
+  if ANumber > IntPart then
+    Exit(-1);
+  if ANumber < IntPart then
+    Exit(1);
+  Result := 0;
+end;
+
 function TJSVM.StrictEquals(A, B: TJSValue): Boolean;
 begin
   if A.Kind <> B.Kind then
@@ -2285,6 +2382,8 @@ begin
           Exit(False);
         Result := A.NumberValue = B.NumberValue;
       end;
+    jvkBigInt:
+      Result := JSBigIntCompare(A.StringValue, B.StringValue) = 0;
     jvkString:
       Result := A.StringValue = B.StringValue;
     jvkSymbol:
@@ -2297,11 +2396,45 @@ begin
 end;
 
 function TJSVM.AbstractEquals(A, B: TJSValue): Boolean;
+var
+  V: UnicodeString;
 begin
   if A.Kind = B.Kind then
     Exit(StrictEquals(A, B));
   if ((A.IsUndefined or A.IsNull) and (B.IsUndefined or B.IsNull)) then
     Exit(True);
+  if A.IsBigInt and B.IsBigInt then
+    Exit(JSBigIntCompare(A.StringValue, B.StringValue) = 0);
+  if A.IsBigInt then
+  begin
+    if B.IsNumber then
+      Exit((not IsNaN(B.NumberValue)) and (not IsInfinite(B.NumberValue)) and
+        (Frac(B.NumberValue) = 0) and
+        (CompareBigIntNumber(A.StringValue, B.NumberValue) = 0));
+    if B.IsString then
+    begin
+      if not JSBigIntTryParseString(B.StringValue, V) then
+        Exit(False);
+      Exit(JSBigIntCompare(A.StringValue, V) = 0);
+    end;
+    if B.IsBoolean then
+      Exit((A.StringValue = '1') = B.BoolValue);
+  end;
+  if B.IsBigInt then
+  begin
+    if A.IsNumber then
+      Exit((not IsNaN(A.NumberValue)) and (not IsInfinite(A.NumberValue)) and
+        (Frac(A.NumberValue) = 0) and
+        (CompareBigIntNumber(B.StringValue, A.NumberValue) = 0));
+    if A.IsString then
+    begin
+      if not JSBigIntTryParseString(A.StringValue, V) then
+        Exit(False);
+      Exit(JSBigIntCompare(B.StringValue, V) = 0);
+    end;
+    if A.IsBoolean then
+      Exit((B.StringValue = '1') = A.BoolValue);
+  end;
   if A.IsNumber and B.IsString then
     Exit(A.NumberValue = B.ToNumber);
   if A.IsString and B.IsNumber then
@@ -2358,9 +2491,16 @@ begin
   PA := A.ToPrimitive(jvkUndefined);
   PB := B.ToPrimitive(jvkUndefined);
   if PA.IsString or PB.IsString then
-    Result := FHeap.NewString(PA.ToString + PB.ToString)
-  else
-    Result := FHeap.NewNumber(PA.ToNumber + PB.ToNumber);
+    Exit(FHeap.NewString(PA.ToString + PB.ToString));
+  PA := NumericFromPrimitive(PA);
+  PB := NumericFromPrimitive(PB);
+  if PA.IsBigInt or PB.IsBigInt then
+  begin
+    if not (PA.IsBigInt and PB.IsBigInt) then
+      ThrowError('TypeError: cannot mix BigInt and other types', 0, 0);
+    Exit(BigIntBinaryValue(PA, PB, jbAdd, 0, 0));
+  end;
+  Result := FHeap.NewNumber(PA.NumberValue + PB.NumberValue);
 end;
 
 // <,>,<=,>=: строки сравниваются лексикографически (UTF-16), иначе
@@ -2381,6 +2521,27 @@ begin
     if PA.StringValue > PB.StringValue then
       Exit(1);
     Exit(0);
+  end;
+  if PA.IsBigInt or PB.IsBigInt then
+  begin
+    if PA.IsBigInt and PB.IsBigInt then
+      Exit(JSBigIntCompare(PA.StringValue, PB.StringValue));
+    if PA.IsBigInt then
+    begin
+      if PB.IsString then
+        NA := JSStringToNumber(PB.StringValue)
+      else
+        NA := PB.ToNumber;
+      Exit(CompareBigIntNumber(PA.StringValue, NA));
+    end;
+    if PA.IsString then
+      NB := JSStringToNumber(PA.StringValue)
+    else
+      NB := PA.ToNumber;
+    Result := CompareBigIntNumber(PB.StringValue, NB);
+    if Result <> 2 then
+      Result := -Result;
+    Exit;
   end;
   NA := PA.ToNumber;
   NB := PB.ToNumber;
@@ -2489,6 +2650,11 @@ begin
   begin
     if FHeap.NumberPrototype <> nil then
       Exit(FHeap.NumberPrototype.GetWithReceiver(AName, AObject));
+  end
+  else if AObject.IsBigInt then
+  begin
+    if FHeap.BigIntPrototype <> nil then
+      Exit(FHeap.BigIntPrototype.GetWithReceiver(AName, AObject));
   end
   else if AObject.IsBoolean then
   begin
@@ -2869,7 +3035,7 @@ begin
       ThrowError('TypeError: newTarget is not a constructor', 0, 0);
   end;
   if AFunction.FunctionKind = jfkBound then
-    Exit(AFunction.Construct(AArgs));
+    Exit(AFunction.ConstructWithNewTarget(AArgs, ANewTarget));
   if AFunction.DeferPrototypeLookup then
   begin
     // Встроенный конструктор проверит аргументы и создаст объект сам.
@@ -4355,7 +4521,7 @@ begin
             if V.IsObject then
             begin
               SourceObj := TJSObject(V);
-              SourceObj.Extensible := False;
+              SourceObj.PreventExtensions;
               if SourceObj is TJSArray then
                 TJSArray(SourceObj).LengthWritable := False;
               for I := 0 to SourceObj.Properties.Count - 1 do
@@ -4724,188 +4890,201 @@ begin
             V2 := Pop;
             Push(AddValues(V2, V));
           end;
-        opSub:
+        opSub, opMul, opDiv, opMod, opPow, opBitAnd, opBitOr, opBitXor,
+        opShl, opShr:
           begin
             V := Pop;
             V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(N1 - N2));
+            V2 := ToNumeric(V2);
+            V := ToNumeric(V);
+            if V2.IsBigInt or V.IsBigInt then
+            begin
+              if not (V2.IsBigInt and V.IsBigInt) then
+                ThrowError('TypeError: cannot mix BigInt and other types',
+                  Line, Col);
+              case Op of
+                opSub: Push(BigIntBinaryValue(V2, V, jbSub, Line, Col));
+                opMul: Push(BigIntBinaryValue(V2, V, jbMul, Line, Col));
+                opDiv: Push(BigIntBinaryValue(V2, V, jbDiv, Line, Col));
+                opMod: Push(BigIntBinaryValue(V2, V, jbMod, Line, Col));
+                opPow: Push(BigIntBinaryValue(V2, V, jbPow, Line, Col));
+                opBitAnd: Push(BigIntBinaryValue(V2, V, jbAnd, Line, Col));
+                opBitOr: Push(BigIntBinaryValue(V2, V, jbOr, Line, Col));
+                opBitXor: Push(BigIntBinaryValue(V2, V, jbXor, Line, Col));
+                opShl: Push(BigIntBinaryValue(V2, V, jbShl, Line, Col));
+                opShr: Push(BigIntBinaryValue(V2, V, jbShr, Line, Col));
+              end;
+            end
+            else
+            begin
+              N1 := V2.NumberValue;
+              N2 := V.NumberValue;
+              case Op of
+                opSub: Push(FHeap.NewNumber(N1 - N2));
+                opMul: Push(FHeap.NewNumber(N1 * N2));
+                opDiv: Push(FHeap.NewNumber(N1 / N2));
+                opMod: Push(FHeap.NewNumber(ModuloValues(V2, V)));
+                // ES2016: ** эквивалентен Math.pow, включая NaN/±Infinity и
+                // знак нуля.
+                // EN: ES2016: ** is equivalent to Math.pow, including
+                // EN: NaN/±Infinity and signed zero.
+                opPow:
+                  Push(FHeap.NewNumber(JSPower(N1, N2)));
+                opBitAnd:
+                  Push(FHeap.NewNumber(ToInt32(N1) and ToInt32(N2)));
+                opBitOr:
+                  Push(FHeap.NewNumber(ToInt32(N1) or ToInt32(N2)));
+                opBitXor:
+                  Push(FHeap.NewNumber(ToInt32(N1) xor ToInt32(N2)));
+                opShl:
+                  Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(N1)) shl
+                    (ToUint32(N2) and 31))));
+                opShr:
+                  Push(FHeap.NewNumber(JSAShr(ToInt32(N1),
+                    Integer(ToUint32(N2) and 31))));
+              end;
+            end;
           end;
-        opMul:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(N1 * N2));
-          end;
-        opDiv:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(N1 / N2));
-          end;
-        opMod:
-          begin
-            V := Pop;
-            V2 := Pop;
-            Push(FHeap.NewNumber(ModuloValues(V2, V)));
-          end;
-        // ES2016: ** эквивалентен Math.pow, включая NaN/±Infinity и знак нуля.
-        // EN: ES2016: ** is equivalent to Math.pow, including NaN/±Infinity and
-        // EN: signed zero.
-        opPow:
-          begin
-            V := Pop;
-            V2 := Pop;
-            // ToNumber в порядке left -> right (важно для valueOf side effects).
-            // EN: ToNumber in left-to-right order (important for valueOf side effects).
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(JSPower(N1, N2)));
-          end;
-        opBitAnd:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(ToInt32(N1) and ToInt32(N2)));
-          end;
-        opBitOr:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(ToInt32(N1) or ToInt32(N2)));
-          end;
-        opBitAndConst:
+        opBitAndConst, opBitOrConst:
           begin
             C := AProto.Chunk.Constants.ConstantAt(A);
-            V := Pop;
-            Push(FHeap.NewNumber(ToInt32(V.ToNumber) and
-              ToInt32(C.Value.ToNumber)));
+            V := ToNumeric(Pop);
+            if V.IsBigInt then
+              ThrowError('TypeError: cannot mix BigInt and other types',
+                Line, Col);
+            if Op = opBitAndConst then
+              Push(FHeap.NewNumber(ToInt32(V.NumberValue) and
+                ToInt32(C.Value.NumberValue)))
+            else
+              Push(FHeap.NewNumber(ToInt32(V.NumberValue) or
+                ToInt32(C.Value.NumberValue)));
           end;
-        opBitOrConst:
-          begin
-            C := AProto.Chunk.Constants.ConstantAt(A);
-            V := Pop;
-            Push(FHeap.NewNumber(ToInt32(V.ToNumber) or
-              ToInt32(C.Value.ToNumber)));
-          end;
-        opBitAndConstSlot:
+        opBitAndConstSlot, opBitOrConstSlot:
           begin
             C := AProto.Chunk.Constants.ConstantAt(
               (Cardinal(A) shr 16) and $FFFF);
             V := Frame.Slots.ValueAt(A and $FFFF);
             if V = nil then
               V := FHeap.Undefined;
-            Push(FHeap.NewNumber(ToInt32(V.ToNumber) and
-              ToInt32(C.Value.ToNumber)));
-          end;
-        opBitOrConstSlot:
-          begin
-            C := AProto.Chunk.Constants.ConstantAt(
-              (Cardinal(A) shr 16) and $FFFF);
-            V := Frame.Slots.ValueAt(A and $FFFF);
-            if V = nil then
-              V := FHeap.Undefined;
-            Push(FHeap.NewNumber(ToInt32(V.ToNumber) or
-              ToInt32(C.Value.ToNumber)));
-          end;
-        opBitXor:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(ToInt32(N1) xor ToInt32(N2)));
-          end;
-        opShl:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(N1)) shl
-              (ToUint32(N2) and 31))));
-          end;
-        opShr:
-          begin
-            V := Pop;
-            V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            Push(FHeap.NewNumber(JSAShr(ToInt32(N1),
-              Integer(ToUint32(N2) and 31))));
+            V := ToNumeric(V);
+            if V.IsBigInt then
+              ThrowError('TypeError: cannot mix BigInt and other types',
+                Line, Col);
+            if Op = opBitAndConstSlot then
+              Push(FHeap.NewNumber(ToInt32(V.NumberValue) and
+                ToInt32(C.Value.NumberValue)))
+            else
+              Push(FHeap.NewNumber(ToInt32(V.NumberValue) or
+                ToInt32(C.Value.NumberValue)));
           end;
         opUShr:
           begin
             V := Pop;
             V2 := Pop;
-            N1 := V2.ToNumber;
-            N2 := V.ToNumber;
-            U := ToUint32(N1) shr (ToUint32(N2) and 31);
+            V2 := ToNumeric(V2);
+            V := ToNumeric(V);
+            if V2.IsBigInt or V.IsBigInt then
+              ThrowError('TypeError: BigInt has no unsigned right shift',
+                Line, Col);
+            U := ToUint32(V2.NumberValue) shr
+              (ToUint32(V.NumberValue) and 31);
             Push(FHeap.NewNumber(U));
           end;
         opNeg:
-          Push(FHeap.NewNumber(-Pop.ToNumber));
+          begin
+            V := ToNumeric(Pop);
+            if V.IsBigInt then
+              Push(FHeap.NewBigInt(JSBigIntNegate(V.StringValue)))
+            else
+              Push(FHeap.NewNumber(-V.NumberValue));
+          end;
         opPos:
-          Push(FHeap.NewNumber(Pop.ToNumber));
+          begin
+            V := ToNumeric(Pop);
+            if V.IsBigInt then
+              ThrowError('TypeError: unary plus on BigInt is not allowed',
+                Line, Col);
+            Push(FHeap.NewNumber(V.NumberValue));
+          end;
         opBitNot:
-          Push(FHeap.NewNumber(not ToInt32(Pop.ToNumber)));
+          begin
+            V := ToNumeric(Pop);
+            if V.IsBigInt then
+              Push(FHeap.NewBigInt(JSBigIntNot(V.StringValue)))
+            else
+              Push(FHeap.NewNumber(not ToInt32(V.NumberValue)));
+          end;
         opNot:
           Push(FHeap.NewBoolean(not Pop.ToBoolean));
-        opInc:
+        opInc, opDec:
           begin
-            V := Pop;
-            Push(FHeap.NewNumber(V.ToNumber + 1));
-          end;
-        opDec:
-          begin
-            V := Pop;
-            Push(FHeap.NewNumber(V.ToNumber - 1));
+            V := ToNumeric(Pop);
+            if V.IsBigInt then
+            begin
+              if Op = opInc then
+                Push(BigIntAddSmall(V, 1, Line, Col))
+              else
+                Push(BigIntAddSmall(V, -1, Line, Col));
+            end
+            else if Op = opInc then
+              Push(FHeap.NewNumber(V.NumberValue + 1))
+            else
+              Push(FHeap.NewNumber(V.NumberValue - 1));
           end;
         opPreIncName, opPreDecName:
           begin
             C := AProto.Chunk.Constants.ConstantAt(A);
-            V := Env.GetBindingValueId(C.NameId, AProto.IsStrict);
-            N1 := V.ToNumber;
-            if Op = opPreIncName then
-              N1 := N1 + 1
+            V := ToNumeric(Env.GetBindingValueId(C.NameId, AProto.IsStrict));
+            if V.IsBigInt then
+            begin
+              if Op = opPreIncName then
+                V := BigIntAddSmall(V, 1, Line, Col)
+              else
+                V := BigIntAddSmall(V, -1, Line, Col);
+            end
+            else if Op = opPreIncName then
+              V := FHeap.NewNumber(V.NumberValue + 1)
             else
-              N1 := N1 - 1;
-            V := FHeap.NewNumber(N1);
+              V := FHeap.NewNumber(V.NumberValue - 1);
             Env.SetMutableBindingId(C.NameId, V, AProto.IsStrict);
             Push(V);
           end;
         opPostIncName, opPostDecName:
           begin
             C := AProto.Chunk.Constants.ConstantAt(A);
-            V := Env.GetBindingValueId(C.NameId, AProto.IsStrict);
-            N1 := V.ToNumber;
-            if Op = opPostIncName then
-              V2 := FHeap.NewNumber(N1 + 1)
+            V := ToNumeric(Env.GetBindingValueId(C.NameId, AProto.IsStrict));
+            V2 := V;
+            if V2.IsBigInt then
+            begin
+              if Op = opPostIncName then
+                V2 := BigIntAddSmall(V2, 1, Line, Col)
+              else
+                V2 := BigIntAddSmall(V2, -1, Line, Col);
+            end
+            else if Op = opPostIncName then
+              V2 := FHeap.NewNumber(V2.NumberValue + 1)
             else
-              V2 := FHeap.NewNumber(N1 - 1);
+              V2 := FHeap.NewNumber(V2.NumberValue - 1);
             Env.SetMutableBindingId(C.NameId, V2, AProto.IsStrict);
-            Push(FHeap.NewNumber(N1));
+            Push(V);
           end;
         opPreIncSlot, opPreDecSlot:
           begin
             V := Frame.Slots.ValueAt(A);
             if V = nil then
               V := FHeap.Undefined;
-            N1 := V.ToNumber;
-            if Op = opPreIncSlot then
-              N1 := N1 + 1
+            V := ToNumeric(V);
+            if V.IsBigInt then
+            begin
+              if Op = opPreIncSlot then
+                V := BigIntAddSmall(V, 1, Line, Col)
+              else
+                V := BigIntAddSmall(V, -1, Line, Col);
+            end
+            else if Op = opPreIncSlot then
+              V := FHeap.NewNumber(V.NumberValue + 1)
             else
-              N1 := N1 - 1;
-            V := FHeap.NewNumber(N1);
+              V := FHeap.NewNumber(V.NumberValue - 1);
             Frame.Slots.SetValueAt(A, V);
             Push(V);
           end;
@@ -4914,13 +5093,21 @@ begin
             V := Frame.Slots.ValueAt(A);
             if V = nil then
               V := FHeap.Undefined;
-            N1 := V.ToNumber;
-            if Op = opPostIncSlot then
-              V2 := FHeap.NewNumber(N1 + 1)
+            V := ToNumeric(V);
+            V2 := V;
+            if V2.IsBigInt then
+            begin
+              if Op = opPostIncSlot then
+                V2 := BigIntAddSmall(V2, 1, Line, Col)
+              else
+                V2 := BigIntAddSmall(V2, -1, Line, Col);
+            end
+            else if Op = opPostIncSlot then
+              V2 := FHeap.NewNumber(V2.NumberValue + 1)
             else
-              V2 := FHeap.NewNumber(N1 - 1);
+              V2 := FHeap.NewNumber(V2.NumberValue - 1);
             Frame.Slots.SetValueAt(A, V2);
-            Push(FHeap.NewNumber(N1));
+            Push(V);
           end;
         opTypeOf:
           Push(FHeap.NewString(TypeOfValue(Pop)));
@@ -5010,7 +5197,7 @@ begin
             if not V.IsObject then
               ThrowError('TypeError: right operand of in is not an object',
                 Line, Col);
-            Push(FHeap.NewBoolean(TJSObject(V).HasProperty(V2.ToString)));
+            Push(FHeap.NewBoolean(TJSObject(V).HasProperty(V2.PropertyKey)));
           end;
         opInstanceOf:
           begin
@@ -5056,7 +5243,7 @@ begin
             Found := False;
             if V2.IsObject then
             begin
-              Obj := TJSObject(V2).Prototype;
+              Obj := TJSObject(V2).GetPrototypeForTraversal;
               while Obj <> nil do
               begin
                 if Obj = TJSObject(V3) then
@@ -5215,6 +5402,35 @@ begin
               // EN: Derived constructor: an object returned by the parent
               // EN: (e.g. built-in Promise) becomes this. Without this,
               // EN: super() lost internal slots for built-in constructors.
+              if V3.IsObject then
+              begin
+                ThisVal := V3;
+                Frame.ThisValue := V3;
+              end;
+              if not Frame.FieldsInitialized then
+              begin
+                RunFieldInitializer(Frame.FunctionValue, ThisVal);
+                Frame.FieldsInitialized := True;
+              end;
+              Push(ThisVal);
+            finally
+              Args.Free;
+            end;
+          end;
+        opCallSuperSpread:
+          begin
+            MaybeCollect;
+            V := Pop;
+            Args := TJSValueList.Create;
+            try
+              ExpandArgs(V, Args);
+              if (Frame.FunctionValue = nil) or
+                (Frame.FunctionValue.HomeObject = nil) or
+                (not (Frame.FunctionValue.HomeObject.Prototype is TJSFunction)) then
+                ThrowError('TypeError: invalid super constructor', Line, Col);
+              V3 := CallFunction(
+                TJSFunction(Frame.FunctionValue.HomeObject.Prototype),
+                ThisVal, Args, True, Frame.NewTarget);
               if V3.IsObject then
               begin
                 ThisVal := V3;
@@ -5624,6 +5840,19 @@ begin
         opReturn:
           begin
             Result := Pop;
+            // Derived constructor: undefined → this (объект, созданный super);
+            // примитив — TypeError. Base-конструктор примитив игнорирует.
+            // EN: Derived constructor: undefined → this (the object created by
+            // EN: super); a primitive is a TypeError. A base constructor
+            // EN: ignores a primitive return value.
+            if AProto.IsDerivedConstructor then
+            begin
+              if Result.IsUndefined then
+                Result := Frame.ThisValue
+              else if not Result.IsObject then
+                ThrowError('TypeError: derived constructor returned non-object',
+                  Line, Col);
+            end;
             DebugReturnStop(Result, AProto.SourceName, Line, Col);
             Break;
           end;
@@ -5771,6 +6000,10 @@ begin
     FHeap.SymbolAsyncIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0,
       @AsyncGeneratorSelf, nil), True, False, True);
+  FAsyncIteratorPrototype.DefineDataProperty(
+    FHeap.SymbolAsyncDispose.StringValue,
+    FHeap.NewNativeFunction('[Symbol.asyncDispose]', 0,
+      @AsyncIteratorAsyncDispose, nil), True, False, True);
   FAsyncGeneratorPrototype := FHeap.NewObject(FAsyncIteratorPrototype);
   FAsyncGeneratorPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 1, @AsyncGeneratorNext, nil),
@@ -6607,6 +6840,49 @@ begin
     Value := AArgs.ValueAt(0);
   ResumeAsyncGeneratorAwait(TJSAsyncGenerator(AUserData), Value, True);
   Result := FHeap.Undefined;
+end;
+
+// %AsyncIteratorPrototype%[@@asyncDispose]: вызвать return(), дождаться его
+// Promise и вернуть Promise, который resolve-ится undefined или reject-ится.
+// EN: %AsyncIteratorPrototype%[@@asyncDispose]: call return(), await its
+// EN: Promise and return a Promise resolved with undefined or rejected.
+function TJSVM.AsyncIteratorAsyncDispose(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  O: TJSObject;
+  Ret, R, Src, P, StateObj: TJSValue;
+  State: TJSAsyncDisposeState;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: asyncDispose receiver is not an object',
+      nil, 0, 0);
+  O := TJSObject(AThis);
+  if FAsyncHost = nil then
+    raise EJSInternalError.Create('async host is not initialized');
+  P := FAsyncHost.AsyncNewPromise;
+  State := TJSAsyncDisposeState.Create(FHeap, FHeap.ObjectPrototype, P, nil);
+  FHeap.Register(State);
+  StateObj := State;
+  try
+    Ret := O.Get('return');
+    if Ret.IsUndefined or Ret.IsNull then
+    begin
+      FAsyncHost.AsyncSettle(P, FHeap.Undefined, False);
+      Exit(P);
+    end;
+    if not (Ret is TJSFunction) then
+      raise EJSThrow.Create('TypeError: iterator.return is not a function',
+        nil, 0, 0);
+    R := TJSFunction(Ret).Call(O, nil);
+    Src := FAsyncHost.AsyncResolveValue(R);
+    FAsyncHost.AsyncThen(Src,
+      FHeap.NewNativeFunction('', 1, @AsyncDisposeFulfilled, StateObj),
+      FHeap.NewNativeFunction('', 1, @AsyncDisposeRejected, StateObj));
+  except
+    on E: EJSThrow do
+      FAsyncHost.AsyncSettle(P, E.Value, True);
+  end;
+  Result := P;
 end;
 
 function TJSVM.AsyncGeneratorNext(const AThis: TJSValue;

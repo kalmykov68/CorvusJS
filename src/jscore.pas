@@ -3,12 +3,14 @@ unit jscore;
 
 { jscore — базовая объектная модель и значения JavaScript. / Core JS object model and values.
   Назначение: TJSValue, TJSObject, свойства, прототипы, окружения, арена и
-  конверсии ToPrimitive/ToString/ToNumber; фундамент для парсера, компилятора
-  и VM. PropertyKey для канонического array index использует IntToStr вместо
+  конверсии ToPrimitive/ToString/ToNumber/ToBigInt; BigInt хранится как
+  primitive с канонической десятичной строкой; фундамент для парсера,
+  компилятора и VM. PropertyKey для канонического array index использует IntToStr вместо
   общего JSNumberToString. TJSArray хранит обычные индексы dense-списком и
   materialize-ит их в property map при descriptors/keys/for-in/freeze/seal.
   EN: Purpose: TJSValue/TJSObject/properties/prototypes/environments/arena and
-  EN: ToPrimitive/ToString/ToNumber conversions; foundation for parser/compiler/VM.
+  EN: ToPrimitive/ToString/ToNumber/ToBigInt conversions; BigInt is a primitive
+  EN: with a canonical decimal string; foundation for parser/compiler/VM.
   EN: PropertyKey uses IntToStr for canonical array indices. TJSArray stores normal
   EN: indices in a dense list and materializes them into property map on demand.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
@@ -34,7 +36,7 @@ unit jscore;
 interface
 
 uses
-  SysUtils, Classes, Math;
+  SysUtils, Classes, Math, jsbigint;
 
 const
   // Выше этого индекса/длины dense-хранилище не создаётся: разреженные
@@ -44,8 +46,8 @@ const
   JSDenseArrayMaxLength = 65536;
 
 type
-  TJSValueKind = (jvkUndefined, jvkNull, jvkBoolean, jvkNumber, jvkString,
-    jvkSymbol, jvkObject);
+  TJSValueKind = (jvkUndefined, jvkNull, jvkBoolean, jvkNumber, jvkBigInt,
+    jvkString, jvkSymbol, jvkObject);
   TJSPropertyKind = (jpkData, jpkAccessor);
   TJSEnvKind = (jekDeclarative, jekObject, jekGlobal);
   TJSFunctionKind = (jfkScript, jfkNative, jfkBound);
@@ -57,6 +59,7 @@ type
   TJSEnv = class;
   TJSHeap = class;
   TJSValueList = class;
+  TJSStringList = class;
 
   TJSGCMarkRootsEvent = procedure(AHeap: TJSHeap) of object;
 
@@ -78,6 +81,7 @@ type
     function IsNull: Boolean; inline;
     function IsBoolean: Boolean; inline;
     function IsNumber: Boolean; inline;
+    function IsBigInt: Boolean; inline;
     function IsString: Boolean; inline;
     function IsSymbol: Boolean; inline;
     function IsObject: Boolean; inline;
@@ -87,6 +91,11 @@ type
     function AsObject: TJSObject;
     function ToBoolean: Boolean; virtual;
     function ToNumber: Double; virtual;
+    // Каноническая десятичная строка BigInt; для Number/String/Boolean
+    // выполняет ToBigInt по правилам ES2020 и бросает EJSThrow при ошибке.
+    // EN: Canonical BigInt decimal string; applies ES2020 ToBigInt to
+    // Number/String/Boolean and raises EJSThrow on failure.
+    function ToBigIntString: UnicodeString;
     function ToString: UnicodeString; reintroduce; virtual;
     function ToPrimitive(AHint: TJSValueKind): TJSValue; virtual;
     function TypeOfName: AnsiString;
@@ -191,18 +200,45 @@ type
     destructor Destroy; override;
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; virtual;
     function VisiblePrototype: TJSObject; virtual;
+    function GetPrototypeForTraversal: TJSObject; virtual;
+    function IsProxyObject: Boolean; virtual;
+    // True для host-wrapper-а, который ссылается на AObject и не detached.
+    // EN: True for a host wrapper that references AObject and is not detached.
+    function MatchesHostObject(AObject: TObject): Boolean; virtual;
     function IsArrayObject: Boolean; virtual;
+    // True для Integer-Indexed exotic (typed arrays): цепочка прототипов
+    // должна делегировать canonical-index операции самому объекту.
+    // EN: True for Integer-Indexed exotics (typed arrays): prototype-chain
+    // EN: operations must delegate canonical-index work to the object itself.
+    function IsIntegerIndexedObject: Boolean; virtual;
+    // True для exotic-объектов (typed arrays), которым нужен собственный
+    // частичный [[DefineOwnProperty]] вместо generic-пути stdlib.
+    // EN: True for exotic objects (typed arrays) that need their own partial
+    // EN: [[DefineOwnProperty]] instead of the stdlib generic path.
+    function UsesExoticDefineOwnProperty: Boolean; virtual;
     function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
       AWritable, AEnumerable, AConfigurable: Boolean): Boolean; virtual;
+    // Частичный [[DefineOwnProperty]]: AHas* показывают, какие поля реально
+    // присутствуют в Desc; отсутствующие наследуются от текущего свойства.
+    // Нужно для Object.defineProperty/Reflect и forwarding в Proxy-target.
+    // EN: Partial [[DefineOwnProperty]]: AHas* flag which fields are present in
+    // EN: Desc; absent fields are inherited from the current property. Needed
+    // EN: for Object.defineProperty/Reflect and Proxy-target forwarding.
+    function DefineDataPropertyEx(const AName: UnicodeString; AValue: TJSValue;
+      AHasValue, AWritable, AHasWritable, AEnumerable, AHasEnumerable,
+      AConfigurable, AHasConfigurable: Boolean): Boolean; virtual;
     function DefineAccessorProperty(const AName: UnicodeString;
       AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean; virtual;
+    function DefineAccessorPropertyEx(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+      AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean; virtual;
     function Get(const AName: UnicodeString): TJSValue; virtual;
     function GetWithReceiver(const AName: UnicodeString;
-      const AReceiver: TJSValue): TJSValue;
+      const AReceiver: TJSValue): TJSValue; virtual;
     procedure Put(const AName: UnicodeString; AValue: TJSValue;
       AThrow: Boolean); virtual;
     function SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
-      const AReceiver: TJSValue; AThrow: Boolean): Boolean;
+      const AReceiver: TJSValue; AThrow: Boolean): Boolean; virtual;
     function HasProperty(const AName: UnicodeString): Boolean; virtual;
     function DeleteProperty(const AName: UnicodeString;
       AThrow: Boolean): Boolean; virtual;
@@ -221,9 +257,26 @@ type
     // EN: Attempts to set [[Prototype]]: false for non-extensible/cycle,
     // EN: true for a no-op (same prototype). Reflect returns this value;
     // EN: Object.setPrototypeOf turns false into TypeError.
-    function TrySetPrototype(APrototype: TJSObject): Boolean;
-    procedure SetPrototype(APrototype: TJSObject);
+    function TrySetPrototype(APrototype: TJSObject): Boolean; virtual;
+    procedure SetPrototype(APrototype: TJSObject); virtual;
+    function IsExtensible: Boolean; virtual;
+    function PreventExtensions: Boolean; virtual;
     function GetProperties: TJSPropertyMap; virtual;
+    // Собирает собственные ключи в порядке OrdinaryOwnPropertyKeys (индексы
+    // по возрастанию, строки в порядке создания, затем символы) без чтения
+    // дескрипторов. Нужно для EnumerableOwnPropertyNames: proxy не должен
+    // вызывать getOwnPropertyDescriptor лишний раз.
+    // EN: Collects own keys in OrdinaryOwnPropertyKeys order (indices
+    // EN: ascending, strings in creation order, then symbols) without reading
+    // EN: descriptors. Needed by EnumerableOwnPropertyNames: a proxy must not
+    // EN: invoke getOwnPropertyDescriptor an extra time.
+    procedure CollectOwnKeys(AList: TJSStringList); virtual;
+    // Длина для array iterator (по умолчанию — Get('length')). Exotic-view
+    // может вернуть текущую длину и сигнал out-of-bounds для TypeError.
+    // EN: Length for an array iterator (default — Get('length')). An exotic
+    // EN: view can return the current length and an out-of-bounds signal.
+    function IteratorLength: Int64; virtual;
+    function IteratorOutOfBounds: Boolean; virtual;
     property Heap: TJSHeap read FHeap;
     property Prototype: TJSObject read FPrototype write SetPrototype;
     property ClassName: UnicodeString read FClassName;
@@ -248,6 +301,20 @@ type
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject; AValue: Double);
     function DefaultValue(AHint: TJSValueKind): TJSValue; override;
     property Value: Double read FValue;
+  end;
+
+  // Object(BigInt): обёртка примитива BigInt. Хранит каноническую десятичную
+  // строку и при DefaultValue возвращает primitive BigInt.
+  // EN: Object(BigInt): primitive BigInt wrapper. Stores the canonical decimal
+  // string and returns a primitive BigInt from DefaultValue.
+  TJSBigIntObject = class(TJSObject)
+  private
+    FValue: UnicodeString;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AValue: UnicodeString);
+    function DefaultValue(AHint: TJSValueKind): TJSValue; override;
+    property Value: UnicodeString read FValue;
   end;
 
   TJSBooleanObject = class(TJSObject)
@@ -331,6 +398,8 @@ type
     destructor Destroy; override;
     function Call(const AThis: TJSValue; AArgs: TJSValueList): TJSValue; virtual;
     function Construct(AArgs: TJSValueList): TJSValue; virtual;
+    function ConstructWithNewTarget(AArgs: TJSValueList;
+      const ANewTarget: TJSValue): TJSValue; virtual;
     procedure TraceChildren(AHeap: TJSHeap); override;
     property FunctionKind: TJSFunctionKind read FFunctionKind;
     property Proto: TJSFunctionCode read FProto;
@@ -372,6 +441,9 @@ type
       AArgs: TJSValueList): TJSValue; virtual; abstract;
     function ConstructScriptFunction(AFunction: TJSFunction;
       AArgs: TJSValueList): TJSValue; virtual; abstract;
+    function ConstructScriptFunctionEx(AFunction: TJSFunction;
+      AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
+      virtual; abstract;
   end;
 
   TJSArray = class(TJSObject)
@@ -396,10 +468,18 @@ type
       AThrow: Boolean): Boolean; override;
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
     function GetProperties: TJSPropertyMap; override;
+    procedure CollectOwnKeys(AList: TJSStringList); override;
     function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
       AWritable, AEnumerable, AConfigurable: Boolean): Boolean; override;
+    function DefineDataPropertyEx(const AName: UnicodeString; AValue: TJSValue;
+      AHasValue, AWritable, AHasWritable, AEnumerable, AHasEnumerable,
+      AConfigurable, AHasConfigurable: Boolean): Boolean; override;
     function DefineAccessorProperty(const AName: UnicodeString;
       AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+      override;
+    function DefineAccessorPropertyEx(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+      AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
       override;
     procedure DisableDenseStorage;
     function TryGetDenseIndex(const AName: UnicodeString;
@@ -650,8 +730,13 @@ type
     FRegExpStringIteratorPrototype: TJSObject;
     FIteratorPrototype: TJSObject;
     FNumberPrototype: TJSObject;
+    FBigIntPrototype: TJSObject;
     FBooleanPrototype: TJSObject;
     FRegExpPrototype: TJSObject;
+    FArrayBufferPrototype: TJSObject;
+    FDataViewPrototype: TJSObject;
+    FTypedArrayPrototype: TJSObject;
+    FTypedArrayPrototypes: TJSValueList;
     FNextProtectToken: Int64;
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
@@ -706,6 +791,7 @@ type
     procedure LeaveNative;
     function NewBoolean(AValue: Boolean): TJSValue;
     function NewNumber(const AValue: Double): TJSValue;
+    function NewBigInt(const AValue: UnicodeString): TJSValue;
     function NewString(const AValue: UnicodeString): TJSValue;
     function NewSymbol(const ADescription: UnicodeString;
       AHasDescription: Boolean = True): TJSValue;
@@ -726,6 +812,7 @@ type
       const AClassName: UnicodeString): TJSObject;
     function NewStringObject(const AValue: UnicodeString): TJSStringObject;
     function NewNumberObject(const AValue: Double): TJSNumberObject;
+    function NewBigIntObject(const AValue: UnicodeString): TJSBigIntObject;
     function NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
     function NewSymbolObject(const AValue: TJSValue): TJSymbolObject;
     function NewArray(APrototype: TJSObject): TJSArray;
@@ -760,6 +847,9 @@ type
     function CollectGarbage: Int64;
     function LiveValueCount: Integer;
     function LiveEnvCount: Integer;
+    // Безопасный O(N)-скан живых значений на host-wrapper для AObject.
+    // EN: Safe O(N) scan of live values for a host wrapper of AObject.
+    function HasLiveHostWrapper(AObject: TObject): Boolean;
     function CollectionCount: Int64;
     function LastCollectedCount: Int64;
     property AutoGC: Boolean read FAutoGC write FAutoGC;
@@ -811,8 +901,16 @@ type
     property IteratorPrototype: TJSObject read FIteratorPrototype
       write FIteratorPrototype;
     property NumberPrototype: TJSObject read FNumberPrototype write FNumberPrototype;
+    property BigIntPrototype: TJSObject read FBigIntPrototype write FBigIntPrototype;
     property BooleanPrototype: TJSObject read FBooleanPrototype write FBooleanPrototype;
     property RegExpPrototype: TJSObject read FRegExpPrototype write FRegExpPrototype;
+    property ArrayBufferPrototype: TJSObject read FArrayBufferPrototype
+      write FArrayBufferPrototype;
+    property DataViewPrototype: TJSObject read FDataViewPrototype
+      write FDataViewPrototype;
+    property TypedArrayPrototype: TJSObject read FTypedArrayPrototype
+      write FTypedArrayPrototype;
+    property TypedArrayPrototypes: TJSValueList read FTypedArrayPrototypes;
   end;
 
 function JSIsWhitespaceChar(C: WideChar): Boolean;
@@ -1425,6 +1523,11 @@ begin
   Result := FKind = jvkNumber;
 end;
 
+function TJSValue.IsBigInt: Boolean;
+begin
+  Result := FKind = jvkBigInt;
+end;
+
 function TJSValue.IsString: Boolean;
 begin
   Result := FKind = jvkString;
@@ -1462,6 +1565,7 @@ begin
     jvkUndefined, jvkNull: Result := False;
     jvkBoolean: Result := FBoolValue;
     jvkNumber: Result := not ((FNumberValue = 0) or IsNaN(FNumberValue));
+    jvkBigInt: Result := FStringValue <> '0';
     jvkString: Result := FStringValue <> '';
     jvkSymbol: Result := True;
     jvkObject: Result := True;
@@ -1484,6 +1588,8 @@ begin
       else
         Result := 0;
     jvkNumber: Result := FNumberValue;
+    jvkBigInt:
+      raise EJSThrow.Create('TypeError: cannot convert BigInt to number', nil, 0, 0);
     jvkString: Result := JSStringToNumber(FStringValue);
     jvkSymbol:
       raise EJSThrow.Create('TypeError: cannot convert Symbol to number', nil, 0, 0);
@@ -1496,6 +1602,45 @@ begin
       end;
   else
     Result := NaN;
+  end;
+end;
+
+function TJSValue.ToBigIntString: UnicodeString;
+var
+  Prim: TJSValue;
+begin
+  CheckAlive;
+  case FKind of
+    jvkBigInt:
+      Result := FStringValue;
+    jvkBoolean:
+      if FBoolValue then
+        Result := '1'
+      else
+        Result := '0';
+    jvkString:
+      try
+        Result := JSBigIntParseString(FStringValue);
+      except
+        on E: EJSBigIntError do
+          raise EJSThrow.Create('SyntaxError: ' + E.Message, nil, 0, 0);
+      end;
+    jvkNumber:
+      raise EJSThrow.Create('TypeError: cannot convert Number to BigInt', nil,
+        0, 0);
+    jvkSymbol:
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to BigInt', nil,
+        0, 0);
+    jvkObject:
+      begin
+        Prim := ToPrimitive(jvkNumber);
+        if Prim = Self then
+          raise EJSThrow.Create('TypeError: cannot convert object to BigInt',
+            nil, 0, 0);
+        Result := Prim.ToBigIntString;
+      end;
+  else
+    raise EJSThrow.Create('TypeError: cannot convert value to BigInt', nil, 0, 0);
   end;
 end;
 
@@ -1513,6 +1658,7 @@ begin
       else
         Result := 'false';
     jvkNumber: Result := JSNumberToString(FNumberValue);
+    jvkBigInt: Result := FStringValue;
     jvkString: Result := FStringValue;
     jvkSymbol:
       Result := 'Symbol(' + FSymbolDesc + ')';
@@ -1547,6 +1693,7 @@ begin
     jvkNull: Result := 'object';
     jvkBoolean: Result := 'boolean';
     jvkNumber: Result := 'number';
+    jvkBigInt: Result := 'bigint';
     jvkString: Result := 'string';
     jvkSymbol: Result := 'symbol';
     jvkObject:
@@ -1570,6 +1717,8 @@ var
   Index: Int64;
 begin
   if FKind = jvkSymbol then
+    Exit(FStringValue);
+  if FKind = jvkBigInt then
     Exit(FStringValue);
   if (FKind = jvkNumber) and (FNumberValue >= 0) and
     (FNumberValue <= 4294967294.0) then
@@ -1947,9 +2096,293 @@ end;
 // materialize-ит элементы перед выдачей property map для инспекции.
 // EN: Base object has no separate dense storage. TJSArray materializes elements before exposing
 // EN: property map for inspection.
+
+
+function TJSObject.GetPrototypeForTraversal: TJSObject;
+begin
+  Result := FPrototype;
+end;
+
+function TJSObject.IsProxyObject: Boolean;
+begin
+  Result := False;
+end;
+
+function TJSObject.MatchesHostObject(AObject: TObject): Boolean;
+begin
+  Result := False;
+end;
+
+function TJSObject.IsIntegerIndexedObject: Boolean;
+begin
+  Result := False;
+end;
+
+function TJSObject.UsesExoticDefineOwnProperty: Boolean;
+begin
+  Result := False;
+end;
+
+function TJSObject.IsExtensible: Boolean;
+begin
+  Result := FExtensible;
+end;
+
+function TJSObject.PreventExtensions: Boolean;
+begin
+  FExtensible := False;
+  Result := True;
+end;
+
+
+// SameValue для проверки дескрипторов: NaN равен NaN, +0 и -0 различаются.
+// EN: SameValue for descriptor checks: NaN equals NaN, +0 and -0 differ.
+function PropertySameValue(const A, B: TJSValue): Boolean;
+var
+  NA, NB: Double;
+begin
+  if (A = nil) or (B = nil) then
+    Exit(A = B);
+  if A.Kind <> B.Kind then
+    Exit(False);
+  case A.Kind of
+    jvkUndefined, jvkNull: Result := True;
+    jvkBoolean: Result := A.BoolValue = B.BoolValue;
+    jvkNumber:
+      begin
+        NA := A.NumberValue;
+        NB := B.NumberValue;
+        if IsNaN(NA) and IsNaN(NB) then
+          Exit(True);
+        if NA = 0 then
+          Exit((1 / NA) = (1 / NB));
+        Result := NA = NB;
+      end;
+    jvkBigInt, jvkString, jvkSymbol:
+      Result := A.StringValue = B.StringValue;
+  else
+    Result := A = B;
+  end;
+end;
+
+// Полный ValidateAndApplyPropertyDescriptor в частичной форме. Возвращает
+// False вместо TypeError; исключения (RangeError для Array.length) пробрасывает.
+// EN: Full partial-form ValidateAndApplyPropertyDescriptor. Returns False
+// EN: instead of TypeError; propagates exceptions (RangeError for Array.length).
+function TJSObject.DefineDataPropertyEx(const AName: UnicodeString;
+  AValue: TJSValue; AHasValue, AWritable, AHasWritable, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  P: TJSProperty;
+  V: TJSValue;
+begin
+  P := FProperties.Find(AName);
+  if P = nil then
+  begin
+    if not FExtensible then
+      Exit(False);
+    if AHasValue then
+      V := AValue
+    else
+      V := FHeap.Undefined;
+    FProperties.Put(TJSProperty.CreateData(AName, V,
+      AHasWritable and AWritable, AHasEnumerable and AEnumerable,
+      AHasConfigurable and AConfigurable));
+    Exit(True);
+  end;
+  if not P.Configurable then
+  begin
+    if AHasConfigurable and AConfigurable then
+      Exit(False);
+    if AHasEnumerable and (AEnumerable <> P.Enumerable) then
+      Exit(False);
+    if P.Kind = jpkAccessor then
+    begin
+      // Non-configurable accessor нельзя превратить в data, но generic
+      // дескриптор (без value/writable) допустим.
+      // EN: A non-configurable accessor cannot become data, but a generic
+      // EN: descriptor (no value/writable) is allowed.
+      if AHasValue or AHasWritable then
+        Exit(False);
+      Exit(True);
+    end;
+    if not P.Writable then
+    begin
+      if AHasWritable and AWritable then
+        Exit(False);
+      if AHasValue and (not PropertySameValue(P.Value, AValue)) then
+        Exit(False);
+    end;
+    if AHasValue then
+      P.Value := AValue;
+    if AHasWritable then
+      P.Writable := AWritable;
+    Exit(True);
+  end;
+  // Configurable: data-дескриптор может превратить accessor в data.
+  // EN: Configurable: a data descriptor may convert accessor to data.
+  if (P.Kind = jpkAccessor) and (AHasValue or AHasWritable) then
+  begin
+    P.Kind := jpkData;
+    P.Getter := nil;
+    P.Setter := nil;
+    P.Value := FHeap.Undefined;
+    P.Writable := False;
+  end;
+  if P.Kind = jpkData then
+  begin
+    if AHasValue then
+      P.Value := AValue;
+    if AHasWritable then
+      P.Writable := AWritable;
+  end;
+  if AHasEnumerable then
+    P.Enumerable := AEnumerable;
+  if AHasConfigurable then
+    P.Configurable := AConfigurable;
+  Result := True;
+end;
+
+function TJSObject.DefineAccessorPropertyEx(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  P: TJSProperty;
+  G, S: TJSValue;
+begin
+  P := FProperties.Find(AName);
+  if P = nil then
+  begin
+    if not FExtensible then
+      Exit(False);
+    if AHasGetter then
+      G := AGetter
+    else
+      G := FHeap.Undefined;
+    if AHasSetter then
+      S := ASetter
+    else
+      S := FHeap.Undefined;
+    FProperties.Put(TJSProperty.CreateAccessor(AName, G, S,
+      AHasEnumerable and AEnumerable, AHasConfigurable and AConfigurable));
+    Exit(True);
+  end;
+  if not P.Configurable then
+  begin
+    if AHasConfigurable and AConfigurable then
+      Exit(False);
+    if AHasEnumerable and (AEnumerable <> P.Enumerable) then
+      Exit(False);
+    if P.Kind = jpkData then
+    begin
+      if AHasGetter or AHasSetter then
+        Exit(False);
+      Exit(True);
+    end;
+    if P.Getter <> nil then
+      G := P.Getter
+    else
+      G := FHeap.Undefined;
+    if P.Setter <> nil then
+      S := P.Setter
+    else
+      S := FHeap.Undefined;
+    if AHasGetter and (not PropertySameValue(G, AGetter)) then
+      Exit(False);
+    if AHasSetter and (not PropertySameValue(S, ASetter)) then
+      Exit(False);
+    if AHasGetter then
+      P.Getter := AGetter;
+    if AHasSetter then
+      P.Setter := ASetter;
+    Exit(True);
+  end;
+  if (P.Kind = jpkData) and (AHasGetter or AHasSetter) then
+  begin
+    P.Kind := jpkAccessor;
+    P.Value := nil;
+    P.Writable := False;
+    P.Getter := FHeap.Undefined;
+    P.Setter := FHeap.Undefined;
+  end;
+  if P.Kind = jpkAccessor then
+  begin
+    if AHasGetter then
+      P.Getter := AGetter;
+    if AHasSetter then
+      P.Setter := ASetter;
+  end;
+  if AHasEnumerable then
+    P.Enumerable := AEnumerable;
+  if AHasConfigurable then
+    P.Configurable := AConfigurable;
+  Result := True;
+end;
+
 function TJSObject.GetProperties: TJSPropertyMap;
 begin
   Result := FProperties;
+end;
+
+// OrdinaryOwnPropertyKeys: индексы по возрастанию, затем прочие строки в
+// порядке создания, затем символы. Используется там, где нужен именно список
+// ключей, без побочного чтения дескрипторов (EnumerableOwnPropertyNames).
+// EN: OrdinaryOwnPropertyKeys: indices ascending, then other strings in
+// EN: creation order, then symbols. Used where only the key list is needed,
+// EN: without descriptor side effects (EnumerableOwnPropertyNames).
+function TJSObject.IteratorLength: Int64;
+var
+  N: Double;
+begin
+  N := Get('length').ToNumber;
+  if IsNaN(N) or IsInfinite(N) or (N <= 0) then
+    Exit(0);
+  Result := Trunc(N);
+end;
+
+function TJSObject.IteratorOutOfBounds: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TJSObject.CollectOwnKeys(AList: TJSStringList);
+var
+  I: Integer;
+  P, Best: TJSProperty;
+  Idx, LastIdx, BestIdx: Int64;
+begin
+  LastIdx := -1;
+  while True do
+  begin
+    Best := nil;
+    BestIdx := -1;
+    for I := 0 to FProperties.Count - 1 do
+    begin
+      P := FProperties.PropAt(I);
+      if JSArrayIndex(P.Name, Idx) and (Idx > LastIdx) and
+        ((BestIdx < 0) or (Idx < BestIdx)) then
+      begin
+        BestIdx := Idx;
+        Best := P;
+      end;
+    end;
+    if Best = nil then
+      Break;
+    AList.AddName(Best.Name);
+    LastIdx := BestIdx;
+  end;
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if (not JSArrayIndex(P.Name, Idx)) and (not JSIsSymbolKey(P.Name)) then
+      AList.AddName(P.Name);
+  end;
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if JSIsSymbolKey(P.Name) then
+      AList.AddName(P.Name);
+  end;
 end;
 
 // [[Prototype]], видимый для Object.getPrototypeOf; exotic-объекты могут
@@ -2047,6 +2480,10 @@ begin
   C := Self;
   while C <> nil do
   begin
+    if (C <> Self) and C.IsProxyObject then
+      Exit(C.GetWithReceiver(AName, Self));
+    if (C is TJSArray) and (AName = 'length') then
+      Exit(FHeap.NewNumber(TJSArray(C).LengthValue));
     if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(V);
     P := C.FProperties.Find(AName);
@@ -2096,6 +2533,11 @@ begin
   C := FPrototype;
   while C <> nil do
   begin
+    if C.IsProxyObject or C.IsIntegerIndexedObject then
+    begin
+      C.SetWithReceiver(AName, AValue, Self, AThrow);
+      Exit;
+    end;
     // Dense data-свойство прототипа ведёт себя как обычное writable data:
     // создаём собственное свойство у extensible-получателя.
     // EN: Dense data property of prototype behaves like ordinary writable data: create own property
@@ -2124,7 +2566,7 @@ begin
       end;
       Break;
     end;
-    C := C.FPrototype;
+    C := C.GetPrototypeForTraversal;
   end;
   if not FExtensible then
   begin
@@ -2149,6 +2591,10 @@ begin
   C := Self;
   while C <> nil do
   begin
+    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+      Exit(C.GetWithReceiver(AName, AReceiver));
+    if (C is TJSArray) and (AName = 'length') then
+      Exit(FHeap.NewNumber(TJSArray(C).LengthValue));
     if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(V);
     P := C.FProperties.Find(AName);
@@ -2179,9 +2625,18 @@ begin
   C := Self;
   while C <> nil do
   begin
+    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+    begin
+      Result := C.SetWithReceiver(AName, AValue, AReceiver, AThrow);
+      Exit;
+    end;
     if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Break;
-    P := C.FProperties.Find(AName);
+    // GetOwnProperty (а не FProperties.Find) нужен, чтобы увидеть exotic
+    // integer-indexed свойство typed array в цепочке прототипов.
+    // EN: GetOwnProperty (not FProperties.Find) is needed to see an exotic
+    // EN: integer-indexed typed-array property in the prototype chain.
+    P := C.GetOwnProperty(AName);
     if P <> nil then
     begin
       if P.Kind = jpkAccessor then
@@ -2203,7 +2658,7 @@ begin
       end;
       Break;
     end;
-    C := C.FPrototype;
+    C := C.GetPrototypeForTraversal;
   end;
   if not AReceiver.IsObject then
   begin
@@ -2213,18 +2668,42 @@ begin
   end;
   // OrdinarySetWithOwnDescriptor: существующее свойство receiver-а должно быть
   // data и writable; accessor-дескриптор запрещает запись через target.
+  // Затем используется [[DefineOwnProperty]] receiver-а, а не повторный
+  // [[Set]]: иначе proxy-receiver рекурсивно перезаходит в свой Put
+  // (target=proxy с отсутствующим свойством → бесконечная рекурсия).
   // EN: OrdinarySetWithOwnDescriptor: the receiver's existing property must be
   // EN: data and writable; an accessor descriptor forbids the target write.
+  // EN: Then Receiver.[[DefineOwnProperty]] is used, not another [[Set]]:
+  // EN: otherwise a proxy receiver re-enters its own Put recursively
+  // EN: (target=proxy with a missing property -> infinite recursion).
   Existing := TJSObject(AReceiver).GetOwnProperty(AName);
   if Existing <> nil then
   begin
     if Existing.Kind = jpkAccessor then
+    begin
+      if AThrow then
+        raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
       Exit(False);
+    end;
     if not Existing.Writable then
+    begin
+      if AThrow then
+        raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
       Exit(False);
-  end;
-  TJSObject(AReceiver).Put(AName, AValue, AThrow);
-  Result := True;
+    end;
+    // DefineDataPropertyEx, а не DefineDataProperty: Exotic Array.length
+    // должен вырасти; полный дескриптор сохраняет текущие атрибуты.
+    // EN: DefineDataPropertyEx, not DefineDataProperty: exotic Array.length
+    // EN: must grow; the full descriptor preserves the current attributes.
+    Result := TJSObject(AReceiver).DefineDataPropertyEx(AName, AValue, True,
+      Existing.Writable, True, Existing.Enumerable, True, Existing.Configurable,
+      True);
+  end
+  else
+    Result := TJSObject(AReceiver).DefineDataPropertyEx(AName, AValue, True,
+      True, True, True, True, True, True);
+  if (not Result) and AThrow then
+    raise EJSThrow.Create('TypeError: cannot create receiver property', nil, 0, 0);
 end;
 
 function TJSObject.HasProperty(const AName: UnicodeString): Boolean;
@@ -2235,11 +2714,15 @@ begin
   C := Self;
   while C <> nil do
   begin
+    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+      Exit(C.HasProperty(AName));
+    if (C is TJSArray) and (AName = 'length') then
+      Exit(True);
     if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(True);
     if C.FProperties.Has(AName) then
       Exit(True);
-    C := C.FPrototype;
+    C := C.GetPrototypeForTraversal;
   end;
   Result := False;
 end;
@@ -2286,8 +2769,11 @@ begin
   if (FHeap <> nil) and (FHeap.SymbolToPrimitive <> nil) then
   begin
     Method := Get(FHeap.SymbolToPrimitive.StringValue);
-    if Method is TJSFunction then
+    if not (Method.IsUndefined or Method.IsNull) then
     begin
+      if not (Method is TJSFunction) then
+        raise EJSThrow.Create(
+          'TypeError: Symbol.toPrimitive is not callable', nil, 0, 0);
       if AHint = jvkString then
         HintText := 'string'
       else if AHint = jvkNumber then
@@ -2357,6 +2843,18 @@ begin
 end;
 
 function TJSNumberObject.DefaultValue(AHint: TJSValueKind): TJSValue;
+begin
+  Result := inherited DefaultValue(AHint);
+end;
+
+constructor TJSBigIntObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const AValue: UnicodeString);
+begin
+  inherited Create(AHeap, APrototype, 'BigInt');
+  FValue := JSBigIntNormalize(AValue);
+end;
+
+function TJSBigIntObject.DefaultValue(AHint: TJSValueKind): TJSValue;
 begin
   Result := inherited DefaultValue(AHint);
 end;
@@ -2668,6 +3166,32 @@ end;
 // делегирует конструктору цели.
 // EN: Constructor creates object with function prototype and calls Call; bound delegates to target
 // EN: constructor.
+
+function TJSFunction.ConstructWithNewTarget(AArgs: TJSValueList;
+  const ANewTarget: TJSValue): TJSValue;
+var
+  I: Integer;
+  Args: TJSValueList;
+begin
+  if FFunctionKind = jfkBound then
+  begin
+    if FHost = nil then
+      raise EJSInternalError.Create('Bound function requires the VM');
+    Args := TJSValueList.Create;
+    try
+      for I := 0 to FBoundArgs.Count - 1 do
+        Args.AddValue(FBoundArgs.ValueAt(I));
+      if AArgs <> nil then
+        for I := 0 to AArgs.Count - 1 do
+          Args.AddValue(AArgs.ValueAt(I));
+      Exit(FHost.ConstructScriptFunctionEx(FBoundTarget, Args, ANewTarget));
+    finally
+      Args.Free;
+    end;
+  end;
+  Result := Construct(AArgs);
+end;
+
 function TJSFunction.Construct(AArgs: TJSValueList): TJSValue;
 var
   ProtoVal: TJSValue;
@@ -2904,9 +3428,9 @@ begin
       Len := Length(Iter.Target.StringValue)
     else if Iter.Target.IsObject then
     begin
-      N := TJSObject(Iter.Target).Get('length').ToNumber;
-      if (not IsNaN(N)) and (not IsInfinite(N)) and (N > 0) then
-        Len := Trunc(N);
+      if TJSObject(Iter.Target).IteratorOutOfBounds then
+        raise EJSThrow.Create('TypeError: typed array is out of bounds', nil, 0, 0);
+      Len := TJSObject(Iter.Target).IteratorLength;
     end;
     if Cur >= Len then
       Iter.Done := True
@@ -2996,6 +3520,8 @@ procedure TJSArray.Put(const AName: UnicodeString; AValue: TJSValue;
   AThrow: Boolean);
 var
   Index: Int64;
+  C: TJSObject;
+  P: TJSProperty;
 begin
   if AName = 'length' then
   begin
@@ -3010,8 +3536,43 @@ begin
   end;
   if JSArrayIndex(AName, Index) then
   begin
+    // Собственный accessor/descriptor важнее inherited при assignment.
+    // EN: An own accessor/descriptor wins over an inherited one on assignment.
+    if FProperties.Find(AName) <> nil then
+    begin
+      inherited Put(AName, AValue, AThrow);
+      Exit;
+    end;
     if FDense then
-      PutIndex(Index, AValue, AThrow)
+    begin
+      // Сначала проверяем цепочку прототипов: proxy/integer-indexed exotic
+      // должны получить [[Set]] сами, а inherited accessor/non-writable
+      // свойство блокирует создание dense-элемента.
+      // EN: Walk the prototype chain first: proxy/integer-indexed exotics must
+      // EN: receive [[Set]] themselves, and an inherited accessor/non-writable
+      // EN: property blocks dense-element creation.
+      C := FPrototype;
+      while C <> nil do
+      begin
+        if C.IsProxyObject or C.IsIntegerIndexedObject then
+        begin
+          C.SetWithReceiver(AName, AValue, Self, AThrow);
+          Exit;
+        end;
+        P := C.FProperties.Find(AName);
+        if P <> nil then
+          Break;
+        C := C.GetPrototypeForTraversal;
+      end;
+      if C = nil then
+        PutIndex(Index, AValue, AThrow)
+      else
+      begin
+        inherited Put(AName, AValue, AThrow);
+        if (GetOwnProperty(AName) <> nil) and (Index >= FLength) then
+          FLength := Index + 1;
+      end;
+    end
     else
     begin
       // Существующий индекс может быть accessor-свойством (defineProperty):
@@ -3044,7 +3605,61 @@ var
   Name: UnicodeString;
   Fallback: Boolean;
   OldCount: Integer;
+  C: TJSObject;
+  P: TJSProperty;
 begin
+  Name := UnicodeString(IntToStr(AIndex));
+  // Собственный accessor хранится в property map и должен получить Put раньше
+  // inherited/dense логики.
+  // EN: An own accessor lives in the property map and must receive Put before
+  // EN: inherited/dense logic.
+  if FProperties.Find(Name) <> nil then
+  begin
+    inherited Put(Name, AValue, AThrow);
+    Exit;
+  end;
+  if AIndex >= 0 then
+  begin
+    // Для нового/дырявого слота OrdinarySet сначала идёт по цепочке
+    // прототипов: proxy и integer-indexed exotic получают [[Set]] сами, а
+    // inherited accessor/non-writable блокирует создание элемента.
+    // EN: For a new/hole slot OrdinarySet walks the prototype chain first:
+    // EN: proxy and integer-indexed exotics receive [[Set]] themselves, while
+    // EN: an inherited accessor/non-writable blocks element creation.
+    if (AIndex >= FLength) or (FElements = nil) or
+      (AIndex >= FElements.Count) or (FElements.ValueAt(AIndex) = nil) then
+    begin
+      C := FPrototype;
+      while C <> nil do
+      begin
+        if C.IsProxyObject or C.IsIntegerIndexedObject then
+        begin
+          C.SetWithReceiver(Name, AValue, Self, AThrow);
+          Exit;
+        end;
+        P := C.GetOwnProperty(Name);
+        if P <> nil then
+        begin
+          if P.Kind = jpkAccessor then
+          begin
+            if P.Setter is TJSFunction then
+              CallJSFunction(P.Setter, Self, AValue, True)
+            else if AThrow then
+              raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+            Exit;
+          end;
+          if not P.Writable then
+          begin
+            if AThrow then
+              raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+            Exit;
+          end;
+          Break;
+        end;
+        C := C.GetPrototypeForTraversal;
+      end;
+    end;
+  end;
   Fallback := (not FDense) or (AIndex < 0) or
     (AIndex >= JSDenseArrayMaxLength);
   if not Fallback then
@@ -3112,6 +3727,52 @@ begin
   Result := FProperties;
 end;
 
+// Array exotic: индексы по возрастанию, затем length, затем остальные строки
+// и символы в порядке создания.
+// EN: Array exotic: indices ascending, then length, then the remaining strings
+// EN: and symbols in creation order.
+procedure TJSArray.CollectOwnKeys(AList: TJSStringList);
+var
+  I: Integer;
+  P, Best: TJSProperty;
+  Idx, LastIdx, BestIdx: Int64;
+begin
+  MaterializeElements;
+  LastIdx := -1;
+  while True do
+  begin
+    Best := nil;
+    BestIdx := -1;
+    for I := 0 to FProperties.Count - 1 do
+    begin
+      P := FProperties.PropAt(I);
+      if JSArrayIndex(P.Name, Idx) and (Idx > LastIdx) and
+        ((BestIdx < 0) or (Idx < BestIdx)) then
+      begin
+        BestIdx := Idx;
+        Best := P;
+      end;
+    end;
+    if Best = nil then
+      Break;
+    AList.AddName(Best.Name);
+    LastIdx := BestIdx;
+  end;
+  AList.AddName('length');
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if (not JSArrayIndex(P.Name, Idx)) and (not JSIsSymbolKey(P.Name)) then
+      AList.AddName(P.Name);
+  end;
+  for I := 0 to FProperties.Count - 1 do
+  begin
+    P := FProperties.PropAt(I);
+    if JSIsSymbolKey(P.Name) then
+      AList.AddName(P.Name);
+  end;
+end;
+
 function TJSArray.DefineDataProperty(const AName: UnicodeString;
   AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
 var
@@ -3134,6 +3795,74 @@ begin
     MaterializeElements;
   Result := inherited DefineAccessorProperty(AName, AGetter, ASetter,
     AEnumerable, AConfigurable);
+end;
+
+// Частичный [[DefineOwnProperty]] массива: dense-materialization, exotic
+// length и рост length при определении индекса. Такой путь использует
+// Proxy-forwarding и Reflect.defineProperty с неполным дескриптором.
+// EN: Partial array [[DefineOwnProperty]]: dense materialization, exotic
+// EN: length and length growth when an index is defined. Used by Proxy
+// EN: forwarding and Reflect.defineProperty with an incomplete descriptor.
+function TJSArray.DefineDataPropertyEx(const AName: UnicodeString;
+  AValue: TJSValue; AHasValue, AWritable, AHasWritable, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+  begin
+    if AHasConfigurable and AConfigurable then
+      Exit(False);
+    if AHasEnumerable and AEnumerable then
+      Exit(False);
+    if AHasValue then
+    begin
+      if (not FLengthWritable) and (AValue.ToNumber <> FLength) then
+        Exit(False);
+      SetLengthValue(AValue, False);
+    end;
+    if AHasWritable then
+    begin
+      if AWritable and (not FLengthWritable) then
+        Exit(False);
+      FLengthWritable := AWritable;
+    end;
+    Exit(True);
+  end;
+  if FDense and (JSArrayIndex(AName, Index) or
+    ((FElements <> nil) and (FElements.Count > 0))) then
+    MaterializeElements;
+  if JSArrayIndex(AName, Index) and (Index >= FLength) and
+    (not FLengthWritable) then
+    Exit(False);
+  Result := inherited DefineDataPropertyEx(AName, AValue, AHasValue, AWritable,
+    AHasWritable, AEnumerable, AHasEnumerable, AConfigurable, AHasConfigurable);
+  if Result and JSArrayIndex(AName, Index) and (Index >= FLength) then
+    FLength := Index + 1;
+end;
+
+function TJSArray.DefineAccessorPropertyEx(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  Index: Int64;
+begin
+  if AName = 'length' then
+  begin
+    if AHasGetter or AHasSetter then
+      Exit(False);
+    if AHasConfigurable and AConfigurable then
+      Exit(False);
+    if AHasEnumerable and AEnumerable then
+      Exit(False);
+    Exit(True);
+  end;
+  if FDense and (JSArrayIndex(AName, Index) or
+    ((FElements <> nil) and (FElements.Count > 0))) then
+    MaterializeElements;
+  Result := inherited DefineAccessorPropertyEx(AName, AGetter, ASetter,
+    AHasGetter, AHasSetter, AEnumerable, AHasEnumerable, AConfigurable,
+    AHasConfigurable);
 end;
 
 procedure TJSArray.TraceChildren(AHeap: TJSHeap);
@@ -4022,6 +4751,7 @@ begin
   FProtected := TJSProtectedList.Create;
   FMarkValues := TJSValueList.Create;
   FMarkEnvs := TJSEnvList.Create;
+  FTypedArrayPrototypes := TJSValueList.Create;
   FUndefined := TJSValue.Create(jvkUndefined);
   FValues.AddValue(FUndefined);
   FNull := TJSValue.Create(jvkNull);
@@ -4044,8 +4774,12 @@ begin
   FRegExpStringIteratorPrototype := nil;
   FIteratorPrototype := nil;
   FNumberPrototype := nil;
+  FBigIntPrototype := nil;
   FBooleanPrototype := nil;
   FRegExpPrototype := nil;
+  FArrayBufferPrototype := nil;
+  FDataViewPrototype := nil;
+  FTypedArrayPrototype := nil;
   FNextProtectToken := 0;
   FNextPrivateId := 0;
   FNextSymbolId := 0;
@@ -4118,6 +4852,7 @@ begin
   FProtected.Free;
   FMarkValues.Free;
   FMarkEnvs.Free;
+  FTypedArrayPrototypes.Free;
   for I := 0 to FEnvs.Count - 1 do
     FEnvs.EnvAt(I).Free;
   FEnvs.Free;
@@ -4179,7 +4914,7 @@ end;
 function TJSHeap.EstimateValueMemory(AValue: TJSValue): Int64;
 begin
   Result := AValue.InstanceSize + 64;
-  if AValue.Kind = jvkString then
+  if AValue.Kind in [jvkString, jvkBigInt] then
     Inc(Result, Length(AValue.StringValue) * SizeOf(WideChar));
 end;
 
@@ -4282,6 +5017,23 @@ begin
   end;
   Result.FAlive := True;
   Result.FNumberValue := AValue;
+  Register(Result);
+end;
+
+function TJSHeap.NewBigInt(const AValue: UnicodeString): TJSValue;
+begin
+  Result := FFreeValues.PopValue;
+  if Result = nil then
+    Result := TJSValue.Create(jvkBigInt)
+  else
+  begin
+    Result.FKind := jvkBigInt;
+    Result.FBoolValue := False;
+    Result.FNumberValue := 0;
+    Result.FMark := False;
+  end;
+  Result.FAlive := True;
+  Result.FStringValue := JSBigIntNormalize(AValue);
   Register(Result);
 end;
 
@@ -4424,6 +5176,12 @@ begin
   Register(Result);
 end;
 
+function TJSHeap.NewBigIntObject(const AValue: UnicodeString): TJSBigIntObject;
+begin
+  Result := TJSBigIntObject.Create(Self, FBigIntPrototype, AValue);
+  Register(Result);
+end;
+
 function TJSHeap.NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
 begin
   Result := TJSBooleanObject.Create(Self, FBooleanPrototype, AValue);
@@ -4502,8 +5260,14 @@ begin
   MarkValue(FRegExpStringIteratorPrototype);
   MarkValue(FIteratorPrototype);
   MarkValue(FNumberPrototype);
+  MarkValue(FBigIntPrototype);
   MarkValue(FBooleanPrototype);
   MarkValue(FRegExpPrototype);
+  MarkValue(FArrayBufferPrototype);
+  MarkValue(FDataViewPrototype);
+  MarkValue(FTypedArrayPrototype);
+  for I := 0 to FTypedArrayPrototypes.Count - 1 do
+    MarkValue(FTypedArrayPrototypes.ValueAt(I));
   MarkValue(FSymbolIterator);
   MarkValue(FSymbolAsyncIterator);
   MarkValue(FSymbolToPrimitive);
@@ -4754,6 +5518,24 @@ end;
 function TJSHeap.LiveValueCount: Integer;
 begin
   Result := FValues.Count;
+end;
+
+function TJSHeap.HasLiveHostWrapper(AObject: TObject): Boolean;
+var
+  I: Integer;
+  V: TJSValue;
+begin
+  Result := False;
+  if AObject = nil then
+    Exit;
+  // Только живые значения арены; карантин DebugValueLifetime в FValues не входит.
+  // EN: Only live arena values; the DebugValueLifetime quarantine is not in FValues.
+  for I := 0 to FValues.Count - 1 do
+  begin
+    V := FValues.ValueAt(I);
+    if V.IsObject and TJSObject(V).MatchesHostObject(AObject) then
+      Exit(True);
+  end;
 end;
 
 function TJSHeap.LiveEnvCount: Integer;

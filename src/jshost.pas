@@ -74,6 +74,7 @@ type
     constructor Create(AHeap: TJSHeap; AObject: TObject);
     destructor Destroy; override;
     procedure Detach;
+    function MatchesHostObject(AObject: TObject): Boolean; override;
     property HostObject: TObject read FHost;
     property Detached: Boolean read FDetached;
     property Entries: TJSHostEntryList read FEntries;
@@ -111,6 +112,11 @@ procedure TJSHostObject.Detach;
 begin
   FDetached := True;
   FHost := nil;
+end;
+
+function TJSHostObject.MatchesHostObject(AObject: TObject): Boolean;
+begin
+  Result := (not FDetached) and (FHost = AObject);
 end;
 
 constructor TJSHostFunction.Create(AHeap: TJSHeap; AOwner: TJSObject;

@@ -50,7 +50,7 @@ type
     nkImportDeclaration, nkImportSpecifier, nkExportNamed, nkExportDefault,
     nkExportAll, nkExportSpecifier);
 
-  TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkString, lkRegExp);
+  TJSLiteralKind = (lkNull, lkBoolean, lkNumber, lkBigInt, lkString, lkRegExp);
 
   TJSObjectPropertyKind = (opkInit, opkGet, opkSet, opkSpread);
   TJSDeclarationKind = (dkVar, dkLet, dkConst);

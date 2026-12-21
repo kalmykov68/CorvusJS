@@ -856,6 +856,8 @@ begin
     Recv := FHeap.NewBooleanObject(AThis.BoolValue)
   else if AThis.IsNumber then
     Recv := FHeap.NewNumberObject(AThis.NumberValue)
+  else if AThis.IsBigInt then
+    Recv := FHeap.NewBigIntObject(AThis.StringValue)
   else if AThis.IsString then
     Recv := FHeap.NewStringObject(AThis.StringValue)
   else if AThis.IsSymbol then
@@ -1046,7 +1048,14 @@ begin
       CallArgs.AddValue(AArgs.ValueAt(I));
     try
       V := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, CallArgs);
-      CallCapability(Cap.Resolve, V);
+      // ES2026 Promise.try: Promise того же конструктора возвращается как есть.
+      // EN: ES2026 Promise.try: a Promise of the same constructor is returned
+      // EN: unchanged.
+      if (V is TJSPromiseObject) and
+        (TJSObject(V).Get('constructor') = AThis) then
+        Exit(V)
+      else
+        CallCapability(Cap.Resolve, V);
     except
       on E: EJSThrow do
       begin

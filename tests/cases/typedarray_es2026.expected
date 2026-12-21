@@ -1,0 +1,13 @@
+f16 1.5,-2.25,65504,Infinity 2 2 1.099609375
+dvf16 1.5 62 0
+b64 SGkh 72,105,33
+hex 486921 72,105,33
+setb64 4 3 72,105,33,0
+sethex 4 2 72,105,0,0
+rab 4 8 true false
+grow 6 6
+shrink 2 2
+transfer 5 true true 0
+fixed 3 false true
+detview 0 undefined
+dvshrink 0 0

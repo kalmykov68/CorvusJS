@@ -9,8 +9,9 @@ unit jslexer;
   (нет глобального изменяемого состояния); regexp-литерал распознаётся по
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
   флаг NewlineBefore используется для ASI. Поддерживаются ES2015-литералы
-  0b/0o, code point escapes \u{...} и пунктуатор **; ES2019–ES2021: numeric
-  separators `_`, `??`/`??=`/`?.`, `||=`/`&&=` и hashbang в позиции 0.
+  0b/0o, code point escapes \u{...}, пунктуатор ** и BigInt-суффикс `n`;
+  ES2019–ES2021: numeric separators `_`, `??`/`??=`/`?.`, `||=`/`&&=` и
+  hashbang в позиции 0.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
@@ -47,6 +48,7 @@ type
     RegExpPattern: UnicodeString;
     RegExpFlags: UnicodeString;
     IsLegacyOctal: Boolean;
+    IsBigInt: Boolean;
     HasEscape: Boolean;
     HasOctalEscape: Boolean;
     StartIndex: Integer;
@@ -669,7 +671,14 @@ var
       Ch := PeekChar(0);
       if BaseDigit(Ch, ABase, Dg) then
       begin
-        AValue := AValue * ABase + Dg;
+        // BigInt-литералы могут быть намного больше Double; насыщаем
+        // NumberValue, чтобы сканер не поднимал FPU overflow.
+        // EN: BigInt literals may exceed Double; saturate NumberValue so the
+        // scanner does not raise an FPU overflow.
+        if AValue <= 1.0e306 then
+          AValue := AValue * ABase + Dg
+        else
+          AValue := Infinity;
         AText := AText + Ch;
         AHasDigits := True;
         AdvanceChar;
@@ -691,6 +700,7 @@ var
 begin
   Start := FIndex;
   AToken.IsLegacyOctal := False;
+  AToken.IsBigInt := False;
   if (PeekChar(0) = '0') and ((PeekChar(1) = 'x') or (PeekChar(1) = 'X')) then
   begin
     Prefix := Copy(FSource, Start, 2);
@@ -703,6 +713,11 @@ begin
     ScanRadixDigits(16, Text, Value, HasDigits, IntSawSep);
     if not HasDigits then
       Error('invalid hexadecimal literal');
+    if PeekChar(0) = 'n' then
+    begin
+      AToken.IsBigInt := True;
+      AdvanceChar;
+    end;
     if JSIsIdentifierPart(PeekChar(0)) then
       Error('invalid character after number');
     AToken.Kind := tkNumber;
@@ -732,6 +747,11 @@ begin
     ScanRadixDigits(Base, Text, Value, HasDigits, IntSawSep);
     if not HasDigits then
       Error('invalid binary/octal literal');
+    if PeekChar(0) = 'n' then
+    begin
+      AToken.IsBigInt := True;
+      AdvanceChar;
+    end;
     if JSIsIdentifierPart(PeekChar(0)) then
       Error('invalid character after number');
     AToken.Kind := tkNumber;
@@ -776,6 +796,14 @@ begin
   if (Length(IntText) > 1) and (IntText[1] = '0') and
     (IntSawSep or FracSawSep or ExpSawSep) then
     Error('numeric separator is not allowed in a leading-zero literal');
+  if (PeekChar(0) = 'n') and (Pos('.', Text) = 0) and
+    (Pos('e', Text) = 0) and (Pos('E', Text) = 0) then
+  begin
+    if (Length(IntText) > 1) and (IntText[1] = '0') then
+      Error('invalid BigInt literal');
+    AToken.IsBigInt := True;
+    AdvanceChar;
+  end;
   if JSIsIdentifierPart(PeekChar(0)) then
     Error('invalid character after number');
   if (Length(Text) > 1) and (Text[1] = '0') and

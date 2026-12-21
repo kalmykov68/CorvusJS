@@ -64,7 +64,7 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
-  well-formed JSON, `String.fromCodePoint` and RegExp `s`/named groups/
+  Map/WeakMap `getOrInsert*`, well-formed JSON, `String.fromCodePoint` and RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers and Symbol dispatch;
 - top-level await in ES2015 modules (ASY-4): module evaluation returns a
@@ -73,11 +73,16 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   rejected Promises for load/link/eval failures, and host-populated metadata;
 - import attributes/JSON modules (MOD-5): `with { type: "json" }`, dynamic
   options, and a JSON value as the default export;
-- `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`).
+- `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`);
+- `BigInt` (literals, arithmetic/comparison/bitwise, `asIntN`/`asUintN`);
+- `ArrayBuffer`, `DataView`, and typed arrays, including `BigInt64Array`/
+  `BigUint64Array`, `Float16Array`, base64/hex `Uint8Array` methods, and
+  resizable/transferable buffers;
+- `Proxy`/`Proxy.revocable`: full trap set and Test262 invariant matrix.
 
-The following are **not yet implemented**: typed arrays, `Proxy`, `BigInt`,
-`Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-and worker threads. ES2015 modules (`import`/`export`)
+The following are **not yet implemented**: `Intl`,
+`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker threads,
+`SharedArrayBuffer`/`Atomics`, and immutable ArrayBuffer. ES2015 modules (`import`/`export`)
 and top-level await are implemented; the backlog for large stages is in
 `docs/FUTURE_ES_FEATURES.md`.
 
@@ -398,7 +403,7 @@ For arrays, `TJSArray.Get(name)`, `Put(name, value, throw)`,
 checked through the JS code itself or `EJSThrow`.
 
 Do not create `TJSValue` manually via `TJSValue.Create`: use
-`NewNumber/NewString/NewBoolean/NewObject/NewArray` or engine values.
+`NewNumber/NewBigInt/NewString/NewBoolean/NewObject/NewArray` or engine values.
 `UndefinedValue` returns the engine's canonical `undefined`; use it in native
 callbacks when the callback must return the JS `undefined` value.
 
@@ -486,6 +491,7 @@ E.RegisterFunction('add', @Host.Add, nil);
 
 ```pascal
 function NewNumber(const AValue: Double): TJSValue;
+function NewBigInt(const AValue: UnicodeString): TJSValue;
 function NewString(const AValue: UnicodeString): TJSValue;
 function NewBoolean(const AValue: Boolean): TJSValue;
 function NewObject: TJSObject;
@@ -494,6 +500,7 @@ function UndefinedValue: TJSValue; inline;
 ```
 
 The returned values are subject to the general `Protect` contract.
+`NewBigInt` takes a signed decimal string and normalizes it.
 `UndefinedValue` does not create a new value: it is the canonical `undefined`
 singleton of this engine instance.
 
@@ -512,6 +519,7 @@ type
 
 ```pascal
 function WrapObject(AObject: TObject): TJSObject;
+function HasLiveWrapperForObject(AObject: TObject): Boolean;
 procedure DetachObject(AWrapper: TJSObject);
 
 procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
@@ -588,6 +596,10 @@ myObj.add(10);
   `UserData` must define its lifecycle itself. `DetachObject`
   only clears the wrapper↔Pascal object link and makes the bindings
   invalid.
+- **Wrapper check.** `HasLiveWrapperForObject(Obj)` returns `True` while a
+  live, non-detached wrapper exists; `DetachObject` makes it `False`
+  immediately. The method does not retain or return the wrapper — use
+  `Protect` for retention; see §8.3.13 for a complete example.
 - **Methods.** Registered only manually: FPC does not provide portable
   method RTTI.
 - **Extracted method.** `var f = myObj.add` keeps the wrapper alive through
@@ -1358,7 +1370,8 @@ host functions.
 
 - [ ] One engine per document; no shared `TJSValue` between engines.
 - [ ] All `TJSValue` between calls are under `Protect` or reachable from JS.
-- [ ] Wrappers are tracked; `DetachObject` is called before `Free`.
+- [ ] Wrappers are tracked; `DetachObject` is called before `Free`;
+  `HasLiveWrapperForObject` is used to validate/clean the registry.
 - [ ] Callback adapters and `TJSEngine` live longer than JS references.
 - [ ] Native method errors are `EJSThrow`.
 - [ ] `ProcessDeferred` is pumped in the UI/event loop, `NextDeferredDueMs`
@@ -1369,6 +1382,299 @@ host functions.
   detach wrappers → unprotect → free engine/objects.
 - [ ] For long operations/searches, use a separate worker engine and
   serialized exchange, rather than calling one `TJSEngine` directly from two threads.
+
+### 8.3.13. Checking for a live host wrapper
+
+`TJSEngine.HasLiveWrapperForObject(AObject: TObject): Boolean` answers the
+question: "does the engine heap **currently** contain at least one live,
+non-detached `TJSHostObject` wrapper that references this Pascal object?".
+
+It is intended for rare host-side ownership checks and registry cleanup. It
+deliberately does not return the wrapper or extend its lifetime: a wrapper is an
+ordinary `TJSObject` managed by GC, and after a sweep a raw pointer to it may
+already be invalid.
+
+#### Exact semantics
+
+| Situation | Result |
+|---|---|
+| `WrapObject(Doc)` was created and the wrapper is reachable from JS or protected with `Protect` | `True` |
+| the wrapper is alive only because an extracted method (`var f = obj.m`) retains its owner | `True` |
+| `DetachObject` was called for `Doc` (even if the wrapper itself is still alive) | `False` |
+| several wrappers exist for one `Doc`; at least one is live and not detached | `True` |
+| all wrappers for `Doc` are detached or GC-collected | `False` |
+| `AObject = nil` | `False` |
+| a different `TObject` is passed (even if it has its own wrapper) | `False` |
+| the wrapper has already been collected by sweep | `False` (it is not in the live list) |
+| the wrapper is in the `DebugValueLifetime` quarantine | `False` |
+
+Additional properties:
+
+- no getter/setter/method is called and no JS code is executed;
+- the wrapper is not made reachable, the GC graph is not changed, and the call
+  does not replace `Protect`;
+- `AObject` is not dereferenced: only the pointer value is compared;
+- O(N) over live heap values; this is not a hot-path API;
+- call it on the owning `TJSEngine` thread, like the rest of the host API.
+
+`HasLiveWrapperForObject` does not replace:
+
+- `Protect`/`Unprotect` — retaining a specific `TJSValue` from GC;
+- `DetachObject` — unlinking a Pascal object from its wrapper;
+- `DebugValueLifetime` — a diagnostic quarantine;
+- `WeakRef`/`FinalizationRegistry` — they do not exist in the engine and are not
+  emulated.
+
+#### Complete example: a document registry
+
+Below is a self-contained bridge skeleton. `TDocBridge` keeps a
+`TDocument -> wrapper` registry and uses the check to:
+1) avoid creating a second wrapper while the old one is alive;
+2) close a document safely without dereferencing it after it is freed;
+3) drop registry entries whose wrapper has been collected (for unprotected
+   entries).
+
+```pascal
+uses
+  SysUtils, Classes, jscore, jsengine;
+
+type
+  TDocument = class
+  public
+    Title: string;
+    Modified: Boolean;
+  end;
+
+  TDocEntry = class
+  public
+    Doc: TDocument;
+    Wrapper: TJSObject;   // may become dangling after GC when Token = 0
+    Token: Int64;         // 0 = wrapper is not protected
+    Active: Boolean;
+  end;
+
+  TDocBridge = class
+  private
+    FEngine: TJSEngine;
+    FEntries: TList;
+    function FindEntry(ADoc: TDocument): TDocEntry;
+    procedure RemoveEntry(AEntry: TDocEntry);
+  public
+    constructor Create(AEngine: TJSEngine);
+    destructor Destroy; override;
+    function EnsureWrapper(ADoc: TDocument): TJSObject;
+    procedure CloseDocument(ADoc: TDocument);
+    procedure RemoveUnreachable;
+  end;
+
+constructor TDocBridge.Create(AEngine: TJSEngine);
+begin
+  inherited Create;
+  FEngine := AEngine;
+  FEntries := TList.Create;
+end;
+
+destructor TDocBridge.Destroy;
+var
+  I: Integer;
+begin
+  for I := FEntries.Count - 1 downto 0 do
+    RemoveEntry(TDocEntry(FEntries[I]));
+  FEntries.Free;
+  inherited Destroy;
+end;
+
+function TDocBridge.FindEntry(ADoc: TDocument): TDocEntry;
+var
+  I: Integer;
+  E: TDocEntry;
+begin
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := TDocEntry(FEntries[I]);
+    if E.Doc = ADoc then
+      Exit(E);
+  end;
+  Result := nil;
+end;
+
+procedure TDocBridge.RemoveEntry(AEntry: TDocEntry);
+begin
+  if AEntry.Token <> 0 then
+  begin
+    FEngine.Unprotect(AEntry.Token);
+    AEntry.Token := 0;
+  end;
+  FEntries.Remove(Pointer(AEntry));
+  AEntry.Free;
+end;
+
+function TDocBridge.EnsureWrapper(ADoc: TDocument): TJSObject;
+var
+  Entry: TDocEntry;
+begin
+  if ADoc = nil then
+    raise Exception.Create('EnsureWrapper: document is nil');
+
+  Entry := FindEntry(ADoc);
+  if Entry <> nil then
+  begin
+    // A live non-detached wrapper already exists: reuse it.
+    if Entry.Active and FEngine.HasLiveWrapperForObject(ADoc) then
+      Exit(Entry.Wrapper);
+
+    // The entry is stale: the wrapper was collected or detached. The old
+    // pointer may be dangling, so do not dereference it: unprotect first,
+    // then create a new wrapper.
+    if Entry.Token <> 0 then
+    begin
+      FEngine.Unprotect(Entry.Token);
+      Entry.Token := 0;
+    end;
+    Entry.Wrapper := nil;
+    Entry.Active := False;
+  end
+  else
+  begin
+    Entry := TDocEntry.Create;
+    Entry.Doc := ADoc;
+    FEntries.Add(Entry);
+  end;
+
+  Entry.Wrapper := FEngine.WrapObject(ADoc);
+  // While the host keeps a pointer, retain the wrapper from GC.
+  Entry.Token := FEngine.Protect(Entry.Wrapper);
+  Entry.Active := True;
+  Result := Entry.Wrapper;
+end;
+
+procedure TDocBridge.CloseDocument(ADoc: TDocument);
+var
+  Entry: TDocEntry;
+begin
+  Entry := FindEntry(ADoc);
+  if Entry = nil then
+    Exit;
+
+  // Detach only when the wrapper is still alive. HasLive does not
+  // dereference ADoc.
+  if FEngine.HasLiveWrapperForObject(ADoc) then
+    FEngine.DetachObject(Entry.Wrapper);
+
+  // The wrapper is no longer considered live for this document, even if an
+  // extracted JS function keeps it alive until the next GC.
+  RemoveEntry(Entry);
+end;
+
+procedure TDocBridge.RemoveUnreachable;
+var
+  I: Integer;
+  Entry: TDocEntry;
+begin
+  // Useful for entries the host deliberately does not protect (Token = 0).
+  // When Token <> 0, the wrapper cannot be collected until the token is removed.
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    Entry := TDocEntry(FEntries[I]);
+    if (Entry.Token = 0) and
+      (not FEngine.HasLiveWrapperForObject(Entry.Doc)) then
+      RemoveEntry(Entry);
+  end;
+end;
+```
+
+#### How it works, step by step
+
+1. **Creation.** `EnsureWrapper(Doc)` calls `WrapObject`, stores the wrapper
+   in the registry, and protects it with `Protect`. While the token is alive and
+   `DetachObject` has not been called, `HasLiveWrapperForObject(Doc)` returns
+   `True`, even if JS no longer references the wrapper.
+2. **Re-registration.** If an entry exists but its wrapper was collected,
+   the check returns `False`. `EnsureWrapper` removes the stale token (if any),
+   clears the potentially dangling pointer, and creates a new wrapper. The old
+   wrapper is not resurrected or reused.
+3. **Closing a document.** `CloseDocument` first checks for a live wrapper. If
+   found, it calls `DetachObject`; afterwards all getters/setters/methods throw
+   `TypeError`, and `HasLiveWrapperForObject` immediately returns `False`. Then
+   the `Protect` token is removed and the entry is deleted.
+4. **Extracted methods.** If a script did `var f = document.open`, `f` keeps
+   tracing the owner wrapper and prevents it from disappearing. After
+   `DetachObject`, the wrapper is detached, so the check returns `False`; calling
+   `f` throws `TypeError`. Once JS drops `f`, GC can collect the wrapper.
+5. **Unreachable wrapper without host protection.** If the host did not call
+   `Protect` and the only reference was from JS, after JS drops it and
+   `CollectGarbage` runs, the check returns `False`. The registry pointer must
+   not be dereferenced after that: only compare and clear it.
+
+#### Scenarios and expected results
+
+```pascal
+var
+  E: TJSEngine;
+  Bridge: TDocBridge;
+  Doc: TDocument;
+  W1, W2: TJSObject;
+  Token: Int64;
+begin
+  E := TJSEngine.Create;
+  Bridge := TDocBridge.Create(E);
+  Doc := TDocument.Create;
+  try
+    // 1. Create a wrapper and hand it to JS.
+    W1 := Bridge.EnsureWrapper(Doc);
+    E.SetGlobal('document', W1);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True
+
+    // 2. A second wrapper for the same TObject.
+    W2 := E.WrapObject(Doc);
+    Token := E.Protect(W2);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True: W1/W2 are alive
+
+    // 3. Detach one wrapper: the second one still yields True.
+    E.DetachObject(W2);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True: W1 is still live
+
+    // 4. Detach the second: no matching wrapper remains.
+    E.DetachObject(W1);
+    Assert(not E.HasLiveWrapperForObject(Doc));   // False
+
+    E.Unprotect(Token);
+    E.SetGlobal('document', E.UndefinedValue);
+  finally
+    Bridge.Free;
+    Doc.Free;
+    E.Free;
+  end;
+end;
+```
+
+Combined with `TDocBridge`, `CloseDocument(Doc)` followed by
+`RemoveUnreachable` leaves no entries with dead wrappers in the registry.
+
+#### Common mistakes
+
+- **Storing a `TJSObject` without `Protect` and treating the check as a
+  guarantee.** GC may run between `HasLiveWrapperForObject` and the next action.
+  If the wrapper is needed later, use `Protect` or keep it in the JS graph.
+- **Using `HasLiveWrapperForObject` as `WeakRef`.** It gives no destruction
+  callback and returns no object. For collection reactions use your own cleanup
+  policy (`RemoveUnreachable`) or `DebugValueLifetime` in a debug build.
+- **Freeing `TDocument` while its wrapper is alive.** The check does not prevent
+  this. Call `DetachObject` first, then free the Pascal object.
+- **Checking `AObject` after `Free`.** The method compares only the address, but
+  passing an already-freed pointer is a host bug, as in any Pascal code.
+- **Assuming `False` means the wrapper was freed.** `False` is also returned for
+  a detached wrapper that is still alive and retained by an extracted method.
+
+#### Threads and performance
+
+- Call the method only on the owning `TJSEngine` thread; when using
+  `PostCall`/`PostMessage`, run the check after marshalling, on the engine thread.
+- O(N) over `LiveValueCount`; for large heaps and frequent calls, cache the
+  result in your registry, but do not treat it as a lifetime guarantee.
+- The method does not trigger GC and does not change `MemoryUsed`; it can be
+  called between `Evaluate` calls, in host callbacks, and while processing
+  `ProcessDeferred`.
 
 ## 9. Debugger (M14/M57)
 
@@ -1609,11 +1915,11 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
   to be declared before the reference (forward references are not resolved);
   `u` and `v` are mutually exclusive; emoji string properties are out of scope.
-- `Proxy`, `String.prototype.normalize`, typed arrays, `BigInt`, `Intl`,
-  `WeakRef`/`FinalizationRegistry` and worker threads remain outside the
-  current subset.
-- The recursive RegExp continuation matcher may overflow the stack on very
-  long subjects. Rework R-1 is deferred and requires an analysis of options
-  and a choice of a fast, error-free fix (explicit stack is only a preliminary
-  candidate), plus per-engine depth/step limits; see `ARCHITECTURE.md` §24.5.
-  Public limit properties will appear after implementation.
+- `String.prototype.normalize`, `Intl`, `WeakRef`/
+  `FinalizationRegistry` and worker threads remain outside the current subset.
+- RegExp: simple quantifiers (`a*`, `.*`, `[^z]*`, ...) are iterative and
+  match 10^5+ code units. Complex grouped/alternation/lookbehind patterns are
+  protected by per-match depth/step limits and throw a catchable
+  `RangeError: regular expression too complex` instead of overflowing the
+  stack. Full explicit-stack rework for 10^6 code units remains a separate
+  spike; see `ARCHITECTURE.md` §24.5.

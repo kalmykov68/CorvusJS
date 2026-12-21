@@ -65,7 +65,7 @@
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
-  well-formed JSON, `String.fromCodePoint` и RegExp `s`/named groups/
+  Map/WeakMap `getOrInsert*`, well-formed JSON, `String.fromCodePoint` и RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers и Symbol dispatch;
 - top-level await в ES2015-модулях (ASY-4): module evaluation возвращает
@@ -74,10 +74,17 @@
   rejected Promise на load/link/eval-ошибках и host-заполняемый metadata;
 - import attributes/JSON-модули (MOD-5): `with { type: "json" }`, dynamic
   options и default-export JSON-значения;
-- `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`).
+- `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`);
+- `BigInt` (литералы, арифметика/сравнения/битовые, `asIntN`/`asUintN`);
+- `ArrayBuffer`, `DataView` и typed arrays, включая `BigInt64Array`/
+  `BigUint64Array`, `Float16Array`, base64/hex-методы `Uint8Array` и
+  resizable/transferable buffers;
+- `Proxy`/`Proxy.revocable`: полный набор ловушек и invariant-матрица
+  Test262 (nested target, observable order, defineProperty/getOwnPropertyDescriptor/set).
 
-Пока **не реализованы**: typed arrays, `Proxy`, `BigInt`, `Intl`,
-`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry` и worker-потоки. ES2015-модули (`import`/`export`)
+Пока **не реализованы**: `Intl`, `String.prototype.normalize`,
+`WeakRef`/`FinalizationRegistry`, worker-потоки, `SharedArrayBuffer`/`Atomics`
+и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`.
 
@@ -398,7 +405,7 @@ AArgs.SetValueAt(0, E.NewNumber(2))
 проверять через сам JS-код или `EJSThrow`.
 
 Не создавайте `TJSValue` вручную через `TJSValue.Create`: используйте
-`NewNumber/NewString/NewBoolean/NewObject/NewArray` или значения движка.
+`NewNumber/NewBigInt/NewString/NewBoolean/NewObject/NewArray` или значения движка.
 `UndefinedValue` возвращает канонический `undefined` этого движка — его следует
 использовать в native callback-ах, когда нужно вернуть именно JS `undefined`.
 
@@ -486,6 +493,7 @@ E.RegisterFunction('add', @Host.Add, nil);
 
 ```pascal
 function NewNumber(const AValue: Double): TJSValue;
+function NewBigInt(const AValue: UnicodeString): TJSValue;
 function NewString(const AValue: UnicodeString): TJSValue;
 function NewBoolean(const AValue: Boolean): TJSValue;
 function NewObject: TJSObject;
@@ -494,6 +502,7 @@ function UndefinedValue: TJSValue; inline;
 ```
 
 Возвращённые значения подчиняются общему контракту `Protect`.
+`NewBigInt` принимает десятичную строку со знаком; значение нормализуется.
 `UndefinedValue` не создаёт новое значение: это канонический singleton
 `undefined` данного экземпляра движка.
 
@@ -512,6 +521,7 @@ type
 
 ```pascal
 function WrapObject(AObject: TObject): TJSObject;
+function HasLiveWrapperForObject(AObject: TObject): Boolean;
 procedure DetachObject(AWrapper: TJSObject);
 
 procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
@@ -588,6 +598,10 @@ myObj.add(10);
   `UserData` должен сам определить его жизненный цикл. `DetachObject`
   обнуляет только связь wrapper↔Pascal-объект и делает binding-и
   недействительными.
+- **Проверка wrapper-а.** `HasLiveWrapperForObject(Obj)` возвращает `True`,
+  пока существует живой не-detached wrapper; `DetachObject` сразу делает его
+  `False`. Метод не удерживает wrapper и не возвращает его — для удержания
+  используйте `Protect`; подробный пример — §8.3.13.
 - **Методы.** Регистрируются только вручную: FPC не даёт переносимого
   method-RTTI.
 - **Извлечённый метод.** `var f = myObj.add` удерживает wrapper живым через
@@ -1363,7 +1377,8 @@ host-функций.
 
 - [ ] Один движок на документ; нет общих `TJSValue` между движками.
 - [ ] Все `TJSValue` между вызовами под `Protect` или достижимы из JS.
-- [ ] Wrapper-ы отслеживаются; `DetachObject` вызывается до `Free`.
+- [ ] Wrapper-ы отслеживаются; `DetachObject` вызывается до `Free`;
+  `HasLiveWrapperForObject` используется для проверки/очистки реестра.
 - [ ] Callback-адаптеры и `TJSEngine` живут дольше JS-ссылок.
 - [ ] Ошибки нативных методов — `EJSThrow`.
 - [ ] `ProcessDeferred` крутится в UI/event-loop, `NextDeferredDueMs`
@@ -1374,6 +1389,298 @@ host-функций.
   detach wrappers → unprotect → освободить engine/objects.
 - [ ] Для длинных операций/поиска используется отдельный worker-движок и
   сериализованный обмен, а не прямой вызов одного `TJSEngine` из двух потоков.
+
+### 8.3.13. Проверка живого host-wrapper-а
+
+`TJSEngine.HasLiveWrapperForObject(AObject: TObject): Boolean` отвечает на
+вопрос: «есть ли **сейчас** в heap движка хотя бы один живой, не-detached
+wrapper `TJSHostObject`, ссылающийся на этот Pascal-объект?».
+
+Метод нужен хосту для редких проверок владения и очистки реестров. Он
+специально не пытается вернуть wrapper или продлить его жизнь: wrapper — это
+обычный `TJSObject`, которым управляет GC, и после sweep сырой указатель на
+него может быть уже недействителен.
+
+#### Точная семантика
+
+| Ситуация | Результат |
+|---|---|
+| `WrapObject(Doc)` создан, wrapper достижим из JS или защищён `Protect` | `True` |
+| wrapper жив только потому, что извлечённый метод (`var f = obj.m`) держит owner | `True` |
+| для `Doc` вызван `DetachObject` (даже если сам wrapper ещё жив) | `False` |
+| несколько wrapper-ов на один `Doc`, хотя бы один жив и не detached | `True` |
+| все wrapper-ы для `Doc` detached или собраны GC | `False` |
+| `AObject = nil` | `False` |
+| передан другой `TObject` (даже если у него есть свой wrapper) | `False` |
+| wrapper уже собран sweep-ом | `False` (он не входит в список живых значений) |
+| wrapper находится в карантине `DebugValueLifetime` | `False` |
+
+Дополнительные свойства:
+
+- метод не вызывает getter/setter/методы wrapper-а и не выполняет JS-код;
+- не делает wrapper достижимым, не меняет граф GC и не заменяет `Protect`;
+- не разыменовывает `AObject`: сравнивается только значение указателя;
+- сложность O(N) по живым значениям heap; это не hot-path API;
+- вызывать в потоке владельца `TJSEngine`, как и остальной host-API.
+
+`HasLiveWrapperForObject` не заменяет:
+
+- `Protect`/`Unprotect` — удержание конкретного `TJSValue` от GC;
+- `DetachObject` — отвязывание Pascal-объекта от wrapper-а;
+- `DebugValueLifetime` — диагностический карантин;
+- `WeakRef`/`FinalizationRegistry` — их в движке нет и они не эмулируются.
+
+#### Полный пример: реестр документов
+
+Ниже — самодостаточный каркас моста. `TDocBridge` хранит соответствие
+`TDocument -> wrapper` и использует проверку, чтобы:
+1) не создавать второй wrapper, если старый ещё жив;
+2) безопасно закрывать документ, не разыменовывая его после освобождения;
+3) чистить записи, чей wrapper уже собран GC (для незащищённых записей).
+
+```pascal
+uses
+  SysUtils, Classes, jscore, jsengine;
+
+type
+  TDocument = class
+  public
+    Title: string;
+    Modified: Boolean;
+  end;
+
+  TDocEntry = class
+  public
+    Doc: TDocument;
+    Wrapper: TJSObject;   // может стать dangling после GC, если Token = 0
+    Token: Int64;         // 0 = wrapper не защищён
+    Active: Boolean;
+  end;
+
+  TDocBridge = class
+  private
+    FEngine: TJSEngine;
+    FEntries: TList;
+    function FindEntry(ADoc: TDocument): TDocEntry;
+    procedure RemoveEntry(AEntry: TDocEntry);
+  public
+    constructor Create(AEngine: TJSEngine);
+    destructor Destroy; override;
+    function EnsureWrapper(ADoc: TDocument): TJSObject;
+    procedure CloseDocument(ADoc: TDocument);
+    procedure RemoveUnreachable;
+  end;
+
+constructor TDocBridge.Create(AEngine: TJSEngine);
+begin
+  inherited Create;
+  FEngine := AEngine;
+  FEntries := TList.Create;
+end;
+
+destructor TDocBridge.Destroy;
+var
+  I: Integer;
+begin
+  for I := FEntries.Count - 1 downto 0 do
+    RemoveEntry(TDocEntry(FEntries[I]));
+  FEntries.Free;
+  inherited Destroy;
+end;
+
+function TDocBridge.FindEntry(ADoc: TDocument): TDocEntry;
+var
+  I: Integer;
+  E: TDocEntry;
+begin
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := TDocEntry(FEntries[I]);
+    if E.Doc = ADoc then
+      Exit(E);
+  end;
+  Result := nil;
+end;
+
+procedure TDocBridge.RemoveEntry(AEntry: TDocEntry);
+begin
+  if AEntry.Token <> 0 then
+  begin
+    FEngine.Unprotect(AEntry.Token);
+    AEntry.Token := 0;
+  end;
+  FEntries.Remove(Pointer(AEntry));
+  AEntry.Free;
+end;
+
+function TDocBridge.EnsureWrapper(ADoc: TDocument): TJSObject;
+var
+  Entry: TDocEntry;
+begin
+  if ADoc = nil then
+    raise Exception.Create('EnsureWrapper: document is nil');
+
+  Entry := FindEntry(ADoc);
+  if Entry <> nil then
+  begin
+    // Живой не-detached wrapper уже есть — переиспользуем его.
+    if Entry.Active and FEngine.HasLiveWrapperForObject(ADoc) then
+      Exit(Entry.Wrapper);
+
+    // Запись устарела: wrapper собран GC или был detached. Старый указатель
+    // может быть dangling, поэтому не разыменовываем его: сначала снимаем
+    // Protect, затем создаём новый wrapper.
+    if Entry.Token <> 0 then
+    begin
+      FEngine.Unprotect(Entry.Token);
+      Entry.Token := 0;
+    end;
+    Entry.Wrapper := nil;
+    Entry.Active := False;
+  end
+  else
+  begin
+    Entry := TDocEntry.Create;
+    Entry.Doc := ADoc;
+    FEntries.Add(Entry);
+  end;
+
+  Entry.Wrapper := FEngine.WrapObject(ADoc);
+  // Пока хост хранит указатель на wrapper, удерживаем его от GC.
+  Entry.Token := FEngine.Protect(Entry.Wrapper);
+  Entry.Active := True;
+  Result := Entry.Wrapper;
+end;
+
+procedure TDocBridge.CloseDocument(ADoc: TDocument);
+var
+  Entry: TDocEntry;
+begin
+  Entry := FindEntry(ADoc);
+  if Entry = nil then
+    Exit;
+
+  // Detach только если wrapper ещё жив. HasLive не разыменовывает ADoc.
+  if FEngine.HasLiveWrapperForObject(ADoc) then
+    FEngine.DetachObject(Entry.Wrapper);
+
+  // Теперь wrapper больше не считается живым для этого документа, даже если
+  // извлечённая JS-функция продолжает держать его до следующего GC.
+  RemoveEntry(Entry);
+end;
+
+procedure TDocBridge.RemoveUnreachable;
+var
+  I: Integer;
+  Entry: TDocEntry;
+begin
+  // Полезно для записей, которые хост сознательно не защищает (Token = 0).
+  // Если Token <> 0, wrapper не может быть собран, пока токен не снят.
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    Entry := TDocEntry(FEntries[I]);
+    if (Entry.Token = 0) and
+      (not FEngine.HasLiveWrapperForObject(Entry.Doc)) then
+      RemoveEntry(Entry);
+  end;
+end;
+```
+
+#### Как это работает по шагам
+
+1. **Создание.** `EnsureWrapper(Doc)` вызывает `WrapObject`, сохраняет wrapper
+   в реестре и защищает его `Protect`. Пока токен жив и `DetachObject` не
+   вызывался, `HasLiveWrapperForObject(Doc)` возвращает `True`, даже если из JS
+   на wrapper больше нет ссылок.
+2. **Повторная регистрация.** Если запись уже есть, но wrapper был собран GC,
+   проверка даёт `False`. `EnsureWrapper` снимает старый токен (если он был),
+   обнуляет потенциально dangling-указатель и создаёт новый wrapper. Старый
+   wrapper не «оживает» и не переиспользуется.
+3. **Закрытие документа.** `CloseDocument` сначала проверяет наличие живого
+   wrapper-а. Если он жив — вызывает `DetachObject`; после этого все
+   getter/setter/method дают `TypeError`, а `HasLiveWrapperForObject` сразу
+   возвращает `False`. Затем снимается `Protect` и запись удаляется.
+4. **Извлечённые методы.** Если скрипт сделал `var f = document.open`, функция
+   `f` продолжает трассировать owner-wrapper и не даёт ему исчезнуть. Но после
+   `DetachObject` wrapper detached, поэтому проверка возвращает `False`;
+   вызов `f` даст `TypeError`. После того как JS отпустит `f`, wrapper сможет
+   собрать GC.
+5. **Недостижимый wrapper без Host-защиты.** Если хост не делал `Protect` и
+   единственная ссылка была из JS, после её удаления и `CollectGarbage`
+   проверка вернёт `False`. Указатель в реестре после этого нельзя
+   разыменовывать — только сравнить и обнулить.
+
+#### Сценарии и ожидаемые результаты
+
+```pascal
+var
+  E: TJSEngine;
+  Bridge: TDocBridge;
+  Doc: TDocument;
+  W1, W2: TJSObject;
+  Token: Int64;
+begin
+  E := TJSEngine.Create;
+  Bridge := TDocBridge.Create(E);
+  Doc := TDocument.Create;
+  try
+    // 1. Создали wrapper и отдали его в JS.
+    W1 := Bridge.EnsureWrapper(Doc);
+    E.SetGlobal('document', W1);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True
+
+    // 2. Второй wrapper на тот же TObject.
+    W2 := E.WrapObject(Doc);
+    Token := E.Protect(W2);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True: W1/W2 живы
+
+    // 3. Detach одного wrapper-а: второй продолжает давать True.
+    E.DetachObject(W2);
+    Assert(E.HasLiveWrapperForObject(Doc));       // True: W1 ещё live
+
+    // 4. Detach второго: подходящих wrapper-ов больше нет.
+    E.DetachObject(W1);
+    Assert(not E.HasLiveWrapperForObject(Doc));   // False
+
+    E.Unprotect(Token);
+    E.SetGlobal('document', E.UndefinedValue);
+  finally
+    Bridge.Free;
+    Doc.Free;
+    E.Free;
+  end;
+end;
+```
+
+Если объединить это с `TDocBridge`, то после `CloseDocument(Doc)` и
+`RemoveUnreachable` в реестре не остаётся записей с мёртвыми wrapper-ами.
+
+#### Частые ошибки
+
+- **Хранить `TJSObject` без `Protect` и считать проверку гарантией.** Между
+  вызовом `HasLiveWrapperForObject` и следующим действием может пройти GC.
+  Если wrapper нужен дальше — `Protect` или держите его в JS-графе.
+- **Использовать `HasLiveWrapperForObject` как `WeakRef`.** Метод не даёт
+  callback-а об уничтожении и не возвращает объект. Для реакции на сборку
+  используйте собственную политику очистки (`RemoveUnreachable`) или
+  `DebugValueLifetime` в debug-сборке.
+- **Освобождать `TDocument` при живом wrapper-е.** Проверка этого не
+  предотвращает. Сначала `DetachObject`, затем освобождение Pascal-объекта.
+- **Проверять `AObject` после `Free`.** Метод сравнивает только адрес, но
+  передача уже освобождённого указателя — ошибка хоста, как и в любом Pascal-коде.
+- **Считать, что `False` означает «wrapper точно освобождён».** `False` также
+  возвращается для detached wrapper-а, который ещё жив и удерживается
+  извлечённым методом.
+
+#### Потоки и производительность
+
+- Вызывайте метод только в потоке владельца `TJSEngine`; при использовании
+  `PostCall`/`PostMessage` проверку выполняйте после маршалинга, в потоке
+  движка.
+- O(N) по `LiveValueCount`; для больших heap и частых вызовов кэшируйте
+  результат в своём реестре, но не полагайтесь на него как на гарантию жизни.
+- Метод не запускает GC и не меняет `MemoryUsed`; его можно вызывать между
+  `Evaluate`, в host-callback-ах и при обработке `ProcessDeferred`.
 
 ## 9. Отладчик (M14/M57)
 
@@ -1630,13 +1937,11 @@ symlink-проверка не реализована. Глобальных `requ
   проверки; именованные backrefs/`$<name>` требуют группы, объявленной
   раньше; forward-reference не разрешается; `u` и `v` взаимоисключающие;
   `i` для property escapes — BMP simple case folding.
-- Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
-  возможен stack overflow; тяжёлые generated property-тесты Test262 не
-  входят в курируемый прогон. Переработка R-1 отложена: требуется анализ
-  вариантов и выбор быстродействующей правки без ошибок/регрессий
-  (explicit-stack — лишь предварительный кандидат) и per-engine лимиты
-  глубины/шагов вместо падения; см. `ARCHITECTURE.md` §24.5. Публичные
-  свойства лимитов появятся после реализации.
-- `Proxy`, `String.prototype.normalize`, typed arrays, `BigInt`, `Intl`,
-  `WeakRef`/`FinalizationRegistry` и worker-потоки остаются вне текущего
-  подмножества.
+- Continuation-матчер RegExp: простые кванторы (`a*`, `.*`, `[^z]*` и т.п.)
+  обрабатываются итеративно и матчат 10^5+ code units; сложные
+  grouped/alternation/lookbehind-паттерны защищены per-match лимитами и дают
+  catchable `RangeError: regular expression too complex` вместо stack
+  overflow. Полная explicit-stack переработка для 10^6 code units и тяжёлых
+  generated property-тестов Test262 — отдельный spike (§24.5).
+- `String.prototype.normalize`, `Intl`, `WeakRef`/
+  `FinalizationRegistry` и worker-потоки остаются вне текущего подмножества.

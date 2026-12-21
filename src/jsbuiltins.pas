@@ -47,6 +47,10 @@ type
       AUserData: Pointer): TJSValue;
     function ObjectValueOf(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function ObjectProtoGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectProtoSetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
     function HasOwnProperty(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function IsPrototypeOf(const AThis: TJSValue; AArgs: TJSValueList;
@@ -190,6 +194,10 @@ begin
   DefineMethod(ObjProto, 'toString', @ObjectToString, 0);
   DefineMethod(ObjProto, 'toLocaleString', @ObjectToString, 0);
   DefineMethod(ObjProto, 'valueOf', @ObjectValueOf, 0);
+  ObjProto.DefineAccessorProperty('__proto__',
+    FHeap.NewNativeFunction('get __proto__', 0, @ObjectProtoGetter, nil),
+    FHeap.NewNativeFunction('set __proto__', 1, @ObjectProtoSetter, nil),
+    False, True);
   DefineMethod(ObjProto, 'hasOwnProperty', @HasOwnProperty, 1);
   DefineMethod(ObjProto, 'isPrototypeOf', @IsPrototypeOf, 1);
   DefineMethod(ObjProto, 'propertyIsEnumerable', @PropertyIsEnumerable, 1);
@@ -272,6 +280,8 @@ begin
     Exit(FHeap.NewStringObject(AValue.StringValue));
   if AValue.IsNumber then
     Exit(FHeap.NewNumberObject(AValue.NumberValue));
+  if AValue.IsBigInt then
+    Exit(FHeap.NewBigIntObject(AValue.StringValue));
   if AValue.IsBoolean then
     Exit(FHeap.NewBooleanObject(AValue.BoolValue));
   if AValue.IsSymbol then
@@ -294,6 +304,8 @@ begin
     Exit(FHeap.NewStringObject(V.StringValue));
   if V.IsNumber then
     Exit(FHeap.NewNumberObject(V.NumberValue));
+  if V.IsBigInt then
+    Exit(FHeap.NewBigIntObject(V.StringValue));
   if V.IsBoolean then
     Exit(FHeap.NewBooleanObject(V.BoolValue));
   if V.IsSymbol then
@@ -322,6 +334,8 @@ begin
     Result := FHeap.NewString('[object Undefined]')
   else if AThis.IsNumber then
     Result := FHeap.NewString('[object Number]')
+  else if AThis.IsBigInt then
+    Result := FHeap.NewString('[object BigInt]')
   else if AThis.IsString then
     Result := FHeap.NewString('[object String]')
   else if AThis.IsBoolean then
@@ -339,6 +353,37 @@ var
 begin
   Obj := ToObjectValue(AThis);
   Result := Obj;
+end;
+
+// Object.prototype.__proto__ getter/setter (Annex B).
+// EN: Object.prototype.__proto__ getter/setter (Annex B).
+function TJSBuiltins.ObjectProtoGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  O: TJSObject;
+begin
+  O := ToObjectValue(AThis);
+  if O.VisiblePrototype = nil then
+    Result := FHeap.Null
+  else
+    Result := O.VisiblePrototype;
+end;
+
+function TJSBuiltins.ObjectProtoSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  O: TJSObject;
+  V: TJSValue;
+begin
+  Result := FHeap.Undefined;
+  if not AThis.IsObject or (AArgs = nil) or (AArgs.Count = 0) then
+    Exit;
+  O := TJSObject(AThis);
+  V := AArgs.ValueAt(0);
+  if V.IsNull then
+    O.TrySetPrototype(nil)
+  else if V.IsObject then
+    O.TrySetPrototype(TJSObject(V));
 end;
 
 function TJSBuiltins.HasOwnProperty(const AThis: TJSValue;
@@ -373,12 +418,12 @@ begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit;
   ThisObj := ToObjectValue(AThis);
-  Obj := TJSObject(AArgs.ValueAt(0)).Prototype;
+  Obj := TJSObject(AArgs.ValueAt(0)).GetPrototypeForTraversal;
   while Obj <> nil do
   begin
     if Obj = ThisObj then
       Exit(FHeap.TrueValue);
-    Obj := Obj.Prototype;
+    Obj := Obj.GetPrototypeForTraversal;
   end;
 end;
 
@@ -482,7 +527,8 @@ begin
     raise EJSThrow.Create('TypeError: Array.prototype.join on non-object', nil, 0, 0);
   Obj := TJSObject(AThis);
   Len := BuiltinArrayLength(Obj);
-  if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
+  if (AArgs <> nil) and (AArgs.Count > 0) and
+    (not AArgs.ValueAt(0).IsUndefined) then
     Sep := AArgs.ValueAt(0).ToString
   else
     Sep := ',';
@@ -500,8 +546,22 @@ end;
 
 function TJSBuiltins.ArrayToString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  O: TJSObject;
+  M: TJSValue;
 begin
-  Result := ArrayJoin(AThis, AArgs, AUserData);
+  // Array.prototype.toString: Get(O,"join"); если callable — вызвать,
+  // иначе Object.prototype.toString. Это даёт TypedArray.prototype.toString
+  // то же function object и корректный TypeError для detached view.
+  // EN: Array.prototype.toString: Get(O,"join"); call it if callable, else
+  // EN: Object.prototype.toString. This gives TypedArray.prototype.toString
+  // EN: the same function object and a TypeError for detached views.
+  O := ToObjectValue(AThis);
+  M := O.Get('join');
+  if M is TJSFunction then
+    Result := TJSFunction(M).Call(O, nil)
+  else
+    Result := ObjectToString(O, AArgs, AUserData);
 end;
 
 function TJSBuiltins.ArrayIsArray(const AThis: TJSValue;

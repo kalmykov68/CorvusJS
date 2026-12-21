@@ -11,11 +11,13 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 ## Состояние
 
 - ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2017-срез Test262: **2424/2424 файлов,
-  4736/4736 запусков** (поддерживаемое подмножество; неподдерживаемые
-  возможности исключены и перечислены в `docs/ARCHITECTURE.md` §22.2).
+- Курируемый ES2015–ES2026 supported-subset Test262: **6175/6175 файлов,
+  12177/12177 запусков** (включая typed arrays/base64/resizable,
+  Proxy, Set methods, explicit resource management; неподдерживаемые
+  `Intl`/`normalize`/`WeakRef`/`SharedArrayBuffer`/immutable buffers
+  исключены и перечислены в `docs/ARCHITECTURE.md` §22.2).
 - Сборка и `tests/run_tests.sh` зелёные.
-- ES2015–ES2017-подмножество: `let/const`, классы (`extends/super`, поля,
+- ES2015–ES2026-подмножество: `let/const`, классы (`extends/super`, поля,
   private `#names`, static blocks), стрелочные функции, spread, destructuring,
   default/rest-параметры, объектные литералы с вычисляемыми ключами и
   accessor-ами, `Symbol`/well-known символы (включая `isConcatSpreadable`/
@@ -48,14 +50,22 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `StringifyJSONValue` (`TJSValue`) с `toJSON`, проверкой циклов и `LastError`.
 - Dynamic `import()`/`import.meta`, import attributes/JSON-модули и
   host-заполняемый module metadata.
-- Пока нет typed arrays, `Proxy`, `BigInt`, `Intl`,
-  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  worker-потоков. Unicode RegExp
-  реализован в практическом объёме (UCD 15.1, без emoji string properties);
-  continuation-матчер может переполнять стек на очень длинных строках.
-  Переработка R-1 требует анализа вариантов и выбора быстродействующей правки
-  без ошибок/регрессий; см. `docs/ARCHITECTURE.md` §24.5. Backlog крупных
-  этапов — `docs/FUTURE_ES_FEATURES.md`.
+- `BigInt`: литералы, арифметика/сравнения/битовые операторы,
+  `asIntN`/`asUintN`.
+- `ArrayBuffer`, `DataView` и typed arrays, включая BigInt/Float16-виды,
+  base64/hex-методы `Uint8Array` и resizable/transferable buffers.
+- `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
+  `using`/`await using` и `%AsyncIteratorPrototype%[@@asyncDispose]`.
+- Host API объектов: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
+  `BindPublished` и `HasLiveWrapperForObject` (безопасный O(N)-запрос живого wrapper-а).
+- Пока нет `Intl`, `String.prototype.normalize`,
+  `WeakRef`/`FinalizationRegistry`,
+  worker-потоков и `SharedArrayBuffer`/immutable ArrayBuffer. Unicode RegExp
+  реализован в практическом объёме (UCD 15.1, без emoji string properties).
+  R-1: простые кванторы на длинных subject обрабатываются итеративно;
+  сложные grouped-паттерны защищены catchable `RangeError` вместо
+  stack overflow. Полная explicit-stack переработка — отдельный spike,
+  см. `docs/ARCHITECTURE.md` §24.5. Backlog — `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
 `docs/USER_API_MANUAL.md`.
@@ -138,7 +148,7 @@ python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000
 python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 ```
 
-`run_es2015.py` проверяет курируемое ES2015–ES2017-подмножество, пишет
+`run_es2015.py` проверяет курируемое ES2015–ES2026 supported-подмножество, пишет
 `tests/test262/report-es2015.json` и явно исключает неподдерживаемые
 возможности, не считая их ошибками.
 
