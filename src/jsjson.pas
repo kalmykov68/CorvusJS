@@ -251,6 +251,9 @@ begin
   end;
   if V.IsString then
     Exit(QuoteString(V.StringValue));
+  if V.IsBigInt or (V is TJSBigIntObject) then
+    raise EJSThrow.Create('TypeError: Do not know how to serialize a BigInt',
+      nil, 0, 0);
   if V.IsObject then
   begin
     if AStack.IndexOf(Pointer(V)) >= 0 then
@@ -329,7 +332,7 @@ begin
     for I := 0 to Integer(TJSArray(Replacer).LengthValue) - 1 do
     begin
       V := TJSArray(Replacer).Get(IntToStr(I));
-      if V.IsString or V.IsNumber then
+      if V.IsString or V.IsNumber or V.IsBigInt then
         if not Allowed.HasName(V.ToString) then
           Allowed.AddName(V.ToString);
     end;
@@ -570,7 +573,7 @@ begin
     Inc(FIndex);
     SkipWhitespace;
     V := ParseValue;
-    Obj.Put(Name, V, False);
+    Obj.DefineDataProperty(Name, V, True, True, True);
     SkipWhitespace;
     if Peek = ',' then
     begin

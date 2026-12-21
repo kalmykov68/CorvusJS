@@ -2,7 +2,7 @@ unit jsstdlib;
 {$mode objfpc}{$H+}
 
 { jsstdlib — расширенная стандартная библиотека ES5/ES2015–ES2017.
-  Назначение: String, Number, Boolean, Math, Function.call/apply/bind,
+  Назначение: String, Number, BigInt, Boolean, Math, Function.call/apply/bind,
   Object statics и дескрипторы, generic Array extras для array-like/holes,
   locale-методы, Reflect, ES2015–ES2017 statics (Number/Math/String/Array/
   Object/Symbol/RegExp-флаги), глобальные parseInt/parseFloat/isNaN/isFinite/
@@ -40,7 +40,7 @@ interface
 
 uses
   {$IFDEF UNIX}cwstring,{$ENDIF}
-  SysUtils, Classes, Math, jscore, jsvm, jsregex;
+  SysUtils, Classes, Math, jscore, jsvm, jsregex, jsbigint;
 
 type
   TMathOp = (moAbs, moFloor, moCeil, moRound, moSqrt, moPow, moMax, moMin,
@@ -59,6 +59,8 @@ type
 
   TNumberOp = (noToString, noValueOf, noToFixed, noToExponential,
     noToPrecision, noToLocaleString);
+
+  TBigIntOp = (bioToString, bioValueOf, bioToLocaleString);
 
   TArrayOp = (aoIndexOf, aoLastIndexOf, aoSlice, aoForEach, aoMap, aoFilter,
     aoConcat, aoReverse, aoShift, aoUnshift, aoSplice, aoEvery, aoSome,
@@ -253,6 +255,12 @@ type
     function NumberCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function NumberConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function BigIntCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function BigIntConstructor(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function BigIntStaticCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function BooleanCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -499,7 +507,7 @@ begin
         else
           Result := NA = NB;
       end;
-    jvkString, jvkSymbol: Result := A.StringValue = B.StringValue;
+    jvkBigInt, jvkString, jvkSymbol: Result := A.StringValue = B.StringValue;
     jvkObject: Result := A = B;
   else
     Result := False;
@@ -735,6 +743,16 @@ begin
   if AValue.IsNumber then
     Exit(AValue.NumberValue);
   raise EJSThrow.Create('TypeError: Number method called on incompatible receiver',
+    nil, 0, 0);
+end;
+
+function ThisBigIntValue(const AValue: TJSValue): UnicodeString;
+begin
+  if AValue is TJSBigIntObject then
+    Exit(TJSBigIntObject(AValue).Value);
+  if AValue.IsBigInt then
+    Exit(AValue.StringValue);
+  raise EJSThrow.Create('TypeError: BigInt method called on incompatible receiver',
     nil, 0, 0);
 end;
 
@@ -1311,6 +1329,7 @@ begin
           Exit(False);
         Result := A.NumberValue = B.NumberValue;
       end;
+    jvkBigInt: Result := A.StringValue = B.StringValue;
     jvkString: Result := A.StringValue = B.StringValue;
     jvkSymbol: Result := A.StringValue = B.StringValue;
     jvkObject: Result := A = B;
@@ -1382,8 +1401,9 @@ end;
 procedure TJSStdlib.Setup;
 var
   ObjProto, FnProto, ArrProto: TJSObject;
-  StrProto, NumProto, BoolProto, SymProto: TJSObject;
-  StrCtor, NumCtor, BoolCtor, FnCtor, EvalFn, SymCtor, Getter: TJSFunction;
+  StrProto, NumProto, BoolProto, SymProto, BigIntProto: TJSObject;
+  StrCtor, NumCtor, BoolCtor, BigIntCtor, FnCtor, EvalFn, SymCtor,
+    Getter: TJSFunction;
   ArrCtor, ErrCtor, AggCtor, SuppCtor: TJSFunction;
   MathObj, ObjCtor, ReflectObj, ErrProto, AggProto, SuppProto,
   Unscopables: TJSObject;
@@ -1725,6 +1745,25 @@ begin
     Pointer(PtrInt(2)));
   BoolCtor := NewConstructor('Boolean', @BooleanConstructor, BoolProto, 1);
   DefineGlobal('Boolean', BoolCtor);
+
+  BigIntProto := FHeap.NewObjectWithClass(ObjProto, 'BigInt');
+  BigIntProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('BigInt'), False, False, True);
+  FHeap.BigIntPrototype := BigIntProto;
+  DefineNative(BigIntProto, 'toString', @BigIntCallback, 0,
+    Pointer(PtrInt(Ord(bioToString))));
+  DefineNative(BigIntProto, 'valueOf', @BigIntCallback, 0,
+    Pointer(PtrInt(Ord(bioValueOf))));
+  DefineNative(BigIntProto, 'toLocaleString', @BigIntCallback, 0,
+    Pointer(PtrInt(Ord(bioToLocaleString))));
+  BigIntCtor := FHeap.NewNativeFunction('BigInt', 1, @BigIntConstructor, nil);
+  BigIntCtor.IsConstructor := True;
+  BigIntCtor.DefineDataProperty('prototype', BigIntProto, False, False, False);
+  BigIntProto.DefineDataProperty('constructor', BigIntCtor, True, False, True);
+  DefineNative(BigIntCtor, 'asIntN', @BigIntStaticCallback, 2, Pointer(PtrInt(0)));
+  DefineNative(BigIntCtor, 'asUintN', @BigIntStaticCallback, 2,
+    Pointer(PtrInt(1)));
+  DefineGlobal('BigInt', BigIntCtor);
 
   MathObj := FHeap.NewObjectWithClass(ObjProto, 'Math');
   Names[0] := 'PI'; Values[0] := Pi;
@@ -3167,6 +3206,9 @@ begin
     // ES2015 String.prototype additions.
     soIncludes:
       begin
+        if IsRegExpValue(ArgAt(AArgs, 0, FHeap.Undefined)) then
+          raise EJSThrow.Create('TypeError: searchString must not be a RegExp',
+            nil, 0, 0);
         if ArgAt(AArgs, 0, FHeap.Undefined).IsSymbol then
           raise EJSThrow.Create('TypeError: cannot convert Symbol to string',
             nil, 0, 0);
@@ -3544,6 +3586,7 @@ var
   Key: UnicodeString;
   Count, Index: Int64;
   Names: TJSStringList;
+  PM: TJSPropertyMap;
   Iter, Entry, KeyVal, Callback, GroupVal: TJSValue;
   CallArgs: TJSValueList;
   Done: Boolean;
@@ -3566,20 +3609,29 @@ begin
           if AArgs.ValueAt(J).IsUndefined or AArgs.ValueAt(J).IsNull then
             Continue;
           Src := ToObjectValue(AArgs.ValueAt(J));
-          // EnumerableOwnPropertyNames: сначала строковые ключи, затем
-          // символы, независимо от порядка в property map.
-          // EN: EnumerableOwnPropertyNames: string keys first, then symbols,
-          // EN: regardless of property-map order.
-          for Pass := 0 to 1 do
-            for I := 0 to Src.Properties.Count - 1 do
+          // Object.assign: [[OwnPropertyKeys]], затем для каждого ключа
+          // [[GetOwnProperty]] и [[Get]]. Через CollectOwnKeys список ключей
+          // берётся без лишнего чтения дескрипторов, а GetOwnProperty ловит
+          // ошибки proxy-ловушки в правильном порядке.
+          // EN: Object.assign: [[OwnPropertyKeys]], then [[GetOwnProperty]] and
+          // EN: [[Get]] for each key. CollectOwnKeys obtains the key list
+          // EN: without extra descriptor reads; GetOwnProperty surfaces proxy
+          // EN: trap errors in the correct order.
+          Names := TJSStringList.Create;
+          try
+            Src.CollectOwnKeys(Names);
+            for I := 0 to Names.Count - 1 do
             begin
-              P := Src.Properties.PropAt(I);
-              if (not P.Enumerable) or
-                (JSIsSymbolKey(P.Name) <> (Pass = 1)) then
+              Key := Names.NameAt(I);
+              P := Src.GetOwnProperty(Key);
+              if (P = nil) or (not P.Enumerable) then
                 Continue;
-              V := Src.Get(P.Name);
-              Target.Put(P.Name, V, True);
+              V := Src.Get(Key);
+              Target.Put(Key, V, True);
             end;
+          finally
+            Names.Free;
+          end;
         end;
         Result := Target;
       end;
@@ -3619,18 +3671,24 @@ begin
         Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
         Arr := FHeap.NewArray(FHeap.ArrayPrototype);
         Count := 0;
-        for I := 0 to Obj.Properties.Count - 1 do
-        begin
-          P := Obj.Properties.PropAt(I);
-          if JSIsSymbolKey(P.Name) then
+        Names := TJSStringList.Create;
+        try
+          Obj.CollectOwnKeys(Names);
+          for I := 0 to Names.Count - 1 do
           begin
-            V := FHeap.SymbolByKey(P.Name);
-            if V <> nil then
+            Key := Names.NameAt(I);
+            if JSIsSymbolKey(Key) then
             begin
-              AddArrayResult(Arr, Count, V);
-              Inc(Count);
+              V := FHeap.SymbolByKey(Key);
+              if V <> nil then
+              begin
+                AddArrayResult(Arr, Count, V);
+                Inc(Count);
+              end;
             end;
           end;
+        finally
+          Names.Free;
         end;
         Result := Arr;
       end;
@@ -3646,19 +3704,18 @@ begin
         // EN: property; iterating the mutable map directly went out of bounds.
         Names := TJSStringList.Create;
         try
-          for I := 0 to Obj.Properties.Count - 1 do
-          begin
-            P := Obj.Properties.PropAt(I);
-            if P.Enumerable and (not JSIsSymbolKey(P.Name)) then
-              Names.AddName(P.Name);
-          end;
+          Obj.CollectOwnKeys(Names);
           for J := 0 to Names.Count - 1 do
           begin
             Key := Names.NameAt(J);
+            if JSIsSymbolKey(Key) then
+              Continue;
             // Ключ мог быть удалён getter-ом предыдущего свойства: проверяем
-            // дескриптор заново на момент обработки.
+            // дескриптор заново на момент обработки; для proxy это ровно один
+            // getOwnPropertyDescriptor на ключ.
             // EN: The key may have been deleted by a previous getter: re-check
-            // EN: the descriptor at processing time.
+            // EN: the descriptor at processing time; for a proxy this is exactly
+            // EN: one getOwnPropertyDescriptor per key.
             P := Obj.GetOwnProperty(Key);
             if (P = nil) or (not P.Enumerable) then
               Continue;
@@ -3697,8 +3754,7 @@ begin
         end;
         Names := TJSStringList.Create;
         try
-          for I := 0 to Obj.Properties.Count - 1 do
-            Names.AddName(Obj.Properties.PropAt(I).Name);
+          Obj.CollectOwnKeys(Names);
           for J := 0 to Names.Count - 1 do
           begin
             Key := Names.NameAt(J);
@@ -5046,6 +5102,7 @@ var
   Len, I: Int64;
   Idx, LastIdx, BestIdx: Int64;
   ArgList: TJSValueList;
+  Names: TJSStringList;
   P, BestProp: TJSProperty;
   Desc: TJSObject;
   Fn: TJSFunction;
@@ -5177,73 +5234,35 @@ begin
         Result := FHeap.NewBoolean(Target.TrySetPrototype(ProtoObj));
       end;
     roIsExtensible:
-      Result := FHeap.NewBoolean(Target.Extensible);
+      Result := FHeap.NewBoolean(Target.IsExtensible);
     roPreventExtensions:
-      begin
-        Target.Extensible := False;
-        Result := FHeap.TrueValue;
-      end;
+      Result := FHeap.NewBoolean(Target.PreventExtensions);
     roOwnKeys:
       begin
         Arr := FHeap.NewArray(FHeap.ArrayPrototype);
         Len := 0;
-        // OrdinaryOwnPropertyKeys: array indices по возрастанию, затем
-        // остальные строки в порядке создания, затем символы. У Array
-        // "length" идёт после индексов и перед прочими строками.
-        // EN: OrdinaryOwnPropertyKeys: array indices ascending, then other
-        // EN: strings in creation order, then symbols. For Array "length"
-        // EN: follows the indices and precedes other strings.
-        LastIdx := -1;
-        while True do
-        begin
-          BestIdx := -1;
-          BestProp := nil;
-          for I := 0 to Target.Properties.Count - 1 do
+        Names := TJSStringList.Create;
+        try
+          Target.CollectOwnKeys(Names);
+          for I := 0 to Names.Count - 1 do
           begin
-            P := Target.Properties.PropAt(I);
-            if JSArrayIndex(P.Name, Idx) and (Idx > LastIdx) and
-              ((BestIdx < 0) or (Idx < BestIdx)) then
+            Key := Names.NameAt(I);
+            if JSIsSymbolKey(Key) then
             begin
-              BestIdx := Idx;
-              BestProp := P;
-            end;
-          end;
-          if BestProp = nil then
-            Break;
-          AddArrayResult(Arr, Len, FHeap.NewString(BestProp.Name));
-          Inc(Len);
-          LastIdx := BestIdx;
-        end;
-        if (Target is TJSArray) and Target.IsArrayObject then
-        begin
-          AddArrayResult(Arr, Len, FHeap.NewString('length'));
-          Inc(Len);
-        end;
-        for I := 0 to Target.Properties.Count - 1 do
-        begin
-          P := Target.Properties.PropAt(I);
-          if (not JSIsSymbolKey(P.Name)) and
-            (not JSArrayIndex(P.Name, Idx)) then
-          begin
-            AddArrayResult(Arr, Len, FHeap.NewString(P.Name));
+              V := FHeap.SymbolByKey(Key);
+              if V <> nil then
+                AddArrayResult(Arr, Len, V);
+            end
+            else
+              AddArrayResult(Arr, Len, FHeap.NewString(Key));
             Inc(Len);
           end;
-        end;
-        for I := 0 to Target.Properties.Count - 1 do
-        begin
-          P := Target.Properties.PropAt(I);
-          if JSIsSymbolKey(P.Name) then
-          begin
-            V := FHeap.SymbolByKey(P.Name);
-            if V <> nil then
-            begin
-              AddArrayResult(Arr, Len, V);
-              Inc(Len);
-            end;
-          end;
+        finally
+          Names.Free;
         end;
         Result := Arr;
       end;
+
   else
     Result := FHeap.Undefined;
   end;
@@ -5376,15 +5395,119 @@ function TJSStdlib.NumberConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   N: Double;
+  V: TJSValue;
 begin
   if AArgs.Count = 0 then
     N := 0
   else
-    N := AArgs.ValueAt(0).ToNumber;
+  begin
+    V := AArgs.ValueAt(0);
+    if V.IsObject then
+      V := V.ToPrimitive(jvkNumber);
+    if V.IsBigInt then
+      N := JSBigIntToDouble(V.StringValue)
+    else
+      N := V.ToNumber;
+  end;
   if FHeap.NativeConstructing then
     Result := FHeap.NewNumberObject(N)
   else
     Result := FHeap.NewNumber(N);
+end;
+
+function TJSStdlib.BigIntCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Op: TBigIntOp;
+  S: UnicodeString;
+  Radix: Int64;
+begin
+  Op := TBigIntOp(PtrInt(AUserData));
+  S := ThisBigIntValue(AThis);
+  case Op of
+    bioToString:
+      begin
+        Radix := 10;
+        if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
+          Radix := ToIntValue(AArgs.ValueAt(0));
+        try
+          Result := FHeap.NewString(JSBigIntToStringRadix(S, Integer(Radix)));
+        except
+          on E: EJSBigIntError do
+            raise EJSThrow.Create('RangeError: ' + E.Message, nil, 0, 0);
+        end;
+      end;
+    bioValueOf:
+      Result := FHeap.NewBigInt(S);
+  else
+    Result := FHeap.NewString(S);
+  end;
+end;
+
+function TJSStdlib.BigIntConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  S: UnicodeString;
+  V: TJSValue;
+begin
+  if FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: BigInt is not a constructor', nil, 0, 0);
+  if AArgs.Count = 0 then
+    raise EJSThrow.Create('TypeError: cannot convert undefined to BigInt', nil,
+      0, 0);
+  V := AArgs.ValueAt(0);
+  if V.IsObject then
+    V := V.ToPrimitive(jvkNumber);
+  if V.IsNumber then
+  begin
+    try
+      S := JSBigIntFromDouble(V.NumberValue);
+    except
+      on E: EJSBigIntError do
+        raise EJSThrow.Create('RangeError: ' + E.Message, nil, 0, 0);
+    end;
+  end
+  else
+    S := V.ToBigIntString;
+  Result := FHeap.NewBigInt(S);
+end;
+
+// BigInt.asIntN/asUintN: ToIndex(bits) и ToBigInt(value), затем усечение.
+// EN: BigInt.asIntN/asUintN: ToIndex(bits) and ToBigInt(value), then width
+// truncation.
+function TJSStdlib.BigIntStaticCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  NBits: Double;
+  Bits: Int64;
+  S, V: UnicodeString;
+  Arg: TJSValue;
+begin
+  if (AArgs.Count = 0) or AArgs.ValueAt(0).IsUndefined then
+    NBits := 0
+  else
+    NBits := AArgs.ValueAt(0).ToNumber;
+  if IsNaN(NBits) then
+    NBits := 0;
+  NBits := Int(NBits);
+  if (NBits < 0) or (NBits > 9007199254740991.0) then
+    raise EJSThrow.Create('RangeError: invalid BigInt width', nil, 0, 0);
+  Bits := Trunc(NBits);
+  if AArgs.Count > 1 then
+    Arg := AArgs.ValueAt(1)
+  else
+    Arg := FHeap.Undefined;
+  S := Arg.ToBigIntString;
+  try
+    if PtrInt(AUserData) = 0 then
+      V := JSBigIntAsIntN(Bits, S)
+    else
+      V := JSBigIntAsUintN(Bits, S);
+  except
+    on E: EJSBigIntError do
+      raise EJSThrow.Create('RangeError: ' + E.Message, nil, 0, 0);
+  end;
+  Result := FHeap.NewBigInt(V);
 end;
 
 function TJSStdlib.BooleanCallback(const AThis: TJSValue;
@@ -5614,6 +5737,8 @@ begin
     Exit(FHeap.NewStringObject(AValue.StringValue));
   if AValue.IsNumber then
     Exit(FHeap.NewNumberObject(AValue.NumberValue));
+  if AValue.IsBigInt then
+    Exit(FHeap.NewBigIntObject(AValue.StringValue));
   if AValue.IsBoolean then
     Exit(FHeap.NewBooleanObject(AValue.BoolValue));
   if AValue.IsSymbol then
@@ -5629,13 +5754,15 @@ var
   Arr: TJSArray;
   I, Count: Integer;
   P: TJSProperty;
+  PM: TJSPropertyMap;
 begin
   Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
   Arr := FHeap.NewArray(FHeap.ArrayPrototype);
   Count := 0;
-  for I := 0 to Obj.Properties.Count - 1 do
+  PM := Obj.Properties;
+  for I := 0 to PM.Count - 1 do
   begin
-    P := Obj.Properties.PropAt(I);
+    P := PM.PropAt(I);
     if P.Enumerable and (not JSIsSymbolKey(P.Name)) then
     begin
       AddArrayResult(Arr, Count, FHeap.NewString(P.Name));
@@ -5670,20 +5797,22 @@ var
   Obj: TJSObject;
   Arr: TJSArray;
   I: Integer;
+  PM: TJSPropertyMap;
 begin
   Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
   Arr := FHeap.NewArray(FHeap.ArrayPrototype);
-  for I := 0 to Obj.Properties.Count - 1 do
+  PM := Obj.Properties;
+  for I := 0 to PM.Count - 1 do
   begin
     // length у String-обёртки экзотическое и должно идти последним.
 // EN: length of String wrapper is exotic and must go last.
     if (Obj is TJSStringObject) and
-      (Obj.Properties.PropAt(I).Name = 'length') then
+      (PM.PropAt(I).Name = 'length') then
       Continue;
-    if JSIsSymbolKey(Obj.Properties.PropAt(I).Name) then
+    if JSIsSymbolKey(PM.PropAt(I).Name) then
       Continue;
     AddArrayResult(Arr, Arr.LengthValue,
-      FHeap.NewString(Obj.Properties.PropAt(I).Name));
+      FHeap.NewString(PM.PropAt(I).Name));
   end;
   if Obj is TJSArray then
     AddArrayResult(Arr, Arr.LengthValue, FHeap.NewString('length'))
@@ -6022,6 +6151,8 @@ begin
         else
           Result := A.NumberValue = B.NumberValue;
       end;
+    jvkBigInt:
+      Result := A.StringValue = B.StringValue;
     jvkString:
       Result := A.StringValue = B.StringValue;
     jvkSymbol:
@@ -6143,9 +6274,25 @@ begin
     DefineTypeError('cannot add array index beyond read-only length');
 
   P := AObject.GetOwnProperty(AName);
+  if AObject.IsProxyObject or AObject.UsesExoticDefineOwnProperty then
+  begin
+    if IsAccessor then
+    begin
+      if not AObject.DefineAccessorPropertyEx(AName, G, S, HasGet, HasSet,
+        E, HasEnumerable, C, HasConfigurable) then
+        DefineTypeError('cannot define accessor property');
+    end
+    else
+    begin
+      if not AObject.DefineDataPropertyEx(AName, V, HasValue, W, HasWritable,
+        E, HasEnumerable, C, HasConfigurable) then
+        DefineTypeError('cannot define data property');
+    end;
+    Exit;
+  end;
   if P = nil then
   begin
-    if not AObject.Extensible then
+    if not AObject.IsExtensible then
       DefineTypeError('object is not extensible');
     if IsAccessor then
     begin
@@ -6155,7 +6302,8 @@ begin
     end
     else
     begin
-      if not AObject.DefineDataProperty(AName, V, W, E, C) then
+      if not AObject.DefineDataPropertyEx(AName, V, HasValue, W, HasWritable,
+        E, HasEnumerable, C, HasConfigurable) then
         DefineTypeError('cannot define data property');
       AObject.PropertyDefined(AName, V, False);
     end;
@@ -6387,7 +6535,8 @@ begin
     Exit(FHeap.Undefined);
   if not AArgs.ValueAt(0).IsObject then
     Exit(AArgs.ValueAt(0));
-  TJSObject(AArgs.ValueAt(0)).Extensible := False;
+  if not TJSObject(AArgs.ValueAt(0)).PreventExtensions then
+    raise EJSThrow.Create('TypeError: cannot prevent extensions', nil, 0, 0);
   Result := AArgs.ValueAt(0);
 end;
 
@@ -6396,7 +6545,7 @@ function TJSStdlib.ObjectIsExtensible(const AThis: TJSValue;
 begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(FHeap.FalseValue);
-  Result := FHeap.NewBoolean(TJSObject(AArgs.ValueAt(0)).Extensible);
+  Result := FHeap.NewBoolean(TJSObject(AArgs.ValueAt(0)).IsExtensible);
 end;
 
 function TJSStdlib.ObjectSeal(const AThis: TJSValue;
@@ -6408,7 +6557,7 @@ begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(ArgAt(AArgs, 0, FHeap.Undefined));
   Obj := TJSObject(AArgs.ValueAt(0));
-  Obj.Extensible := False;
+  Obj.PreventExtensions;
   if Obj is TJSArray then
     TJSArray(Obj).LengthWritable := False;
   for I := 0 to Obj.Properties.Count - 1 do
@@ -6426,7 +6575,7 @@ begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(ArgAt(AArgs, 0, FHeap.Undefined));
   Obj := TJSObject(AArgs.ValueAt(0));
-  Obj.Extensible := False;
+  Obj.PreventExtensions;
   if Obj is TJSArray then
     TJSArray(Obj).LengthWritable := False;
   for I := 0 to Obj.Properties.Count - 1 do
@@ -6448,7 +6597,7 @@ begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(FHeap.TrueValue);
   Obj := TJSObject(AArgs.ValueAt(0));
-  if Obj.Extensible then
+  if Obj.IsExtensible then
     Exit(FHeap.FalseValue);
   for I := 0 to Obj.Properties.Count - 1 do
     if Obj.Properties.PropAt(I).Configurable then
@@ -6466,7 +6615,7 @@ begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(FHeap.TrueValue);
   Obj := TJSObject(AArgs.ValueAt(0));
-  if Obj.Extensible then
+  if Obj.IsExtensible then
     Exit(FHeap.FalseValue);
   if (Obj is TJSArray) and TJSArray(Obj).LengthWritable then
     Exit(FHeap.FalseValue);
@@ -6749,7 +6898,7 @@ begin
       if ParseIndexKey(P.Name, Idx) and (Idx > MaxIdx) then
         MaxIdx := Idx;
     end;
-    O := O.Prototype;
+    O := O.GetPrototypeForTraversal;
   end;
   if MaxIdx + 1 < ALen then
     Result := MaxIdx + 1

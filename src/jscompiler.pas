@@ -1967,14 +1967,18 @@ begin
           Exit;
         end;
         UsedScope := BeginLexicalScope(TJSBlockStatement(ANode).Body);
-        if FIsModule and (not UsedScope) and
+        if (not UsedScope) and
           HasDirectFunctions(TJSBlockStatement(ANode).Body) then
         begin
+          // Block function declarations создаются в собственном блоковом env,
+          // чтобы замыкание видело block let/const.
+          // EN: Block function declarations are created in their own block env
+          // EN: so the closure sees block let/const.
           Emit(opPushLexScope);
           Inc(FScopeDepth);
           UsedScope := True;
         end;
-        if FIsModule then
+        if HasDirectFunctions(TJSBlockStatement(ANode).Body) then
           Self.EmitDirectFunctionHoists(TJSBlockStatement(ANode).Body);
         Self.CompileStatements(TJSBlockStatement(ANode).Body);
         EndLexicalScope(UsedScope);
@@ -2533,6 +2537,8 @@ begin
             if Lit.BoolValue then Emit(opLoadTrue) else Emit(opLoadFalse);
           lkNumber:
             Emit(opLoadConst, AddValue(FHeap.NewNumber(Lit.NumberValue)));
+          lkBigInt:
+            Emit(opLoadConst, AddValue(FHeap.NewBigInt(Lit.StringValue)));
           lkString:
             Emit(opLoadConst, AddValue(FHeap.NewString(Lit.StringValue)));
           lkRegExp:
@@ -3627,8 +3633,15 @@ begin
   if (ANode.Callee <> nil) and (ANode.Callee.Kind = nkSuper) then
   begin
     if ArgsHaveSpread(ANode.Arguments) then
-      raise EJSCompileError.Create('spread in super call is not supported',
-        ANode.Line, ANode.Column);
+    begin
+      // Arg array + call_super_spread: VM разворачивает список и выполняет
+      // тот же super-construct, что и opCallSuper.
+      // EN: Arg array + call_super_spread: the VM expands the list and runs
+      // EN: the same super construct as opCallSuper.
+      Self.CompileArgArray(ANode.Arguments);
+      Emit(opCallSuperSpread, 0);
+      Exit;
+    end;
     ArgCount := ANode.Arguments.Count;
     Self.CompileArguments(ANode.Arguments);
     Emit(opCallSuper, ArgCount);
@@ -5178,6 +5191,12 @@ begin
     Emit(opPopScope);
     Dec(FScopeDepth);
   end;
+  // Class declaration — statement, а не expression: значение класса не
+  // должно оставаться на операндном стеке (иначе ломается for-of iterator).
+  // EN: A class declaration is a statement, not an expression: the class
+  // EN: value must not remain on the operand stack (it would corrupt for-of).
+  if AAsStatement then
+    Emit(opPop);
 end;
 
 procedure TJSCompiler.CompileWithNode(ANode: TJSWithStatement);

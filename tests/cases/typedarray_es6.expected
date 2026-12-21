@@ -1,0 +1,29 @@
+ab 8 [object ArrayBuffer]
+u8 8 8 0 255 128
+u16 2 2 4 4660 65535
+i8 -1,-1,127
+clamp 2,2,255,255,0
+float 1.5 1.5,-2.25
+dv 18 52 4660 13330
+dvbig -1 18446744073709551615
+big 1 -1 18446744073709551615
+view true true false
+tags [object Uint8Array] [object DataView] [object ArrayBuffer]
+keys 0,1 65535,65535
+arr 65535,65535 0,0 65535,65535 65535
+sub 1 65535 4
+set 1,9,8,4
+copy 8,4,8,4
+fill 1,7,7,4
+sort 1,2,3 3,2,1
+reduce 6
+find 2 1
+search true 1 2
+at 3 undefined
+copyops 3,2,1 1,2,3 9,2,3
+from 1,2 2,4 3,4
+ctor true 2 1 2 true
+align RangeError
+bounds RangeError
+bigmix TypeError
+json true

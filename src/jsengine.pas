@@ -6,7 +6,8 @@ unit jsengine;
   пользовательским программам на Lazarus/FPC.
   EN: Single public TJSEngine class for embedding in Lazarus/FPC applications.
   Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
-  встроенными библиотеками (включая jscollections/jspromise); Evaluate/
+  встроенными библиотеками (включая jscollections/jspromise/jstypedarray);
+  Evaluate/
   ExecuteFile разбирают и компилируют код, исполняют программу, опустошают
   очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
   на следующей границе; EvaluateModule запускает module graph и возвращает
@@ -50,7 +51,8 @@ interface
 uses
   SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
   jsvm, jsbuiltins, jsstdlib, jscollections, jspromise, jsjson, jsdate,
-  jsregex, jshost, jsdefer, jsdebug, jsfs, jsmodules;
+  jsregex, jshost, jsdefer, jsdebug, jsfs, jsmodules, jstypedarray,
+  jsproxy;
 
 type
   TJSEventHandler = class
@@ -115,6 +117,8 @@ type
     FBuiltins: TJSBuiltins;
     FStdlib: TJSStdlib;
     FCollections: TJSCollections;
+    FTypedArrays: TJSTypedArrays;
+    FProxy: TJSProxySupport;
     FPromise: TJSPromiseSupport;
     FJson: TJSJson;
     FDate: TJSDateSupport;
@@ -222,6 +226,7 @@ type
     procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
 
     function NewNumber(const AValue: Double): TJSValue;
+    function NewBigInt(const AValue: UnicodeString): TJSValue;
     function NewString(const AValue: UnicodeString): TJSValue;
     function NewBoolean(const AValue: Boolean): TJSValue;
     function NewObject: TJSObject;
@@ -229,6 +234,7 @@ type
     function UndefinedValue: TJSValue; inline;
 
     function WrapObject(AObject: TObject): TJSObject;
+    function HasLiveWrapperForObject(AObject: TObject): Boolean;
     procedure DetachObject(AWrapper: TJSObject);
     procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
       const AName: UnicodeString; AGetter: TJSHostGetter;
@@ -901,6 +907,10 @@ begin
   FStdlib.Setup;
   FCollections := TJSCollections.Create(FHeap, FGlobal, FVM);
   FCollections.Setup;
+  FTypedArrays := TJSTypedArrays.Create(FHeap, FGlobal, FVM);
+  FTypedArrays.Setup;
+  FProxy := TJSProxySupport.Create(FHeap, FGlobal, FVM);
+  FProxy.Setup;
   FPromise := TJSPromiseSupport.Create(FHeap, FGlobal, FVM);
   FPromise.Setup;
   FVM.AsyncHost := FPromise;
@@ -909,6 +919,7 @@ begin
   FDate := TJSDateSupport.Create(FHeap, FGlobal);
   FDate.Setup;
   FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
+  FRegExp.Host := FVM;
   FRegExp.Setup;
   FOnModuleResolve := nil;
   FOnModuleLoad := nil;
@@ -942,6 +953,8 @@ begin
   FDate.Free;
   FJson.Free;
   FPromise.Free;
+  FProxy.Free;
+  FTypedArrays.Free;
   FCollections.Free;
   FStdlib.Free;
   FBuiltins.Free;
@@ -1808,6 +1821,11 @@ begin
   Result := FHeap.NewNumber(AValue);
 end;
 
+function TJSEngine.NewBigInt(const AValue: UnicodeString): TJSValue;
+begin
+  Result := FHeap.NewBigInt(AValue);
+end;
+
 function TJSEngine.NewString(const AValue: UnicodeString): TJSValue;
 begin
   Result := FHeap.NewString(AValue);
@@ -1836,6 +1854,13 @@ end;
 function TJSEngine.WrapObject(AObject: TObject): TJSObject;
 begin
   Result := jshost.WrapObject(FHeap, AObject);
+end;
+
+// Проверяет только текущее состояние heap; не защищает wrapper и не меняет GC.
+// EN: Checks the current heap state only; does not protect the wrapper or alter GC.
+function TJSEngine.HasLiveWrapperForObject(AObject: TObject): Boolean;
+begin
+  Result := FHeap.HasLiveHostWrapper(AObject);
 end;
 
 procedure TJSEngine.DetachObject(AWrapper: TJSObject);

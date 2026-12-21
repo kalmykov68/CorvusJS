@@ -13,7 +13,7 @@ execfail null 0
 globalexec 1 2
 gyfail true 2
 gyok true 1
-flags gy yg
+flags gy gy
 props true false false a /a/y
 dup true
 nonregex false i

@@ -83,7 +83,7 @@ type
     opForInInit, opForInNext, opForOfInit, opForOfNext, opForOfClose,
     opGetAsyncIterator, opAsyncIteratorClose, opRequireObject,
     opJump, opJumpIfFalse, opJumpIfTrue,
-    opCall, opCallEval, opCallSuper, opCallSpread, opTailCall, opConstruct,
+    opCall, opCallEval, opCallSuper, opCallSuperSpread, opCallSpread, opTailCall, opConstruct,
     opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
     opClearCompletion,
     opLoadCompletion,
@@ -393,6 +393,7 @@ begin
     opCall: Result := 'call';
     opCallEval: Result := 'call_eval';
     opCallSuper: Result := 'call_super';
+    opCallSuperSpread: Result := 'call_super_spread';
     opCallSpread: Result := 'call_spread';
     opTailCall: Result := 'tail_call';
     opConstruct: Result := 'construct';

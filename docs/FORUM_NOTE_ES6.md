@@ -1,5 +1,8 @@
 # CorvusJS: реализованные возможности ES2015–ES2017
 
+> Актуализировано 2026-12-21: W3-0 закрыт, Proxy/typed arrays/BigInt готовы;
+> актуальные цифры Test262 и полный статус — в `docs/ARCHITECTURE.md`.
+
 ## Русский
 
 В CorvusJS завершён этап M59–M61: движок закрыл практические возможности
@@ -66,9 +69,10 @@ print(0b1010, 0o755); // 10 493
   их не крутят.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
   добавлен позже в практическом объёме (UCD 15.1, без emoji string
-  properties); см. `ARCHITECTURE.md` §15.58–15.59. Переработка R-1 (stack
-  overflow на длинных subject) отложена и требует анализа вариантов/выбора
-  быстродействующей правки без ошибок (§24.5).
+  properties); см. `ARCHITECTURE.md` §15.58–15.59. R-1: защита внедрена
+  (итеративные простые кванторы + per-match RangeError); полная
+  explicit-stack переработка длинных grouped-паттернов — отдельный spike
+  (§24.5).
 - Генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
   methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка и
   debugger-resume) реализованы; см. `ARCHITECTURE.md` §15.60.
@@ -82,9 +86,10 @@ print(0b1010, 0o755); // 10 493
   import attributes/JSON-модули реализованы.
 - Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
   `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
-- Пока нет `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker-потоков.
-  Планы — `docs/FUTURE_ES_FEATURES.md`.
+- `Proxy`, typed arrays/ArrayBuffer/BigInt теперь реализованы. Пока нет `Intl`,
+  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
+  `SharedArrayBuffer`/`Atomics` и worker-потоков. Планы —
+  `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -93,8 +98,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-Курируемый ES2015–ES2017-срез Test262 зелёный: **2424/2424 файлов,
-4736/4736 запусков** (поддерживаемое подмножество; неподдерживаемые
+Курируемый ES2015–ES2026 supported-subset Test262 зелёный: **6175/6175 файлов,
+12177/12177 запусков** (поддерживаемое подмножество; неподдерживаемые
 возможности исключены). ES5.1-срез: 8087/8087 файлов, 15269/15269 запусков.
 Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
@@ -175,9 +180,9 @@ print(0b1010, 0o755); // 10 493
   not pump them.
 - Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`)
   was added later in the practical scope (UCD 15.1, no emoji string
-  properties); see `ARCHITECTURE.md` §15.58–15.59. Rework R-1 (stack overflow
-  on long subjects) is deferred and requires an analysis of options and a
-  choice of a fast, error-free fix (§24.5).
+  properties); see `ARCHITECTURE.md` §15.58–15.59. R-1 protection is implemented
+  (iterative simple quantifiers + per-match RangeError); full explicit-stack
+  rework for long grouped patterns remains a spike (§24.5).
 - Generators (`function*`, `yield`/`yield*`, `next/return/throw`, generator
   methods, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC tracing and
   debugger resume) are implemented; see `ARCHITECTURE.md` §15.60.
@@ -191,10 +196,10 @@ print(0b1010, 0o755); // 10 493
   `import()`, `import.meta`, and import attributes/JSON modules are implemented.
 - Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
   `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
-- `Proxy`, typed arrays, `BigInt`, `Intl`,
-  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker
-  threads are not implemented yet. Plans —
-  `docs/FUTURE_ES_FEATURES.md`.
+- `Proxy`, typed arrays/ArrayBuffer and `BigInt` are now implemented.
+  `Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
+  `SharedArrayBuffer`/`Atomics`, and worker threads are not implemented yet.
+  Plans — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification
 
@@ -203,8 +208,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-The curated ES2015–ES2017 Test262 slice is green: **2424/2424 files,
-4736/4736 runs** (supported subset; unsupported features are excluded). The
+The curated ES2015–ES2026 supported-subset Test262 slice is green: **6175/6175 files,
+12177/12177 runs** (supported subset; unsupported features are excluded). The
 ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,

@@ -2,7 +2,7 @@
 
 ## 0. Быстрый ориентир для нового чата
 
-**Состояние:** рабочий движок ES5.1 плюс ES2015–ES2017-подмножество
+**Состояние:** рабочий движок ES5.1 плюс ES2015–ES2026-подмножество
 (let/const, классы, стрелки, spread/destructuring, `Symbol`/iterator/`for-of`,
 генераторы/`yield`/`yield*`, template literals, `Map`/`Set`/`WeakMap`/
 `WeakSet`, `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y` и
@@ -10,14 +10,18 @@ ES2015–ES2017 statics), а также реализованные ES2019–ES20
 syntax/library-возможности (`?.`, `??`, логические присваивания, numeric
 separators, optional catch binding, hashbang, `globalThis`,
 Array/String/Object/Promise/Set/Error/Math/JSON-дополнения, Iterator helpers,
-`String.matchAll`), top-level await в модулях (ASY-4) и Unicode RegExp
-(`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`) с байт-кодом,
-стековой VM и mark & sweep GC; сборка и тесты
-зелёные. Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков),
-курируемый ES2015–ES2017 — 2424/2424 (4736/4736). Публичный API — один класс
-`TJSEngine` (`src/jsengine.pas`). Последние этапы: ASY-4 (top-level await),
-ASY-2 (`async`/`await`), ASY-1 (генераторы), `5bd40b9` (документация/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
-(ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
+`String.matchAll`), top-level await в модулях (ASY-4), `BigInt` (BIN-4),
+`ArrayBuffer`/`DataView`/typed arrays (BIN-1, включая base64/hex,
+resizable/transferable buffers и integer-indexed descriptor internals),
+Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`),
+ядро `Proxy`, ES2025 Set methods, Promise.try/withResolvers и
+explicit-resource-management с байткодом, стековой VM и mark & sweep GC;
+сборка и тесты зелёные. Test262: ES5.1 — 8087/8087 файлов (15269/15269
+запусков), полный курируемый ES2015–ES2026 supported-subset — 6175/6175
+файлов (12177/12177 запусков). Публичный API — один класс `TJSEngine`
+(`src/jsengine.pas`). W3-0: Proxy/typed-array/Set/Promise-долги закрыты;
+R-1 защита от stack overflow реализована (итеративные простые кванторы +
+per-match RangeError для сложных grouped-паттернов).
 
 **Проверка:**
 ```
@@ -30,7 +34,7 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`,
 `fs_test`, `memory_test`, `modules_test`. Test262 запускается отдельно:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` и
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
-(курируемый ES2015–ES2017-срез; отчёты — `tests/test262/report-es5.json`,
+(курируемый ES2015–ES2026 supported-subset; отчёты — `tests/test262/report-es5.json`,
 `report-es2015.json`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
@@ -45,21 +49,18 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `gc_test`,
 5. `src/jsbuiltins.pas` → `jsstdlib.pas` / `jscollections.pas` /
    `jspromise.pas` / `jsjson.pas` / `jsdate.pas` / `jsregex.pas` — встроенные
    объекты; `src/jsmodules.pas` — module records/линковка/live bindings;
+   `src/jsproxy.pas` — Proxy/revocable; `src/jstypedarray.pas` —
+   ArrayBuffer/DataView/typed arrays/Base64; `src/jsbigint.pas` — BigInt;
    `src/jsunicode.pas` — сгенерированные Unicode-таблицы
    (`python3 scripts/gen_unicode_regex.py`).
 
-**Ближайшие задачи:** Waves 0/1 roadmap (ES2019–ES2026 syntax/library,
-Iterator helpers, Unicode RegExp), `ASY-1`…`ASY-4`, модули
-(MOD-1/MOD-2/MOD-3), dynamic `import()`/`import.meta` (MOD-4), import
-attributes/JSON-модули (MOD-5) и top-level await завершены; этап A закрыт.
-Далее крупные дорожки: `BIN-1` (typed arrays) → `BIN-2`/`BIN-5`/`BIN-6`,
-`BIN-4` (BigInt), `OBJ-1` → `OBJ-2` (Proxy), `HOST-3` (normalize),
-`HOST-4` (WeakRef), `HOST-1` (Intl), `F12` (workers).
-Блокеры: `BIN-3`/`Atomics.waitAsync` ждут typed arrays + workers;
-`Float16Array`/resizable buffer/base64 — typed arrays; `BigInt64Array` —
-typed arrays + BigInt; Stage 3-фичи —
-финализации спецификации. R-1 остаётся отдельным отложенным spike, не
-блокирует feature-roadmap. Полный план и зависимости — §24.10 и
+**Ближайшая задача:** `W3-B`: `HOST-4` → `F12` → `BIN-3` → `HOST-1`;
+`HOST-3` — побочный трек. W3-0 (Proxy, typed-array/base64/resizable,
+Set/Promise/asyncDispose долги) закрыт; R-1 защита от stack overflow
+внедрена (RangeError вместо SIGSEGV), полная explicit-stack переработка
+для сложных grouped-паттернов на 10^6 code units остаётся отдельным
+spike. Блокеры: `BIN-3`/`Atomics.waitAsync` ждут `F12`; Stage 3-фичи —
+финализации спецификации. Полный план и зависимости — §24.10 и
 `docs/FUTURE_ES_FEATURES.md` §11.
 
 **Порядок работы над задачей:** обновить решение/план в этом документе → реализовать
@@ -139,6 +140,11 @@ src/
   jspromise.pas            Promise, queueMicrotask, реакции через микрозадачи
   jsjson.pas               JSON.parse / JSON.stringify
   jsdate.pas               Date
+  jsbigint.pas             BigInt primitive и арифметика
+  jstypedarray.pas         ArrayBuffer/DataView/typed arrays, Base64/Hex,
+                           resizable/transferable buffers
+  jsproxy.pas              Proxy/revocable, traps и invariants
+  jsmodules.pas            module records, линковка, live bindings, TLA
   jsengine.pas             публичный API встраивания (TJSEngine)
 tests/
   cases/*.js, *.expected    функциональные тесты
@@ -643,6 +649,7 @@ type
     function UndefinedValue: TJSValue; inline;
 
     function WrapObject(AObject: TObject): TJSObject;
+    function HasLiveWrapperForObject(AObject: TObject): Boolean;
     procedure DetachObject(AWrapper: TJSObject);
 
     procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
@@ -660,7 +667,9 @@ type
 
 `WrapObject` создаёт wrapper; `BindProperty`/`BindMethod` добавляют свойства и
 методы; `DetachObject` обнуляет связь с Pascal-объектом, после чего обращения
-из JS дают `TypeError`. `BindPublished` — опциональная автоматизация только
+из JS дают `TypeError`. `HasLiveWrapperForObject` — O(N)-скан живых значений
+heap (`TJSHostObject.MatchesHostObject`), без Protect/GC-эффектов и без
+разыменования `TObject`. `BindPublished` — опциональная автоматизация только
 published-свойств; методы всё равно регистрируются через `BindMethod`.
 
 #### Контракты
@@ -679,6 +688,10 @@ published-свойств; методы всё равно регистрирую�
   исключение; обычные Pascal-исключения не становятся JS-исключениями.
 - **Дескрипторы.** Свойства по умолчанию `configurable = false`; методы
   не writable/configurable, чтобы скрипт не подменил binding.
+- **Проверка wrapper-а.** `HasLiveWrapperForObject` отвечает только на
+  текущее наличие живого не-detached wrapper-а; не удерживает его, не
+  возвращает и не заменяет `Protect`. Detached wrapper и карантин
+  `DebugValueLifetime` не учитываются.
 - **Потоки.** Binding принадлежит конкретному `TJSEngine`; обращения к
   Pascal-объекту выполняются в потоке этого движка.
 - **Типы.** Явные адаптеры сами выполняют проверку и конверсию. Автоматический
@@ -704,6 +717,10 @@ published-свойств; методы всё равно регистрирую�
 - `BindPublished` использует `TypInfo.GetPropList`/`GetPropValue`/
   `SetPropValue`; методы не обходятся, потому что FPC не предоставляет
   переносимого method-RTTI.
+- `HasLiveWrapperForObject` сканирует живые значения `TJSHeap` через
+  виртуальный `TJSHostObject.MatchesHostObject` (`not Detached` и
+  `HostObject = AObject`); quarantine `DebugValueLifetime` в `FValues` не
+  входит, JS-код/GC не запускаются.
 
 #### Этапы M12
 
@@ -1478,8 +1495,9 @@ M29 заменяет первый-success matcher на continuation-passing:
 Реализовано и покрыто `regex4.js`: `(a|ab)c`, вложенные альтернативы,
 greedy/lazy quantifiers, captures/lookahead и сброс captures между итерациями.
 Корпус сравнения с Node не даёт расхождений в поддерживаемом наборе.
-Известное ограничение — рекурсия по длине subject; вариант переработки R-1
-ещё не выбран и требует анализа/замеров (см. §24.5).
+Простые кванторы обрабатываются итеративно; для сложных grouped-паттернов
+действует per-match RangeError. Полная explicit-stack переработка — R-1
+spike (см. §24.5).
 
 ### 15.20. Direct/indirect eval (M30, реализовано)
 
@@ -2108,9 +2126,10 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
 исполнения (VM/компилятор) и не вводят глобального состояния. Реализованы
 M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллекции) и M61
 (`Promise`/`queueMicrotask`). Генераторы, `async/await` и модули реализованы
-позже (§15.60–15.64). `Proxy`, `String.prototype.normalize`, typed arrays и
-tail calls остаются отдельными крупными этапами; практический `u`/`v`-режим
-RegExp реализован в §15.59.
+позже (§15.60–15.64), BigInt — BIN-4 (§15.73), proper tail calls — ASY-5
+(§15.72). На тот момент `Proxy`, `String.prototype.normalize` и typed arrays
+оставались отдельными крупными этапами; практический `u`/`v`-режим RegExp реализован
+в §15.59.
 Их backlog, зависимости, затрагиваемые модули и критерии готовности вынесены
 в `docs/FUTURE_ES_FEATURES.md`.
 
@@ -2260,8 +2279,8 @@ RegExp реализован в §15.59.
 
 **Конформанс-прогон и исправления (2026-12-18).**
 
-- Курируемый ES2015–ES2017 Test262-срез зелёный: 2424/2424 файлов,
-  4736/4736 запусков; ES5.1-срез остаётся 8087/8087.
+- Курируемый ES2015–ES2026 Test262-срез зелёный: 6175/6175 файлов,
+  12177/12177 запусков; ES5.1-срез остаётся 8087/8087.
 - Итераторы получили настоящие `%ArrayIteratorPrototype%`,
   `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
   `%SetIteratorPrototype%` с `next`, `@@iterator` и `Symbol.toStringTag`;
@@ -2471,7 +2490,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **Тесты:** `tests/cases/generator_es6.js`, `gc_test` (выживание
   приостановленного кадра), `debug_test` (пауза/шаг после resume).
 - **Test262:** курируемый срез расширен generator-путями и
-  `GeneratorFunction/GeneratorPrototype`; 2424/2424 файлов, 4736/4736
+  `GeneratorFunction/GeneratorPrototype`; 6175/6175 файлов, 12177/12177
   запусков. Generated `dstr`-кейсы и несколько тестов, зависящих от
   раздельного parameter/body environment, name-inference и named function
   expression binding, исключены как отдельные общие пробелы движка.
@@ -2497,7 +2516,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   после await и просмотр locals проверены `debug_test`; GC-выживание
   приостановленного кадра — `gc_test`.
 - **Тесты:** `async_await.js`; Test262-срез расширен async-функциями, async
-  arrows/methods и `AsyncFunction` (2424/2424 файлов, 4736/4736 запусков).
+  arrows/methods и `AsyncFunction` (6175/6175 файлов, 12177/12177 запусков).
   Async generators — §15.63; top-level await — §15.64/§24.9.
 
 ### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
@@ -2514,7 +2533,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **Тесты:** `tests/cases/async_iteration.js` (sync/async iterables,
   generators, strings, arguments, promise values, break/close);
   Test262-срез расширен `for-await-of`/`Symbol.asyncIterator`
-  (2424/2424 файлов, 4736/4736 запусков).
+  (6175/6175 файлов, 12177/12177 запусков).
 - Async generators (`async function*`, async `yield`/`yield*`) реализованы
   в §15.63.
 
@@ -2534,7 +2553,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `Symbol.asyncIterator`, `Symbol.toStringTag`; функции не конструкторы,
   их `.prototype` наследует `%AsyncGeneratorPrototype%`.
 - **Тесты:** `async_generator.js`; Test262-срез расширен async generator
-  путями (2424/2424 файлов, 4736/4736 запусков); GC/debugger — `gc_test`/
+  путями (6175/6175 файлов, 12177/12177 запусков); GC/debugger — `gc_test`/
   `debug_test`.
 
 ### 15.64. Модули ES2015: MOD-1 + MOD-2 + MOD-3 (реализовано)
@@ -2593,8 +2612,8 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   покрывает default/named/namespace, `export *`, live bindings, циклы,
   разрешение specifier-а, module namespace/descriptor, block functions,
   кэш, `this`/top-level var и запрет записи в импорт. Полный `run_tests.sh`
-  зелёный; ES5.1 Test262 8087/8087 (15269/15269), ES2015–ES2017
-  2424/2424 (4736/4736). Dynamic `import()`/`import.meta` реализованы в
+  зелёный; ES5.1 Test262 8087/8087 (15269/15269), supported-subset
+  6175/6175 (12177/12177). Dynamic `import()`/`import.meta` реализованы в
   §15.65, import attributes/JSON-модули — §15.66; top-level await — §24.9.
 
 ### 15.65. Dynamic `import()` и `import.meta` (MOD-4, реализовано)
@@ -2758,6 +2777,95 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - Тест: `tests/cases/proper_tail_calls.js` (100k recursion, mutual,
   member/closure/native call, finally cleanup).
 
+### 15.73. BigInt: primitive и базовая арифметика (BIN-4, реализовано)
+
+- Новый `TJSValueKind.jvkBigInt`; значение хранится канонической десятичной
+  строкой со знаком в `TJSValue.StringValue`. Это сознательно выбрано вместо
+  динмассивов лимбов: правила проекта запрещают `array of ...`, а строковые
+  алгоритмы не требуют новых коллекций.
+- `jsbigint.pas` реализует нормализацию, сравнение, `+ - * / % **`, битовые
+  `& | ^ ~ << >>` через two's-complement, `asIntN/asUintN`, разбор
+  `StringToBigInt` (десятичные и `0x/0o/0b`, sign только для decimal) и
+  `toString(radix)`. Деление — длинное; умножение/сложение — школьные
+  алгоритмы; ширина/сдвиг ограничены `JSBigIntMaxWidth` для защиты от
+  неконтролируемой памяти.
+- Лексер принимает суффикс `n` для целых литералов (hex/bin/oct/dec,
+  numeric separators), отклоняет дробные/экспоненциальные/legacy-octal формы;
+  `NumberValue` для очень больших radix-литералов насыщается, чтобы сканер не
+  поднимал FPU overflow. Parser сохраняет BigInt-литерал в `lkBigInt`, compiler
+  кладёт primitive в пул констант.
+- VM: `ToNumeric` различает Number/BigInt, смешивание в арифметике даёт
+  `TypeError`; `+` сохраняет string-concatenation; unary `+`/`>>>`/`JSON`
+  запрещены; relational/equality сравнения BigInt с Number/String реализованы
+  без потери точности; `typeof` — `bigint`; инкремент/декремент сохраняют тип.
+- Stdlib: `BigInt()` (без `new`), `BigInt.prototype.toString/valueOf/
+  toLocaleString`, `BigInt.asIntN/asUintN`, wrapper `TJSBigIntObject`,
+  `Object(1n)` и `[object BigInt]`, Map/Set/SameValueZero, Number(BigInt) и
+  JSON TypeError. `BigInt64Array/BigUint64Array` остаются в `BIN-1`.
+- Публичный host API: `TJSEngine.NewBigInt(const AValue: UnicodeString)`.
+- Тесты: `tests/cases/bigint_es6.js/.expected`; ES2015–ES2026 Test262-срез
+  расширен `built-ins/BigInt` и `language/literals/bigint` (на момент BIN-4 —
+  2528/2528; текущий срез с typed arrays — §15.74).
+
+
+### 15.74. ArrayBuffer, DataView и typed arrays (BIN-1, реализовано)
+
+- `TJSArrayBuffer` владеет `PByte`-буфером и учитывает его в `MemoryLimit`;
+  `TJSDataView`/`TJSTypedArray` — view-объекты, которые трассируют buffer и
+  проверяют offset/длину. Типизированные массивы читают/пишут little-endian,
+  DataView использует явный `littleEndian`-аргумент.
+- Реализованы `ArrayBuffer` (`byteLength`, `slice`, `isView`,
+  `Symbol.species`), `DataView` (все get/set Int/Uint/Float/BigInt, включая
+  endianness), и 11 конструкторов `Int8Array`…`BigUint64Array` плюс
+  `%TypedArray%` intrinsic, общий prototype, `BYTES_PER_ELEMENT`, `from`/`of`,
+  indexed access и основные методы (set/subarray/slice/map/filter/reduce,
+  find/index/join/sort/fill/copyWithin/at, iterator, toReversed/toSorted/with).
+- Конструкторы поддерживают length, typed array, ArrayBuffer+offset+length,
+  iterable и array-like источники; BigInt-виды используют `ToBigInt`, Number-
+  виды — `ToNumber`/`ToUint8Clamp`; species-маршрутизация учитывает
+  `constructor[Symbol.species]`.
+- `Float16Array`/base64-hex и базовые resizable/transferable/detached
+  semantics реализованы; полный edge-набор (`BIN-2`, base64 options),
+  integer-indexed exotic `DefineOwnProperty/[[Set]]` и `SharedArrayBuffer`/
+  Atomics (`BIN-3`) пока не реализованы и исключены из среза.
+- Тест: `tests/cases/typedarray_es6.js/.expected`; Test262-срез расширен
+  ArrayBuffer/DataView/TypedArray; текущий полный срез — 6175/6175
+  файлов.
+
+
+### 15.75. `BIN-6`/`BIN-5`/`BIN-2`: base64/hex, Float16 и resizable buffers
+
+- `Uint8Array` получил `fromBase64`/`toBase64`, `fromHex`/`toHex`,
+  `setFromBase64`/`setFromHex`, включая base64url-alphabet. Методы работают
+  через тот же backing store и учитывают длину/offset receiver-а.
+- `Float16Array` и `DataView.getFloat16/setFloat16` используют binary16
+  round-to-nearest-even; `Math.f16round` был реализован ранее.
+- `ArrayBuffer` поддерживает `maxByteLength`, `resizable`, `detached`,
+  `resize`, `transfer` и `transferToFixedLength`. Typed-array/DataView views
+  без явной длины автоматически следуют за buffer; при detach их длина/доступ
+  становятся пустыми, DataView бросает TypeError.
+- В курируемый срез входят resizable/detached/transfer и Base64/Hex;
+  исключены только `SharedArrayBuffer`/`Atomics` и immutable ArrayBuffer.
+  Базовые сценарии также покрыты `tests/cases/typedarray_es2026.js`.
+
+
+### 15.76. Proxy и revocable (OBJ-1/OBJ-2, реализовано полностью)
+
+- `jsproxy.pas` добавляет `TJSProxy` и `TJSProxyFunction`; object/function
+  proxy хранят target/handler в `TJSProxyState`, который вызывает ловушки
+  через `TJSVM`. Обычные объекты не меняют fast-path.
+- Реализованы `get`, `set`, `has`, `deleteProperty`, `ownKeys`,
+  `getOwnPropertyDescriptor`, `defineProperty`, `getPrototypeOf`,
+  `setPrototypeOf`, `isExtensible`, `preventExtensions`, `apply`, `construct`;
+  `Proxy.revocable` возвращает `{proxy, revoke}` и после revoke все операции
+  дают `TypeError`.
+- Object/Reflect-операции используют virtual `IsExtensible`/
+  `PreventExtensions`/prototype-методы, поэтому proxy подключается без
+  отдельной ветки в stdlib.
+- W3-0: полный `built-ins/Proxy` (nested target, invariants,
+  observable/order `Object.assign/entries/values/getOwnPropertyDescriptors`)
+  зелёный; traps/revocable/apply/construct покрыты `tests/cases/proxy_es6.js`.
+
 ## 16. CLI
 
 ```
@@ -2860,8 +2968,8 @@ JScript -h | --help
   Set-like receiver, NaN/-0 и incompatible receiver.
 - Generated Test262 `property-escapes`/`unicodeSets` не входят в курируемый
   runner: часть тестов строит строки почти на весь Unicode и проверяет
-  миллионы code points; рекурсивный continuation-матчер на таких subject
-  может переполнять стек (см. §22/§24).
+  миллионы code points; простые кванторы итеративны, сложные grouped
+  паттерны защищены RangeError (см. §22/§24).
 - `es2019_2026_library.js`: `globalThis`, Array/Object/String/RegExp/Error/
   Math/Promise/Set/JSON, `matchAll` и Iterator helpers ES2019–ES2026.
 - `tests/modules_test.lpr`: modules, live bindings, namespace, кэш и
@@ -3038,16 +3146,25 @@ JScript -h | --help
 - [x] W3-A/ASY-5. Proper tail calls в strict mode — §15.72; тест
   `proper_tail_calls`.
 - [x] W3-A. Дешёвые независимые задачи закрыты; далее W3-B.
-- [ ] W3-B (крупные дорожки). `BIN-1` → `BIN-2`/`BIN-5`/`BIN-6`, `BIN-4`,
-  `OBJ-1` → `OBJ-2`, `HOST-3`, `HOST-4`, `HOST-1`, `F12`.
-- [ ] W3-C (зависимости). `BIN-3`/`Atomics.waitAsync` — после `BIN-1` + `F12`;
-  `BigInt64Array` — после `BIN-1` + `BIN-4`; Stage 3-фичи — после
+- [x] W3-0. Proxy/typed-array/base64/resizable/Set/Promise/asyncDispose
+  долги закрыты; `run_es2015.py` 6175/6175, `run_es5.py` 8087/8087.
+- [x] W3-B/BIN-4. BigInt: primitive, литералы, арифметика/сравнения/битовые,
+  `BigInt.asIntN/asUintN`, JSON/Number ошибки — §15.73; тест `bigint_es6`.
+- [x] W3-B/BIN-1. ArrayBuffer/DataView/typed arrays, включая BigInt-виды —
+  §15.74; тест `typedarray_es6`.
+- [x] W3-B/BIN-6/BIN-5/BIN-2. base64/hex, Float16 и resizable/transferable
+  ArrayBuffer — §15.75; тест `typedarray_es2026`.
+- [x] W3-0/OBJ-1/OBJ-2. Ядро Proxy + revocable и полная invariant-матрица
+  Test262 зелёные (§15.76).
+- [ ] W3-B (крупные дорожки, фиксированный порядок). `HOST-4` → `F12` →
+  `BIN-3` → `HOST-1`; `HOST-3` — независимый побочный трек.
+- [ ] W3-C (зависимости). `Atomics.waitAsync` — после `BIN-3`;
+  `BigInt64Array`/`BigUint64Array` готовы в `BIN-1`; Stage 3-фичи — после
   финализации спецификации. Полный план — §24.10/FUTURE §11.
-- [ ] R-1 (отложено). RegExp: устранить рекурсию по длине subject и добавить
-  per-engine лимиты глубины/шагов. Требуется анализ вариантов и выбор
-  быстродействующего решения без ошибок/регрессий; предварительный кандидат —
-  explicit-stack, подробный план и критерии — §24.5. Не начинать до завершения
-  roadmap.
+- [~] R-1. Реализованы итеративные простые кванторы и per-match лимиты
+  глубины/шагов (RangeError вместо SIGSEGV). Полная explicit-stack
+  переработка для сложных grouped-паттернов на 10^6 code units — отдельный
+  spike; критерии — §24.5.
 
 Критерий завершения каждого этапа: `./compile.sh` без ошибок и `./tests/run_tests.sh` зелёный.
 
@@ -3455,7 +3572,7 @@ JScript -h | --help
   (`?.`/`?.[]`/`?.()`), включая `delete`, private/super, короткое замыкание и
   разрыв скобками. Добавлены `es2019_2021_syntax.js`, `optional_chaining.js`,
   `hashbang.js`; исправлен `delete` свойства null/undefined (TypeError).
-  Test262: ES5.1 8087/8087, ES2015–ES2017 2424/2424.
+  Test262: ES5.1 8087/8087, supported-subset 6175/6175.
 - 2026-12-18 — Реализован library-пакет ES2019–ES2026: `globalThis`, Array
   at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
   fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
@@ -3477,10 +3594,58 @@ JScript -h | --help
   pending frame/Promise — GC-корни. Добавлены TLA-сценарии в
   `tests/modules_test.lpr` и edge-тесты ES2019–ES2026. Исправлены
   `Error.cause` при `cause: undefined`, `$<name>` в replace, named
-  backreferences, `u`+`v` и invalid `\k`. Test262: ES5.1 8087/8087,
-  ES2015–ES2017 2424/2424.
+   backreferences, `u`+`v` и invalid `\k`. Test262: ES5.1 8087/8087,
+   supported-subset 6175/6175.
+- 2026-12-20 — Порядок W3-B зафиксирован: `BIN-4` → `BIN-1` →
+  `BIN-6`/`BIN-5`/`BIN-2` → `OBJ-1`/`OBJ-2` → `HOST-4` → `F12` → `BIN-3` →
+  `HOST-1`; `HOST-3` — побочный трек. Причина: BigInt меняет primitive-kind до
+  typed-array storage, Proxy аудирует internal methods после появления typed
+  arrays, `HOST-4` требует отдельной post-GC очереди, F12 собирает clone-контракт
+  после новых value kind, Intl ждёт CLDR/решения по размеру бинарника.
+- 2026-12-20 — BIN-4: BigInt primitive. Значение — каноническая десятичная
+  строка (без динмассивов), `jsbigint.pas` реализует арифметику, сравнения,
+  битовые операции, `asIntN/asUintN` и radix-ToString. Добавлены литералы `n`,
+  VM-операторы/ToNumeric, BigInt stdlib/wrapper и host `NewBigInt`; Test262
+  `built-ins/BigInt` и BigInt-литералы включены. ES5.1 8087/8087,
+  ES2015–ES2017 2528/2528 (4944/4944).
+- 2026-12-20 — BIN-1: ArrayBuffer/DataView/typed arrays. Добавлен новый
+  `jstypedarray.pas`, backing store учитывается в `MemoryLimit`, реализованы 11
+  конструкторов (включая BigInt-виды), `%TypedArray%`, indexed access, методы,
+  DataView endianness и species. Test262-срез расширен до 4423/4423 файлов
+  (8714/8714 запусков); exotic descriptor internals и detached/resizable/
+  SharedArrayBuffer исключены до BIN-2/BIN-3.
+- 2026-12-20 — BIN-6/BIN-5/BIN-2: base64/hex-методы `Uint8Array`,
+  `Float16Array` + DataView Float16, resizable/transferable/detached
+  `ArrayBuffer` и auto-length views. Тест `typedarray_es2026`; текущий
+  Test262-срез 4442/4442 файлов (8752/8752 запусков).
+- 2026-12-20 — OBJ-1/OBJ-2: ядро Proxy. Object/function proxy, все основные
+  traps, apply/construct и `Proxy.revocable`; stdlib переведён на virtual
+  IsExtensible/PreventExtensions. Тест `proxy_es6`; полная invariant-матрица
+  Test262 пока исключена из курируемого среза.
 
-## 22. Текущее состояние реализации (обновлено 2026-12-19)
+- 2026-12-21 — M12: добавлен `TJSEngine.HasLiveWrapperForObject(TObject)`.
+  Выбран безопасный O(N)-скан живых значений `TJSHeap` через виртуальный
+  `TJSObject.MatchesHostObject`, а не pointer-check wrapper-а (dangling после
+  sweep) и не GC-callback (недетерминированный жизненный цикл). Карантин
+  `DebugValueLifetime` в `FValues` не входит; detached wrapper не считается.
+  Тесты — `tests/host_test.lpr`, пример — `USER_API_MANUAL.md` §8.3.13.
+
+- 2026-12-21 — W3-0 закрыт. Proxy: исправлены nested-target forwarding,
+  partial `[[DefineOwnProperty]]`, invariant-проверки и observable-order
+  `Object.assign/entries/values/getOwnPropertyDescriptors`. Typed arrays:
+  integer-indexed exotic internals, base64/hex (Stage 4), detached/resizable/
+  transfer, `CollectOwnKeys`, `[[Set]]` с receiver и class/super-spread.
+  Set methods: GetSetRecord, set-like keys/has order, live mutation,
+  symmetricDifference, -0 canonicalization. Promise.try avoids-wrap,
+  `%AsyncIteratorPrototype%[@@asyncDispose]`, `Object.prototype.__proto__`,
+  String.includes RegExp-check; Map/WeakMap getOrInsert*; включены
+  align-detached-buffer/globalThis/proxy-missing-checks/upsert Test262-наборы.
+  Test262: ES5.1 8087/8087 (15269/15269),
+  supported-subset 6175/6175 (12177/12177). R-1: итеративные простые
+  кванторы + per-match RangeError; полная explicit-stack переработка —
+  отдельный spike.
+
+## 22. Текущее состояние реализации (обновлено 2026-12-21)
 
 Реализовано и покрыто тестами (`tests/run_tests.sh`):
 
@@ -3548,8 +3713,8 @@ JScript -h | --help
   bindings/свойств/dense; проверено `memory_test`.
 - ES5.1 Test262: 8087/8087 файлов и 15269/15269 запусков;
   актуальный отчёт `tests/test262/report-es5.json`. Курируемый
-  ES2015–ES2017-срез: 2424/2424 файлов, 4736/4736 запусков,
-  `tests/test262/report-es2015.json`. Открытых падений нет;
+  supported-subset: 6175/6175 файлов, 12177/12177 запусков,
+  `tests/test262/report-es2015.json`; W3-0 debt отсутствует.
   дальнейшие работы — property lookup/global/with, call overhead и поддержание
   полного прогона Test262.
 
@@ -3669,12 +3834,12 @@ JScript -h | --help
   (`RGI_Emoji`/`Basic_Emoji`) не входят, `\q` с set-операциями/negated
   классами отклоняется, duplicate named groups без полной статической
   проверки, `i` для property escapes — BMP simple case folding.
-- Continuation-матчер RegExp рекурсивен: на subject в миллионы code units
-  (`+`/`*`) возможен stack overflow. Это проявляется на тяжёлых generated
-  property-тестах Test262 (`Any`, `Assigned`, `Script_*`), которые строят
-  почти весь Unicode; в курируемый прогон они не входят. Переработка R-1
-  отложена: сначала анализ вариантов и выбор быстродействующего решения без
-  ошибок/регрессий, затем реализация (см. §24.5).
+- Continuation-матчер RegExp: простые кванторы обрабатываются итеративно,
+  сложные grouped-паттерны защищены per-match лимитами и дают catchable
+  `RangeError: regular expression too complex` вместо stack overflow.
+  Полная explicit-stack переработка для 10^6 code units и тяжёлых generated
+  property-тестов Test262 (`Any`, `Assigned`, `Script_*`) остаётся spike
+  R-1 (§24.5).
 - Генераторы: параметры/hoisting выполняются при вызове, но раздельное
   parameter/body environment и полная iterator-семантика destructuring
   (generated `dstr`, elision/IteratorClose) остаются общими пробелами
@@ -3706,20 +3871,22 @@ JScript -h | --help
 
 1. Waves 0/1 roadmap, `ASY-1`…`ASY-6`, модули, `MOD-4`/`MOD-5`, `OBJ-4`/
    `OBJ-5`, async iterator helpers, `HOST-5`/`HOST-6` и `ASY-5` закрыты —
-   этап A завершён. Далее крупные дорожки: `BIN-1`/`BIN-4`, `OBJ-1`,
-   `HOST-1`/`HOST-3`/`HOST-4`, `F12`; зависимости и блокеры — §24.10.
-2. После завершения планов — RegExp R-1 (анализ вариантов, затем выбранная
-   быстродействующая правка), GC/allocator, shape/inline caches, call
-   overhead (см. §24.3/§24.5).
-3. Поддержание ES5.1 и курируемого ES2015–ES2017 Test262 в зелёном
+   этап A завершён. `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2` и ядро
+   `OBJ-1`/`OBJ-2` закрыты; этап B продолжается в порядке `HOST-4` → `F12` →
+   `BIN-3` → `HOST-1`; `HOST-3` — побочный трек. Зависимости и блокеры — §24.10.
+2. R-1: защита уже внедрена; после планов — spike полной explicit-stack
+   переработки, GC/allocator, shape/inline caches, call overhead
+   (см. §24.3/§24.5).
+3. Поддержание ES5.1 и курируемого ES2015–ES2026 Test262 в зелёном
    состоянии; timeout не подгонять.
 4. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
 6. ES2015–ES2017 без крупного рефакторинга (M59–M61) завершён: методы/Symbol/
    Reflect/`**`/RegExp `y`, `Map`/`Set`/weak-коллекции, `Promise`/
    `queueMicrotask`; генераторы, async/await и модули закрыты. Оставшиеся
-   крупные подсистемы: `Proxy`, typed arrays/BigInt, `Intl`, `normalize`,
-   `WeakRef`/FinalizationRegistry, workers; практический Unicode RegExp —
-   §15.59.
+   крупные подсистемы: `Intl`, `normalize`, `WeakRef`/FinalizationRegistry,
+   workers, `SharedArrayBuffer`/Atomics; Proxy, BigInt и typed arrays закрыты
+   §15.73/§15.74/§15.76;
+   практический Unicode RegExp — §15.59.
 
 ### 22.1. Закрытые пробелы встраивания
 
@@ -3786,7 +3953,7 @@ JScript -h | --help
   `loop`/`call`/`bindings`/`property`/`array`/`regexp`, но медленнее
   Duktape/MuJS на большинстве замеров. Главные кандидаты — property
   lookup, разреженные массивы и call overhead.
-- **[ ] 3. Плотные массивы, property lookup и call overhead.** Отдельный
+- **[x] 3. Плотные массивы, property lookup и call overhead (кандидаты 0–4 внедрены).** Отдельный
   этап производительности: direct binding stores, dense elements для Array,
   `NameId`/shape для свойств, inline caches для hot-опкодов, call overhead.
   Профилирование завершено: методика, baseline, чистые категорийные
@@ -3827,9 +3994,12 @@ JScript -h | --help
   бюджету, fuzzing и differential-тесты против Node для поддерживаемого
   подмножества; проверить комбинации MemoryLimit с deferred/worker.
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
-  ES2015–ES2017-срез: **2424/2424 файлов, 4736/4736 запусков** (sloppy/strict,
-  harness, отчёт `report-es2015.json`). Неподдерживаемые возможности
-  (typed arrays, Proxy, BigInt, Intl, `String.prototype.normalize`,
+  supported-subset: **6175/6175 файлов, 12177/12177 запусков** (sloppy/strict,
+  harness, отчёт `report-es2015.json`; добавлены `BigInt`, BigInt-литералы,
+  ArrayBuffer/DataView/typed arrays).
+  Неподдерживаемые возможности
+  (detached/resizable/SharedArrayBuffer, integer-indexed exotic descriptor
+  internals, Intl, `String.prototype.normalize`,
   `WeakRef`/`FinalizationRegistry`, worker-потоки и неподдерживаемые
   property/string-возможности)
   исключаются на этапе отбора и учитываются в отчёте, а не считаются ошибками
@@ -3843,9 +4013,9 @@ JScript -h | --help
   `Promise`/`queueMicrotask` реализованы (M60/M61, §15.55), генераторы —
   ASY-1 (§15.60), `async/await` — ASY-2 (§15.61), async iteration — ASY-3a
   (§15.62), async generators — ASY-3b (§15.63), модули — MOD-1/MOD-2/MOD-3
-  (§15.64), top-level await — ASY-4 (§24.9). `Proxy`, typed arrays/BigInt и
-  `Intl`/`WeakRef` остаются отдельными этапами; не пытаться догонять весь
-  ES2020.
+  (§15.64), top-level await — ASY-4 (§24.9), BigInt — BIN-4 (§15.73).
+  Ядро `Proxy` готово (инварианты — отдельный аудит); `Intl`/`WeakRef`
+  остаются отдельными этапами; не пытаться догонять весь ES2020.
 
 Правило для этого раздела: пункт переводится в `[x]` только после
 проверки в чистом окружении и обновления README/руководства.
@@ -3876,7 +4046,7 @@ JScript -h | --help
 - Waves 0/1 roadmap, ASY-1…ASY-4 и MOD-1/MOD-2/MOD-3 закрыты в практическом
   объёме; добавлены TLA-сценарии и edge-тесты ES2019–ES2026. Все штатные
   прогоны зелёные: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087
-  (15269/15269), курируемый ES2015–ES2017 2424/2424 (4736/4736).
+  (15269/15269), курируемый supported-subset 6175/6175 (12177/12177).
 - Unicode-таблицы RegExp: `src/jsunicode.pas`, генератор
   `python3 scripts/gen_unicode_regex.py`; данные UCD 15.1, emoji string
   properties (`RGI_Emoji`/`Basic_Emoji`) намеренно не включены.
@@ -3931,15 +4101,9 @@ object/class methods), `yield`/`yield*`, `next/return/throw`,
 
 ### 24.3. Известные ограничения RegExp (оптимизация отложена)
 
-- Continuation-матчер рекурсивен; на subject в миллионы код-единиц
-  (`+`/`*`) возможен stack overflow. Это обнаружилось на тяжёлых generated
-  property-тестах Test262 (`Any`, `Assigned`, `Script_*`), которые строят
-  строки почти на весь Unicode. В курируемый прогон они не входят.
-  Причина и предварительный план зафиксированы отдельным отложенным пунктом
-  R-1 в §24.5. Окончательный вариант правки требует отдельного анализа
-  кандидатов (итеративный explicit-stack, ограничение/сегментация рекурсии,
-  bytecode-VM и др.), прототипирования и сравнения: выбрать нужно
-  быстродействующий вариант, не вызывающий ошибок и регрессий семантики.
+- Continuation-матчер: простые кванторы итеративны, сложные
+  grouped-паттерны ограничены per-match RangeError (нет SIGSEGV). Полная
+  explicit-stack переработка для 10^6 code units — spike R-1 (§24.5).
 - Unicode-данные 15.1 против Unicode 17 в части generated-тестов; emoji
   string properties и `\q`-set-операции/negated classes вне подмножества;
   duplicate named groups принимаются без полной статической проверки;
@@ -3955,16 +4119,14 @@ object/class methods), `yield`/`yield*`, `next/return/throw`,
 4. Перед завершением: `./compile.sh`, `./tests/run_tests.sh`, ES5/ES2015
    Test262, обновить `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.
 
-### 24.5. Отложенный этап R-1: переработка RegExp-матчера
+### 24.5. R-1: защита RegExp и отложенная explicit-stack переработка
 
-**Статус:** не начат, отложен до завершения текущего roadmap (модули/TLA
-закрыты; впереди `Proxy`, typed arrays/BigInt и `Intl`/`WeakRef`). **Вариант ещё не выбран окончательно.** Требуется отдельный
-анализ кандидатов, прототипирование и замеры, после чего выбрать
-быстродействующий вариант, не вызывающий ошибок и регрессий семантики.
-Предварительный кандидат — **вариант B**: итеративный explicit-stack поверх
-текущего AST, без компиляции regexp в отдельный байт-код. Лимиты сложности —
-**per-engine**. Реализацию не смешивать с другими этапами и начинать только
-после отдельного подтверждения.
+**Статус:** защита реализована (W3-0). Простые атомы с `*`/`+`/`?`
+(`a*`, `.*`, `[^z]*`, `[\p{...}]*`) идут итеративным путём и матчат
+10^5+ code units; continuation-глубина/шаги ограничены per-match (RangeError
+вместо SIGSEGV). Полная explicit-stack переработка для сложных
+grouped/alternation/lookbehind-паттернов на 10^6 code units остаётся
+отдельным spike (вариант B — предварительный кандидат).
 
 **Диагноз.** Переполнение вызывает не глубина AST (она ограничена шаблоном),
 а рекурсия по длине subject в continuation-матчере:
@@ -4074,7 +4236,7 @@ inline-модификаторы `(?i:...)` и т.п.; `s`/`m`/`i`/`u`/`v`; ра�
 7. Добавить per-engine limit-тест (расширить `tests/budget_test.lpr` или
    отдельный `tests/regexp_limit_test.lpr`): превышение лимита даёт
    `RangeError`, а не падение.
-8. Прогнать `./compile.sh`, `./tests/run_tests.sh`, ES5.1 и ES2015–ES2017
+8. Прогнать `./compile.sh`, `./tests/run_tests.sh`, ES5.1 и ES2015–ES2026
    Test262; проверить `bench/run_compare.py` на `regexp` и app-level, чтобы
    не допустить регрессии.
 9. Обновить `ARCHITECTURE.md` (§11, §15.19, §22/§24), `USER_API_MANUAL.md`,
@@ -4127,7 +4289,7 @@ suspension point, fulfilled/rejected resume, `try/catch/finally`, await в
 циклах, возврат Promise/adoption, `%AsyncFunction%`, микрозадачи,
 `this`/`arguments`, GC и debugger. Тесты: `tests/cases/async_await.js`,
 `gc_test`, `debug_test`; курируемый Test262-срез расширен async-путями
-(2424/2424 файлов, 4736/4736 запусков). Ранние ошибки `super` в async
+(6175/6175 файлов, 12177/12177 запусков). Ранние ошибки `super` в async
 function/arrow и generated `dstr` остаются общими ограничениями парсера и
 исключены из среза.
 
@@ -4212,12 +4374,29 @@ post-ES2017 edge-тесты для Promise/Error, String matchAll/replaceAll,
 Iterator/Set и RegExp indices/backreference.
 ### 24.10. Актуальный план после ASY-4 и блокеры
 
-План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. `MOD-4` и `MOD-5`
-уже реализованы; далее дешёвые независимые задачи; затем крупные дорожки
-(typed arrays, BigInt, Proxy, Intl/normalize/WeakRef, workers). Каждый пункт
-завершается только зелёными `./compile.sh`, `./tests/run_tests.sh`,
-соответствующим Test262-срезом и обновлёнными `ARCHITECTURE.md`/
-`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
+План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. W3-0 закрыт;
+продолжается этап B: `HOST-4` → `F12` → `BIN-3` → `HOST-1`; каждый пункт
+завершается зелёными `./compile.sh`, `./tests/run_tests.sh`, соответствующим
+Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MANUAL.md`/
+`AGENTS.md`/чек-листами.
+
+#### 24.10.0. W3-0 — долги перед всеми пунктами (закрыт)
+
+- Proxy: полный `built-ins/Proxy` включён; nested target/invariant/
+  observable-order пути зелёные.
+- Typed arrays: integer-indexed descriptor internals, base64/hex,
+  detached/resizable/transfer suites включены и зелёные.
+- Object enumeration: `Object.assign/entries/values/getOwnPropertyDescriptors`
+  используют CollectOwnKeys/[[GetOwnProperty]] с правильным порядком.
+- Set/Promise/asyncDispose: ES2025 Set methods (size/has/keys order,
+  set-like iteration/close), Promise.try avoids-wrap,
+  `%AsyncIteratorPrototype%[@@asyncDispose]`, Map/WeakMap
+  `getOrInsert*` зелёные.
+- R-1: простые кванторы (`a*`, `.*`, `[^z]*`) обрабатываются итеративно на
+  10^5+; сложные grouped-паттерны защищены per-match RangeError вместо
+  SIGSEGV. Полная explicit-stack переработка остаётся отдельным spike.
+- Критерий выхода: `run_es2015.py` 6175/6175, `run_es5.py` 8087/8087,
+  локальные тесты зелёные.
 
 #### 24.10.1. MOD-4 — dynamic `import()` и `import.meta` (реализовано)
 
@@ -4369,62 +4548,95 @@ JSON, unknown type/attribute и повторный namespace.
 - Тесты: глубокая рекурсия в strict mode, взаимная рекурсия, отсутствие PTC в
   non-strict/sloppy contexts, корректные аргументы/this/closure.
 
-#### 24.10.4. Крупные дорожки (после этапа A, можно параллельно)
+#### 24.10.4. Крупные дорожки (после этапа A, фиксированный порядок)
 
-**BIN-1 — typed arrays / ArrayBuffer / DataView (XL, фундамент).**
-- Новый storage kind для binary data (`TJSArrayBufferData`/byte backing store),
-  `byteLength`, detached state, transfer-list задел не требуется.
-- TypedArray constructors/prototypes, `BYTES_PER_ELEMENT`, indexed access,
-  `%TypedArray%` intrinsic, DataView get/set.
-- GC/MemoryLimit: учитывать backing store в лимите/учёте памяти.
-- Тесты: создание, view offsets, endian/DataView, detach semantics, bounds.
-- Разблокирует BIN-2/5/6, часть BIN-3 и typed-array часть BIN-4.
+W3-0 (§24.10.0) закрыт. Аудит зависимостей показал, что дорожки W3-B
+нельзя запускать полностью
+параллельно: несколько из них меняют одну и ту же объектную модель, GC или
+контракт маршалинга. Порядок ниже минимизирует повторные аудиты. Параллельно
+можно только готовить данные: генератор таблиц `HOST-3` и решение по CLDR/локальным
+данным для `HOST-1`.
 
-**BIN-4 — базовый BigInt (L).**
-- Новый primitive kind/string representation/арифметика/сравнения/ToString.
-- Literal parsing (`123n`), unary/binary ops, BigInt() constructor, нельзя
-  смешивать с Number без явных правил.
-- Тесты: arithmetic/comparison/bitwise/TypeError mixing, JSON throws.
-- `BigInt64Array/BigUint64Array` только после BIN-1.
+0. Подготовительные контракты до начала кода: владение binary backing store и
+   его учёт в `MemoryLimit`, единая диспетчеризация internal methods, post-GC
+   cleanup queue, structured clone/transfer policy и минимальный набор локалей
+   Intl.
+1. `BIN-4` — базовый BigInt (L, реализовано в §15.73).
+   - Новый primitive kind/string representation/арифметика/сравнения/ToString.
+   - Literal parsing (`123n`), unary/binary ops, `BigInt()` constructor, нельзя
+     смешивать с Number без явных правил.
+   - Тесты: arithmetic/comparison/bitwise/TypeError mixing, JSON throws.
+   - `BigInt64Array`/`BigUint64Array` переносятся в `BIN-1`: typed-array-часть
+     требует storage из `BIN-1`, а primitive-часть уже будет готова.
+2. `BIN-1` — typed arrays / ArrayBuffer / DataView (XL, реализовано в §15.74).
+   - Новый storage kind для binary data (`TJSArrayBufferData`/byte backing store),
+     `byteLength`, detached state; transfer-list используется только в `BIN-2`/`F12`.
+   - TypedArray constructors/prototypes, `BYTES_PER_ELEMENT`, indexed access,
+     `%TypedArray%` intrinsic, DataView get/set; сразу включая
+     `BigInt64Array`/`BigUint64Array`.
+   - Species-зависимые typed-array методы реализуются сразу через общий helper,
+     потому что `OBJ-4` оставил typed-array-подобные пути на потом.
+   - GC/MemoryLimit: учитывать backing store в лимите/учёте памяти.
+   - Тесты: создание, view offsets, endian/DataView, detach semantics, bounds.
+3. `BIN-6` → `BIN-5` → `BIN-2` — зависимые продолжения `BIN-1` (реализовано
+   в §15.75).
+   - `BIN-6`: `Uint8Array.fromBase64/toBase64/fromHex/toHex`.
+   - `BIN-5`: `Float16Array`; `Math.f16round` уже реализован.
+   - `BIN-2`: resizable/transferable/detached `ArrayBuffer`; transfer в
+     `postMessage` оформляется в `F12`.
+4. `OBJ-1` — Proxy (L/XL), затем `OBJ-2` revocable (ядро реализовано в §15.76).
+   - Внутренние object traps: get/set/ownKeys/defineProperty/deleteProperty/
+     has/apply/construct/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions.
+   - Invariant validation по спецификации; запрет proxy-as-prototype exotic loops
+     там, где нужно.
+   - Производительность: быстрый путь для обычных `TJSObject` без proxy flag.
+   - Порядок после `BIN-1` позволяет один раз проверить traps для array, function
+     и typed-array internal methods, а не переаудировать их позже.
+   - OBJ-2: `Proxy.revocable`, revoke state.
+   - Тесты: traps/invariants/revocation/array/function proxy/Reflect interaction.
+5. `HOST-4` — WeakRef/FinalizationRegistry (L).
+   - Предварительно расширить `TJSHeap`: post-sweep cleanup queue/event и
+     интеграция с per-engine microtask checkpoint.
+   - Нельзя выполнять финализаторы внутри `CollectGarbage` или в произвольной
+     точке нативного вызова/исключения.
+   - Тесты: cleanup callback вызван после collection, no resurrection guarantees
+     beyond spec, disabled in unsuitable phases.
+6. `F12` — workers/event loop (XL, отдельный дизайн).
+   - Отдельные engine instances, message passing, structured clone/transfer policy.
+   - Не делить mutable JS-объекты между потоками; ownership/marshalling явные.
+   - Порядок после `BIN-1`/`BIN-2`/`BIN-4`/`OBJ-1`: structured clone сразу
+     учитывает ArrayBuffer, BigInt и запрет клонирования Proxy.
+   - Event loop и таймеры интегрировать с host-driven scheduler; не глобально.
+7. `BIN-3` — `SharedArrayBuffer`/`Atomics`, затем `Atomics.waitAsync`.
+   - Только после `BIN-1` + `F12`; `Atomics.waitAsync` — после `BIN-3`.
+8. `HOST-1` — Intl (XL).
+   - Минимальный practical subset: `Collator`, `NumberFormat`, `DateTimeFormat`,
+     `PluralRules`/`RelativeTimeFormat` по возможности.
+   - Реализация после явного решения по CLDR/locale-данным и размеру бинарника;
+     стартовый набор — `root`/`en-US`.
+   - Тесты: базовые en-US/neutral кейсы, опции, fallback.
 
-**OBJ-1 — Proxy (L/XL) + OBJ-2 revocable (после OBJ-1).**
-- Внутренние object traps: get/set/ownKeys/defineProperty/deleteProperty/
-  has/apply/construct/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions.
-- Invariant validation по спецификации; запрет proxy-as-prototype exotic loops
-  там, где нужно.
-- Производительность: быстрый путь для обычных `TJSObject` без proxy flag.
-- OBJ-2: `Proxy.revocable`, revoke state.
-- Тесты: traps/invariants/revocation/array/function proxy/Reflect interaction.
-
-**HOST-3 — String.prototype.normalize (M, после Unicode-таблиц).**
+`HOST-3` — независимый побочный трек: Unicode 15.1 normalization tables можно
+генерировать и подключать в любой момент без блокировки основной последовательности.
 - Нужны таблицы нормализации Unicode 15.1 в отдельном generated модуле.
 - Поддержать NFC/NFD/NFKC/NFKD, reject invalid form.
 - Тесты: нормализация, Hangul/composition, invalid form RangeError.
 
-**HOST-4 — WeakRef/FinalizationRegistry (L, после GC hooks).**
-- Требует post-GC очереди cleanup jobs; нельзя выполнять финализаторы из
-  произвольного места GC.
-- Интеграция с microtask/checkpoint моделью движка, без фоновых потоков.
-- Тесты: cleanup callback вызван после collection, no resurrection guarantees
-  beyond spec, disabled in unsuitable phases.
-
-**HOST-1 — Intl (XL, после locale-данных).**
-- Минимальный practical subset: `Collator`, `NumberFormat`, `DateTimeFormat`,
-  `PluralRules`/`RelativeTimeFormat` по возможности.
-- Требует данных локалей/упаковки и явного решения по размеру бинарника.
-- Тесты: базовые en-US/neutral кейсы, опции, fallback.
-
-**F12 — workers/event loop (XL, отдельный дизайн).**
-- Отдельные engine instances, message passing, structured clone/transfer policy.
-- Не делить mutable JS-объекты между потоками; ownership/marshalling явные.
-- Event loop и таймеры интегрировать с host-driven scheduler; не глобально.
-- Блокирует SharedArrayBuffer/Atomics.waitAsync.
-
 #### 24.10.5. Блокеры и зависимости (сводно)
 
-- `BIN-2`/`BIN-5`/`BIN-6` после `BIN-1`.
-- `BigInt64Array` после `BIN-1` + `BIN-4`.
-- `BIN-3`/`Atomics.waitAsync` после `BIN-1` + `F12`.
+- Порядок: `W3-0` (долги) закрыт; `W3-B`: `BIN-4`/`BIN-1`/
+  `BIN-6`/`BIN-5`/`BIN-2` и ядро `OBJ-1`/`OBJ-2` готовы; далее `HOST-4` →
+  `F12` → `BIN-3`/`Atomics.waitAsync` → `HOST-1`. `HOST-3` — побочный трек.
+- `BIN-2`/`BIN-5`/`BIN-6` после `BIN-1`; transfer в `postMessage` — после `F12`.
+- `BigInt64Array`/`BigUint64Array` готовы в `BIN-1`.
+- `OBJ-1` после `BIN-1`: traps должны один раз покрыть array/function/typed-array
+  internal methods; `OBJ-2` после `OBJ-1`.
+- `HOST-4` после явного post-sweep cleanup queue в `TJSHeap`; финализаторы не
+  выполняются внутри `CollectGarbage`.
+- `F12` после `BIN-1`/`BIN-2`/`BIN-4`/`OBJ-1`: structured clone сразу знает
+  ArrayBuffer, BigInt и unsupported Proxy. `BIN-3`/`Atomics.waitAsync` после `F12`.
+- `HOST-1` после решения по CLDR/locale-данным и размеру бинарника; `HOST-3`
+  использует доступные UCD 15.1 и не ждёт CLDR.
 - `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
   после финализации спецификации/Stage 4.
 - R-1 RegExp stack overflow — отдельный spike, не в этом порядке, но не забывать.

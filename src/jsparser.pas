@@ -48,7 +48,7 @@ unit jsparser;
 interface
 
 uses
-  SysUtils, Classes, jslexer, jsast, jscore;
+  SysUtils, Classes, jslexer, jsast, jscore, jsbigint;
 
 type
   TJSParser = class
@@ -3136,6 +3136,18 @@ begin
   case FCurrent.Kind of
     tkNumber:
       begin
+        if FCurrent.IsBigInt then
+        begin
+          Lit := TJSLiteral(Track(TJSLiteral.Create(L, C, lkBigInt)));
+          try
+            Lit.StringValue := JSBigIntParseString(FCurrent.Text);
+          except
+            on E: EJSBigIntError do
+              ErrorAt(E.Message, L, C);
+          end;
+          Advance;
+          Exit(Lit);
+        end;
         Lit := TJSLiteral(Track(TJSLiteral.Create(L, C, lkNumber)));
         Lit.NumberValue := FCurrent.NumberValue;
         Lit.IsLegacyOctal := FCurrent.IsLegacyOctal;
@@ -3428,7 +3440,17 @@ begin
       end;
     tkNumber:
       begin
-        Result := JSNumberToString(FCurrent.NumberValue);
+        if FCurrent.IsBigInt then
+        begin
+          try
+            Result := JSBigIntParseString(FCurrent.Text);
+          except
+            on E: EJSBigIntError do
+              Error(E.Message);
+          end;
+        end
+        else
+          Result := JSNumberToString(FCurrent.NumberValue);
         Advance;
       end;
   else

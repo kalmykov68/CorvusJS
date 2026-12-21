@@ -739,6 +739,9 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   (Waves 0/1, ASY-1…ASY-4, MOD-1/MOD-2/MOD-3 закрыты; ближайший малый этап —
   BIN-1 (typed arrays), затем крупные `Proxy`/typed arrays/BigInt/
   `Intl`; блокеры — `ARCHITECTURE.md` §24.10).
+- 2026-12-20: BIN-4 (BigInt), BIN-1 (ArrayBuffer/DataView/typed arrays) и
+  BIN-6/BIN-5/BIN-2 (base64/hex, Float16, resizable buffers) и ядро Proxy
+  реализованы; следующий крупный этап — `HOST-4`/`F12`; общий порядок — §24.10.
   Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
   subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
   generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) поэтому не
@@ -746,3 +749,9 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   вариантов (explicit-stack, сегментация/лимит рекурсии, bytecode-VM и др.)
   и выбора быстродействующей правки без ошибок/регрессий, и per-engine
   лимиты (`ARCHITECTURE.md` §24.5). Текущие benchmark-числа не менялись.
+
+- 2026-12-21: W3-0 закрыт, функциональные прогоны: ES5.1 8087/8087
+  (15269/15269), supported-subset 6175/6175 (12177/12177), локальные тесты
+  зелёные. R-1: простые кванторы обрабатываются итеративно, сложные
+  grouped-паттерны защищены per-match RangeError; полная explicit-stack
+  переработка остаётся отдельным spike. Benchmark-числа не пересчитывались.

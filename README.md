@@ -11,11 +11,13 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2017 Test262 slice: **2424/2424 files, 4736/4736 runs**
-  (supported subset; unsupported features are excluded and listed in
+- Curated ES2015–ES2026 supported-subset Test262: **6175/6175 files,
+  12177/12177 runs** (typed arrays/base64/resizable, Proxy, Set methods,
+  explicit resource management; unsupported `Intl`/`normalize`/`WeakRef`/
+  `SharedArrayBuffer`/immutable buffers are excluded and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
-- ES2015–ES2017 subset: `let/const`, classes (`extends/super`, fields, private
+- ES2015–ES2026 subset: `let/const`, classes (`extends/super`, fields, private
   `#names`, static blocks), arrow functions, spread, destructuring,
   default/rest parameters, object literals with computed keys/accessors,
   `Symbol`/well-known symbols (including `isConcatSpreadable`/`unscopables`,
@@ -49,12 +51,21 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
 - Dynamic `import()`/`import.meta`, import attributes/JSON modules, and
   host-populated module metadata.
-- Not yet available: typed arrays, `Proxy`, `BigInt`,
-  `Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  worker threads. Unicode RegExp is implemented in the
-  practical scope (UCD 15.1, no emoji string properties); the continuation
-  matcher may overflow the stack on very long subjects. Rework R-1 requires an
-  analysis of options and a choice of a fast, error-free fix; see
+- `BigInt` literals, arithmetic/comparison/bitwise operators,
+  `asIntN`/`asUintN`.
+- `ArrayBuffer`, `DataView` and typed arrays, including BigInt/Float16 views,
+  base64/hex `Uint8Array` methods, and resizable/transferable buffers.
+- `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
+  `using`/`await using` and `%AsyncIteratorPrototype%[@@asyncDispose]`.
+- Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
+  `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
+- Not yet available: `Intl`, `String.prototype.normalize`,
+  `WeakRef`/`FinalizationRegistry`, worker threads, `SharedArrayBuffer` and
+  immutable ArrayBuffer. Unicode RegExp is implemented in the
+  practical scope (UCD 15.1, no emoji string properties); R-1 handles simple
+  quantifiers iteratively on long subjects and protects complex grouped
+  patterns with a catchable `RangeError` instead of stack overflow. Full R-1
+  explicit-stack rework remains a separate spike; see
   `docs/ARCHITECTURE.md` §24.5. Large-stage backlog:
   `docs/FUTURE_ES_FEATURES.md`.
 
@@ -139,7 +150,7 @@ python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000
 python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 ```
 
-`run_es2015.py` covers the curated ES2015–ES2017 subset, writes
+`run_es2015.py` covers the curated ES2015–ES2026 supported subset, writes
 `tests/test262/report-es2015.json`, and explicitly excludes unsupported
 features instead of counting them as failures.
 

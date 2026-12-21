@@ -79,9 +79,10 @@ end;
 var
   E: TJSEngine;
   Adapter: THostAdapter;
-  HostObj: TTestHostObject;
+  HostObj, TempObj, SecondObj, OtherObj: TTestHostObject;
   RttiObj: TTestRTTI;
-  Wrapper, RttiWrapper: TJSObject;
+  Wrapper, RttiWrapper, W1, W2, OtherWrapper: TJSObject;
+  Token1, Token2: Int64;
   V: TJSValue;
   S, S2: UnicodeString;
   DetachRaised, JsonRaised: Boolean;
@@ -108,6 +109,9 @@ begin
     E.BindProperty(Wrapper, HostObj, 'id', @Adapter.GetId);
     E.BindMethod(Wrapper, HostObj, 'add', @Adapter.Add, 1);
     E.SetGlobal('hostObj', Wrapper);
+    Check(E.HasLiveWrapperForObject(HostObj), 'live wrapper after WrapObject');
+    Check(not E.HasLiveWrapperForObject(nil), 'nil object has no wrapper');
+    Check(not E.HasLiveWrapperForObject(RttiObj), 'unrelated object has no wrapper');
 
     V := E.Evaluate(
       'hostObj.name = "abc";' +
@@ -131,6 +135,48 @@ begin
         DetachRaised := True;
     end;
     Check(DetachRaised, 'DetachObject must invalidate bindings');
+    Check(not E.HasLiveWrapperForObject(HostObj),
+      'detached wrapper is not live');
+
+    // Wrapper, ставший недостижимым, после GC больше не считается живым.
+    TempObj := TTestHostObject.Create;
+    TempObj.Name := 'temp';
+    W1 := E.WrapObject(TempObj);
+    Check(E.HasLiveWrapperForObject(TempObj), 'temp wrapper created');
+    W1 := nil;
+    E.CollectGarbage;
+    Check(not E.HasLiveWrapperForObject(TempObj),
+      'unreachable wrapper is collected');
+    TempObj.Free;
+
+    // Два wrapper-а на один объект: True, пока жив хотя бы один не-detached.
+    SecondObj := TTestHostObject.Create;
+    SecondObj.Name := 'second';
+    W1 := E.WrapObject(SecondObj);
+    W2 := E.WrapObject(SecondObj);
+    Token1 := E.Protect(W1);
+    Token2 := E.Protect(W2);
+    Check(E.HasLiveWrapperForObject(SecondObj), 'two wrappers are live');
+    E.DetachObject(W1);
+    Check(E.HasLiveWrapperForObject(SecondObj),
+      'second wrapper keeps object live');
+    E.DetachObject(W2);
+    Check(not E.HasLiveWrapperForObject(SecondObj),
+      'both wrappers detached');
+    E.Unprotect(Token1);
+    E.Unprotect(Token2);
+    SecondObj.Free;
+
+    // Другой объект с собственным wrapper-ом не даёт ложного True.
+    OtherObj := TTestHostObject.Create;
+    OtherObj.Name := 'other';
+    OtherWrapper := E.WrapObject(OtherObj);
+    Check(E.HasLiveWrapperForObject(OtherObj), 'other object wrapper');
+    Check(not E.HasLiveWrapperForObject(SecondObj),
+      'freed object does not match other wrapper');
+    E.DetachObject(OtherWrapper);
+    Check(not E.HasLiveWrapperForObject(OtherObj), 'other wrapper detached');
+    OtherObj.Free;
 
     RttiWrapper := E.WrapObject(RttiObj);
     E.BindPublished(RttiWrapper, RttiObj);

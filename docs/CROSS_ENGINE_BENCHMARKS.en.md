@@ -12,6 +12,10 @@ The absolute numbers here are indicative: the practical reference point is the
 application-level scenario and the gap to BESEN, not the precision of
 micro-benchmarks.
 
+Functional check on 2026-12-21: ES5.1 Test262 8087/8087 (15269/15269),
+supported subset 6175/6175 (12177/12177); the measurement numbers below are a
+historical slice and were not recomputed for the latest changes.
+
 ## Environment
 
 - Linux Mint 22.1 (Ubuntu 24.04 base), x86_64.
