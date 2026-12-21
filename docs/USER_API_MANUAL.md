@@ -80,13 +80,25 @@
   `BigUint64Array`, `Float16Array`, base64/hex-методы `Uint8Array` и
   resizable/transferable buffers;
 - `Proxy`/`Proxy.revocable`: полный набор ловушек и invariant-матрица
-  Test262 (nested target, observable order, defineProperty/getOwnPropertyDescriptor/set).
+  Test262 (nested target, observable order, defineProperty/getOwnPropertyDescriptor/set);
+- `WeakRef`/`FinalizationRegistry`: слабые target-ссылки, heldValue,
+  unregister-токены и cleanup callbacks на idle-границе;
+- host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
+  clone и transfer ArrayBuffer;
+- fixed-length `SharedArrayBuffer` и `Atomics` (включая `waitAsync`);
+- `String.prototype.normalize` и практическое `Intl` (en-US/root).
 
-Пока **не реализованы**: `Intl`, `String.prototype.normalize`,
-`WeakRef`/`FinalizationRegistry`, worker-потоки, `SharedArrayBuffer`/`Atomics`
-и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
+Пока **не реализованы**: браузерный `Worker` global/`importScripts`, growable
+`SharedArrayBuffer`, полный CLDR/Intl и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
-`docs/FUTURE_ES_FEATURES.md`.
+`docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
+(с комментариями и ожидаемыми результатами) — §12.
+
+Cleanup callbacks `FinalizationRegistry` не выполняются внутри
+`CollectGarbage`: движок запускает их на idle-границе после
+`Evaluate`/`ProcessDeferred` и после ручного `TJSEngine.CollectGarbage`.
+Ошибка callback-а попадает в `LastError` и не блокирует остальные задачи;
+`EJSBudgetExceeded` пробрасывается хосту.
 
 ### Быстрый старт
 
@@ -187,6 +199,38 @@ end;
 подключите эти юниты, если хотите ловить их отдельно. `EJSThrow` находится в
 `jscore`.
 
+Пример `ExecuteFile` с UTF-8 исходником и Pascal-ошибкой доступа:
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // Путь передаётся в UTF-8; содержимое читается как UTF-8 и
+    // компилируется с SourceName, равным имени файла.
+    V := E.ExecuteFile('scripts/app.js');
+
+    // Completion value последнего выражения сохраняется; undefined —
+    // обычный результат скрипта без выражения.
+    if not V.IsUndefined then
+      WriteLn('result: ', V.ToString);
+
+    // Ошибки JS ловятся типизированными исключениями, а ошибки
+    // файловой системы остаются обычными Pascal IO-исключениями.
+    try
+      E.ExecuteFile('scripts/missing.js');
+    except
+      on Ex: EFOpenError do
+        WriteLn('cannot read script: ', Ex.Message);
+    end;
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ### Модули (ES2015)
 
 ```pascal
@@ -231,6 +275,11 @@ property OnModuleImportMeta: TJSModuleImportMetaEvent;
   `OnModuleImportMeta` вызывается один раз для модуля и может наполнить
   `import.meta`. Без `OnModuleLoad` статический импорт завершается `EJSThrow`,
   а dynamic import — rejected Promise.
+- `import.meta` — стабильный null-prototype объект, создаваемый движком до
+  исполнения модуля. По умолчанию он пуст: обязательных полей нет. Host обычно
+  наполняет его в `OnModuleImportMeta` (например, `url` из канонического
+  specifier, `resolve` и собственные metadata-поля); запись в `import.meta`
+  допустима и из самого модуля.
 - Top-level `var` и функции модуля не становятся свойствами глобального
   объекта; `this` на верхнем уровне — `undefined`. Import bindings live и
   неизменяемы: запись в них даёт `TypeError`.
@@ -245,7 +294,8 @@ property OnModuleImportMeta: TJSModuleImportMetaEvent;
   `ProcessDeferred`/следующую execution-границу; фоновых потоков нет.
   Namespace и Promise подчиняются общему контракту `Protect`.
 
-Пример:
+Пример полного host-моста (статические/динамические импорты, JSON-модуль,
+top-level await и заполнение `import.meta`):
 
 ```pascal
 type
@@ -256,29 +306,63 @@ type
       UnicodeString; var AResolved: UnicodeString);
     procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
       var ASource: UnicodeString; var AFound: Boolean);
+    procedure ImportMeta(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      AMeta: TJSValue);
   end;
 
 procedure TModuleHost.Resolve(AEngine: TJSEngine; const ASpecifier,
   AReferrer: UnicodeString; var AResolved: UnicodeString);
 begin
+  // В реальном приложении здесь нормализуются пути и проверяется sandbox.
   AResolved := ASpecifier;
 end;
 
 procedure TModuleHost.Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
   var ASource: UnicodeString; var AFound: Boolean);
 begin
-  AFound := ASpecifier = 'app.js';
-  if AFound then
-    ASource := 'export const answer = 42;';
+  // Host сам решает, откуда брать исходник. Возвращаем ровно те модули,
+  // которые разрешены; AFound=False превратит импорт в ошибку загрузки.
+  AFound := True;
+  if ASpecifier = 'app.js' then
+    ASource := 'export const answer = 42;'
+  else if ASpecifier = 'data.json' then
+    ASource := '{"bonus": 5}'
+  else if ASpecifier = 'async.js' then
+    ASource := 'export const value = 3;'
+  else
+    AFound := False;
+end;
+
+procedure TModuleHost.ImportMeta(AEngine: TJSEngine;
+  const ASpecifier: UnicodeString; AMeta: TJSValue);
+begin
+  // import.meta по умолчанию пуст. Заполняем поля ровно один раз для модуля;
+  // значения должны принадлежать этому же движку.
+  TJSObject(AMeta).DefineDataProperty('url',
+    AEngine.NewString('app://modules/' + ASpecifier), True, True, True);
+  TJSObject(AMeta).DefineDataProperty('hostTag',
+    AEngine.NewString('host'), True, True, True);
 end;
 
 E.OnModuleResolve := @Host.Resolve;
 E.OnModuleLoad := @Host.Load;
-P := E.EvaluateModule(
-  'import {answer} from "app.js"; export const result = answer + 1;',
+E.OnModuleImportMeta := @Host.ImportMeta;
+
+// main.js: статический import, JSON-модуль с import attributes, dynamic import,
+// импорт живого binding-а и top-level await. EvaluateModule вернёт JS Promise,
+// поэтому namespace читается через then/catch, а не синхронно.
+E.EvaluateModule(
+  'import {answer} from "app.js";' +
+  'import data from "data.json" with { type: "json" };' +
+  'const extra = await import("async.js");' +
+  'const delayed = await Promise.resolve(10);' +
+  'export const result = answer + delayed + data.bonus + extra.value;' +
+  'export const metaUrl = import.meta.url;' +
+  'export const metaTag = import.meta.hostTag;',
   'main.js');
-// P — Promise<namespace>. Подписка на then/catch, затем E.ProcessDeferred.
-// Для асинхронного графа namespace появится после settle Promise.
+// Хост подписывается на P.then/P.catch так же, как для обычного Promise:
+// после settle namespace содержит result/metaUrl/metaTag. Если граф ждёт
+// внешний Promise, продолжайте его через E.ProcessDeferred.
 ```
 
 ### JSON helpers
@@ -436,7 +520,38 @@ procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
 ```
 
 ```pascal
+property Global: TJSObject; // read-only
+
 E.SetGlobal('answer', E.NewNumber(42));
+```
+
+`Global` — тот же объект, что `globalThis`/глобальная область JS. Обычно
+используйте `GetGlobal`/`SetGlobal`; прямой доступ нужен для перечисления
+свойств, `defineProperty` или передачи глобального объекта в native API.
+Значения, добавленные в `Global`, живут до удаления свойства или уничтожения
+движка; `Protect` для них не требуется, пока они достижимы из JS.
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Добавляем обычное свойство глобального объекта; оно сразу видно в JS.
+    E.Global.Put('hostVersion', E.NewString('1.4.0'), False);
+
+    // Enumeration видит глобальные var/function declarations и host-свойства.
+    WriteLn(E.Evaluate(
+      'Object.keys(globalThis).indexOf("hostVersion") >= 0', 'global.js')
+      .ToBoolean);
+
+    // Удаление свойства также видно обеим сторонам.
+    E.Global.DeleteProperty('hostVersion', False);
+    WriteLn(E.Evaluate('typeof hostVersion', 'global.js').ToString); // undefined
+  finally
+    E.Free;
+  end;
+end;
 ```
 
 ### Нативная функция
@@ -505,6 +620,61 @@ function UndefinedValue: TJSValue; inline;
 `NewBigInt` принимает десятичную строку со знаком; значение нормализуется.
 `UndefinedValue` не создаёт новое значение: это канонический singleton
 `undefined` данного экземпляра движка.
+
+Пример:
+
+```pascal
+var
+  E: TJSEngine;
+  N, B, S, Flag, O, A, U: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // Число JS (Double). Подходит для обычных numeric API.
+    N := E.NewNumber(3.14);
+
+    // BigInt создаётся из десятичной строки со знаком.
+    // Это удобно, когда значение не помещается точно в Double.
+    B := E.NewBigInt('-9007199254740993');
+
+    // Строка JS (UnicodeString внутри движка).
+    S := E.NewString('hello');
+
+    // Булево значение; NewBoolean позволяет получить именно false,
+    // а не nil, который в callback-ах означает undefined.
+    Flag := E.NewBoolean(False);
+
+    // Обычный JS-объект и массив; их можно наполнять через Put/DefineDataProperty.
+    O := E.NewObject;
+    O.Put('answer', E.NewNumber(42), False); // False = не бросать в strict-стиле здесь
+    A := E.NewArray;
+    A.Put('0', S, False);
+
+    // Канонический undefined этого движка (не nil и не новый объект).
+    U := E.UndefinedValue;
+
+    // Передаём значения в JS. Если значение нужно хранить между вызовами Evaluate,
+    // его надо защитить через Protect (см. раздел 7).
+    E.SetGlobal('n', N);
+    E.SetGlobal('b', B);
+    E.SetGlobal('flag', Flag);
+    E.SetGlobal('obj', O);
+    E.SetGlobal('arr', A);
+    E.SetGlobal('u', U);
+
+    // Проверяем типы уже на стороне JS.
+    WriteLn(E.Evaluate('typeof n', 'types.js').ToString);      // number
+    WriteLn(E.Evaluate('typeof b', 'types.js').ToString);      // bigint
+    WriteLn(E.Evaluate('flag === false', 'types.js').ToBoolean); // TRUE
+    WriteLn(E.Evaluate('obj.answer', 'types.js').ToNumber);    // 42
+    WriteLn(E.Evaluate('arr[0]', 'types.js').ToString);        // hello
+    WriteLn(E.Evaluate('u === undefined', 'types.js').ToBoolean); // TRUE
+  finally
+    // Все значения принадлежат heap движка и освобождаются здесь.
+    E.Free;
+  end;
+end;
+```
 
 ## 6. API Pascal-объектов
 
@@ -668,6 +838,51 @@ PeakMemory: Int64
   не освобождается и не очищается движком — владелец должен сам определить
   его жизненный цикл до/после detach.
 
+Пример настройки и чтения статистики GC:
+
+```pascal
+var
+  E: TJSEngine;
+  Token: Int64;
+  Freed: Int64;
+begin
+  E := TJSEngine.Create;
+  try
+    // Отключаем автосборку, чтобы явно увидеть эффект ручного CollectGarbage.
+    E.GCAutoEnabled := False;
+    // Порог автосборки влияет только при включённом GCAutoEnabled; значение
+    // условное и подбирается под нагрузку приложения.
+    E.GCThreshold := 4096;
+    E.Evaluate(
+      'var garbage = [];' +
+      'for (var i = 0; i < 1000; i++) garbage.push({i: i});' +
+      'garbage = null;',
+      'gc-stats.js');
+
+    // Храним одно значение от GC: защищённое значение не должно исчезнуть.
+    Token := E.Protect(E.NewString('kept'));
+
+    WriteLn('live before: ', E.GCLiveValueCount,
+      ' envs: ', E.GCLiveEnvCount,
+      ' protected: ', E.GCProtectedCount);
+    Freed := E.CollectGarbage; // возвращает число освобождённых значений
+    WriteLn('freed: ', Freed,
+      ' collections: ', E.GCCollectionCount,
+      ' last collected: ', E.GCLastCollectedCount);
+    WriteLn('live after: ', E.GCLiveValueCount,
+      ' used: ', E.MemoryUsed,
+      ' peak: ', E.PeakMemory);
+
+    // Возвращаем автосборку и снимаем защиту; после Unprotect значение
+    // снова может быть собрано на следующей GC-границе.
+    E.Unprotect(Token);
+    E.GCAutoEnabled := True;
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ## 7.1. Debug-контроль жизни значений
 
 ```pascal
@@ -686,6 +901,306 @@ property DebugValueLifetime: Boolean;
   достижимых детей, поэтому память растёт. Не используйте режим в продакшене.
 - После `Unprotect` значение снова может стать недостижимым; повторная
   попытка использовать старый указатель будет обнаружена.
+
+## 7.2. WeakRef и FinalizationRegistry
+
+`WeakRef` и `FinalizationRegistry` работают в heap-е движка; host не получает
+указателей на внутренние ячейки. GC-поведение наблюдаемо только после
+`CollectGarbage` (или автосборки), поэтому для примеров используется ручная
+сборка.
+
+### WeakRef
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // target удерживается только WeakRef-ом
+    E.Evaluate(
+      'var wrTarget = {id: 7};' +
+      'var wr = new WeakRef(wrTarget);' +
+      'wrTarget = null; 1;', 'weakref.js');
+    E.CollectGarbage;
+    V := E.Evaluate('wr.deref() === undefined;', 'weakref-check');
+    if not V.ToBoolean then
+      raise Exception.Create('WeakRef target was not collected');
+
+    // target удерживается сильной ссылкой kept
+    E.Evaluate(
+      'var kept = {id: 8};' +
+      'var wrKept = new WeakRef(kept); 1;', 'weakref-strong.js');
+    E.CollectGarbage;
+    V := E.Evaluate('wrKept.deref() === kept;', 'weakref-strong-check');
+    if not V.ToBoolean then
+      raise Exception.Create('WeakRef lost a strongly reachable target');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `deref()` возвращает target или `undefined`; target, полученный из
+  `deref()`, дополнительно удерживается до конца текущей idle-границы
+  (KeepDuringJob).
+- Symbols текущим GC не собираются, поэтому WeakRef на symbol остаётся
+  валидным.
+- Не пытайтесь удержать `TJSValue`-target в Pascal-поле без `Protect`: это
+  обычная сильная ссылка хоста, а не WeakRef.
+
+### FinalizationRegistry
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var finHits = 0, finLast = 0;' +
+      'var finReg = new FinalizationRegistry(function(v) {' +
+      '  finHits++; finLast = v;' +
+      '});' +
+      '(function(){ var t = {id: 1}; finReg.register(t, 42); })(); 1;',
+      'finalization.js');
+    E.CollectGarbage; // cleanup callback выполняется после sweep
+    V := E.Evaluate('finHits + ":" + finLast;', 'finalization-check');
+    if V.ToString <> '1:42' then
+      raise Exception.Create('FinalizationRegistry callback failed');
+
+    // unregister до сборки target-а
+    E.Evaluate(
+      'var finToken = {};' +
+      'var finTarget = {};' +
+      'finReg.register(finTarget, 99, finToken);' +
+      'finTarget = null; 1;', 'finalization-unregister.js');
+    V := E.Evaluate('finReg.unregister(finToken);', 'unregister');
+    if not V.ToBoolean then
+      raise Exception.Create('unregister returned false');
+    E.CollectGarbage;
+    V := E.Evaluate('finLast;', 'finalization-unregister-check');
+    if V.NumberValue <> 42 then
+      raise Exception.Create('unregistered target was finalized');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- Cleanup callback получает `heldValue`, `this` равен `undefined`; ошибка
+  callback-а пишется в `LastError` и не останавливает остальные cleanup-задачи.
+- `CollectGarbage` сам по себе не вызывает callback внутри GC: движок
+  выполняет очередь на idle-границе после сборки. Явный
+  `TJSEngine.CollectGarbage` является такой границей.
+- Если target остаётся достижимым, callback не вызывается. `unregister`
+  удаляет все ячейки с тем же token; token должен быть object или
+  незарегистрированным symbol.
+
+## 7.3. SharedArrayBuffer и Atomics
+
+`SharedArrayBuffer` хранит байты в refcounted backing store, который может
+разделяться между движками одного worker runtime. Обычные typed arrays и
+DataView работают как views; `Atomics` выполняет атомарные операции над
+integer views. Поддерживается fixed-length SAB; growable SAB пока нет.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var sab = new SharedArrayBuffer(16);' +
+      'var view = new Int32Array(sab); 1;', 'sab.js');
+
+    V := E.Evaluate(
+      'Atomics.store(view, 0, 41);' +
+      'Atomics.add(view, 0, 1);' +
+      'Atomics.load(view, 0);', 'atomics.js');
+    if V.NumberValue <> 42 then
+      raise Exception.Create('Atomics result mismatch');
+
+    V := E.Evaluate(
+      'var copy = sab.slice(0, 8);' +
+      'copy.byteLength;', 'sab-slice.js');
+    if V.NumberValue <> 8 then
+      raise Exception.Create('SharedArrayBuffer.slice mismatch');
+
+    // waitAsync не блокирует поток; notify разбудит waiter.
+    E.Evaluate(
+      'var waited = null;' +
+      'var wa = Atomics.waitAsync(view, 0, 42, 1000);' +
+      'wa.value.then(function(v){ waited = v; }); 1;', 'wait-async.js');
+    E.Evaluate('Atomics.notify(view, 0, 1); 1;', 'notify.js');
+    V := E.Evaluate('waited;', 'wait-result.js');
+    if V.ToString <> 'ok' then
+      raise Exception.Create('Atomics.waitAsync did not resolve');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `Atomics.wait` — блокирующий вызов. На main/UI-потоке он по умолчанию
+  запрещён (`TypeError`); worker включает `AtomicsWaitAllowed` автоматически.
+  Для main-потока используйте `Atomics.waitAsync`.
+- `Atomics.waitAsync` возвращает `{async, value}`: при `async=false` значение
+  `value` — строка `'not-equal'`/`'timed-out'`, при `async=true` — Promise,
+  который резолвится в `'ok'`/`'timed-out'`. Движок завершает его в
+  `DrainMicrotasks`; host обязан крутить `ProcessDeferred`/`Evaluate`.
+- `Atomics.notify` на не-shared ArrayBuffer возвращает `0`; для shared view
+  будит до `count` waiters (по умолчанию — всех).
+- SAB — shared backing store: structured clone в `TJSWorker` передаёт ссылку
+  на store, а не копию байтов. Передача SAB в transfer list запрещена.
+- `SharedArrayBuffer.slice` создаёт новый SAB-копию. Species/growable-семантика
+  SAB в текущее подмножество не входит.
+
+Управление блокирующим `Atomics.wait` задаётся свойством:
+
+```pascal
+property AtomicsWaitAllowed: Boolean; // default False на main/host-потоке
+```
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var sab = new SharedArrayBuffer(4);' +
+      'var view = new Int32Array(sab);' +
+      'Atomics.store(view, 0, 0); 1;', 'wait-policy.js');
+
+    // На обычном UI/main-потоке оставляем False: Atomics.wait бросит
+    // TypeError, а event loop не будет заблокирован.
+    E.AtomicsWaitAllowed := False;
+    try
+      E.Evaluate('Atomics.wait(view, 0, 1, 10);', 'wait-main.js');
+    except
+      on Ex: EJSThrow do
+        WriteLn('main thread: ', Ex.Value.ToString);
+    end;
+
+    // Только если этот TJSEngine действительно работает на выделенном
+    // worker-потоке, можно разрешить блокирующий wait. TJSWorker включает
+    // это автоматически; ручное включение нужно лишь для собственного
+    // host-потока.
+    E.AtomicsWaitAllowed := True;
+    V := E.Evaluate(
+      'var started = Date.now();' +
+      'var result = Atomics.wait(view, 0, 1, 10);' + // ожидание до timeout
+      'result + ":" + (Date.now() - started >= 0);',
+      'wait-worker.js');
+    WriteLn(V.ToString);
+  finally
+    E.Free;
+  end;
+end;
+```
+
+## 7.4. String.prototype.normalize
+
+`normalize` поддерживает NFC/NFD/NFKC/NFKD (по умолчанию NFC) на
+generated-таблицах Unicode 15.0.0. Hangul обрабатывается алгоритмически.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    V := E.Evaluate(
+      '"e\\u0301".normalize("NFC").charCodeAt(0).toString(16);',
+      'normalize.js');
+    if V.ToString <> 'e9' then
+      raise Exception.Create('NFC mismatch');
+
+    V := E.Evaluate(
+      '"\\u00e9".normalize("NFD").length;', 'normalize-nfd.js');
+    if V.NumberValue <> 2 then
+      raise Exception.Create('NFD mismatch');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- Неверная форма даёт `RangeError`; Symbol в `form`/`this` — `TypeError`.
+- Таблицы сгенерированы скриптом `scripts/gen_unicode_normalize.py`; для
+  Unicode 15.1 их нужно перегенерировать.
+
+## 7.5. Intl (практическое подмножество)
+
+Поддерживаются `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
+`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`; локали —
+`en-US`/`root`, без CLDR. `format`/`compare` — traced bound-функции, поэтому
+их можно сохранять в JS-переменной.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US").format(1234567.89);',
+      'intl-number.js');
+    if V.ToString <> '1,234,567.89' then
+      raise Exception.Create('NumberFormat mismatch');
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US", {style:"percent"}).format(0.42);',
+      'intl-percent.js');
+    if V.ToString <> '42%' then
+      raise Exception.Create('percent mismatch');
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US", {' +
+      '  style:"currency", currency:"USD"}).format(1234.5);',
+      'intl-currency.js');
+    if V.ToString <> '$1,234.50' then
+      raise Exception.Create('currency mismatch');
+
+    V := E.Evaluate(
+      'var d=new Date(Date.UTC(2020,0,2,3,4,5));' +
+      'new Intl.DateTimeFormat("en-US", {' +
+      '  timeZone:"UTC", year:"numeric", month:"numeric", day:"numeric"' +
+      '}).format(d);', 'intl-date.js');
+    if V.ToString <> '1/2/2020' then
+      raise Exception.Create('DateTimeFormat mismatch');
+
+    V := E.Evaluate(
+      'new Intl.Collator("en-US").compare("a", "b") < 0;',
+      'intl-collator.js');
+    if not V.ToBoolean then
+      raise Exception.Create('Collator mismatch');
+
+    V := E.Evaluate(
+      'new Intl.PluralRules("en-US").select(1);', 'intl-plural.js');
+    if V.ToString <> 'one' then
+      raise Exception.Create('PluralRules mismatch');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `NumberFormat` поддерживает decimal/percent/currency, grouping,
+  min/max fraction и integer digits, `formatToParts`/`resolvedOptions`.
+- `DateTimeFormat` поддерживает year/month/day/hour/minute/second,
+  `timeZone:"UTC"`/local и `hour12`.
+- `Collator` поддерживает `sensitivity` base/variant; `PluralRules` —
+  cardinal one/other.
+- Полный CLDR, дополнительные локали, полный набор опций и
+  `RelativeTimeFormat` остаются отдельным расширением.
 
 ## 8. Очередь отложенных вызовов и timers (M13/M13.4/M17)
 
@@ -737,6 +1252,129 @@ property DeferredErrorCount: Int64;
   изменяется. Очередь защищена критической секцией; остальные методы
   `TJSEngine` (`Evaluate`, `ProcessDeferred`, отладчик, события) по-прежнему
   должны вызываться только из потока-владельца движка.
+
+Пример: Promise/queueMicrotask/timer с точки зрения хоста:
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // queueMicrotask и Promise-реакции ставятся в очередь микрозадач движка.
+    // Evaluate сам опустошает микрозадачи перед возвратом, поэтому результат
+    // уже виден без отдельного вызова ProcessDeferred.
+    V := E.Evaluate(
+      'var log = [];' +
+      'queueMicrotask(function(){ log.push("micro"); });' +
+      'Promise.resolve("p").then(function(v){ log.push(v); });' +
+      'log.push("sync");' +
+      'log.join(",")', 'microtasks.js');
+    // Сначала выполнился синхронный JS, затем микрозадачи в порядке очереди.
+    WriteLn(V.ToString); // sync,micro,p
+
+    // Таймеры — это не микрозадачи: callback попадёт в deferred-очередь.
+    // Его нужно выполнить явно через ProcessDeferred.
+    E.Evaluate(
+      'var fired = false;' +
+      'setTimeout(function(){ fired = true; }, 0);',
+      'timer.js');
+    WriteLn(E.Evaluate('fired', 'timer.js').ToBoolean); // FALSE, ещё не прокрутили host loop
+
+    // Передаём "текущее время" явно, чтобы пример был детерминированным.
+    // В реальном приложении передавайте HostClockMs (Unix epoch ms).
+    E.ProcessDeferred(0, False, 1000);
+    WriteLn(E.Evaluate('fired', 'timer.js').ToBoolean); // TRUE
+  finally
+    E.Free;
+  end;
+end;
+```
+
+Пример Pascal API `PostCall`/`PostMessage`/`SetTimeout`/`SetInterval` с
+отменой и статистикой очереди:
+
+```pascal
+type
+  TDeferredHost = class
+  public
+    Engine: TJSEngine;
+    Hits: Integer;
+    function OnDeferred(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+  end;
+
+function TDeferredHost.OnDeferred(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Inc(Hits);
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    WriteLn('deferred arg: ', AArgs.ValueAt(0).ToString);
+  // Возврат канонического undefined, а не nil: nil в callback-е тоже
+  // означает undefined, но UndefinedValue делает намерение явным.
+  Result := Engine.UndefinedValue;
+end;
+
+var
+  E: TJSEngine;
+  Host: TDeferredHost;
+  Args: TJSValueList;
+  CallToken, TimerToken, IntervalToken: Int64;
+  NowMs: Int64;
+begin
+  E := TJSEngine.Create;
+  Host := TDeferredHost.Create;
+  try
+    Host.Engine := E;
+
+    // Регистрируем JS- и host-функции, которые будут вызваны позже.
+    E.Evaluate('function onDeferred(v) { print("js deferred:" + v); }',
+      'deferred.js');
+    E.RegisterFunction('__hostDeferred', @Host.OnDeferred);
+
+    // PostCall: немедленный вызов с произвольным this и списком аргументов.
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(E.NewNumber(1));
+      CallToken := E.PostCall(E.GetGlobal('__hostDeferred'),
+        E.UndefinedValue, Args);
+    finally
+      Args.Free; // запись очереди уже скопировала аргументы
+    end;
+
+    // PostMessage: удобная форма с одним аргументом data.
+    E.PostMessage(E.GetGlobal('__hostDeferred'), E.NewNumber(2));
+
+    // SetTimeout/SetInterval ставят timer-ы; токены нужны для отмены.
+    TimerToken := E.SetTimeout(E.GetGlobal('onDeferred'), 10, nil);
+    IntervalToken := E.SetInterval(E.GetGlobal('onDeferred'), 5, nil);
+
+    // Выполняем готовые записи. Явное NowMs делает пример детерминированным;
+    // в реальном цикле передавайте текущее время хоста. Абсолютный срок
+    // ближайшей записи возвращает NextDeferredDueMs.
+    NowMs := E.NextDeferredDueMs;
+    if NowMs >= 0 then
+      E.ProcessDeferred(0, False, NowMs);
+    WriteLn('queue: ', E.DeferredCount,
+      ' errors: ', E.DeferredErrorCount,
+      ' host hits: ', Host.Hits);
+
+    // Снимаем ещё не выполненные timer/interval по токенам.
+    if not E.ClearDeferred(TimerToken) then
+      WriteLn('timer already fired');
+    if not E.ClearDeferred(IntervalToken) then
+      WriteLn('interval already fired');
+
+    // После ClearDeferred очередь пуста; DeferredCount не включает
+    // выполненные/отменённые записи.
+    WriteLn('queue after clear: ', E.DeferredCount);
+  finally
+    Host.Free;
+    E.Free;
+  end;
+end;
+```
 
 Схема host event loop (время хоста в мс Unix epoch передаётся явно):
 
@@ -793,6 +1431,57 @@ procedure ResetCancel;
 - `ProcessDeferred` проверяет бюджет для каждого callback и не оставляет
   очередь в некорректном состоянии при отмене.
 
+Пример:
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Ограничиваем число VM-инструкций для одного top-level запуска.
+    // 0 означает "без лимита".
+    E.StepLimit := 1000;
+    WriteLn('eval budget alias: ', E.EvalBudget); // EvalBudget читает/пишет StepLimit
+    try
+      // Бесконечный цикл остановится на ближайшем safe point VM.
+      E.Evaluate('while (true) {}', 'budget.js');
+    except
+      on Ex: EJSBudgetExceeded do
+        // JS catch это не перехватит; исключение приходит хосту.
+        WriteLn('budget: ', Ex.Message);
+    end;
+
+    // Лимит по wall-clock времени (миллисекунды). Полезен для UI-сценариев,
+    // но не заменяет worker-поток: поток всё равно занят до срабатывания лимита.
+    E.StepLimit := 0;
+    E.TimeLimitMs := 10;
+    try
+      E.Evaluate('while (true) {}', 'time-budget.js');
+    except
+      on Ex: EJSBudgetExceeded do
+        WriteLn('time budget hit');
+    end;
+
+    // Асинхронная отмена: флаг можно выставить из другого потока.
+    // После отмены обязательно сбросьте флаг перед следующим запуском.
+    E.TimeLimitMs := 0;
+    E.RequestCancel;
+    WriteLn('cancelled flag: ', E.ExecutionCancelled); // True до ResetCancel
+    try
+      E.Evaluate('1 + 1', 'cancel.js'); // проверка сработает на safe point
+    except
+      on Ex: EJSBudgetExceeded do
+        WriteLn('cancelled');
+    end;
+    E.ResetCancel;
+    WriteLn(E.Evaluate('2 + 2', 'after-cancel.js').ToNumber); // 4
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ### 8.1.1. Лимит памяти
 
 ```pascal
@@ -814,6 +1503,43 @@ property PeakMemory: Int64;   // пик учтённого потреблени�
   рекомендуется `MemoryLimit := 0` или увеличить лимит, затем `CollectGarbage`
   и `Evaluate` снова.
 - Лимит per-engine; несколько `TJSEngine` не делят счётчик.
+
+Пример:
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Жёстко ограничиваем approximate JS-heap.
+    // 1 МБ достаточно для небольшого скрипта, но быстро исчерпывается массивом.
+    E.MemoryLimit := 1024 * 1024;
+
+    try
+      E.Evaluate(
+        'var a = [];' +
+        'while (true) { a.push(new Array(1000).fill("x")); }',
+        'oom.js');
+    except
+      on Ex: EJSMemoryLimitExceeded do
+      begin
+        // Снимаем лимит и собираем мусор, чтобы движок остался пригодным
+        // для диагностики и следующих запусков.
+        E.MemoryLimit := 0;
+        WriteLn('memory limit hit: ', Ex.Message);
+        WriteLn('peak used: ', E.PeakMemory);
+        E.CollectGarbage;
+      end;
+    end;
+
+    // Движок работает после recover: лимит снят, мусор собран.
+    WriteLn(E.Evaluate('1 + 1', 'after-oom.js').ToNumber); // 2
+  finally
+    E.Free;
+  end;
+end;
+```
 
 ## 8.2. Хост-события → JavaScript
 
@@ -838,6 +1564,77 @@ property EventHandlerCount: Integer;
   применяется ко всему `EmitEvent`.
 - `UnregisterEventHandler`/`ClearEventHandlers` влияют на последующие emit;
   уже начатый emit использует зафиксированный набор подписчиков.
+
+Пример:
+
+```pascal
+var
+  E: TJSEngine;
+  Token: Int64;
+  Args: TJSValueList;
+begin
+  E := TJSEngine.Create;
+  try
+    // Регистрируем JS-обработчик. JS-код подписывается на событие "tick".
+    // Обработчик получает аргументы EmitEvent в том же порядке.
+    E.Evaluate(
+      'var ticks = [];' +
+      'function onTick(value) { ticks.push(value); }',
+      'events.js');
+
+    // Передаём саму JS-функцию как callback. Callback становится GC-корнем,
+    // пока не будет снят UnregisterEventHandler/ClearEventHandlers.
+    Token := E.RegisterEventHandler('tick', E.GetGlobal('onTick'));
+
+    // Готовим список аргументов для одного emit. TJSValueList владеет хост,
+    // но значения внутри должны относиться к этому же движку.
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(E.NewNumber(1));
+      // EmitEvent вызывает подписчиков синхронно, в потоке владельца движка.
+      // Возвращает число фактически вызванных обработчиков.
+      WriteLn(E.EmitEvent('tick', Args)); // 1
+    finally
+      Args.Free; // список аргументов больше не нужен после EmitEvent
+    end;
+
+    // Можно emit-ить без аргументов.
+    E.Evaluate('function onTick0() { ticks.push(0); }', 'events.js');
+    E.RegisterEventHandler('tick', E.GetGlobal('onTick0'));
+    WriteLn(E.EmitEvent('tick')); // 2 обработчика
+
+    // Снимаем конкретный обработчик по токену.
+    if not E.UnregisterEventHandler(Token) then
+      raise Exception.Create('handler was not registered');
+
+    // Теперь первый обработчик не вызывается, остаётся только onTick0.
+    WriteLn(E.EmitEvent('tick')); // 1
+    WriteLn(E.Evaluate('ticks.join(",")', 'events.js').ToString); // 1,0,0,0
+
+    // Полная очистка всех подписок (например, при закрытии документа).
+    E.ClearEventHandlers;
+    WriteLn(E.EventHandlerCount); // 0
+  finally
+    E.Free;
+  end;
+end;
+```
+
+### 8.2.1. Необработанные rejection-ы Promise
+
+```pascal
+type
+  TJSUnhandledRejectionEvent = procedure(AEngine: TJSEngine;
+    const AReason: TJSValue) of object;
+
+property OnUnhandledRejection: TJSUnhandledRejectionEvent;
+property UnhandledRejectionCount: Int64; // read-only, накопительный счётчик
+```
+
+Движок сообщает о rejected Promise, у которого нет обработчика, после drain
+микрозадач. `AReason` — заимствованное значение: оно валидно только во время
+callback-а; для хранения используйте `Protect`. Полный пример с обработчиком —
+§12.5.
 
 ## 8.3. Интеграция с приложением
 
@@ -1213,13 +2010,11 @@ E.ResetCancel;
 - Если `Evaluate` идёт в UI-потоке, кнопка Cancel в этом же потоке не успеет
   обработаться. Для интерактивной отмены запускайте скрипт в worker-потоке с
   отдельным `TJSEngine`, а UI-поток выставляет флаг/вызывает `RequestCancel`.
-- Для обмена UI ↔ worker используйте `PostCall`/`PostMessage`: callback,
-  `this` и аргументы должны быть созданы и защищены `Protect` в потоке
-  движка; очередь защищена критической секцией. Остальные методы движка из
-  worker-потока не вызывайте.
-- Результаты, которые worker должен вернуть в UI, не передавайте как
-  `TJSValue` между разными движками. Сериализуйте их в строку/число/структуру
-  хоста или создайте значения в целевом движке заново.
+- Для обмена UI ↔ worker используйте `TJSWorker`/`TJSWorkerManager`
+  (см. §8.4): structured clone и transfer выполняются на границе worker-а.
+  `PostCall`/`PostMessage` остаются для маршалинга в один и тот же engine.
+- Не передавайте `TJSValue` между разными движками напрямую; worker API
+  клонирует/переносит значения в целевой heap.
 
 ### 8.3.7. Protect и диагностика GC
 
@@ -1387,8 +2182,8 @@ host-функций.
 - [ ] Отладчик выключен в production; `DebugValueLifetime` только в debug.
 - [ ] При закрытии документа: cancel → снять события → отменить таймеры →
   detach wrappers → unprotect → освободить engine/objects.
-- [ ] Для длинных операций/поиска используется отдельный worker-движок и
-  сериализованный обмен, а не прямой вызов одного `TJSEngine` из двух потоков.
+- [ ] Для длинных операций/поиска используется `TJSWorker` (§8.4) и
+  structured clone, а не прямой вызов одного `TJSEngine` из двух потоков.
 
 ### 8.3.13. Проверка живого host-wrapper-а
 
@@ -1428,7 +2223,9 @@ wrapper `TJSHostObject`, ссылающийся на этот Pascal-объек�
 - `Protect`/`Unprotect` — удержание конкретного `TJSValue` от GC;
 - `DetachObject` — отвязывание Pascal-объекта от wrapper-а;
 - `DebugValueLifetime` — диагностический карантин;
-- `WeakRef`/`FinalizationRegistry` — их в движке нет и они не эмулируются.
+- `WeakRef`/`FinalizationRegistry` — это JS-механизмы слабых ссылок и
+  post-GC cleanup; `HasLiveWrapperForObject` не создаёт weak-ссылку и не
+  регистрирует finalizer.
 
 #### Полный пример: реестр документов
 
@@ -1682,6 +2479,269 @@ end;
 - Метод не запускает GC и не меняет `MemoryUsed`; его можно вызывать между
   `Evaluate`, в host-callback-ах и при обработке `ProcessDeferred`.
 
+## 8.4. Worker runtime (F12)
+
+Модуль `jsworker` добавляет host-driven worker runtime: каждый
+`TJSWorker` владеет отдельным `TJSEngine` на собственном потоке. Значения
+между heap-ами передаются только через structured clone; `TJSValue` из
+чужого движка использовать нельзя. На Unix программе нужен `cthreads`.
+
+### 8.4.1. Request/response
+
+Worker-скрипт:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'ping') {
+    postMessage({type: 'pong', value: e.data.value * 2});
+  }
+};
+```
+
+Host-класс и цикл опроса:
+
+```pascal
+uses
+  {$IFDEF UNIX}cthreads,{$ENDIF}
+  SysUtils, Classes, jscore, jsengine, jsworker;
+
+type
+  TWorkerHost = class
+  public
+    Engine: TJSEngine;
+    Worker: TJSWorker;
+    Replied: Boolean;
+    Reply: UnicodeString;
+    procedure OnMessage(AWorker: TJSWorker; const AData: TJSValue);
+    procedure OnError(AWorker: TJSWorker; const AMessage: UnicodeString);
+  end;
+
+procedure TWorkerHost.OnMessage(AWorker: TJSWorker;
+  const AData: TJSValue);
+var
+  Obj: TJSObject;
+begin
+  if not AData.IsObject then
+    Exit;
+  Obj := TJSObject(AData);
+  if Obj.Get('type').ToString = 'pong' then
+  begin
+    Replied := True;
+    Reply := Engine.StringifyJSON(AData);
+  end;
+end;
+
+procedure TWorkerHost.OnError(AWorker: TJSWorker;
+  const AMessage: UnicodeString);
+begin
+  Replied := True;
+  Reply := 'ERROR: ' + UnicodeString(AMessage);
+end;
+
+var
+  E: TJSEngine;
+  H: TWorkerHost;
+  Deadline: QWord;
+begin
+  E := TJSEngine.Create;
+  H := TWorkerHost.Create;
+  try
+    H.Engine := E;
+    H.Worker := TJSWorker.Create(
+      'onmessage=function(e){' +
+      '  if(e.data.type==="ping")' +
+      '    postMessage({type:"pong",value:e.data.value*2});' +
+      '};', 'ping-worker');
+    H.Worker.StepLimit := 5_000_000;
+    H.Worker.OnMessage := @H.OnMessage;
+    H.Worker.OnError := @H.OnError;
+    H.Worker.Start;
+
+    H.Worker.PostMessage(E.Evaluate(
+      '({type:"ping", value:21})', 'ping-message'));
+
+    Deadline := GetTickCount64 + 5000;
+    while (not H.Replied) and (GetTickCount64 < Deadline) do
+    begin
+      H.Worker.Poll(E);
+      Sleep(1);
+    end;
+    if not H.Replied then
+      raise Exception.Create('worker timeout');
+    // Reply: {"type":"pong","value":42}
+    WriteLn(H.Reply);
+
+    H.Worker.Terminate;
+    H.Worker.WaitFor;
+    H.Worker.Poll(E); // забрать оставшиеся события
+  finally
+    H.Worker.Free;
+    H.Free;
+    E.Free;
+  end;
+end;
+```
+
+- `Start` запускает поток, `Terminate` просит worker завершиться, `WaitFor`
+  ждёт завершения. Для скрипта без `close`/`Terminate` worker остаётся в
+  host-driven event loop.
+- `OnMessage` вызывается из `Poll` в main-потоке; `AData` уже находится в
+  heap-е `E` и защищён движком на время callback-а. Для хранения после
+  callback-а используйте `E.Protect(AData)`.
+- `onmessage` вызывается с объектом `{data: value}`. `self` — alias
+  глобального объекта worker-а.
+
+### 8.4.2. ArrayBuffer transfer
+
+Worker-скрипт:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'bytes') {
+    var u = new Uint8Array(e.data.buf);
+    postMessage({type: 'sum', value: u[0] + u[1] + u[2] + u[3]});
+  }
+};
+```
+
+Host:
+
+```pascal
+var
+  Buf, Msg: TJSValue;
+  Transfer: TJSValueList;
+begin
+  E.Evaluate(
+    'var xfer = new ArrayBuffer(4);' +
+    'new Uint8Array(xfer).set([1,2,3,4]); 1;', 'xfer');
+  Buf := E.GetGlobal('xfer'); // используется сразу, без GC между вызовами
+  Msg := E.Evaluate('({type:"bytes", buf:xfer})', 'bytes-message');
+
+  Transfer := TJSValueList.Create;
+  try
+    Transfer.AddValue(Buf);
+    H.Worker.PostMessage(Msg, Transfer);
+  finally
+    Transfer.Free;
+  end;
+
+  if not E.Evaluate('xfer.detached', 'xfer-detached').ToBoolean then
+    raise Exception.Create('source ArrayBuffer was not detached');
+end;
+```
+
+- Transfer-list принимает только `TJSArrayBuffer`; duplicate, detached или
+  не-ArrayBuffer дают `DataCloneError`.
+- После успешной отправки источник detached-ится. Если structured clone
+  завершился ошибкой, detachment не выполняется.
+- Typed arrays и DataView клонируются вместе со своим ArrayBuffer; общий
+  buffer сохраняет identity внутри одного сообщения.
+
+### 8.4.3. Несколько workers через manager
+
+```pascal
+type
+  TSquareHost = class
+  public
+    Count, Sum: Integer;
+    procedure OnMessage(AWorker: TJSWorker; const AData: TJSValue);
+  end;
+
+procedure TSquareHost.OnMessage(AWorker: TJSWorker;
+  const AData: TJSValue);
+begin
+  if AData.IsNumber then
+  begin
+    Inc(Count);
+    Sum := Sum + Trunc(AData.NumberValue);
+  end;
+end;
+
+var
+  M: TJSWorkerManager;
+  Workers: array[0..3] of TJSWorker;
+  Square: TSquareHost;
+  Deadline: QWord;
+  I: Integer;
+begin
+  M := TJSWorkerManager.Create;
+  Square := TSquareHost.Create;
+  try
+    for I := 0 to High(Workers) do
+    begin
+      Workers[I] := M.Add(
+        'onmessage=function(e){postMessage(e.data*e.data)};',
+        'square-' + IntToStr(I));
+      Workers[I].OnMessage := @Square.OnMessage;
+    end;
+    M.StartAll;
+    for I := 0 to High(Workers) do
+      Workers[I].PostMessage(E.NewNumber(I + 1));
+
+    Deadline := GetTickCount64 + 5000;
+    while (Square.Count < Length(Workers)) and
+      (GetTickCount64 < Deadline) do
+    begin
+      M.Poll(E);
+      Sleep(1);
+    end;
+    if Square.Count <> Length(Workers) then
+      raise Exception.Create('manager timeout');
+    // 1 + 4 + 9 + 16 = 30
+    if Square.Sum <> 30 then
+      raise Exception.Create('unexpected manager result');
+
+    M.TerminateAll;
+    M.WaitForAll;
+    M.Poll(E);
+  finally
+    Square.Free;
+    M.Free;
+  end;
+end;
+```
+
+`TJSWorkerManager` — per-host список worker-ов: `Add`, `StartAll`, `Poll`,
+`TerminateAll`, `WaitForAll`. `Poll` manager-а вызывает `Poll` всех worker-ов.
+
+### 8.4.4. Ошибки, timers и завершение
+
+Worker-скрипт:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'throw')
+    throw new Error('worker boom');
+  if (e.data.type === 'timer')
+    setTimeout(function () {
+      postMessage({type: 'timer', value: 1});
+    }, 10);
+};
+```
+
+- Ошибка `onmessage` приходит в `OnError`/`LastError`, но worker продолжает
+  event loop.
+- Ошибка начального `Evaluate` переводит worker в `jwsFailed` и завершает
+  поток; `Poll` доставляет `OnError` после `WaitFor`.
+- `setTimeout`/`setInterval` внутри worker-а обслуживаются его
+  `ProcessDeferred`; host по-прежнему обязан вызывать `Worker.Poll`/
+  `Manager.Poll`.
+- `Terminate` не прерывает уже выполняющийся JS: задавайте
+  `StepLimit`/`TimeLimitMs`/`MemoryLimit` до `Start`.
+- `close()` из JS worker-а завершает его event loop; после этого `WaitFor` и
+  `Poll` забирают оставшиеся сообщения.
+
+### 8.4.5. Правила structured clone
+
+Поддерживаются primitives, BigInt, обычные объекты, Array, Map, Set, Date,
+RegExp, Error, ArrayBuffer, DataView и typed arrays, включая циклы и общие
+ArrayBuffer-узлы. Функции, Symbol, boxed primitives, WeakMap/WeakSet, WeakRef/
+FinalizationRegistry, Promise и Proxy дают `DataCloneError`.
+
+Ограничения: нет браузерного `Worker` global/`importScripts`, вложенных
+worker-ов и отдельного сетевого/fetch API; файловый I/O внутри worker-а
+синхронный; worker event loop не заменяет host event loop.
+
 ## 9. Отладчик (M14/M57)
 
 Отладчик встроен в `TJSEngine`; режим выключен по умолчанию. Включение:
@@ -1707,6 +2767,12 @@ property DebugPauseReason: TJSDebugPauseReason;
 property DebugCurrentException: TJSValue;
 property DebugReturnValue: TJSValue;
 property OnDebugPause: TJSDebugEvent;
+
+function SetBreakpointEx(const ASourceName: UnicodeString; ALine: Integer;
+  const ACondition: UnicodeString; AIgnoreCount: Integer;
+  ATemporary: Boolean): Integer;
+function DebugBreakpointCount: Integer;
+function DebugBreakpointHitCount(AId: Integer): Int64;
 ```
 
 `OnDebugPause` вызывается синхронно из VM с причиной `dprBreakpoint`,
@@ -1764,6 +2830,83 @@ E.ClearBreakpoint(Id);
 E.ClearAllBreakpoints;
 E.SetFunctionBreakpoint('foo');
 E.DebugPause;
+```
+
+Расширенный пример: conditional/temporary breakpoint, счётчики попаданий,
+остановка на throw/call/return и пошаговое управление:
+
+```pascal
+var
+  E: TJSEngine;
+  Id: Integer;
+begin
+  E := TJSEngine.Create;
+  try
+    E.DebugEnabled := True; // отладчик выключен по умолчанию
+    E.OnDebugPause := @App.HandlePause; // хост обязан продолжить/шагнуть
+
+    // One-shot breakpoint: после двух пропусков остановиться только при i > 0.
+    // Temporary=True снимает breakpoint автоматически после первого попадания.
+    Id := E.SetBreakpointEx('app.js', 10, 'i > 0', 2, True);
+
+    // First-chance throw и вход/выход функций; в OnDebugPause причины
+    // приходят как dprThrow/dprException/dprCall/dprReturn.
+    E.DebugBreakOnException := True;
+    E.DebugBreakOnUncaughtException := True;
+    E.DebugBreakOnCall := True;
+    E.DebugBreakOnReturn := True;
+
+    try
+      E.Evaluate(
+        'function step(n) { return n > 0 ? step(n - 1) : 0; }' +
+        'for (var i = 0; i < 3; i++) step(i);',
+        'app.js');
+    except
+      on Ex: EJSThrow do
+        WriteLn('script failed: ', Ex.Message);
+    end;
+
+    // В обработчике паузы можно вызвать DebugStepInto/DebugStepOver/
+    // DebugStepOut/DebugRunToLine; здесь показан только счётчик.
+    WriteLn('breakpoints: ', E.DebugBreakpointCount);
+    WriteLn('hits of Id: ', E.DebugBreakpointHitCount(Id));
+
+    E.ClearAllBreakpoints;
+    E.DebugBreakOnException := False;
+    E.DebugBreakOnUncaughtException := False;
+    E.DebugBreakOnCall := False;
+    E.DebugBreakOnReturn := False;
+  finally
+    E.Free;
+  end;
+end;
+```
+
+Шаговый обработчик паузы (вызывается синхронно из VM):
+
+```pascal
+procedure TApp.HandlePause(AEngine: TJSEngine;
+  AReason: TJSDebugPauseReason);
+begin
+  case AReason of
+    dprBreakpoint:
+      // Шаг с заходом в вызываемую функцию.
+      AEngine.DebugStepInto;
+    dprPause:
+      // Шаг через текущую строку; вложенные вызовы не останавливают.
+      AEngine.DebugStepOver;
+    dprException:
+      // Выход из текущего кадра после uncaught-исключения.
+      AEngine.DebugStepOut;
+    dprCall:
+      // Выполнить до конкретной строки того же SourceName.
+      AEngine.DebugRunToLine(42);
+  else
+    // Продолжить без остановки; обязательно вызвать один из Continue/Step,
+    // иначе пауза будет автоматически завершена как DebugContinue.
+    AEngine.DebugContinue;
+  end;
+end;
 ```
 
 - Source/line сравниваются по `SourceName`, переданному в `Evaluate`.
@@ -1882,7 +3025,7 @@ fs.stat('b.txt', function (err, st) {});
 
 Операция выполняется сразу, но callback ставится в per-engine deferred-очередь
 и вызывается только из `ProcessDeferred`. Это async API по контракту, но не
-параллельный I/O: настоящий worker I/O пока не реализован.
+параллельный I/O: F12 worker runtime не делает `fs` асинхронным.
 
 Ограничения текущей версии: текст UTF-8 без бинарного API; на Windows
 symlink-проверка не реализована. Глобальных `require`, `process` или
@@ -1943,5 +3086,921 @@ symlink-проверка не реализована. Глобальных `requ
   catchable `RangeError: regular expression too complex` вместо stack
   overflow. Полная explicit-stack переработка для 10^6 code units и тяжёлых
   generated property-тестов Test262 — отдельный spike (§24.5).
-- `String.prototype.normalize`, `Intl`, `WeakRef`/
-  `FinalizationRegistry` и worker-потоки остаются вне текущего подмножества.
+- Браузерный `Worker` global/`importScripts`, growable `SharedArrayBuffer`
+  и полный CLDR/Intl остаются вне текущего подмножества.
+
+## 12. Подробные примеры реализованных возможностей JavaScript
+
+Раздел закрывает пробелы между списком «Поддерживаемый JavaScript» в начале
+руководства и уже приведёнными примерами host API. В блоках `js` ниже `JS` — это
+текст скрипта (`UnicodeString`), который реальный хост выполняет как
+`V := E.Evaluate(JS, 'name.js')`; completion value последнего выражения
+доступен в `V`. `print` — host-расширение из раздела 4, поэтому его можно
+использовать в этих скриптах. Микрозадачи `Promise`/`queueMicrotask` движок
+опустошает сам в конце `Evaluate`; таймеры и внешние Promise по-прежнему
+требуют host event loop (`ProcessDeferred`, раздел 8). Для WeakRef,
+FinalizationRegistry, SharedArrayBuffer/Atomics, `normalize`, `Intl`,
+worker-ов, FS, JSON helpers, GC и отладчика сохраняются подробные примеры из
+разделов 2, 7.2–7.5, 8, 9 и 10.
+
+### 12.1. Базовый синтаксис ES2015+: области, destructuring, spread, стрелки, шаблоны, числа, hashbang
+
+`JS` выполняется как `V := E.Evaluate(JS, 'es6-syntax.js');`.
+
+```js
+// `let`/`const` живут в блочной области; обращение до инициализации даёт TDZ
+// ReferenceError, а запись в const — TypeError. Оба перехватываются JS catch.
+let outer = 1;
+{
+  try { print(early); } catch (e) { print(e.name); } // ReferenceError
+  let early = 2;
+  const fixed = 3;
+  try { fixed = 4; } catch (e) { print(e.name); } // TypeError
+  print(outer + ':' + early + ':' + fixed); // 1:2:3
+}
+print(outer); // 1: блочное `let` не перекрывает внешнее за пределами блока
+
+// `for (let ...)` создаёт binding на итерацию, поэтому замыкания видят 0,1,2.
+var closures = [];
+for (let i = 0; i < 3; i++) closures.push(function () { return i; });
+print(closures.map(function (f) { return f(); }).join(',')); // 0,1,2
+
+// Destructuring: массивы, объекты, вложенные pattern-ы, rest и значения по
+// умолчанию; присваивание и параметры catch используют тот же механизм.
+let [first, second = 2, ...tail] = [1, undefined, 3, 4];
+let { a, b: { c = 9 } = {}, ...other } = { a: 1, b: {}, x: 2, y: 3 };
+print(first + ':' + second + ':' + tail.join(',')); // 1:2:3,4
+print(a + ':' + c + ':' + Object.keys(other).join(',')); // 1:9:x,y
+var pair = [0, 0];
+[pair[0], pair[1]] = [8, 9]; // assignment target может быть выражением
+try {
+  throw { code: 7, info: [8, 9] };
+} catch ({ code, info: [left, right] }) {
+  print('catch:' + code + ':' + left + ':' + right);
+}
+
+// Default/rest/pattern-параметры: `length` функции считается до первого
+// параметра со значением по умолчанию и не включает rest.
+function join(head, sep = ':', ...rest) {
+  return head + sep + rest.join(sep) + ':' + join.length;
+}
+print(join(1, '-', 2, 3)); // 1-2-3:1
+function pattern({ a: pa, b = 3 }, [c, ...d]) {
+  return pa + ':' + b + ':' + c + ':' + d.join(',');
+}
+print(pattern({ a: 4 }, [5, 6, 7])); // 4:3:5:6,7
+
+// Spread: массив в массив/вызов/construct и объект в объект. Construct-spread
+// работает с тем же синтаксисом, что и обычный `new`.
+var combined = [0, ...pair, 3];
+var literalCopy = { head: 1, ...{ mid: 2 }, tail: 3 };
+function three(x, y, z) { return x + ':' + y + ':' + z; }
+function Box(x, y) { this.sum = x + y; }
+print(combined.join(',')); // 0,8,9,3
+print(Object.keys(literalCopy).join(',')); // head,mid,tail
+print(three(...[1, 2, 3])); // 1:2:3
+print(new Box(...[4, 5]).sum); // 9
+
+// Стрелочные функции лексически захватывают `this`/`arguments`, не имеют
+// `prototype` и не пригодны как construct.
+var makeAdder = base => x => base + x;
+var holder = {
+  x: 3,
+  read: function () { var inner = () => this.x; return inner(); }
+};
+print(makeAdder(10)(5), holder.read()); // 15 3
+try { new (() => 1)(); } catch (e) { print(e.name); } // TypeError
+
+// Shorthand, method, computed key, computed get/set: ключ вычисляется в
+// момент создания литерала, а method-синтаксис не является конструктором.
+var key = 'dyn', accKey = 'acc';
+var obj = {
+  first,
+  m() { return this.first; },
+  [key]: 5,
+  get [accKey]() { return this.saved; },
+  set [accKey](v) { this.saved = v; }
+};
+obj[accKey] = 7;
+print(obj.m(), obj[key], obj[accKey]); // 1 5 7
+
+// Шаблоны: подстановки, вложенные шаблоны и tagged template с `strings.raw`
+// (raw хранит исходные escape-последовательности без интерпретации).
+var who = 'Corvus';
+print(`hi ${who} ${1 + 2}`); // hi Corvus 3
+print(`outer ${`inner ${who}`} end`);
+var tag = function (strings, value) {
+  return strings.raw[0] + '|' + value;
+};
+print(tag`a\nb${7}`); // a\nb|7
+
+// Двоичные/восьмеричные литералы, **/**= и разделители разрядов.
+var power = 2;
+power **= 3;
+print(0b1010, 0o17, 2 ** 3 ** 2, (2 ** 3) ** 2, 2 ** -1, power, 1_000_000);
+```
+
+Hashbang — отдельный случай: он допустим только самой первой строкой исходника
+и обрабатывается лексером до обычного разбора.
+
+```js
+#!/usr/bin/env corvus
+// Первая строка выше — комментарий для CLI, движок её пропускает.
+print('hashbang ok');
+```
+
+### 12.2. Классы, private brand, static blocks и ES5 primitive wrappers
+
+`JS` выполняется как `V := E.Evaluate(JS, 'classes-es5.js');`.
+
+```js
+// Базовый класс: конструктор, accessor-ы, обычный и static метод.
+class Base {
+  constructor(x) { this.x = x; }
+  get value() { return this.x; }
+  set value(v) { this.x = v; }
+  m() { return 'Base'; }
+  static tag() { return 'B'; }
+}
+
+// Производный класс: super в конструкторе/методе/static-методе, поля
+// экземпляра и static-поля, private #name с brand-check, computed-имя,
+// static block и private static-поле.
+var methodName = 'm2';
+class Child extends Base {
+  #secret = 3;
+  static #s = 5;
+  field = this.value + 1;      // после super(x) this.value уже доступен
+  static sfield = 10;
+  static { this.ready = this.sfield + 1; }
+  constructor(x) { super(x); this.#secret += x; }
+  [methodName]() { return this.m() + ':' + this.#secret; }
+  static tag() { return super.tag() + 'C'; }
+  static get secret() { return this.#s; }
+  hasSecret(o) { return #secret in o; }
+  readSecret(o) { return o.#secret; }
+}
+
+var child = new Child(4);
+print(child.x, child.value, child.field); // 4 4 5
+print(child[methodName](), Child.tag(), Child.ready, Child.secret); // Base:7 BC 11 5
+print(child instanceof Base, Object.getPrototypeOf(Child) === Base);
+print(child.hasSecret(child), child.hasSecret({})); // true false
+try { child.readSecret({}); } catch (e) { print(e.name); } // TypeError: brand
+print(Object.keys(child).join(',')); // x,field — private storage не виден
+
+// Computed get/set в классе имеют тот же протокол, что и в объектном литерале.
+var propKey = 'label';
+class Named {
+  get [propKey]() { return this.stored; }
+  set [propKey](v) { this.stored = v; }
+}
+var named = new Named();
+named[propKey] = 'ok';
+print(named[propKey]); // ok
+
+// ES5 wrappers: `new String/Number/Boolean` создают объекты, вызов без `new`
+// даёт примитив, `Object(primitive)` делает ToObject. В non-strict функции
+// примитивный `this` боксится, в strict — остаётся примитивом.
+var s = new String('ab'), n = new Number(5), b = new Boolean(false);
+print(typeof s, s instanceof String, s.length, s[0], Object.keys(s).join(','));
+print(n.valueOf(), b.valueOf(), typeof String(5), typeof Number('5'));
+print(Object('xy').length, Object(7).valueOf(), Object(false).valueOf());
+function looseThis() { return typeof this; }
+function strictThis() { 'use strict'; return typeof this; }
+print(looseThis.call(5), strictThis.call(5)); // object number
+print(Object.prototype.toString.call(s), Object.prototype.toString.call(Math));
+
+// ES5-нюансы-generic: ToUint32 для `length`, `apply(array-like)` и `split(limit)`,
+// точные toFixed/toPrecision, сортировка hole-ов и валидация Date.parse.
+var arrayLike = { length: -1 };
+print(Array.prototype.push.call(arrayLike, 'x'), arrayLike.length,
+  arrayLike[4294967295]); // 4294967296 4294967296 x
+function add(a, c) { return a + c; }
+print(add.apply(null, { length: 2, 0: 3, 1: 4 })); // 7
+print('a,b,c'.split(',', 2.9).join('|')); // a|b
+print((1.005).toFixed(2), (1e-7).toPrecision(3)); // 1.00 1.00e-7
+var sorted = [undefined, 3, , 1];
+sorted.sort();
+print(sorted[0], sorted[1], sorted.hasOwnProperty(3)); // 1 3 false
+print(isNaN(Date.parse('2016-13-01'))); // true
+```
+
+### 12.3. Symbol, iterator/`for...of`, генераторы, well-known символы и `Symbol.species`
+
+`JS` выполняется как `V := E.Evaluate(JS, 'iterators-generators.js');`.
+
+```js
+// Symbol имеет identity, `Symbol.for` использует per-heap реестр.
+var tag = Symbol('tag'), shared = Symbol.for('shared');
+print(String(tag), tag === Symbol('tag'), shared === Symbol.for('shared'),
+  Symbol.keyFor(shared)); // Symbol(tag) false shared true shared
+var withSymbol = {};
+withSymbol[tag] = 1;
+print(Object.getOwnPropertySymbols(withSymbol)[0] === tag);
+
+// Итератор: `for...of` вызывает next(), а при break/return — return().
+var closed = false;
+var iterable = {
+  [Symbol.iterator]: function () {
+    var i = 0;
+    return {
+      next: function () {
+        return i < 3 ? { value: i++, done: false } : { done: true };
+      },
+      return: function () { closed = true; return { done: true }; }
+    };
+  }
+};
+for (var value of iterable) {
+  if (value === 1) break;
+  print('of:' + value);
+}
+print('closed:' + closed); // true
+
+// Well-known символы меняют протоколы встроенных операций: приведение,
+// toStringTag, instanceof, concat, with, dispatch строковых методов.
+var primitive = {
+  [Symbol.toPrimitive]: function (hint) { return hint === 'string' ? 'S' : 7; }
+};
+var tagged = { [Symbol.toStringTag]: 'Custom' };
+function Marker() {}
+Marker[Symbol.hasInstance] = function (v) { return v === 42; };
+var spreadable = {
+  0: 'a', 1: 'b', length: 2,
+  [Symbol.isConcatSpreadable]: true
+};
+var matcher = {
+  [Symbol.match]: function (str) { return 'M:' + str; },
+  [Symbol.replace]: function (str, repl) { return repl + ':' + str; },
+  [Symbol.search]: function (str) { return str.length; },
+  [Symbol.split]: function (str) { return ['L', str]; },
+  [Symbol.matchAll]: function (str) { return 'MA:' + str; }
+};
+print(String(primitive), +primitive); // S 7
+print(Object.prototype.toString.call(tagged), 42 instanceof Marker);
+print([0].concat(spreadable).join(',')); // 0,a,b
+print('abc'.match(matcher), 'abc'.search(matcher),
+  'abc'.split(matcher).join('|'), 'abc'.replace(matcher, 'X'),
+  'abc'.matchAll(matcher)); // M:abc 3 L|abc X:abc MA:abc
+var x = 10, scope = { x: 1, [Symbol.unscopables]: { x: true } };
+with (scope) { print(x); } // 10: unscopables скрывает x из with
+```
+
+Генераторы и их протокол: `next(value)` передаёт значение в `yield`,
+`return(value)`/`throw(value)` завершают или пробрасываются в генератор,
+`yield*` делегирует iterable и возвращает его `return value`.
+
+```js
+function* basic() {
+  var got = yield 1;
+  yield 2;
+  return 'done:' + got;
+}
+var it = basic();
+print(JSON.stringify(it.next()), JSON.stringify(it.next(10)),
+  JSON.stringify(it.next())); // {"value":1,...} {"value":2,...} {"value":"done:10",...}
+
+function* inner() { yield 'a'; return 'inner'; }
+function* outer() {
+  var result = yield* inner();   // вернёт return value делегированного генератора
+  yield result;
+  yield* [1, 2];                  // delegation работает и с обычным iterable
+}
+print([...outer()].join(',')); // a,inner,1,2
+
+function* catcher() {
+  try { yield 1; } catch (e) { yield 'caught:' + e; }
+}
+var c = catcher();
+c.next();
+print(c.throw('boom').value); // caught:boom
+
+// generator methods, %GeneratorFunction%, self-iterator и spread/call-spread.
+var methods = { *values() { yield 5; } };
+class Box {
+  *values() { yield 6; }
+  static *values() { yield 7; }
+}
+var p = basic();
+print(methods.values().next().value, new Box().values().next().value,
+  Box.values().next().value, p[Symbol.iterator]() === p);
+try { new basic(); } catch (e) { print(e.name); } // TypeError
+function concat(x, y) { return x + y; }
+var g = inner(); g.next();
+print(concat(...inner())); // aundefined: spread вычитал генератор до конца
+print(JSON.stringify(g.return(9)).done); // true: return закрывает генератор
+```
+
+`Symbol.species` маршрутизирует производные объекты Array/Promise/RegExp;
+`null` означает fallback на базовый конструктор, неконструктор даёт TypeError.
+
+```js
+class A extends Array {}
+var a = new A();
+a.push(1, 2);
+print(a.map(function (v) { return v * 2; }) instanceof A); // true
+
+function Custom(n) { this.n = n; }
+Custom[Symbol.species] = Custom;
+var source = [1, 2, 3];
+source.constructor = Custom;
+var mapped = source.map(function (v) { return v + 1; });
+print(mapped.n, mapped.length, mapped[2]); // 3 3 4
+
+function NullSpecies(n) { this.n = n; }
+NullSpecies[Symbol.species] = null;
+source.constructor = NullSpecies;
+print(source.filter(function (v) { return v > 1; }) instanceof Array); // true
+
+function BadSpecies(n) { this.n = n; }
+BadSpecies[Symbol.species] = {};
+source.constructor = BadSpecies;
+try { source.map(function (v) { return v; }); }
+catch (e) { print(e.name); } // TypeError
+
+class P extends Promise {}
+var p = new P(function (resolve) { resolve(1); });
+var q = p.then(function (v) { return v + 1; });
+print(q instanceof P, q instanceof Promise); // true true: species-aware then
+```
+
+### 12.4. `async`/`await`, `for await...of`, async iterators, async генераторы и helpers
+
+`JS` выполняется как `V := E.Evaluate(JS, 'async-js.js');`. Completion
+`Evaluate` уже включает дренаж микрозадач; если async-функция ждёт внешнего
+Promise, хост продолжает её через `ProcessDeferred` (раздел 8).
+
+```js
+// async function/arrow/method: возвращают Promise, `await` приостанавливает
+// продолжение и ассимилирует thenable; throw становится rejection.
+var trace = [];
+async function work(v) {
+  trace.push('start');
+  var result = await Promise.resolve(v);
+  trace.push('got');
+  return result + 1;
+}
+var obj = {
+  value: 3,
+  async method() { return this.value + await 2; }
+};
+class Box {
+  constructor() { this.value = 5; }
+  async method() { return this.value + await 1; }
+  static async method() { return await 7; }
+}
+var arrow = async x => await x * 2;
+
+async function flow() {
+  print(await work(5)); // 6
+  try { await Promise.reject('bad'); } catch (e) { print('caught:' + e); }
+  print(await obj.method(), await new Box().method(), await Box.method(),
+    await arrow(4)); // 5 6 7 8
+
+  // Пользовательский async iterable: `next` возвращает Promise<result>.
+  var asyncIterable = {
+    [Symbol.asyncIterator]: function () {
+      var i = 0;
+      return {
+        next: function () {
+          return Promise.resolve(i < 3 ?
+            { value: i++, done: false } : { done: true });
+        },
+        return: function () { return Promise.resolve({ done: true }); }
+      };
+    }
+  };
+  for await (var value of asyncIterable) print('async:' + value); // 0 1 2
+
+  // Async-from-Sync: `for await` работает и с синхронным iterable, при этом
+  // каждое значение (включая Promise) ассимилируется через await.
+  function* syncValues() { yield 's1'; yield 's2'; }
+  for await (var value of syncValues()) print('from-sync:' + value);
+  for await (var value of [Promise.resolve('p'), 'q']) print('value:' + value);
+}
+
+// async function*: `yield`/`yield*` и `await` внутри; next/return/throw
+// возвращают Promise<IteratorResult>. Несколько next() обрабатываются по очереди,
+// без параллельного исполнения тела генератора.
+async function* inner() {
+  yield await Promise.resolve(1);
+  yield* [2, 3];
+  return 'inner-done';
+}
+async function* outer() {
+  var result = yield* inner();
+  yield result;
+}
+var holder = { async *values() { yield 9; } };
+
+// Async iterator helpers: ленивые map/filter/take/drop/flatMap и терминальные
+// toArray/forEach/some/every/find/reduce; `AsyncIterator.from` адаптирует iterable.
+(async function () {
+  await flow();
+  for await (var value of outer()) print('ag:' + value); // 1 2 3 inner-done
+  print((await holder.values().next()).value); // 9
+  var it = outer();
+  print(JSON.stringify(await it.next())); // {"value":1,"done":false}
+  print((await it.return(99)).done); // true: return закрыл генератор
+
+  var rolled = await AsyncIterator.from([1, 2, 3])
+    .map(function (v) { return v * 2; })
+    .filter(function (v) { return v > 2; })
+    .take(1).toArray();
+  print(rolled.join(',')); // 4
+  print(await AsyncIterator.from([1, 2]).some(function (v) { return v === 2; }),
+    await AsyncIterator.from([1, 2]).reduce(function (a, b) { return a + b; }, 0));
+})().catch(function (e) { print('unexpected:' + e); });
+```
+
+### 12.5. `Promise`, `queueMicrotask`, современные Promise API, `Reflect` и unhandled rejection
+
+`JS` выполняется как `V := E.Evaluate(JS, 'promise-reflect.js');`.
+
+```js
+// queueMicrotask и Promise-реакции — FIFO-очередь микрозадач движка.
+// Evaluate дренирует её перед возвратом, поэтому print-ы ниже уже в порядке.
+queueMicrotask(function () { print('micro'); });
+Promise.resolve('p').then(function (v) { return v + '!'; })
+  .then(function (v) { print('then:' + v); })
+  .catch(function (e) { print('never:' + e); });
+Promise.reject('bad').catch(function (e) { print('catch:' + e); });
+new Promise(function (resolve) { resolve(3); })
+  .then(function (v) { print('ctor:' + v); });
+
+// thenable-ассимиляция: `then` вызывается один раз с resolve/reject.
+Promise.resolve({ then: function (resolve) { resolve(8); } })
+  .then(function (v) { print('thenable:' + v); });
+
+// Современные комбинаторы и утилиты: all/race/allSettled/any, finally,
+// withResolvers, try. rejected any без успеха даёт AggregateError.
+Promise.all([Promise.resolve(1), 2]).then(function (v) { print('all:' + v.join(',')); });
+Promise.race([Promise.resolve('first'), new Promise(function () {})])
+  .then(function (v) { print('race:' + v); });
+Promise.resolve(1).finally(function () { print('finally:fulfilled'); });
+Promise.allSettled([Promise.resolve(1), Promise.reject(2)])
+  .then(function (r) { print('settled:' + r[0].status + ',' + r[1].status); });
+Promise.any([Promise.reject(1), Promise.resolve(2)])
+  .then(function (v) { print('any:' + v); });
+var wr = Promise.withResolvers();
+wr.promise.then(function (v) { print('withResolvers:' + v); });
+wr.resolve(7);
+Promise.try(function (x, y) { return x + y; }, 3, 4)
+  .then(function (v) { print('try:' + v); });
+```
+
+`Reflect` предоставляет те же внутренние операции, что и Object API, но в
+виде булевых результатов/значений; `setPrototypeOf` отклоняет цикл.
+
+```js
+// Reflect.get/set с явным receiver: чтение/запись идут через прототип receiver-а.
+var target = { a: 1 }, receiver = { a: 10 };
+print(Reflect.get(target, 'a', receiver)); // 10
+print(Reflect.set(target, 'a', 5, receiver), target.a, receiver.a); // true 1 5
+
+// Остальные ловушки: has/ownKeys/descriptor/defineProperty/apply/construct,
+// get/setPrototypeOf и deleteProperty.
+var sym = Symbol('r');
+var obj = { x: 1 };
+obj[sym] = 2;
+print(Reflect.has(obj, 'x'), Reflect.ownKeys(obj).indexOf(sym) >= 0);
+print(Reflect.defineProperty(obj, 'y', { value: 3, enumerable: true }), obj.y);
+print(Reflect.getOwnPropertyDescriptor(obj, 'x').value);
+function sum(a, b) { this.result = a + b; }
+print(Reflect.apply(function (a, b) { return a + b; }, null, [2, 3])); // 5
+var made = Reflect.construct(sum, [4, 5]);
+print(made.result, made instanceof sum); // 9 true
+print(Reflect.getPrototypeOf(obj) === Object.prototype);
+print(Reflect.setPrototypeOf(obj, { tag: true }), obj.tag);
+print(Reflect.deleteProperty(obj, 'y'), Reflect.has(obj, 'y')); // true false
+
+// Оба API отклоняют циклическую prototype-цепочку TypeError.
+var left = {}, right = Object.create(left);
+try { Object.setPrototypeOf(left, right); } catch (e) { print(e.name); }
+try { Reflect.setPrototypeOf(left, right); } catch (e) { print(e.name); }
+```
+
+Unhandled rejection — host-событие, а не JS-метод: движок сообщает после drain
+микрозадач. `reason` валиден только внутри callback-а; для сохранения — `Protect`.
+
+```pascal
+type
+  TUnhandledProbe = class
+  public
+    Calls: Integer;
+    LastReason: UnicodeString;
+    procedure Handle(AEngine: TJSEngine; const AReason: TJSValue);
+  end;
+
+procedure TUnhandledProbe.Handle(AEngine: TJSEngine; const AReason: TJSValue);
+begin
+  Inc(Calls);
+  // Причину нельзя хранить как TJSValue после выхода: она не защищена GC.
+  if AReason <> nil then
+    LastReason := AReason.ToString;
+end;
+
+var
+  E: TJSEngine;
+  Probe: TUnhandledProbe;
+begin
+  E := TJSEngine.Create;
+  Probe := TUnhandledProbe.Create;
+  try
+    E.OnUnhandledRejection := @Probe.Handle;
+    E.Evaluate('Promise.reject("boom");', 'unhandled.js');
+    // После Evaluate: Probe.Calls = 1, E.UnhandledRejectionCount = 1,
+    // Probe.LastReason = 'boom'.
+  finally
+    Probe.Free;
+    E.Free;
+  end;
+end;
+```
+
+### 12.6. `Map`/`Set`/Weak-коллекции, `getOrInsert*`, Set methods, groupBy и Iterator helpers
+
+`JS` выполняется как `V := E.Evaluate(JS, 'collections-modern.js');`.
+
+```js
+// Map/Set: вставка, поиск, удаление, итерация entries/keys/values; NaN и -0
+// каноникализуются по SameValueZero.
+var map = new Map([['a', 1], ['b', 2]]);
+map.set('c', 3);
+print(map.size, map.get('a'), map.has('z'), map.delete('b')); // 3 1 false true
+var entries = [];
+for (var entry of map) entries.push(entry[0] + ':' + entry[1]);
+print(entries.join(',')); // a:1,c:3
+
+var set = new Set([1, 2, 2, NaN]);
+set.add(-0);
+print(set.size, set.has(NaN), set.has(0)); // 3 true true
+
+// Weak-коллекции требуют object или незарегистрированный symbol; `Symbol.for`
+// нельзя использовать как weak-ключ. Значение WeakMap живёт, пока жива сама
+// коллекция (упрощённая ephemeron-семантика).
+var key = {};
+var weakMap = new WeakMap([[key, 5]]);
+var weakSet = new WeakSet([key]);
+var symKey = Symbol('wk');
+weakMap.set(symKey, 1);
+weakSet.add(symKey);
+print(weakMap.get(key), weakSet.has(key), weakMap.get(symKey)); // 5 true 1
+try { weakMap.set(Symbol.for('r'), 1); }
+catch (e) { print(e.name); } // TypeError
+
+// getOrInsert возвращает существующее значение или вставляет аргумент;
+// getOrInsertComputed вызывает callback(key) только при отсутствии ключа.
+print(map.getOrInsert('a', 99), map.getOrInsert('d', 4),
+  map.getOrInsertComputed('e', function (k) { return k.length; })); // 1 4 1
+print(weakMap.getOrInsert(key, 50),
+  weakMap.getOrInsertComputed(symKey, function () { return 'computed'; })); // 5 1
+
+// ES2024 groupBy: Object.groupBy даёт null-prototype объект, Map.groupBy — Map.
+var people = [{ age: 17 }, { age: 20 }, { age: 17 }];
+var grouped = Object.groupBy(people, function (p) { return p.age; });
+var mapGrouped = Map.groupBy(people, function (p) { return p.age; });
+print(grouped[17].length, Object.getPrototypeOf(grouped) === null);
+print(mapGrouped.get(17).length, mapGrouped instanceof Map); // 2 true
+
+// ES2025 Set methods: теоретико-множественные операции и set-like объекты.
+var sa = new Set([1, 2, 3]), sb = new Set([3, 4]);
+print(sa.union(sb).size, sa.intersection(sb).size,
+  sa.difference(sb).size, sa.symmetricDifference(sb).size); // 4 1 2 3
+print(sa.isSubsetOf(sa), sa.isSupersetOf(new Set([1, 2])),
+  sa.isDisjointFrom(new Set([9]))); // true true true
+
+// Синхронные Iterator helpers: map/filter/take/drop/flatMap и терминальные
+// toArray/forEach/some/every/find/reduce. Iterator.from адаптирует iterable.
+var piped = [1, 2, 3].values()
+  .map(function (v) { return v * 2; })
+  .filter(function (v) { return v > 2; })
+  .take(1).toArray();
+print(piped.join(',')); // 4
+print(Iterator.from([4, 5]).toArray().join(','),
+  [1, 2].values().reduce(function (a, b) { return a + b; })); // 4,5 3
+```
+
+### 12.7. ES2015–2017 statics, ES2019–2021 syntax, ES2019–2026 library, RegExp и BigInt
+
+`JS` выполняется как `V := E.Evaluate(JS, 'library-modern.js');`.
+
+Статики ES2015–2017 и синтаксис ES2019–2021 (numeric separators/hashbang уже
+показаны в 12.1):
+
+```js
+// Number: строгие проверки и парсеры без неявного ToNumber.
+print(Number.isFinite(1), Number.isFinite('1'), Number.isNaN(NaN),
+  Number.isNaN('NaN'));
+print(Number.isInteger(5), Number.isInteger(5.5),
+  Number.isSafeInteger(9007199254740992)); // true false false
+print(Number.parseInt('  -42px'), Number.parseInt('11', 2),
+  Number.parseFloat('-1.25e2x')); // -42 3 -125
+
+// Math: ES2015-дополнения; clz32/imul используют ToUint32.
+print(Math.trunc(-4.7), Math.sign(-3), Math.cbrt(-27), Math.hypot(3, 4));
+print(Math.log2(1024), Math.log10(1000), Math.expm1(0), Math.log1p(0),
+  Math.clz32(1), Math.imul(2, 4), Math.fround(1.337));
+
+// Array: from/of, поиск, заполнение, копирование и новые итераторы.
+print(Array.from('ab').join(','), Array.of(1, 2, 3).join(','));
+print([1, 2, 3].find(function (v) { return v > 1; }),
+  [1, 2, 3].findIndex(function (v) { return v > 1; }));
+print([1, 2, 3].fill(7, 1, 2).join(','),
+  [1, 2, 3].copyWithin(0, 2).join(','));
+print([1, 2].entries().next().value.join(','),
+  [1, 2].keys().next().value, [1, 2].values().next().value,
+  [NaN].includes(NaN));
+
+// Object и String: ES2015-статики и методы.
+var target = Object.assign({ a: 1 }, { b: 2 });
+var sym = Symbol('s');
+target[sym] = 3;
+print(Object.is(NaN, NaN), Object.is(0, -0), Object.keys(target).join(','));
+print(Object.values(target).join(','), Object.entries(target).length,
+  Object.getOwnPropertySymbols(target)[0] === sym);
+print(Object.getOwnPropertyDescriptors(target).a.value);
+var proto = { y: 2 };
+Object.setPrototypeOf(target, proto);
+print(Object.getPrototypeOf(target) === proto);
+print('abcabc'.includes('bc'), 'abc'.startsWith('ab'), 'abc'.endsWith('bc'),
+  'ab'.repeat(2), '😀'.codePointAt(0), '5'.padStart(3, '0'),
+  '5'.padEnd(3, '0'));
+print(String.raw`a\n${1}b`); // a\nb с буквальным backslash-n
+
+// ES2019–2021 syntax: optional catch binding, ??, логические присваивания,
+// optional chaining (member/computed/call).
+try { throw null; } catch { print('caught-without-binding'); }
+var missing = null;
+print(missing?.x, missing?.['x'], (missing?.f)?.(), missing ?? 'fallback');
+var on = false, count = 1, empty = null;
+on ||= true;
+count &&= 2;
+empty ??= 3;
+print(on, count, empty); // true 2 3
+```
+
+Библиотека ES2019–2026 (кроме Promise/Set/Iterator/groupBy, показанных выше):
+
+```js
+// globalThis и неизменяющие Array-методы: исходный массив остаётся прежним.
+print(globalThis === this);
+var arr = [3, 1, 2, 4];
+print(arr.at(-1), arr.findLast(function (v) { return v % 2; }),
+  arr.findLastIndex(function (v) { return v % 2; }));
+print(arr.toSorted().join(','), arr.toReversed().join(','),
+  arr.toSpliced(1, 2, 9).join(','), arr.with(0, 8).join(','),
+  arr.join(','));
+print([1, [2, [3, 4]]].flat().join(','),
+  [1, 2].flatMap(function (v) { return [v, v * 2]; }).join(','));
+
+// Object/String: fromEntries/hasOwn, well-formed строки, replaceAll, matchAll.
+print(Object.fromEntries([['a', 1], ['b', 2]]).a,
+  Object.hasOwn({ x: 1 }, 'x'), Object.hasOwn(Object.create({ y: 1 }), 'y'));
+var broken = 'a\uD800b';
+print(broken.isWellFormed(), broken.toWellFormed().length,
+  JSON.stringify(broken)); // false ... "\ud800" в JSON
+print('  x  '.trimStart() + '|', '  x  '.trimEnd(),
+  'a.b'.replaceAll('.', '-'),
+  Array.from('a1a2'.matchAll(/\d/g)).map(function (m) { return m[0]; }).join(','));
+print(String.fromCodePoint(0x1F600).length, Symbol.matchAll !== undefined);
+
+// Error/AggregateError/Math: cause, bucket ошибок, f16 и точная сумма.
+var err = new Error('message', { cause: 42 });
+var agg = new AggregateError([1, 2], 'agg');
+print(err.cause, Error.isError(err), agg.errors.join(','), agg instanceof Error);
+print(Math.f16round(1.337), Math.sumPrecise([0.1, 0.2, 0.3]));
+```
+
+RegExp: sticky `y`, `s`, named groups, `d`, lookbehind, `u`/`v`, property
+escapes, duplicate groups, inline modifiers и `RegExp.escape`.
+
+```js
+// `y` привязан к lastIndex; при неудаче lastIndex сбрасывается в 0.
+var sticky = /a/y;
+sticky.lastIndex = 1;
+print(sticky.exec('ba')[0], sticky.lastIndex, sticky.flags); // a 2 y
+
+// `s` заставляет '.' матчить перевод строки; `d` добавляет indices.
+print(/a.b/s.test('a\nb'), /a.b/.test('a\nb'));
+var match = /(?<year>\d{4})-(?<month>\d{2})/d.exec('2026-12');
+print(match.groups.year, match.indices.groups.month.join('-')); // 2026 4-6
+
+// Lookbehind, Unicode code point, property escapes, v-наборы и inline-модификаторы.
+print(/(?<=a)b/.test('ab'), /(?<!a)b/.test('cb'));
+print(/^.$/u.test('😀'), /\p{Script=Greek}/u.test('α'),
+  /^[\p{L}&&\p{Lu}]$/v.test('A'), /(?i:a)/.test('A'));
+print(/(?<x>a)|(?<x>b)/u.exec('b').groups.x); // b: duplicate named groups
+print(RegExp.escape('a.b*c(d)')); // a\.b\*c\(d\)
+```
+
+BigInt: литералы, арифметика/сравнения/битовые операции, приведение и wrap.
+
+```js
+// BigInt не смешивается с Number в арифметике; `==` допускает сравнение,
+// `===` — нет. `asIntN`/`asUintN` отрезают до N бит.
+var big = 9007199254740993n;
+print(0b101n, 0o17n, 1_000n, typeof 1n, big > 9007199254740992);
+print(7n / 2n, 7n % 3n, 2n ** 8n, 6n & 3n, 6n | 3n, ~5n, 1n << 5n);
+print(1n == 1, 1n === 1, BigInt('0x1f'), BigInt.asIntN(8, 255n),
+  BigInt.asUintN(8, -1n)); // true false 31 -1 255
+try { 1n + 1; } catch (e) { print(e.name); } // TypeError
+```
+
+### 12.8. Буферы/typed arrays, Proxy, proper tail calls, `using`/`await using`
+
+`JS` выполняется как `V := E.Evaluate(JS, 'binary-proxy-resources.js');`.
+
+```js
+// ArrayBuffer + DataView: байты, multibyte, BigInt и Float16.
+var buffer = new ArrayBuffer(8);
+var u8 = new Uint8Array(buffer);
+u8[0] = 255; u8[1] = 128;
+var view = new DataView(buffer);
+view.setUint16(2, 0x1234);
+view.setBigInt64(0, -1n);
+print(u8.length, u8[0], u8[1], view.getUint16(2), view.getBigInt64(0));
+print(new Int8Array([255, -1]).join(','),
+  new Uint8ClampedArray([300, -1]).join(','),
+  new BigInt64Array([1n, -1n]).join(','),
+  new BigUint64Array([-1n])[0]);
+var f16 = new Float16Array([1.5, -2.25, 65504]);
+var dv16 = new DataView(new ArrayBuffer(2));
+dv16.setFloat16(0, 1.5);
+print(f16.join(','), Float16Array.BYTES_PER_ELEMENT, dv16.getFloat16(0));
+
+// base64/hex: toBase64/fromBase64/toHex/fromHex и in-place setFrom* с отчётом
+// `{read, written}`.
+var bytes = new Uint8Array([72, 105, 33]);
+var target = new Uint8Array(4);
+print(bytes.toBase64(), Uint8Array.fromBase64('SGkh').join(','),
+  bytes.toHex(), Uint8Array.fromHex('486921').join(','));
+var report = target.setFromBase64('SGkh');
+print(report.read, report.written, target.join(',')); // 3 3 72,105,33,0
+
+// Resizable/transferable: resize меняет byteLength и length view; transfer
+// делает исходный buffer detached; transferToFixedLength снимает resizable.
+var resizable = new ArrayBuffer(4, { maxByteLength: 8 });
+var aligned = new Uint8Array(resizable);
+resizable.resize(6);
+var moved = resizable.transfer(5);
+var fixed = moved.transferToFixedLength(3);
+print(resizable.byteLength, resizable.resizable, resizable.detached,
+  aligned.byteLength, moved.byteLength, fixed.byteLength, fixed.resizable);
+print(aligned[0]); // undefined: view detached вместе с исходным buffer-ом
+```
+
+`Proxy` перехватывает полный набор операций; обработчик обязан соблюдать
+invariants (например, `get`/`set` возвращают корректные значения,
+`ownKeys`/`getOwnPropertyDescriptor` не скрывают non-configurable свойства).
+
+```js
+var target = { a: 1 };
+var p = new Proxy(target, {
+  get: function (t, k) { return k === 'a' ? 10 : t[k]; },
+  set: function (t, k, v) { t[k] = v * 2; return true; },
+  has: function (t, k) { return k === 'virtual' || k in t; },
+  deleteProperty: function (t, k) { delete t[k]; return true; },
+  ownKeys: function () { return ['a', 'b']; },
+  getOwnPropertyDescriptor: function (t, k) {
+    return { value: t[k], writable: true, enumerable: true, configurable: true };
+  },
+  defineProperty: function (t, k, desc) {
+    return Reflect.defineProperty(t, k, desc);
+  },
+  getPrototypeOf: function () { return Object.prototype; },
+  isExtensible: function () { return true; },
+  apply: function (t, thisArg, args) { return t(args[0]) * 2; },
+  construct: function (t, args) { return { y: args[0] }; }
+});
+print(p.a, Object.keys(p).join(','), 'virtual' in p); // 10 a,b true
+p.c = 3;
+print(target.c); // 6: set-ловушка удвоила значение
+var fn = new Proxy(function (x) { return x + 1; }, {
+  apply: function (t, th, args) { return t(args[0]) * 2; }
+});
+var Ctor = new Proxy(function (x) { this.x = x; }, {
+  construct: function (t, args) { return { y: args[0] }; }
+});
+print(fn(3), new Ctor(7).y); // 8 7
+var revocable = Proxy.revocable({ z: 1 }, {});
+print(revocable.proxy.z, typeof revocable.revoke);
+revocable.revoke();
+try { print(revocable.proxy.z); } catch (e) { print(e.name); } // TypeError
+```
+
+Proper tail calls работают в strict mode для прямого `return call(...)` —
+глубокий рекурсивный цикл не растёт стек.
+
+```js
+'use strict';
+function count(n) {
+  if (n <= 0) return 'done';
+  return count(n - 1); // хвостовой вызов: стек не растёт
+}
+function even(n) { if (n === 0) return true; return odd(n - 1); }
+function odd(n) { if (n === 0) return false; return even(n - 1); }
+print(count(100000), even(100001)); // done true
+```
+
+`using` вызывает `Symbol.dispose` в reverse-order при выходе из блока,
+включая return/throw; при ошибке disposal и тела создаётся `SuppressedError`.
+`await using` только в async-контексте и ждёт `Symbol.asyncDispose`.
+
+```js
+var log = [];
+{
+  using first = { [Symbol.dispose]: function () { log.push('first'); } };
+  using second = { [Symbol.dispose]: function () { log.push('second'); } };
+  log.push('body');
+}
+print(log.join(',')); // body,second,first: disposal в обратном порядке
+
+try {
+  {
+    using q = { [Symbol.dispose]: function () { throw 'dispose'; } };
+    throw 'body';
+  }
+} catch (e) {
+  print(e instanceof SuppressedError, e.error, e.suppressed);
+  // true body dispose: error — исходная ошибка, suppressed — ошибка disposal
+}
+
+(async function () {
+  var asyncLog = [];
+  async function f() {
+    await using a = {
+      [Symbol.asyncDispose]: async function () {
+        await Promise.resolve();
+        asyncLog.push('a');
+      }
+    };
+    await using b = { [Symbol.dispose]: function () { asyncLog.push('b'); } };
+    asyncLog.push('body');
+  }
+  await f();
+  print(asyncLog.join(',')); // body,b,a
+  try {
+    await (async function () {
+      await using q = {
+        [Symbol.asyncDispose]: function () { throw 'async-dispose'; }
+      };
+      throw 'body';
+    })();
+  } catch (e) {
+    print(e instanceof SuppressedError, e.error, e.suppressed);
+  }
+})().catch(function (e) { print('unexpected:' + e); });
+```
+
+### 12.9. ES2015 modules: `import`/`export`, dynamic `import()`, `import.meta`, JSON, TLA
+
+Host API модулей (`EvaluateModule`, `OnModuleResolve`, `OnModuleLoad`,
+`OnModuleImportMeta`, подписка на Promise<namespace>) описан в разделе 2;
+здесь показана только JS-часть графа. Хост должен вернуть исходники для
+`dep.js`, `extra.js` и `config.json` из `OnModuleLoad`, заполнить metadata в
+`OnModuleImportMeta` (в примере — `url = "app://modules/" + specifier` и
+`hostTag = "host"`) и вызвать:
+
+```pascal
+P := E.EvaluateModule(MainSource, 'main.js'); // P — Promise<namespace>
+```
+
+```js
+// main.js: статический import live binding-ов, import attributes/JSON,
+// dynamic import() и top-level await.
+import { answer, inc, counter } from './dep.js';
+import config from './config.json' with { type: 'json' };
+const extra = await import('./extra.js');              // Promise<namespace>
+const delayed = await Promise.resolve(1);
+inc();                                                  // live binding counter
+export const result = answer + delayed + counter + extra.value + config.bonus;
+export const meta = {
+  url: import.meta.url,                                 // заполняется в OnModuleImportMeta
+  hostTag: import.meta.hostTag                          // заполняется в OnModuleImportMeta
+};
+print(result, meta.url, meta.hostTag);                  // 52 app://modules/main.js host
+```
+
+```js
+// dep.js: `counter` — живой binding; импортёр увидит инкремент после inc().
+export const answer = 42;
+export let counter = 0;
+export function inc() { counter++; }
+```
+
+```js
+// extra.js: namespace dynamic import() доступен как объект с `value`.
+export const value = 3;
+```
+
+```json
+{ "bonus": 5 }
+```
+
+`import.meta` — стабильный null-prototype объект модуля; запись в него
+допустима. Namespace тоже null-prototype и кэшируется по каноническому
+specifier. Ошибки загрузки/link/evaluations dynamic import приходят rejection,
+статические — синхронными исключениями; top-level await продолжается через
+микрозадачи/`ProcessDeferred`. Подробности и полный host-код — раздел 2.

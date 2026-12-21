@@ -1,0 +1,30 @@
+function 1 WeakRef
+function 1 FinalizationRegistry
+true
+true
+true
+[object WeakRef]
+0
+[object WeakRef]
+true
+true
+WeakRef errors: 7
+deref receiver: true
+WeakRef without new: true
+true
+true
+true true true
+true
+true
+[object FinalizationRegistry]
+2
+1
+[object FinalizationRegistry]
+0 0
+true
+true
+true
+true
+true
+FinalizationRegistry errors: 7
+true true

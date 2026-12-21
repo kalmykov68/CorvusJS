@@ -11,11 +11,13 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 ## Состояние
 
 - ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2026 supported-subset Test262: **6175/6175 файлов,
-  12177/12177 запусков** (включая typed arrays/base64/resizable,
-  Proxy, Set methods, explicit resource management; неподдерживаемые
-  `Intl`/`normalize`/`WeakRef`/`SharedArrayBuffer`/immutable buffers
-  исключены и перечислены в `docs/ARCHITECTURE.md` §22.2).
+- Курируемый ES2015–ES2026 supported-subset Test262: **6604/6604 файлов,
+  13031/13031 запусков** (включая typed arrays/base64/resizable, Proxy,
+  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management;
+  fixed-length `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
+  практическое `Intl` (en-US/root); неподдерживаемые полный CLDR/Intl,
+  growable SAB/immutable buffers исключены и перечислены в
+  `docs/ARCHITECTURE.md` §22.2).
 - Сборка и `tests/run_tests.sh` зелёные.
 - ES2015–ES2026-подмножество: `let/const`, классы (`extends/super`, поля,
   private `#names`, static blocks), стрелочные функции, spread, destructuring,
@@ -28,7 +30,8 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync wrapper),
   async generators (`async function*`, async `yield`/`yield*`), ES2015-модули
   (`import`/`export`, live bindings, loader callbacks, top-level await с
-  Promise<namespace>), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/
+  Promise<namespace>), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`,
+  `WeakRef`/`FinalizationRegistry`, `Promise`/
   `queueMicrotask` (capabilities, `all/race`, species-aware `then`,
   unhandled-rejection диагностика, async iterator helpers, `using`/`await using`,
   `SuppressedError`, proper tail calls в strict mode), `Reflect`,
@@ -36,6 +39,8 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 - Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
   логические присваивания `||=`/`&&=`/`??=`, numeric separators,
   `catch {}` и hashbang.
+- `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) и практическое подмножество
+  `Intl` (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`, en-US/root).
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -53,14 +58,16 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 - `BigInt`: литералы, арифметика/сравнения/битовые операторы,
   `asIntN`/`asUintN`.
 - `ArrayBuffer`, `DataView` и typed arrays, включая BigInt/Float16-виды,
-  base64/hex-методы `Uint8Array` и resizable/transferable buffers.
+  base64/hex-методы `Uint8Array`, resizable/transferable buffers, а также
+  fixed-length `SharedArrayBuffer` и `Atomics` (включая `Atomics.waitAsync`).
 - `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
-  `using`/`await using` и `%AsyncIteratorPrototype%[@@asyncDispose]`.
+  `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]` и
+  host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
+  и transfer ArrayBuffer).
 - Host API объектов: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` и `HasLiveWrapperForObject` (безопасный O(N)-запрос живого wrapper-а).
-- Пока нет `Intl`, `String.prototype.normalize`,
-  `WeakRef`/`FinalizationRegistry`,
-  worker-потоков и `SharedArrayBuffer`/immutable ArrayBuffer. Unicode RegExp
+- Пока нет браузерного `Worker` global/`importScripts`, growable
+  `SharedArrayBuffer`, полного CLDR/Intl и immutable ArrayBuffer. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties).
   R-1: простые кванторы на длинных subject обрабатываются итеративно;
   сложные grouped-паттерны защищены catchable `RangeError` вместо
@@ -119,7 +126,11 @@ end;
 
 Один экземпляр `TJSEngine` используется одним потоком. Разные экземпляры
 полностью изолированы и могут работать параллельно. Кросс-поточная постановка
-`PostCall`/`PostMessage` требует предварительного `Protect`.
+`PostCall`/`PostMessage` требует предварительного `Protect`. `TJSWorker`
+запускает отдельный engine в своём потоке; `TJSWorker.Poll`/
+`TJSWorkerManager.Poll` вызываются из host event loop. Память
+`SharedArrayBuffer` общая для worker-engine-ов, доступ сериализуется
+`Atomics`; глобального планировщика нет.
 
 Для недоверенных скриптов задайте лимиты до `Evaluate`:
 

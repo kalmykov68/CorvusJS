@@ -1,6 +1,6 @@
 [b]CorvusJS: состояние возможностей после ES5 (ES2015–ES2026)[/b]
 
-[i]Актуализировано 2026-12-21: W3-0 закрыт; ES5.1 8087/8087, supported-subset 6175/6175 (12177/12177); Proxy, typed arrays/ArrayBuffer, BigInt, base64/hex, resizable buffers, Set methods и Map/WeakMap getOrInsert* готовы.[/i]
+[i]Актуализировано 2026-12-21: W3-0 закрыт; ES5.1 8087/8087, supported-subset 6604/6604 (13031/13031); Proxy, typed arrays/ArrayBuffer, BigInt, WeakRef/FinalizationRegistry, host worker runtime (F12), fixed-length SharedArrayBuffer/Atomics, String.normalize, Intl (en-US/root), base64/hex, resizable buffers, Set methods и Map/WeakMap getOrInsert* готовы.[/i]
 
 В этом сообщении — сводка по возможностям после ES5: что уже работает, что реализовано частично, что ещё не начато, насколько реалистична реализация и что её блокирует. Крупные фичи и группы методов перечислены отдельно; внутри групп указаны основные методы, чтобы не раздувать сообщение перечислением каждой мелочи.
 
@@ -8,7 +8,7 @@
 [list]
 [*]CorvusJS — JavaScript-движок на Free Pascal (ObjFPC), база ECMA-262 5.1.
 [*][b]ES5.1 поддерживается в полном объёме и подтверждён тестами[/b]: весь ES5.1 Test262-срез проходит — [b]8087/8087 файлов, 15269/15269 запусков[/b].
-[*]Курируемый ES2015–ES2026 Test262-срез: [b]6175/6175 файлов, 12177/12177 запусков[/b].
+[*]Курируемый ES2015–ES2026 Test262-срез: [b]6604/6604 файлов, 13031/13031 запусков[/b].
 [*]Сборка и `./tests/run_tests.sh` зелёные.
 [*]Публичный API — один класс `TJSEngine`; `EvaluateModule` теперь возвращает Promise (namespace).
 [/list]
@@ -24,16 +24,16 @@
 
 [b]Сводка по версиям[/b]
 [list]
-[*][b]ES2015 (ES6)[/b] — [b]ЧАСТИЧНО[/b]. Готовы syntax, классы, стрелки, spread/destructuring, генераторы, статические модули, Map/Set/WeakMap/WeakSet, Promise, Reflect, основные Array/String/Object/Number/Math-методы. Proxy, typed arrays, BigInt и модули готовы; остаются Intl и String.prototype.normalize.
+[*][b]ES2015 (ES6)[/b] — [b]ЧАСТИЧНО[/b]. Готовы syntax, классы, стрелки, spread/destructuring, генераторы, статические модули, Map/Set/WeakMap/WeakSet, Promise, Reflect, основные Array/String/Object/Number/Math-методы. Proxy, typed arrays, BigInt, модули, Intl (en-US/root) и String.prototype.normalize готовы; остаются полный CLDR/Intl и growable SharedArrayBuffer.
 [*][b]ES2016[/b] — [b]ГОТОВО[/b]: `**`, `Array.prototype.includes`.
-[*][b]ES2017[/b] — [b]ЧАСТИЧНО[/b]: async/await, Object.values/entries/getOwnPropertyDescriptors, String padding готовы; SharedArrayBuffer/Atomics отсутствуют.
+[*][b]ES2017[/b] — [b]ГОТОВО[/b]: async/await, Object.values/entries/getOwnPropertyDescriptors, String padding, SharedArrayBuffer/Atomics.
 [*][b]ES2018[/b] — [b]ГОТОВО[/b] в практическом объёме: async iteration, async generators, Promise.finally, RegExp s/named groups/lookbehind/\p{...}, object rest/spread.
 [*][b]ES2019[/b] — [b]ГОТОВО[/b]: optional catch binding, Symbol.description, flat/flatMap, fromEntries, trimStart/trimEnd, stable sort, JSON superset и well-formed stringify.
-[*][b]ES2020[/b] — [b]ЧАСТИЧНО[/b]: optional chaining, nullish coalescing, globalThis, Promise.allSettled, String.matchAll готовы; BigInt и import()/import.meta готовы.
-[*][b]ES2021[/b] — [b]ЧАСТИЧНО[/b]: logical assignment, numeric separators, replaceAll, Promise.any/AggregateError готовы; WeakRef/FinalizationRegistry отсутствуют.
+[*][b]ES2020[/b] — [b]ГОТОВО[/b]: optional chaining, nullish coalescing, globalThis, Promise.allSettled, String.matchAll, BigInt и import()/import.meta.
+[*][b]ES2021[/b] — [b]ГОТОВО[/b]: logical assignment, numeric separators, replaceAll, Promise.any/AggregateError и WeakRef/FinalizationRegistry готовы.
 [*][b]ES2022[/b] — [b]ГОТОВО[/b] для заявленного среза: class fields/private/static blocks, Array.at, Object.hasOwn, Error.cause, RegExp d, top-level await.
-[*][b]ES2023[/b] — [b]ЧАСТИЧНО[/b]: hashbang, findLast/findLastIndex, toSorted/toReversed/toSpliced/with и symbols as WeakMap/WeakSet keys готовы.
-[*][b]ES2024[/b] — [b]ЧАСТИЧНО[/b]: groupBy, Promise.withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp v готовы; resizable/transferable ArrayBuffer и Float16Array готовы; Atomics/SharedArrayBuffer отсутствуют.
+[*][b]ES2023[/b] — [b]ГОТОВО[/b]: hashbang, findLast/findLastIndex, toSorted/toReversed/toSpliced/with и symbols as WeakMap/WeakSet keys.
+[*][b]ES2024[/b] — [b]ЧАСТИЧНО[/b]: groupBy, Promise.withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp v готовы; resizable/transferable ArrayBuffer, Float16Array и Atomics/SharedArrayBuffer (fixed-length) готовы.
 [*][b]ES2025/ES2026[/b] — [b]ЧАСТИЧНО[/b]: Iterator helpers (sync/async), Set methods, Promise.try, RegExp.escape, Error.isError, Math.sumPrecise, duplicate named groups, inline modifiers, using/await using готовы; base64/hex Uint8Array готов.
 [/list]
 
@@ -62,10 +62,10 @@
 [*][b]Object.assign/is/setPrototypeOf/getOwnPropertySymbols[/b] — [b]ГОТОВО[/b].
 [*][b]Number/Math statics ES2015[/b] — [b]ГОТОВО[/b].
 [*][b]RegExp: u-режим и y-флаг[/b] — [b]ГОТОВО в практическом объёме[/b]. Unicode 15.1; emoji string properties не входят. Отдельный долг R-1: рекурсивный matcher может переполнять стек на очень длинных subject.
-[*][b]String.prototype.normalize[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: M. Блокер: нужны таблицы NFC/NFD/NFKC/NFKD и формат хранения без динамических массивов; основной риск — размер данных.
+[*][b]String.prototype.normalize[/b] — [b]ГОТОВО[/b]: NFC/NFD/NFKC/NFKD на generated-таблицах Unicode 15.0.0, алгоритмический Hangul, тест `normalize_es6`.
 [*][b]Proxy[/b] — [b]ГОТОВО[/b]: traps/revocable, nested target и полная invariant-матрица Test262 (W3-0).
 [*][b]Typed arrays, ArrayBuffer, DataView[/b] — [b]ГОТОВО[/b]: ArrayBuffer/DataView/typed arrays, BigInt/Float16-виды, detached/resizable/transferable, base64/hex.
-[*][b]Intl (Collator/NumberFormat/DateTimeFormat/PluralRules)[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: XL. Блокер: объём locale/Unicode-данных и отдельная подсистема; в RTL нужного объёма нет.
+[*][b]Intl (Collator/NumberFormat/DateTimeFormat/PluralRules)[/b] — [b]ГОТОВО[/b] для en-US/root: NumberFormat, DateTimeFormat, Collator, PluralRules, `format`/`resolveOptions`; полный CLDR и дополнительные локали остаются расширением.
 [/list]
 
 [b]ES2016[/b]
@@ -79,7 +79,7 @@
 [*][b]async/await, async arrows/methods[/b] — [b]ГОТОВО[/b]. Есть suspension/resume, Promise-интеграция, try/catch/finally, GC/debugger.
 [*][b]Object.values, Object.entries, Object.getOwnPropertyDescriptors[/b] — [b]ГОТОВО[/b].
 [*][b]String.prototype.padStart/padEnd[/b] — [b]ГОТОВО[/b].
-[*][b]SharedArrayBuffer и Atomics[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: L. Блокер: сначала нужны worker-потоки/event loop (F12); typed arrays уже готовы.
+[*][b]SharedArrayBuffer и Atomics[/b] — [b]ГОТОВО[/b] для fixed-length SAB: backing store разделяется между worker-ами, есть Atomics core, wait/notify/waitAsync. Growable SAB — отдельное расширение.
 [/list]
 
 [b]ES2018[/b]
@@ -119,7 +119,7 @@
 [*][b]Numeric separators 1_000_000[/b] — [b]ГОТОВО[/b].
 [*][b]String.prototype.replaceAll[/b] — [b]ГОТОВО[/b]. Поддерживаются строка, RegExp с g, function replacer, $&/$1/$<name>.
 [*][b]Promise.any и AggregateError[/b] — [b]ГОТОВО[/b].
-[*][b]WeakRef и FinalizationRegistry[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: L. Блокеры: слабые ссылки, post-GC очередь finalizer-ов, idle-граница выполнения и детерминированные тесты.
+[*][b]WeakRef и FinalizationRegistry[/b] — [b]ГОТОВО[/b]: слабые target-ссылки, heldValue, unregister-токены и cleanup callbacks на idle-границе; Test262 built-ins/WeakRef и built-ins/FinalizationRegistry входят в курируемый срез.
 [/list]
 
 [b]ES2022[/b]
@@ -149,7 +149,7 @@
 [*][b]Math.f16round[/b] — [b]ГОТОВО[/b].
 [*][b]RegExp v (unicodeSets)[/b] — [b]ГОТОВО в практическом объёме[/b]. Set-операции и \q есть; \q с set-операциями/negated-классами пока отклоняется.
 [*][b]Resizable/transferable/detached ArrayBuffer[/b] — [b]ГОТОВО[/b] (BIN-2), включая transfer/resize и edge-тесты.
-[*][b]Atomics.waitAsync[/b] — [b]НЕ НАЧАТО[/b]. Готовность: 0%. Реализуемость: L. Блокеры: SharedArrayBuffer/Atomics + worker-потоки/event loop.
+[*][b]Atomics.waitAsync[/b] — [b]ГОТОВО[/b]: Promise завершается через per-engine idle pump, notify/deadline обрабатываются без глобального планировщика.
 [*][b]Float16Array[/b] — [b]ГОТОВО[/b] (BIN-5).
 [/list]
 
@@ -177,16 +177,16 @@
 [*][b]Decorators[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Не входит в текущий ES-конформанс.
 [*][b]Source phase imports[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Не входит в текущий ES-конформанс.
 [*][b]Array.fromAsync[/b] — [b]НЕ НАЧАТО / Stage 3[/b]. Не входит в текущий ES-конформанс.
-[*][b]Полный Test262 ES2018+[/b] — [b]ЧАСТИЧНО[/b]. Сейчас поддерживается курируемый ES2015–ES2026 supported-subset (6175/6175, 12177/12177); расширение runner-а идёт по мере снятия feature-фильтров.
+[*][b]Полный Test262 ES2018+[/b] — [b]ЧАСТИЧНО[/b]. Сейчас поддерживается курируемый ES2015–ES2026 supported-subset (6604/6604, 13031/13031); расширение runner-а идёт по мере снятия feature-фильтров.
 [/list]
 
 [b]Что можно делать следующим и что блокирует[/b]
 [list]
 [*][b]Этап A, дешёвые независимые задачи:[/b] MOD-4 (dynamic import()/import.meta), MOD-5 (JSON modules), OBJ-5 (symbols as weak keys), OBJ-4 (species), ASY-6 (unhandled rejection), async iterator helpers, HOST-5/HOST-6 (using/await using) и ASY-5 (tail calls) готовы. Этап A закрыт.
-[*][b]Этап B, крупные дорожки:[/b] BIN-1/BIN-2/BIN-4/BIN-5/BIN-6 и OBJ-1/OBJ-2 готовы. Далее HOST-4 (WeakRef/FinalizationRegistry) → F12 (workers/event loop) → BIN-3 (SharedArrayBuffer/Atomics) → HOST-1 (Intl); HOST-3 (normalize) — побочный трек.
-[*][b]Этап C, заблокированные:[/b] Atomics.waitAsync — после BIN-3 + F12; Temporal/decorators/source phase imports/Array.fromAsync — после финализации спецификации.
+[*][b]Этап B, крупные дорожки:[/b] BIN-1/BIN-2/BIN-3/BIN-4/BIN-5/BIN-6, OBJ-1/OBJ-2, HOST-4, F12, HOST-1 (Intl en-US/root) и HOST-3 (normalize) готовы. Этап B закрыт; остаются R-1 spike/оптимизации и расширения.
+[*][b]Этап C, заблокированные:[/b] Temporal/decorators/source phase imports/Array.fromAsync — после финализации спецификации; growable SharedArrayBuffer — отдельное расширение.
 [*][b]R-1 RegExp[/b] — защита внедрена (итеративные простые кванторы + per-match RangeError); полная explicit-stack переработка сложных grouped-паттернов — отдельный spike.
 [/list]
 
 [b]Итог[/b]
-CorvusJS уже закрывает большую часть практического ES2015–ES2022: syntax, коллекции, Promise, async/await, генераторы, модули, top-level await, RegExp-подмножество и большинство library-методов ES2019–ES2026. Оставшиеся крупные блоки — Intl, String.prototype.normalize, WeakRef/FinalizationRegistry, workers/event loop и SharedArrayBuffer/Atomics. R-1: защита от stack overflow внедрена, полная explicit-stack переработка остаётся spike.
+CorvusJS уже закрывает большую часть практического ES2015–ES2022: syntax, коллекции, Promise, async/await, генераторы, модули, top-level await, RegExp-подмножество и большинство library-методов ES2019–ES2026. Оставшиеся крупные блоки — полный CLDR/Intl, браузерный Worker/importScripts и growable SharedArrayBuffer. R-1: защита от stack overflow внедрена, полная explicit-stack переработка остаётся spike.

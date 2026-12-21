@@ -9,12 +9,14 @@ iteration (`for await...of`/`Symbol.asyncIterator`) and ASY-3b async
 generators (`async function*`/async `yield`), and deliberately skips tests
 that require modules, Intl, normalize, heavy Unicode RegExp generated tests
 (R-1: long-subject simple patterns are handled iteratively; complex grouped
-patterns are protected by a catchable RangeError), WeakRef, SharedArrayBuffer,
+patterns are protected by a catchable RangeError), SharedArrayBuffer,
 immutable ArrayBuffer or cross-realm/realm harness helpers. BigInt, BigInt
 literals, ArrayBuffer, DataView, typed arrays (including integer-indexed
 descriptor internals), Float16Array, base64/hex, detached/resizable/transfer
-suites, Proxy, ES2025 Set methods, Promise.try/withResolvers and
-explicit-resource-management (`using`/`Symbol.asyncDispose`) and Map/WeakMap
+suites, Proxy, WeakRef/FinalizationRegistry, fixed-length SharedArrayBuffer/
+Atomics (including waitAsync), ES2025 Set methods,
+Promise.try/withResolvers, explicit-resource-management
+(`using`/`Symbol.asyncDispose`) and Map/WeakMap
 getOrInsert/getOrInsertComputed are included.
 Generated destructuring-binding
 cases, a few general parameter/body/environment/ASI tests and async `super`
@@ -83,6 +85,11 @@ SUPPORTED_FEATURES = {
     "Set",
     "WeakMap",
     "WeakSet",
+    "WeakRef",
+    "FinalizationRegistry",
+    "Atomics",
+    "Atomics.waitAsync",
+    "SharedArrayBuffer",
     "Reflect",
     "Reflect.construct",
     "Reflect.set",
@@ -187,6 +194,11 @@ SKIPPED_TEST_NAMES = {
     # BigInt targets, so the proxy getter throws Error before target.set can
     # validate the out-of-bounds receiver.
     "this-backed-by-resizable-buffer.js",
+    # SharedArrayBuffer growable is not part of the current BIN-3 core.
+    "retrieve-length-before-index-coercion.js",
+    "retrieve-length-before-index-coercion-non-shared.js",
+    "retrieve-length-before-index-coercion-non-shared-detached.js",
+    "retrieve-length-before-index-coercion-non-shared-resize-to-zero.js",
 }
 
 ALLOWED_PREFIXES = (
@@ -204,6 +216,9 @@ ALLOWED_PREFIXES = (
     "built-ins/SetIteratorPrototype/",
     "built-ins/WeakMap/",
     "built-ins/WeakSet/",
+    "built-ins/WeakRef/",
+    "built-ins/FinalizationRegistry/",
+    "built-ins/Atomics/",
     "built-ins/Promise/",
     "built-ins/Symbol/",
     "built-ins/Reflect/",
@@ -254,6 +269,7 @@ ALLOWED_PREFIXES = (
     "built-ins/String/prototype/includes/",
     "built-ins/String/prototype/startsWith/",
     "built-ins/String/prototype/endsWith/",
+    "built-ins/String/prototype/normalize/",
     "built-ins/String/prototype/repeat/",
     "built-ins/String/prototype/codePointAt/",
     "built-ins/String/prototype/padStart/",

@@ -55,6 +55,15 @@ if command -v fpc >/dev/null 2>&1; then
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/workers_test" "$ROOT/tests/workers_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/workers_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: workers_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/host_test" "$ROOT/tests/host_test.lpr" >/dev/null 2>&1; then
     if ! "$ROOT/tests/host_test"; then
       FAILED=1

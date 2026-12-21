@@ -28,7 +28,7 @@ cp -R "$ROOT/src" "$ROOT/docs" "$ROOT/bench" "$ROOT/tests" \
 rm -rf "$STAGE/tests/lib" "$STAGE/tests/.test262_tmp"
 rm -rf "$STAGE/bench/__pycache__" "$STAGE/tests/test262/__pycache__"
 rm -f "$STAGE/tests/.actual.out" "$STAGE/tests/thread_test" \
-  "$STAGE/tests/gc_test" "$STAGE/tests/host_test" \
+  "$STAGE/tests/gc_test" "$STAGE/tests/workers_test" "$STAGE/tests/host_test" \
   "$STAGE/tests/deferred_test" "$STAGE/tests/debug_test" \
   "$STAGE/tests/budget_test" "$STAGE/tests/events_test" \
   "$STAGE/tests/protect_test" "$STAGE/tests/fs_test" \
