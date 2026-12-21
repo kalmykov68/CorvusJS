@@ -4,11 +4,13 @@ unit jstypedarray;
 { jstypedarray — ArrayBuffer, DataView и типизированные массивы. /
   ArrayBuffer, DataView, and typed arrays.
   Назначение: ES2015 binary data и BigInt-виды BIN-4. ArrayBuffer владеет
-  выделенным byte backing store; DataView и typed arrays — view-объекты,
-  которые трассируют buffer и проверяют byteOffset/byteLength.
-  EN: Purpose: ES2015 binary data and BIN-4 BigInt views. ArrayBuffer owns a
-  allocated byte backing store; DataView/typed arrays are views that trace the
-  buffer and validate byteOffset/byteLength.
+  выделенным byte backing store; SharedArrayBuffer использует refcounted
+  shared store; DataView и typed arrays — view-объекты, которые трассируют
+  buffer и проверяют byteOffset/byteLength.
+  EN: Purpose: ES2015 binary data and BIN-4 BigInt views. ArrayBuffer owns an
+  allocated byte backing store; SharedArrayBuffer uses a refcounted shared
+  store; DataView/typed arrays are views that trace the buffer and validate
+  byteOffset/byteLength.
   Устройство: все чтения/записи выполняются через PByte и явный little-endian
   для typed arrays; DataView принимает littleEndian-флаг. Backing store входит
   в MemoryLimit, а buffer является GC-ребёнком каждого view.
@@ -20,12 +22,53 @@ unit jstypedarray;
 interface
 
 uses
-  SysUtils, Classes, Math, jscore, jsvm, jsbigint;
+  SysUtils, Classes, SyncObjs, Math, jscore, jsvm, jsbigint;
 
 type
   TJSTypedArrayKind = (takInt8, takUint8, takUint8Clamped, takInt16, takUint16,
     takInt32, takUint32, takFloat16, takFloat32, takFloat64, takBigInt64,
     takBigUint64);
+
+  // Один waiter Atomics.wait/waitAsync. Event создаётся вручную и
+  // сигнализируется notify; waiter освобождает его сам.
+  // EN: One Atomics.wait/waitAsync waiter. The event is manual-reset and
+  // signalled by notify; the waiter frees it itself.
+  TJSAtomicsWaiter = class
+  public
+    Event: TEvent;
+    Notified: Boolean;
+    constructor Create(AWithEvent: Boolean = True);
+    destructor Destroy; override;
+  end;
+
+  TJSAtomicsWaiterList = class(TList)
+  public
+    function WaiterAt(AIndex: Integer): TJSAtomicsWaiter;
+    procedure AddWaiter(AWaiter: TJSAtomicsWaiter);
+    procedure RemoveWaiter(AWaiter: TJSAtomicsWaiter);
+  end;
+
+  // Backing store SharedArrayBuffer: байты и waiters общие для нескольких
+  // движков; refcount и lock защищают доступ между worker-потоками.
+  // EN: SharedArrayBuffer backing store: bytes and waiters are shared by
+  // multiple engines; refcount and lock protect cross-worker access.
+  TJSSharedBufferData = class
+  private
+    FRefCount: Integer;
+  public
+    Bytes: PByte;
+    ByteLength: Int64;
+    Lock: TCriticalSection;
+    Waiters: TJSAtomicsWaiterList;
+    constructor Create(AByteLength: Int64);
+    destructor Destroy; override;
+    procedure AddRef;
+    procedure Release;
+    function AddWaiter(AWithEvent: Boolean = True): TJSAtomicsWaiter;
+    procedure RemoveWaiter(AWaiter: TJSAtomicsWaiter);
+    function NotifyWaiters(ACount: Integer): Integer;
+    property RefCount: Integer read FRefCount;
+  end;
 
   TJSArrayBuffer = class(TJSObject)
   private
@@ -35,9 +78,12 @@ type
     FResizable: Boolean;
     FCreatedResizable: Boolean;
     FDetached: Boolean;
+    FShared: TJSSharedBufferData;
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject; AByteLength: Int64;
       AMaxByteLength: Int64 = -1; AResizable: Boolean = False);
+    constructor CreateShared(AHeap: TJSHeap; APrototype: TJSObject;
+      AData: TJSSharedBufferData);
     destructor Destroy; override;
     procedure ResizeBuffer(ANewLength: Int64);
     procedure DetachBuffer;
@@ -47,6 +93,9 @@ type
     property Resizable: Boolean read FCreatedResizable;
     property CreatedResizable: Boolean read FCreatedResizable;
     property Detached: Boolean read FDetached;
+    property SharedData: TJSSharedBufferData read FShared;
+    function GetIsShared: Boolean;
+    property IsShared: Boolean read GetIsShared;
   end;
 
   TJSDataView = class(TJSObject)
@@ -128,6 +177,7 @@ type
     FGlobal: TJSObject;
     FVM: TJSVM;
     FArrayBufferPrototype: TJSObject;
+    FSharedArrayBufferPrototype: TJSObject;
     FDataViewPrototype: TJSObject;
     FTypedArrayPrototype: TJSObject;
     FTypedArrayCtor: TJSFunction;
@@ -164,6 +214,12 @@ type
       AUserData: Pointer): TJSValue;
     function ArrayBufferCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function SharedArrayBufferConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SharedArrayBufferCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SharedArrayBufferGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArrayBufferIsView(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ArrayBufferGetter(const AThis: TJSValue; AArgs: TJSValueList;
@@ -201,6 +257,7 @@ type
       ACallback: TJSFunctionCallback; APrototype: TJSObject;
       ALength: Integer; ADefer: Boolean): TJSFunction;
     procedure SetupArrayBuffer;
+    procedure SetupSharedArrayBuffer;
     procedure SetupDataView;
     procedure SetupTypedArrays;
   public
@@ -776,10 +833,157 @@ begin
   Result := 1;
 end;
 
+constructor TJSAtomicsWaiter.Create(AWithEvent: Boolean);
+begin
+  inherited Create;
+  if AWithEvent then
+    Event := TEvent.Create(nil, True, False, '')
+  else
+    Event := nil;
+  Notified := False;
+end;
+
+destructor TJSAtomicsWaiter.Destroy;
+begin
+  Event.Free;
+  inherited Destroy;
+end;
+
+function TJSAtomicsWaiterList.WaiterAt(AIndex: Integer): TJSAtomicsWaiter;
+begin
+  Result := TJSAtomicsWaiter(Items[AIndex]);
+end;
+
+procedure TJSAtomicsWaiterList.AddWaiter(AWaiter: TJSAtomicsWaiter);
+begin
+  inherited Add(Pointer(AWaiter));
+end;
+
+procedure TJSAtomicsWaiterList.RemoveWaiter(AWaiter: TJSAtomicsWaiter);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(AWaiter));
+  if I >= 0 then
+    Delete(I);
+end;
+
+constructor TJSSharedBufferData.Create(AByteLength: Int64);
+begin
+  inherited Create;
+  ByteLength := AByteLength;
+  Bytes := nil;
+  FRefCount := 1;
+  Lock := TCriticalSection.Create;
+  Waiters := TJSAtomicsWaiterList.Create;
+  if AByteLength > 0 then
+  begin
+    GetMem(Bytes, AByteLength);
+    FillChar(Bytes^, AByteLength, 0);
+  end;
+end;
+
+destructor TJSSharedBufferData.Destroy;
+var
+  I: Integer;
+begin
+  if Waiters <> nil then
+  begin
+    I := 0;
+    while I < Waiters.Count do
+    begin
+      if Waiters.WaiterAt(I).Event <> nil then
+        Waiters.WaiterAt(I).Event.SetEvent;
+      Inc(I);
+    end;
+  end;
+  if Bytes <> nil then
+  begin
+    FreeMem(Bytes);
+    Bytes := nil;
+  end;
+  Waiters.Free;
+  Lock.Free;
+  inherited Destroy;
+end;
+
+procedure TJSSharedBufferData.AddRef;
+begin
+  Lock.Enter;
+  try
+    Inc(FRefCount);
+  finally
+    Lock.Leave;
+  end;
+end;
+
+procedure TJSSharedBufferData.Release;
+var
+  FreeIt: Boolean;
+begin
+  Lock.Enter;
+  try
+    Dec(FRefCount);
+    FreeIt := FRefCount <= 0;
+  finally
+    Lock.Leave;
+  end;
+  if FreeIt then
+    Free;
+end;
+
+function TJSSharedBufferData.AddWaiter(AWithEvent: Boolean): TJSAtomicsWaiter;
+begin
+  Result := TJSAtomicsWaiter.Create(AWithEvent);
+  Lock.Enter;
+  try
+    Waiters.AddWaiter(Result);
+  finally
+    Lock.Leave;
+  end;
+end;
+
+procedure TJSSharedBufferData.RemoveWaiter(AWaiter: TJSAtomicsWaiter);
+begin
+  Lock.Enter;
+  try
+    Waiters.RemoveWaiter(AWaiter);
+  finally
+    Lock.Leave;
+  end;
+end;
+
+function TJSSharedBufferData.NotifyWaiters(ACount: Integer): Integer;
+var
+  W: TJSAtomicsWaiter;
+begin
+  Result := 0;
+  Lock.Enter;
+  try
+    while (Result < ACount) and (Waiters.Count > 0) do
+    begin
+      W := Waiters.WaiterAt(0);
+      Waiters.Delete(0);
+      W.Notified := True;
+      if W.Event <> nil then
+        W.Event.SetEvent;
+      Inc(Result);
+    end;
+  finally
+    Lock.Leave;
+  end;
+end;
+
+function TJSArrayBuffer.GetIsShared: Boolean;
+begin
+  Result := FShared <> nil;
+end;
+
 constructor TJSArrayBuffer.Create(AHeap: TJSHeap; APrototype: TJSObject;
   AByteLength: Int64; AMaxByteLength: Int64; AResizable: Boolean);
 begin
   inherited Create(AHeap, APrototype, 'ArrayBuffer');
+  FShared := nil;
   FResizable := AResizable;
   FCreatedResizable := AResizable;
   FDetached := False;
@@ -808,9 +1012,38 @@ begin
   end;
 end;
 
+constructor TJSArrayBuffer.CreateShared(AHeap: TJSHeap; APrototype: TJSObject;
+  AData: TJSSharedBufferData);
+begin
+  inherited Create(AHeap, APrototype, 'ArrayBuffer');
+  FShared := AData;
+  FShared.AddRef;
+  FBytes := AData.Bytes;
+  FByteLength := AData.ByteLength;
+  FMaxByteLength := AData.ByteLength;
+  FResizable := False;
+  FCreatedResizable := False;
+  FDetached := False;
+  try
+    AHeap.NoteMemory(FByteLength);
+  except
+    FShared.Release;
+    FShared := nil;
+    FBytes := nil;
+    FByteLength := 0;
+    raise;
+  end;
+end;
+
 destructor TJSArrayBuffer.Destroy;
 begin
-  if FBytes <> nil then
+  if FShared <> nil then
+  begin
+    Heap.NoteMemory(-FByteLength);
+    FShared.Release;
+    FShared := nil;
+  end
+  else if FBytes <> nil then
   begin
     Heap.NoteMemory(-FByteLength);
     FreeMem(FBytes);
@@ -822,6 +1055,9 @@ procedure TJSArrayBuffer.ResizeBuffer(ANewLength: Int64);
 var
   OldLength: Int64;
 begin
+  if FShared <> nil then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer cannot be resized',
+      nil, 0, 0);
   if FDetached then
     raise EJSThrow.Create('TypeError: ArrayBuffer is detached', nil, 0, 0);
   if (not FResizable) or (ANewLength > FMaxByteLength) then
@@ -850,6 +1086,9 @@ end;
 
 procedure TJSArrayBuffer.DetachBuffer;
 begin
+  if FShared <> nil then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer cannot be detached',
+      nil, 0, 0);
   if FDetached then
     Exit;
   if FBytes <> nil then
@@ -1702,6 +1941,9 @@ begin
     raise EJSThrow.Create('TypeError: ArrayBuffer method on incompatible receiver',
       nil, 0, 0);
   B := TJSArrayBuffer(AThis);
+  if B.IsShared then
+    raise EJSThrow.Create('TypeError: ArrayBuffer method called on SharedArrayBuffer',
+      nil, 0, 0);
   case TArrayBufferOp(PtrInt(AUserData)) of
     aboResize:
       begin
@@ -1801,6 +2043,9 @@ function TJSTypedArrays.ArrayBufferGetter(const AThis: TJSValue;
 begin
   if not (AThis is TJSArrayBuffer) then
     raise EJSThrow.Create('TypeError: ArrayBuffer getter on incompatible receiver',
+      nil, 0, 0);
+  if TJSArrayBuffer(AThis).IsShared then
+    raise EJSThrow.Create('TypeError: ArrayBuffer getter called on SharedArrayBuffer',
       nil, 0, 0);
   case PtrInt(AUserData) of
     1: Result := FHeap.NewNumber(TJSArrayBuffer(AThis).MaxByteLength);
@@ -3121,6 +3366,122 @@ begin
   DefineGlobal('ArrayBuffer', Ctor);
 end;
 
+function TJSTypedArrays.SharedArrayBufferConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Len: Int64;
+  Data: TJSSharedBufferData;
+  P: TJSObject;
+begin
+  if not FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer requires new', nil, 0, 0);
+  if (AArgs = nil) or (AArgs.Count = 0) then
+    Len := 0
+  else
+    Len := ToIndexValue(AArgs.ValueAt(0));
+  P := PrototypeForNewTarget(FSharedArrayBufferPrototype);
+  Data := TJSSharedBufferData.Create(Len);
+  try
+    Result := TJSArrayBuffer.CreateShared(FHeap, P, Data);
+    FHeap.Register(Result);
+  finally
+    Data.Release;
+  end;
+end;
+
+function TJSTypedArrays.SharedArrayBufferGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSArrayBuffer) or
+    (TJSArrayBuffer(AThis).SharedData = nil) then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer getter on incompatible receiver', nil, 0, 0);
+  case PtrInt(AUserData) of
+    1: Result := FHeap.NewNumber(TJSArrayBuffer(AThis).MaxByteLength);
+    2: Result := FHeap.NewBoolean(False);
+  else
+    Result := FHeap.NewNumber(TJSArrayBuffer(AThis).ByteLength);
+  end;
+end;
+
+function TJSTypedArrays.SharedArrayBufferCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  B, N: TJSArrayBuffer;
+  Data: TJSSharedBufferData;
+  StartPos, EndPos, I, Len: Int64;
+begin
+  if not (AThis is TJSArrayBuffer) or
+    (TJSArrayBuffer(AThis).SharedData = nil) then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer method on incompatible receiver',
+      nil, 0, 0);
+  B := TJSArrayBuffer(AThis);
+  if PtrInt(AUserData) <> 0 then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer method is not supported',
+      nil, 0, 0);
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    StartPos := ToIntegerValue(AArgs.ValueAt(0))
+  else
+    StartPos := 0;
+  if (AArgs <> nil) and (AArgs.Count > 1) then
+    EndPos := ToIntegerValue(AArgs.ValueAt(1))
+  else
+    EndPos := B.ByteLength;
+  if StartPos < 0 then
+    Inc(StartPos, B.ByteLength);
+  if EndPos < 0 then
+    Inc(EndPos, B.ByteLength);
+  if StartPos < 0 then StartPos := 0;
+  if EndPos < 0 then EndPos := 0;
+  if StartPos > B.ByteLength then StartPos := B.ByteLength;
+  if EndPos > B.ByteLength then EndPos := B.ByteLength;
+  if EndPos < StartPos then EndPos := StartPos;
+  Len := EndPos - StartPos;
+  Data := TJSSharedBufferData.Create(Len);
+  try
+    Result := TJSArrayBuffer.CreateShared(FHeap,
+      PrototypeForNewTarget(FSharedArrayBufferPrototype), Data);
+    FHeap.Register(Result);
+    if Len > 0 then
+      Move(B.Bytes[StartPos], TJSArrayBuffer(Result).Bytes[0], Len);
+  finally
+    Data.Release;
+  end;
+end;
+
+procedure TJSTypedArrays.SetupSharedArrayBuffer;
+var
+  Fn, Ctor: TJSFunction;
+begin
+  FSharedArrayBufferPrototype := FHeap.NewObjectWithClass(FHeap.ObjectPrototype,
+    'SharedArrayBuffer');
+  FSharedArrayBufferPrototype.DefineDataProperty(
+    FHeap.SymbolToStringTag.StringValue, FHeap.NewString('SharedArrayBuffer'),
+    False, False, True);
+  Fn := FHeap.NewNativeFunction('get byteLength', 0,
+    @SharedArrayBufferGetter, Pointer(PtrInt(0)));
+  FSharedArrayBufferPrototype.DefineAccessorProperty('byteLength', Fn, nil,
+    False, True);
+  Fn := FHeap.NewNativeFunction('get maxByteLength', 0,
+    @SharedArrayBufferGetter, Pointer(PtrInt(1)));
+  FSharedArrayBufferPrototype.DefineAccessorProperty('maxByteLength', Fn, nil,
+    False, True);
+  Fn := FHeap.NewNativeFunction('get growable', 0,
+    @SharedArrayBufferGetter, Pointer(PtrInt(2)));
+  FSharedArrayBufferPrototype.DefineAccessorProperty('growable', Fn, nil,
+    False, True);
+  DefineNative(FSharedArrayBufferPrototype, 'slice', @SharedArrayBufferCallback,
+    2, Pointer(PtrInt(0)));
+  Ctor := NewConstructor('SharedArrayBuffer', @SharedArrayBufferConstructor,
+    FSharedArrayBufferPrototype, 1, True);
+  Fn := FHeap.NewNativeFunction('get [Symbol.species]', 0,
+    @ArrayBufferSpeciesGetter, nil);
+  Ctor.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue, Fn, nil, False,
+    True);
+  DefineGlobal('SharedArrayBuffer', Ctor);
+end;
+
 procedure TJSTypedArrays.SetupDataView;
 var
   Fn, Ctor: TJSFunction;
@@ -3326,6 +3687,7 @@ end;
 procedure TJSTypedArrays.Setup;
 begin
   SetupArrayBuffer;
+  SetupSharedArrayBuffer;
   SetupDataView;
   SetupTypedArrays;
 end;

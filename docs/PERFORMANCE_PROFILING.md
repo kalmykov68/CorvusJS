@@ -740,8 +740,10 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   BIN-1 (typed arrays), затем крупные `Proxy`/typed arrays/BigInt/
   `Intl`; блокеры — `ARCHITECTURE.md` §24.10).
 - 2026-12-20: BIN-4 (BigInt), BIN-1 (ArrayBuffer/DataView/typed arrays) и
-  BIN-6/BIN-5/BIN-2 (base64/hex, Float16, resizable buffers) и ядро Proxy
-  реализованы; следующий крупный этап — `HOST-4`/`F12`; общий порядок — §24.10.
+  BIN-6/BIN-5/BIN-2 (base64/hex, Float16, resizable buffers), ядро Proxy и
+  HOST-4 (`WeakRef`/`FinalizationRegistry`), F12 (host worker runtime) и
+  BIN-3 (fixed-length SAB/Atomics) и HOST-1/HOST-3 (Intl/normalize)
+  реализованы; этап B закрыт, следующий трек — R-1/оптимизации; общий порядок — §24.10.
   Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
   subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
   generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) поэтому не
@@ -751,7 +753,7 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   лимиты (`ARCHITECTURE.md` §24.5). Текущие benchmark-числа не менялись.
 
 - 2026-12-21: W3-0 закрыт, функциональные прогоны: ES5.1 8087/8087
-  (15269/15269), supported-subset 6175/6175 (12177/12177), локальные тесты
+  (15269/15269), supported-subset 6604/6604 (13031/13031), локальные тесты
   зелёные. R-1: простые кванторы обрабатываются итеративно, сложные
   grouped-паттерны защищены per-match RangeError; полная explicit-stack
   переработка остаётся отдельным spike. Benchmark-числа не пересчитывались.

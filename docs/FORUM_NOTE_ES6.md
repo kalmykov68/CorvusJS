@@ -86,10 +86,11 @@ print(0b1010, 0o755); // 10 493
   import attributes/JSON-модули реализованы.
 - Для хоста добавлены `TJSEngine.ParseJSON`, `StringifyJSON` и
   `StringifyJSONValue`; см. `USER_API_MANUAL.md`.
-- `Proxy`, typed arrays/ArrayBuffer/BigInt теперь реализованы. Пока нет `Intl`,
-  `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  `SharedArrayBuffer`/`Atomics` и worker-потоков. Планы —
-  `docs/FUTURE_ES_FEATURES.md`.
+- `Proxy`, typed arrays/ArrayBuffer/BigInt, `WeakRef`/`FinalizationRegistry`
+  и host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`) теперь
+  реализованы. Пока нет `Intl`, `String.prototype.normalize`,
+  браузерного `Worker` global/`importScripts` и growable `SharedArrayBuffer`; fixed-length SAB/Atomics готовы.
+  Планы — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Проверка
 
@@ -98,8 +99,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-Курируемый ES2015–ES2026 supported-subset Test262 зелёный: **6175/6175 файлов,
-12177/12177 запусков** (поддерживаемое подмножество; неподдерживаемые
+Курируемый ES2015–ES2026 supported-subset Test262 зелёный: **6604/6604 файлов,
+13031/13031 запусков** (поддерживаемое подмножество; неподдерживаемые
 возможности исключены). ES5.1-срез: 8087/8087 файлов, 15269/15269 запусков.
 Добавлены тесты `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
@@ -107,8 +108,10 @@ print(0b1010, 0o755); // 10 493
 `es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`,
 `async_await`, `async_iteration`, `async_generator`, `wellknown_symbols`,
 `es2020_replace_matchall_edges`, `es2024_promise_error_math_edges`,
-`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`;
-`gc_test` проверяет weak-pruning и suspended frames. Документация:
+`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`,
+`weakref_finalization_es2021`, `sharedarraybuffer_atomics`, `normalize_es6`,
+`intl_es6`, `workers_test`;
+`gc_test` проверяет weak-pruning, WeakRef/FinalizationRegistry и suspended frames. Документация:
 `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`. Обсуждение:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
 
@@ -196,9 +199,11 @@ print(0b1010, 0o755); // 10 493
   `import()`, `import.meta`, and import attributes/JSON modules are implemented.
 - Host JSON helpers `TJSEngine.ParseJSON`, `StringifyJSON` and
   `StringifyJSONValue` were added; see `USER_API_MANUAL.en.md`.
-- `Proxy`, typed arrays/ArrayBuffer and `BigInt` are now implemented.
-  `Intl`, `String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`,
-  `SharedArrayBuffer`/`Atomics`, and worker threads are not implemented yet.
+- `Proxy`, typed arrays/ArrayBuffer, `BigInt`,
+  `WeakRef`/`FinalizationRegistry`, and the host-driven worker runtime
+  (`TJSWorker`/`TJSWorkerManager`) are now implemented.
+  `Intl`, `String.prototype.normalize`, browser `Worker` global/`importScripts`,
+  and growable `SharedArrayBuffer` are not implemented yet; fixed-length SAB/Atomics are ready.
   Plans — `docs/FUTURE_ES_FEATURES.md`.
 
 ### Verification
@@ -208,8 +213,8 @@ print(0b1010, 0o755); // 10 493
 ./tests/run_tests.sh
 ```
 
-The curated ES2015–ES2026 supported-subset Test262 slice is green: **6175/6175 files,
-12177/12177 runs** (supported subset; unsupported features are excluded). The
+The curated ES2015–ES2026 supported-subset Test262 slice is green: **6604/6604 files,
+13031/13031 runs** (supported subset; unsupported features are excluded). The
 ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_builtins_1/2`, `es6_number_math`, `es6_string_es2015`,
 `es6_array_es2015`, `es6_object_symbol_reflect`, `es6_syntax_regexp`,
@@ -217,8 +222,10 @@ ES5.1 slice is 8087/8087 files, 15269/15269 runs. Added tests:
 `es6_promise_extra`, `es6_coverage`, `es6_robustness`, `generator_es6`,
 `async_await`, `async_iteration`, `async_generator`, `wellknown_symbols`,
 `es2020_replace_matchall_edges`, `es2024_promise_error_math_edges`,
-`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`;
-`gc_test` covers weak pruning and suspended frames. Documentation:
+`es2025_iterator_set_edges`, `regexp_unicode_edges`, `modules_test`,
+`weakref_finalization_es2021`, `sharedarraybuffer_atomics`, `normalize_es6`,
+`intl_es6`, `workers_test`;
+`gc_test` covers weak pruning, WeakRef/FinalizationRegistry, and suspended frames. Documentation:
 `docs/USER_API_MANUAL.md`, `docs/ARCHITECTURE.md`.
 Discussion:
 https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html

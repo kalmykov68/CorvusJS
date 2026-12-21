@@ -752,7 +752,7 @@ memory leaks by a script.
   (`ARCHITECTURE.md` §24.5). Current benchmark numbers are unchanged.
 
 - 2026-12-21: W3-0 is closed. Functional runs: ES5.1 8087/8087
-  (15269/15269), supported subset 6175/6175 (12177/12177), local tests green.
+  (15269/15269), supported subset 6604/6604 (13031/13031), local tests green.
   R-1: simple quantifiers are iterative and complex grouped patterns are
   protected by a per-match RangeError; full explicit-stack rework remains a
   separate spike. Benchmark numbers were not recomputed.

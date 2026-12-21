@@ -78,13 +78,26 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
 - `ArrayBuffer`, `DataView`, and typed arrays, including `BigInt64Array`/
   `BigUint64Array`, `Float16Array`, base64/hex `Uint8Array` methods, and
   resizable/transferable buffers;
-- `Proxy`/`Proxy.revocable`: full trap set and Test262 invariant matrix.
+- `Proxy`/`Proxy.revocable`: full trap set and Test262 invariant matrix;
+- `WeakRef`/`FinalizationRegistry`: weak targets, held values, unregister
+  tokens, and cleanup callbacks at idle boundaries;
+- host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
+  clone, and ArrayBuffer transfer;
+- fixed-length `SharedArrayBuffer` and `Atomics` (including `waitAsync`);
+- `String.prototype.normalize` and practical `Intl` (en-US/root).
 
-The following are **not yet implemented**: `Intl`,
-`String.prototype.normalize`, `WeakRef`/`FinalizationRegistry`, worker threads,
-`SharedArrayBuffer`/`Atomics`, and immutable ArrayBuffer. ES2015 modules (`import`/`export`)
-and top-level await are implemented; the backlog for large stages is in
-`docs/FUTURE_ES_FEATURES.md`.
+The following are **not yet implemented**: browser `Worker`
+global/`importScripts`, growable `SharedArrayBuffer`, full CLDR/Intl, and
+immutable ArrayBuffer. ES2015 modules
+(`import`/`export`) and top-level await are implemented; the backlog for large
+stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
+group (with comments and expected results) are in §12.
+
+`FinalizationRegistry` cleanup callbacks never run inside `CollectGarbage`:
+the engine runs them at idle boundaries after `Evaluate`/`ProcessDeferred`
+and after an explicit `TJSEngine.CollectGarbage`. A callback error goes to
+`LastError` and does not block remaining jobs; `EJSBudgetExceeded` is
+propagated to the host.
 
 ### Quick start
 
@@ -185,6 +198,38 @@ The classes `EJSSyntaxError`/`EJSCompileError` are declared in `jslexer`/`jscomp
 include those units if you want to catch them separately. `EJSThrow` is in
 `jscore`.
 
+`ExecuteFile` example with a UTF-8 source file and a Pascal access error:
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // The path is UTF-8; the content is read as UTF-8 and compiled with
+    // SourceName equal to the file name.
+    V := E.ExecuteFile('scripts/app.js');
+
+    // The completion value of the last expression is preserved; undefined
+    // is the normal result of a script without an expression.
+    if not V.IsUndefined then
+      WriteLn('result: ', V.ToString);
+
+    // JS errors are caught as typed exceptions, while file-system errors
+    // remain ordinary Pascal IO exceptions.
+    try
+      E.ExecuteFile('scripts/missing.js');
+    except
+      on Ex: EFOpenError do
+        WriteLn('cannot read script: ', Ex.Message);
+    end;
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ### Modules (ES2015)
 
 ```pascal
@@ -230,6 +275,11 @@ property OnModuleImportMeta: TJSModuleImportMetaEvent;
   and `AFound`; the host owns path/sandbox policy. `OnModuleImportMeta` runs
   once per module and may populate `import.meta`. Without `OnModuleLoad`, a
   static import fails with `EJSThrow`, while dynamic import rejects.
+- `import.meta` is a stable null-prototype object created before module
+  execution. It is empty by default; no fields are required. The host normally
+  populates it in `OnModuleImportMeta` (for example, `url` from the canonical
+  specifier, `resolve`, and custom metadata fields); the module may also write
+  to it.
 - Top-level module `var`/functions do not become global object properties;
   top-level `this` is `undefined`. Import bindings are live and immutable:
   writing one raises `TypeError`.
@@ -245,39 +295,75 @@ property OnModuleImportMeta: TJSModuleImportMetaEvent;
   `ProcessDeferred`/the next execution boundary; there are no background
   threads. Namespaces and Promises follow the general `Protect` contract.
 
-Example:
+Example: a complete host bridge (static/dynamic imports, a JSON module,
+top-level await, and `import.meta` population):
 
 ```pascal
 type
   TModuleHost = class
   public
+    Engine: TJSEngine;
     procedure Resolve(AEngine: TJSEngine; const ASpecifier, AReferrer:
       UnicodeString; var AResolved: UnicodeString);
     procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
       var ASource: UnicodeString; var AFound: Boolean);
+    procedure ImportMeta(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      AMeta: TJSValue);
   end;
 
 procedure TModuleHost.Resolve(AEngine: TJSEngine; const ASpecifier,
   AReferrer: UnicodeString; var AResolved: UnicodeString);
 begin
+  // A real application normalizes paths and enforces its sandbox here.
   AResolved := ASpecifier;
 end;
 
 procedure TModuleHost.Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
   var ASource: UnicodeString; var AFound: Boolean);
 begin
-  AFound := ASpecifier = 'app.js';
-  if AFound then
-    ASource := 'export const answer = 42;';
+  // The host decides where source text comes from. Return only allowed
+  // modules; AFound=False turns the import into a load error.
+  AFound := True;
+  if ASpecifier = 'app.js' then
+    ASource := 'export const answer = 42;'
+  else if ASpecifier = 'data.json' then
+    ASource := '{"bonus": 5}'
+  else if ASpecifier = 'async.js' then
+    ASource := 'export const value = 3;'
+  else
+    AFound := False;
+end;
+
+procedure TModuleHost.ImportMeta(AEngine: TJSEngine;
+  const ASpecifier: UnicodeString; AMeta: TJSValue);
+begin
+  // import.meta is empty by default. Fill fields once per module; values must
+  // belong to this engine instance.
+  TJSObject(AMeta).DefineDataProperty('url',
+    AEngine.NewString('app://modules/' + ASpecifier), True, True, True);
+  TJSObject(AMeta).DefineDataProperty('hostTag',
+    AEngine.NewString('host'), True, True, True);
 end;
 
 E.OnModuleResolve := @Host.Resolve;
 E.OnModuleLoad := @Host.Load;
-P := E.EvaluateModule(
-  'import {answer} from "app.js"; export const result = answer + 1;',
+E.OnModuleImportMeta := @Host.ImportMeta;
+
+// main.js: a static import, a JSON module with import attributes, a dynamic
+// import, a live binding, and top-level await. EvaluateModule returns a JS
+// Promise, so the namespace is observed through then/catch, not synchronously.
+E.EvaluateModule(
+  'import {answer} from "app.js";' +
+  'import data from "data.json" with { type: "json" };' +
+  'const extra = await import("async.js");' +
+  'const delayed = await Promise.resolve(10);' +
+  'export const result = answer + delayed + data.bonus + extra.value;' +
+  'export const metaUrl = import.meta.url;' +
+  'export const metaTag = import.meta.hostTag;',
   'main.js');
-// P is a Promise<namespace>. Attach then/catch, then call E.ProcessDeferred.
-// An asynchronous graph produces the namespace after the Promise settles.
+// The host subscribes to P.then/P.catch exactly as for a normal Promise: after
+// settlement the namespace has result/metaUrl/metaTag. If the graph waits for
+// an external Promise, continue it through E.ProcessDeferred.
 ```
 
 ### JSON helpers
@@ -434,7 +520,38 @@ procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
 ```
 
 ```pascal
+property Global: TJSObject; // read-only
+
 E.SetGlobal('answer', E.NewNumber(42));
+```
+
+`Global` is the same object as `globalThis`/the JS global scope. Normally use
+`GetGlobal`/`SetGlobal`; direct access is useful for enumerating properties,
+`defineProperty`, or passing the global object to native APIs. Values added to
+`Global` live until the property is removed or the engine is destroyed; they do
+not need `Protect` while they remain reachable from JS.
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Add an ordinary property of the global object; JS sees it immediately.
+    E.Global.Put('hostVersion', E.NewString('1.4.0'), False);
+
+    // Enumeration sees global var/function declarations and host properties.
+    WriteLn(E.Evaluate(
+      'Object.keys(globalThis).indexOf("hostVersion") >= 0', 'global.js')
+      .ToBoolean);
+
+    // Property deletion is visible to both sides as well.
+    E.Global.DeleteProperty('hostVersion', False);
+    WriteLn(E.Evaluate('typeof hostVersion', 'global.js').ToString); // undefined
+  finally
+    E.Free;
+  end;
+end;
 ```
 
 ### Native function
@@ -503,6 +620,60 @@ The returned values are subject to the general `Protect` contract.
 `NewBigInt` takes a signed decimal string and normalizes it.
 `UndefinedValue` does not create a new value: it is the canonical `undefined`
 singleton of this engine instance.
+
+Example:
+
+```pascal
+var
+  E: TJSEngine;
+  N, B, S, BooleanValue, O, A, U: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // A JS number (Double), suitable for ordinary numeric APIs.
+    N := E.NewNumber(3.14);
+
+    // A BigInt is built from a signed decimal string. This is useful when
+    // the value cannot be represented exactly by Double.
+    B := E.NewBigInt('-9007199254740993');
+
+    // A JS string; the engine stores it as UTF-16 internally.
+    S := E.NewString('hello');
+
+    // A JS boolean. Passing BooleanFalse through a TJSValue keeps JS semantics.
+    BooleanValue := E.NewBoolean(False);
+
+    // A plain JS object and array. Use Put/DefineDataProperty to fill them.
+    O := E.NewObject;
+    O.Put('answer', E.NewNumber(42), False); // False: do not throw here
+    A := E.NewArray;
+    A.Put('0', S, False);
+
+    // The canonical undefined of this engine: not nil and not a new object.
+    U := E.UndefinedValue;
+
+    // Publish the values to JS. Values stored across Evaluate calls need
+    // Protect (see section 7); here they stay reachable from global bindings.
+    E.SetGlobal('n', N);
+    E.SetGlobal('b', B);
+    E.SetGlobal('flag', BooleanValue);
+    E.SetGlobal('obj', O);
+    E.SetGlobal('arr', A);
+    E.SetGlobal('u', U);
+
+    // Verify the types on the JS side.
+    WriteLn(E.Evaluate('typeof n', 'types.js').ToString);       // number
+    WriteLn(E.Evaluate('typeof b', 'types.js').ToString);       // bigint
+    WriteLn(E.Evaluate('flag === false', 'types.js').ToBoolean); // TRUE
+    WriteLn(E.Evaluate('obj.answer', 'types.js').ToNumber);     // 42
+    WriteLn(E.Evaluate('arr[0]', 'types.js').ToString);         // hello
+    WriteLn(E.Evaluate('u === undefined', 'types.js').ToBoolean); // TRUE
+  finally
+    // All values belong to the engine heap and are released with the engine.
+    E.Free;
+  end;
+end;
+```
 
 ## 6. Pascal object API
 
@@ -666,6 +837,51 @@ PeakMemory: Int64
   is not freed or cleared by the engine — the owner must itself determine
   its lifecycle before/after detach.
 
+Example: configuring and reading GC statistics:
+
+```pascal
+var
+  E: TJSEngine;
+  Token: Int64;
+  Freed: Int64;
+begin
+  E := TJSEngine.Create;
+  try
+    // Disable automatic collection so the effect of explicit CollectGarbage is visible.
+    E.GCAutoEnabled := False;
+    // The automatic-collection threshold applies only while GCAutoEnabled is
+    // True; the value is workload-specific.
+    E.GCThreshold := 4096;
+    E.Evaluate(
+      'var garbage = [];' +
+      'for (var i = 0; i < 1000; i++) garbage.push({i: i});' +
+      'garbage = null;',
+      'gc-stats.js');
+
+    // Keep one value alive across GC; a protected value must not disappear.
+    Token := E.Protect(E.NewString('kept'));
+
+    WriteLn('live before: ', E.GCLiveValueCount,
+      ' envs: ', E.GCLiveEnvCount,
+      ' protected: ', E.GCProtectedCount);
+    Freed := E.CollectGarbage; // returns the number of freed values
+    WriteLn('freed: ', Freed,
+      ' collections: ', E.GCCollectionCount,
+      ' last collected: ', E.GCLastCollectedCount);
+    WriteLn('live after: ', E.GCLiveValueCount,
+      ' used: ', E.MemoryUsed,
+      ' peak: ', E.PeakMemory);
+
+    // Restore automatic collection and release the protection; after Unprotect
+    // the value may be collected at the next GC boundary.
+    E.Unprotect(Token);
+    E.GCAutoEnabled := True;
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ## 7.1. Debug control of value lifetimes
 
 ```pascal
@@ -684,6 +900,307 @@ property DebugValueLifetime: Boolean;
   reachable children, so memory grows. Do not use the mode in production.
 - After `Unprotect`, the value may become unreachable again; a repeated
   attempt to use the old pointer will be detected.
+
+## 7.2. WeakRef and FinalizationRegistry
+
+`WeakRef` and `FinalizationRegistry` live in the engine heap; the host never
+receives pointers to their internal cells. GC behavior is observable only after
+`CollectGarbage` (or automatic collection), so the examples use explicit
+collection.
+
+### WeakRef
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // The target is retained only by the WeakRef.
+    E.Evaluate(
+      'var wrTarget = {id: 7};' +
+      'var wr = new WeakRef(wrTarget);' +
+      'wrTarget = null; 1;', 'weakref.js');
+    E.CollectGarbage;
+    V := E.Evaluate('wr.deref() === undefined;', 'weakref-check');
+    if not V.ToBoolean then
+      raise Exception.Create('WeakRef target was not collected');
+
+    // The target is retained by the strong reference kept.
+    E.Evaluate(
+      'var kept = {id: 8};' +
+      'var wrKept = new WeakRef(kept); 1;', 'weakref-strong.js');
+    E.CollectGarbage;
+    V := E.Evaluate('wrKept.deref() === kept;', 'weakref-strong-check');
+    if not V.ToBoolean then
+      raise Exception.Create('WeakRef lost a strongly reachable target');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `deref()` returns the target or `undefined`; a target returned by `deref()`
+  is additionally retained until the end of the current idle boundary
+  (KeepDuringJob).
+- Symbols are not collected by the current GC, so a WeakRef to a symbol stays
+  valid.
+- Do not retain a `TJSValue` target in a Pascal field without `Protect`: that
+  is an ordinary strong host reference, not a WeakRef.
+
+### FinalizationRegistry
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var finHits = 0, finLast = 0;' +
+      'var finReg = new FinalizationRegistry(function(v) {' +
+      '  finHits++; finLast = v;' +
+      '});' +
+      '(function(){ var t = {id: 1}; finReg.register(t, 42); })(); 1;',
+      'finalization.js');
+    E.CollectGarbage; // the cleanup callback runs after sweep
+    V := E.Evaluate('finHits + ":" + finLast;', 'finalization-check');
+    if V.ToString <> '1:42' then
+      raise Exception.Create('FinalizationRegistry callback failed');
+
+    // unregister before the target is collected
+    E.Evaluate(
+      'var finToken = {};' +
+      'var finTarget = {};' +
+      'finReg.register(finTarget, 99, finToken);' +
+      'finTarget = null; 1;', 'finalization-unregister.js');
+    V := E.Evaluate('finReg.unregister(finToken);', 'unregister');
+    if not V.ToBoolean then
+      raise Exception.Create('unregister returned false');
+    E.CollectGarbage;
+    V := E.Evaluate('finLast;', 'finalization-unregister-check');
+    if V.NumberValue <> 42 then
+      raise Exception.Create('unregistered target was finalized');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- The cleanup callback receives `heldValue` and has `this === undefined`; a
+  callback error goes to `LastError` and does not stop the remaining cleanup
+  jobs.
+- `CollectGarbage` never invokes the callback inside GC itself: the engine
+  drains the queue at an idle boundary after collection. An explicit
+  `TJSEngine.CollectGarbage` is such a boundary.
+- If the target remains reachable, no callback is invoked. `unregister`
+  removes all cells with the same token; the token must be an object or a
+  non-registered symbol.
+
+## 7.3. SharedArrayBuffer and Atomics
+
+`SharedArrayBuffer` stores bytes in a refcounted backing store that can be
+shared between engines in one worker runtime. Ordinary typed arrays and
+DataView work as views; `Atomics` performs atomic operations on integer views.
+Fixed-length SAB is supported; growable SAB is not.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var sab = new SharedArrayBuffer(16);' +
+      'var view = new Int32Array(sab); 1;', 'sab.js');
+
+    V := E.Evaluate(
+      'Atomics.store(view, 0, 41);' +
+      'Atomics.add(view, 0, 1);' +
+      'Atomics.load(view, 0);', 'atomics.js');
+    if V.NumberValue <> 42 then
+      raise Exception.Create('Atomics result mismatch');
+
+    V := E.Evaluate(
+      'var copy = sab.slice(0, 8);' +
+      'copy.byteLength;', 'sab-slice.js');
+    if V.NumberValue <> 8 then
+      raise Exception.Create('SharedArrayBuffer.slice mismatch');
+
+    // waitAsync does not block the thread; notify wakes the waiter.
+    E.Evaluate(
+      'var waited = null;' +
+      'var wa = Atomics.waitAsync(view, 0, 42, 1000);' +
+      'wa.value.then(function(v){ waited = v; }); 1;', 'wait-async.js');
+    E.Evaluate('Atomics.notify(view, 0, 1); 1;', 'notify.js');
+    V := E.Evaluate('waited;', 'wait-result.js');
+    if V.ToString <> 'ok' then
+      raise Exception.Create('Atomics.waitAsync did not resolve');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `Atomics.wait` is blocking. It is rejected by default on the main/UI thread
+  (`TypeError`); the worker enables `AtomicsWaitAllowed` automatically. Use
+  `Atomics.waitAsync` on the main thread.
+- `Atomics.waitAsync` returns `{async, value}`: with `async=false`, `value` is
+  the string `'not-equal'`/`'timed-out'`; with `async=true`, it is a Promise
+  resolving to `'ok'`/`'timed-out'`. The engine settles it from
+  `DrainMicrotasks`; the host must pump `ProcessDeferred`/`Evaluate`.
+- `Atomics.notify` returns `0` for a non-shared ArrayBuffer; for a shared view
+  it wakes up to `count` waiters (all by default).
+- SAB uses a shared backing store: structured clone in `TJSWorker` transfers
+  a reference to the store, not a byte copy. SAB is rejected in transfer lists.
+- `SharedArrayBuffer.slice` creates a new SAB copy. SAB species/growable
+  semantics are outside the current subset.
+
+Blocking `Atomics.wait` is controlled by a public property:
+
+```pascal
+property AtomicsWaitAllowed: Boolean; // default False on a main/host thread
+```
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    E.Evaluate(
+      'var sab = new SharedArrayBuffer(4);' +
+      'var view = new Int32Array(sab);' +
+      'Atomics.store(view, 0, 0); 1;', 'wait-policy.js');
+
+    // Keep this False on an ordinary UI/main thread: Atomics.wait throws
+    // TypeError and the event loop is not blocked.
+    E.AtomicsWaitAllowed := False;
+    try
+      E.Evaluate('Atomics.wait(view, 0, 1, 10);', 'wait-main.js');
+    except
+      on Ex: EJSThrow do
+        WriteLn('main thread: ', Ex.Value.ToString);
+    end;
+
+    // Only when this TJSEngine really runs on a dedicated worker thread may
+    // blocking wait be enabled. TJSWorker does this automatically; manual
+    // enabling is needed only for a custom host thread.
+    E.AtomicsWaitAllowed := True;
+    V := E.Evaluate(
+      'var started = Date.now();' +
+      'var result = Atomics.wait(view, 0, 1, 10);' + // wait until timeout
+      'result + ":" + (Date.now() - started >= 0);',
+      'wait-worker.js');
+    WriteLn(V.ToString);
+  finally
+    E.Free;
+  end;
+end;
+```
+
+## 7.4. String.prototype.normalize
+
+`normalize` supports NFC/NFD/NFKC/NFKD (NFC by default) on generated Unicode
+15.0.0 tables. Hangul is handled algorithmically.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    V := E.Evaluate(
+      '"e\\u0301".normalize("NFC").charCodeAt(0).toString(16);',
+      'normalize.js');
+    if V.ToString <> 'e9' then
+      raise Exception.Create('NFC mismatch');
+
+    V := E.Evaluate(
+      '"\\u00e9".normalize("NFD").length;', 'normalize-nfd.js');
+    if V.NumberValue <> 2 then
+      raise Exception.Create('NFD mismatch');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- An invalid form raises `RangeError`; a Symbol in `form`/`this` raises
+  `TypeError`.
+- The tables are generated by `scripts/gen_unicode_normalize.py`; Unicode 15.1
+  requires regenerating them.
+
+## 7.5. Intl (practical subset)
+
+Supported: `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
+`Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`; locales are
+`en-US`/`root`, without CLDR. `format`/`compare` are traced bound functions, so
+they can be stored in a JS variable.
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US").format(1234567.89);',
+      'intl-number.js');
+    if V.ToString <> '1,234,567.89' then
+      raise Exception.Create('NumberFormat mismatch');
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US", {style:"percent"}).format(0.42);',
+      'intl-percent.js');
+    if V.ToString <> '42%' then
+      raise Exception.Create('percent mismatch');
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat("en-US", {' +
+      '  style:"currency", currency:"USD"}).format(1234.5);',
+      'intl-currency.js');
+    if V.ToString <> '$1,234.50' then
+      raise Exception.Create('currency mismatch');
+
+    V := E.Evaluate(
+      'var d=new Date(Date.UTC(2020,0,2,3,4,5));' +
+      'new Intl.DateTimeFormat("en-US", {' +
+      '  timeZone:"UTC", year:"numeric", month:"numeric", day:"numeric"' +
+      '}).format(d);', 'intl-date.js');
+    if V.ToString <> '1/2/2020' then
+      raise Exception.Create('DateTimeFormat mismatch');
+
+    V := E.Evaluate(
+      'new Intl.Collator("en-US").compare("a", "b") < 0;',
+      'intl-collator.js');
+    if not V.ToBoolean then
+      raise Exception.Create('Collator mismatch');
+
+    V := E.Evaluate(
+      'new Intl.PluralRules("en-US").select(1);', 'intl-plural.js');
+    if V.ToString <> 'one' then
+      raise Exception.Create('PluralRules mismatch');
+  finally
+    E.Free;
+  end;
+end;
+```
+
+- `NumberFormat` supports decimal/percent/currency, grouping, min/max fraction
+  and integer digits, `formatToParts`/`resolvedOptions`.
+- `DateTimeFormat` supports year/month/day/hour/minute/second,
+  `timeZone:"UTC"`/local, and `hour12`.
+- `Collator` supports base/variant sensitivity; `PluralRules` supports
+  cardinal one/other.
+- Full CLDR, extra locales, the full option set, and `RelativeTimeFormat`
+  remain a separate extension.
 
 ## 8. Deferred call queue and timers (M13/M13.4/M17)
 
@@ -730,6 +1247,129 @@ property DeferredErrorCount: Int64;
   modified. The queue is protected by a critical section; the other `TJSEngine`
   methods (`Evaluate`, `ProcessDeferred`, debugger, events) still
   must be called only from the thread that owns the engine.
+
+Example: Promise/queueMicrotask/timer from the host point of view:
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // queueMicrotask and Promise reactions are placed in the engine's
+    // microtask queue. Evaluate drains that queue before returning, so the
+    // result is already visible without an explicit ProcessDeferred call.
+    V := E.Evaluate(
+      'var log = [];' +
+      'queueMicrotask(function(){ log.push("micro"); });' +
+      'Promise.resolve("p").then(function(v){ log.push(v); });' +
+      'log.push("sync");' +
+      'log.join(",")', 'microtasks.js');
+    // The synchronous JS ran first, then the microtasks in queue order.
+    WriteLn(V.ToString); // sync,micro,p
+
+    // Timers are not microtasks: the callback goes to the deferred queue.
+    // It must be executed explicitly through ProcessDeferred.
+    E.Evaluate(
+      'var fired = false;' +
+      'setTimeout(function(){ fired = true; }, 0);',
+      'timer.js');
+    WriteLn(E.Evaluate('fired', 'timer.js').ToBoolean); // FALSE, host loop not pumped
+
+    // Pass the current time explicitly to make the example deterministic.
+    // A real application passes HostClockMs (Unix epoch ms).
+    E.ProcessDeferred(0, False, 1000);
+    WriteLn(E.Evaluate('fired', 'timer.js').ToBoolean); // TRUE
+  finally
+    E.Free;
+  end;
+end;
+```
+
+Example of the Pascal `PostCall`/`PostMessage`/`SetTimeout`/`SetInterval` API
+with cancellation and queue statistics:
+
+```pascal
+type
+  TDeferredHost = class
+  public
+    Engine: TJSEngine;
+    Hits: Integer;
+    function OnDeferred(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+  end;
+
+function TDeferredHost.OnDeferred(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Inc(Hits);
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    WriteLn('deferred arg: ', AArgs.ValueAt(0).ToString);
+  // Return the canonical undefined instead of nil: nil also means undefined
+  // in a callback, but UndefinedValue makes the intent explicit.
+  Result := Engine.UndefinedValue;
+end;
+
+var
+  E: TJSEngine;
+  Host: TDeferredHost;
+  Args: TJSValueList;
+  CallToken, TimerToken, IntervalToken: Int64;
+  NowMs: Int64;
+begin
+  E := TJSEngine.Create;
+  Host := TDeferredHost.Create;
+  try
+    Host.Engine := E;
+
+    // Register the JS and host functions that will be invoked later.
+    E.Evaluate('function onDeferred(v) { print("js deferred:" + v); }',
+      'deferred.js');
+    E.RegisterFunction('__hostDeferred', @Host.OnDeferred);
+
+    // PostCall: an immediate call with an explicit this and argument list.
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(E.NewNumber(1));
+      CallToken := E.PostCall(E.GetGlobal('__hostDeferred'),
+        E.UndefinedValue, Args);
+    finally
+      Args.Free; // the queue entry already copied the arguments
+    end;
+
+    // PostMessage: the convenient single-argument data form.
+    E.PostMessage(E.GetGlobal('__hostDeferred'), E.NewNumber(2));
+
+    // SetTimeout/SetInterval enqueue timers; tokens are used for cancellation.
+    TimerToken := E.SetTimeout(E.GetGlobal('onDeferred'), 10, nil);
+    IntervalToken := E.SetInterval(E.GetGlobal('onDeferred'), 5, nil);
+
+    // Run ready entries. The explicit NowMs makes this example deterministic;
+    // a real loop passes the host's current time. NextDeferredDueMs returns
+    // the absolute due time of the nearest entry.
+    NowMs := E.NextDeferredDueMs;
+    if NowMs >= 0 then
+      E.ProcessDeferred(0, False, NowMs);
+    WriteLn('queue: ', E.DeferredCount,
+      ' errors: ', E.DeferredErrorCount,
+      ' host hits: ', Host.Hits);
+
+    // Cancel timers that have not fired yet by their tokens.
+    if not E.ClearDeferred(TimerToken) then
+      WriteLn('timer already fired');
+    if not E.ClearDeferred(IntervalToken) then
+      WriteLn('interval already fired');
+
+    // After ClearDeferred the queue is empty; DeferredCount does not include
+    // already executed or cancelled entries.
+    WriteLn('queue after clear: ', E.DeferredCount);
+  finally
+    Host.Free;
+    E.Free;
+  end;
+end;
+```
 
 Host event loop scheme (host time in ms Unix epoch is passed explicitly):
 
@@ -786,6 +1426,57 @@ procedure ResetCancel;
 - `ProcessDeferred` checks the budget for each callback and does not leave
   the queue in an incorrect state upon cancellation.
 
+Example:
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Limit the number of VM instructions for one top-level run.
+    // 0 means "no limit".
+    E.StepLimit := 1000;
+    WriteLn('eval budget alias: ', E.EvalBudget); // EvalBudget reads/writes StepLimit
+    try
+      // The infinite loop stops at the nearest VM safe point.
+      E.Evaluate('while (true) {}', 'budget.js');
+    except
+      on Ex: EJSBudgetExceeded do
+        // JS catch does not intercept this; the exception reaches the host.
+        WriteLn('budget: ', Ex.Message);
+    end;
+
+    // Wall-clock limit in milliseconds. Useful for UI scenarios, but it does
+    // not replace a worker thread: the thread stays busy until the limit hits.
+    E.StepLimit := 0;
+    E.TimeLimitMs := 10;
+    try
+      E.Evaluate('while (true) {}', 'time-budget.js');
+    except
+      on Ex: EJSBudgetExceeded do
+        WriteLn('time budget hit');
+    end;
+
+    // Asynchronous cancellation: the flag can be set from another thread.
+    // Reset it before the next run after cancellation.
+    E.TimeLimitMs := 0;
+    E.RequestCancel;
+    WriteLn('cancelled flag: ', E.ExecutionCancelled); // True until ResetCancel
+    try
+      E.Evaluate('1 + 1', 'cancel.js'); // the check fires at a safe point
+    except
+      on Ex: EJSBudgetExceeded do
+        WriteLn('cancelled');
+    end;
+    E.ResetCancel;
+    WriteLn(E.Evaluate('2 + 2', 'after-cancel.js').ToNumber); // 4
+  finally
+    E.Free;
+  end;
+end;
+```
+
 ### 8.1.1. Memory limit
 
 ```pascal
@@ -807,6 +1498,43 @@ property PeakMemory: Int64;   // peak accounted consumption
   `MemoryLimit := 0` is recommended, or increase the limit, then `CollectGarbage`
   and `Evaluate` again.
 - The limit is per-engine; multiple `TJSEngine` instances do not share the counter.
+
+Example:
+
+```pascal
+var
+  E: TJSEngine;
+begin
+  E := TJSEngine.Create;
+  try
+    // Tightly limit the approximate JS-heap.
+    // 1 MB is enough for a small script but is exhausted quickly by an array.
+    E.MemoryLimit := 1024 * 1024;
+
+    try
+      E.Evaluate(
+        'var a = [];' +
+        'while (true) { a.push(new Array(1000).fill("x")); }',
+        'oom.js');
+    except
+      on Ex: EJSMemoryLimitExceeded do
+      begin
+        // Remove the limit and collect garbage so the engine remains usable
+        // for diagnostics and later runs.
+        E.MemoryLimit := 0;
+        WriteLn('memory limit hit: ', Ex.Message);
+        WriteLn('peak used: ', E.PeakMemory);
+        E.CollectGarbage;
+      end;
+    end;
+
+    // The engine still works after recovery: the limit is off and GC ran.
+    WriteLn(E.Evaluate('1 + 1', 'after-oom.js').ToNumber); // 2
+  finally
+    E.Free;
+  end;
+end;
+```
 
 ## 8.2. Host events → JavaScript
 
@@ -831,6 +1559,76 @@ property EventHandlerCount: Integer;
   applies to the entire `EmitEvent`.
 - `UnregisterEventHandler`/`ClearEventHandlers` affect subsequent emits;
   an emit already in progress uses the fixed set of subscribers.
+
+Example:
+
+```pascal
+var
+  E: TJSEngine;
+  Token: Int64;
+  Args: TJSValueList;
+begin
+  E := TJSEngine.Create;
+  try
+    // Register a JS handler for the "tick" event. The handler receives
+    // the arguments passed to EmitEvent, in the same order.
+    E.Evaluate(
+      'var ticks = [];' +
+      'function onTick(value) { ticks.push(value); }',
+      'events.js');
+
+    // Pass the JS function itself as the callback. It stays a GC root until
+    // UnregisterEventHandler/ClearEventHandlers is called.
+    Token := E.RegisterEventHandler('tick', E.GetGlobal('onTick'));
+
+    // Build one emit's argument list. The host owns TJSValueList, but the
+    // values inside must belong to this engine.
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(E.NewNumber(1));
+      // EmitEvent invokes subscribers synchronously on the owning thread.
+      // It returns the number of handlers actually called.
+      WriteLn(E.EmitEvent('tick', Args)); // 1
+    finally
+      Args.Free; // the argument list is no longer needed after EmitEvent
+    end;
+
+    // Emit without arguments as well.
+    E.Evaluate('function onTick0() { ticks.push(0); }', 'events.js');
+    E.RegisterEventHandler('tick', E.GetGlobal('onTick0'));
+    WriteLn(E.EmitEvent('tick')); // 2 handlers
+
+    // Remove a specific handler by token.
+    if not E.UnregisterEventHandler(Token) then
+      raise Exception.Create('handler was not registered');
+
+    // The first handler no longer runs; onTick0 remains.
+    WriteLn(E.EmitEvent('tick')); // 1
+    WriteLn(E.Evaluate('ticks.join(",")', 'events.js').ToString); // 1,0,0,0
+
+    // Clear all subscriptions, for example when closing a document.
+    E.ClearEventHandlers;
+    WriteLn(E.EventHandlerCount); // 0
+  finally
+    E.Free;
+  end;
+end;
+```
+
+### 8.2.1. Unhandled Promise rejections
+
+```pascal
+type
+  TJSUnhandledRejectionEvent = procedure(AEngine: TJSEngine;
+    const AReason: TJSValue) of object;
+
+property OnUnhandledRejection: TJSUnhandledRejectionEvent;
+property UnhandledRejectionCount: Int64; // read-only, cumulative counter
+```
+
+The engine reports a rejected Promise with no handler after draining
+microtasks. `AReason` is a borrowed value: it is valid only during the callback;
+use `Protect` to retain it. A complete handler example is in §12.5.
 
 ## 8.3. Application integration
 
@@ -1380,8 +2178,8 @@ host functions.
 - [ ] The debugger is disabled in production; `DebugValueLifetime` only in debug.
 - [ ] When closing the document: cancel → remove events → cancel timers →
   detach wrappers → unprotect → free engine/objects.
-- [ ] For long operations/searches, use a separate worker engine and
-  serialized exchange, rather than calling one `TJSEngine` directly from two threads.
+- [ ] For long operations/searches, use `TJSWorker` (§8.4) and structured
+  clone, rather than calling one `TJSEngine` directly from two threads.
 
 ### 8.3.13. Checking for a live host wrapper
 
@@ -1422,8 +2220,9 @@ Additional properties:
 - `Protect`/`Unprotect` — retaining a specific `TJSValue` from GC;
 - `DetachObject` — unlinking a Pascal object from its wrapper;
 - `DebugValueLifetime` — a diagnostic quarantine;
-- `WeakRef`/`FinalizationRegistry` — they do not exist in the engine and are not
-  emulated.
+- `WeakRef`/`FinalizationRegistry` — these are JS weak-reference and post-GC
+  cleanup mechanisms; `HasLiveWrapperForObject` creates no weak reference and
+  registers no finalizer.
 
 #### Complete example: a document registry
 
@@ -1676,6 +2475,268 @@ Combined with `TDocBridge`, `CloseDocument(Doc)` followed by
   called between `Evaluate` calls, in host callbacks, and while processing
   `ProcessDeferred`.
 
+## 8.4. Worker runtime (F12)
+
+The `jsworker` unit adds a host-driven worker runtime: each `TJSWorker`
+owns a separate `TJSEngine` on its own thread. Values cross heaps only through
+structured clone; a `TJSValue` from another engine must not be used. On Unix
+the program needs `cthreads`.
+
+### 8.4.1. Request/response
+
+Worker script:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'ping') {
+    postMessage({type: 'pong', value: e.data.value * 2});
+  }
+};
+```
+
+Host class and poll loop:
+
+```pascal
+uses
+  {$IFDEF UNIX}cthreads,{$ENDIF}
+  SysUtils, Classes, jscore, jsengine, jsworker;
+
+type
+  TWorkerHost = class
+  public
+    Engine: TJSEngine;
+    Worker: TJSWorker;
+    Replied: Boolean;
+    Reply: UnicodeString;
+    procedure OnMessage(AWorker: TJSWorker; const AData: TJSValue);
+    procedure OnError(AWorker: TJSWorker; const AMessage: UnicodeString);
+  end;
+
+procedure TWorkerHost.OnMessage(AWorker: TJSWorker;
+  const AData: TJSValue);
+var
+  Obj: TJSObject;
+begin
+  if not AData.IsObject then
+    Exit;
+  Obj := TJSObject(AData);
+  if Obj.Get('type').ToString = 'pong' then
+  begin
+    Replied := True;
+    Reply := Engine.StringifyJSON(AData);
+  end;
+end;
+
+procedure TWorkerHost.OnError(AWorker: TJSWorker;
+  const AMessage: UnicodeString);
+begin
+  Replied := True;
+  Reply := 'ERROR: ' + UnicodeString(AMessage);
+end;
+
+var
+  E: TJSEngine;
+  H: TWorkerHost;
+  Deadline: QWord;
+begin
+  E := TJSEngine.Create;
+  H := TWorkerHost.Create;
+  try
+    H.Engine := E;
+    H.Worker := TJSWorker.Create(
+      'onmessage=function(e){' +
+      '  if(e.data.type==="ping")' +
+      '    postMessage({type:"pong",value:e.data.value*2});' +
+      '};', 'ping-worker');
+    H.Worker.StepLimit := 5_000_000;
+    H.Worker.OnMessage := @H.OnMessage;
+    H.Worker.OnError := @H.OnError;
+    H.Worker.Start;
+
+    H.Worker.PostMessage(E.Evaluate(
+      '({type:"ping", value:21})', 'ping-message'));
+
+    Deadline := GetTickCount64 + 5000;
+    while (not H.Replied) and (GetTickCount64 < Deadline) do
+    begin
+      H.Worker.Poll(E);
+      Sleep(1);
+    end;
+    if not H.Replied then
+      raise Exception.Create('worker timeout');
+    // Reply: {"type":"pong","value":42}
+    WriteLn(H.Reply);
+
+    H.Worker.Terminate;
+    H.Worker.WaitFor;
+    H.Worker.Poll(E); // drain remaining events
+  finally
+    H.Worker.Free;
+    H.Free;
+    E.Free;
+  end;
+end;
+```
+
+- `Start` launches the thread, `Terminate` requests shutdown, and `WaitFor`
+  waits for completion. A script without `close`/`Terminate` keeps the worker
+  in its host-driven event loop.
+- `OnMessage` runs from `Poll` on the main thread; `AData` is already in the
+  `E` heap and is protected by the engine for the callback duration. To retain
+  it after the callback, use `E.Protect(AData)`.
+- `onmessage` is called with `{data: value}`. `self` aliases the worker global
+  object.
+
+### 8.4.2. ArrayBuffer transfer
+
+Worker script:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'bytes') {
+    var u = new Uint8Array(e.data.buf);
+    postMessage({type: 'sum', value: u[0] + u[1] + u[2] + u[3]});
+  }
+};
+```
+
+Host:
+
+```pascal
+var
+  Buf, Msg: TJSValue;
+  Transfer: TJSValueList;
+begin
+  E.Evaluate(
+    'var xfer = new ArrayBuffer(4);' +
+    'new Uint8Array(xfer).set([1,2,3,4]); 1;', 'xfer');
+  Buf := E.GetGlobal('xfer'); // used immediately, no GC between calls
+  Msg := E.Evaluate('({type:"bytes", buf:xfer})', 'bytes-message');
+
+  Transfer := TJSValueList.Create;
+  try
+    Transfer.AddValue(Buf);
+    H.Worker.PostMessage(Msg, Transfer);
+  finally
+    Transfer.Free;
+  end;
+
+  if not E.Evaluate('xfer.detached', 'xfer-detached').ToBoolean then
+    raise Exception.Create('source ArrayBuffer was not detached');
+end;
+```
+
+- The transfer list accepts only `TJSArrayBuffer`; duplicates, detached
+  buffers, or non-ArrayBuffers raise `DataCloneError`.
+- A successful send detaches the source. If structured clone fails,
+  detachment is not performed.
+- Typed arrays and DataView are cloned together with their ArrayBuffer; a
+  shared buffer keeps its identity within one message.
+
+### 8.4.3. Multiple workers through a manager
+
+```pascal
+type
+  TSquareHost = class
+  public
+    Count, Sum: Integer;
+    procedure OnMessage(AWorker: TJSWorker; const AData: TJSValue);
+  end;
+
+procedure TSquareHost.OnMessage(AWorker: TJSWorker;
+  const AData: TJSValue);
+begin
+  if AData.IsNumber then
+  begin
+    Inc(Count);
+    Sum := Sum + Trunc(AData.NumberValue);
+  end;
+end;
+
+var
+  M: TJSWorkerManager;
+  Workers: array[0..3] of TJSWorker;
+  Square: TSquareHost;
+  Deadline: QWord;
+  I: Integer;
+begin
+  M := TJSWorkerManager.Create;
+  Square := TSquareHost.Create;
+  try
+    for I := 0 to High(Workers) do
+    begin
+      Workers[I] := M.Add(
+        'onmessage=function(e){postMessage(e.data*e.data)};',
+        'square-' + IntToStr(I));
+      Workers[I].OnMessage := @Square.OnMessage;
+    end;
+    M.StartAll;
+    for I := 0 to High(Workers) do
+      Workers[I].PostMessage(E.NewNumber(I + 1));
+
+    Deadline := GetTickCount64 + 5000;
+    while (Square.Count < Length(Workers)) and
+      (GetTickCount64 < Deadline) do
+    begin
+      M.Poll(E);
+      Sleep(1);
+    end;
+    if Square.Count <> Length(Workers) then
+      raise Exception.Create('manager timeout');
+    // 1 + 4 + 9 + 16 = 30
+    if Square.Sum <> 30 then
+      raise Exception.Create('unexpected manager result');
+
+    M.TerminateAll;
+    M.WaitForAll;
+    M.Poll(E);
+  finally
+    Square.Free;
+    M.Free;
+  end;
+end;
+```
+
+`TJSWorkerManager` is a per-host worker list: `Add`, `StartAll`, `Poll`,
+`TerminateAll`, `WaitForAll`. Manager `Poll` polls every worker.
+
+### 8.4.4. Errors, timers, and shutdown
+
+Worker script:
+
+```javascript
+onmessage = function (e) {
+  if (e.data.type === 'throw')
+    throw new Error('worker boom');
+  if (e.data.type === 'timer')
+    setTimeout(function () {
+      postMessage({type: 'timer', value: 1});
+    }, 10);
+};
+```
+
+- An `onmessage` error arrives in `OnError`/`LastError`, but the worker keeps
+  its event loop running.
+- A top-level `Evaluate` error moves the worker to `jwsFailed` and ends its
+  thread; `Poll` delivers `OnError` after `WaitFor`.
+- `setTimeout`/`setInterval` inside a worker are served by its
+  `ProcessDeferred`; the host must still call `Worker.Poll`/`Manager.Poll`.
+- `Terminate` does not interrupt already-running JS: configure
+  `StepLimit`/`TimeLimitMs`/`MemoryLimit` before `Start`.
+- `close()` in worker JS ends its event loop; after that, `WaitFor` and `Poll`
+  collect any remaining messages.
+
+### 8.4.5. Structured clone rules
+
+Supported: primitives, BigInt, plain objects, Array, Map, Set, Date, RegExp,
+Error, ArrayBuffer, DataView, and typed arrays, including cycles and shared
+ArrayBuffer nodes. Functions, Symbol, boxed primitives, WeakMap/WeakSet,
+WeakRef/FinalizationRegistry, Promise, and Proxy raise `DataCloneError`.
+
+Limitations: there is no browser `Worker` global/`importScripts`, no nested
+workers, and no separate network/fetch API; file I/O inside a worker is
+synchronous; the worker event loop does not replace the host loop.
+
 ## 9. Debugger (M14/M57)
 
 The debugger is built into `TJSEngine`; the mode is disabled by default. Enable it:
@@ -1701,6 +2762,12 @@ property DebugPauseReason: TJSDebugPauseReason;
 property DebugCurrentException: TJSValue;
 property DebugReturnValue: TJSValue;
 property OnDebugPause: TJSDebugEvent;
+
+function SetBreakpointEx(const ASourceName: UnicodeString; ALine: Integer;
+  const ACondition: UnicodeString; AIgnoreCount: Integer;
+  ATemporary: Boolean): Integer;
+function DebugBreakpointCount: Integer;
+function DebugBreakpointHitCount(AId: Integer): Int64;
 ```
 
 `OnDebugPause` is called synchronously from the VM with the reason `dprBreakpoint`,
@@ -1758,6 +2825,83 @@ E.ClearBreakpoint(Id);
 E.ClearAllBreakpoints;
 E.SetFunctionBreakpoint('foo');
 E.DebugPause;
+```
+
+Extended example: conditional/temporary breakpoints, hit counters, stopping on
+throw/call/return, and stepping:
+
+```pascal
+var
+  E: TJSEngine;
+  Id: Integer;
+begin
+  E := TJSEngine.Create;
+  try
+    E.DebugEnabled := True; // the debugger is disabled by default
+    E.OnDebugPause := @App.HandlePause; // the host must continue/step
+
+    // One-shot breakpoint: skip two hits and stop only when i > 0.
+    // Temporary=True removes the breakpoint after its first hit.
+    Id := E.SetBreakpointEx('app.js', 10, 'i > 0', 2, True);
+
+    // First-chance throw and function entry/exit; OnDebugPause receives
+    // dprThrow/dprException/dprCall/dprReturn reasons respectively.
+    E.DebugBreakOnException := True;
+    E.DebugBreakOnUncaughtException := True;
+    E.DebugBreakOnCall := True;
+    E.DebugBreakOnReturn := True;
+
+    try
+      E.Evaluate(
+        'function step(n) { return n > 0 ? step(n - 1) : 0; }' +
+        'for (var i = 0; i < 3; i++) step(i);',
+        'app.js');
+    except
+      on Ex: EJSThrow do
+        WriteLn('script failed: ', Ex.Message);
+    end;
+
+    // Inside the pause handler call DebugStepInto/DebugStepOver/DebugStepOut/
+    // DebugRunToLine as needed; this example only reports counters.
+    WriteLn('breakpoints: ', E.DebugBreakpointCount);
+    WriteLn('hits of Id: ', E.DebugBreakpointHitCount(Id));
+
+    E.ClearAllBreakpoints;
+    E.DebugBreakOnException := False;
+    E.DebugBreakOnUncaughtException := False;
+    E.DebugBreakOnCall := False;
+    E.DebugBreakOnReturn := False;
+  finally
+    E.Free;
+  end;
+end;
+```
+
+Pause handler for stepping (called synchronously from the VM):
+
+```pascal
+procedure TApp.HandlePause(AEngine: TJSEngine;
+  AReason: TJSDebugPauseReason);
+begin
+  case AReason of
+    dprBreakpoint:
+      // Step into the called function.
+      AEngine.DebugStepInto;
+    dprPause:
+      // Step over the current line; nested calls do not stop.
+      AEngine.DebugStepOver;
+    dprException:
+      // Leave the current frame after an uncaught exception.
+      AEngine.DebugStepOut;
+    dprCall:
+      // Run to a specific line in the same SourceName.
+      AEngine.DebugRunToLine(42);
+  else
+    // Continue without stopping. One of Continue/Step must be called;
+    // otherwise the pause completes automatically as DebugContinue.
+    AEngine.DebugContinue;
+  end;
+end;
 ```
 
 - Source/line are compared by the `SourceName` passed to `Evaluate`.
@@ -1876,7 +3020,7 @@ fs.stat('b.txt', function (err, st) {});
 
 The operation is performed immediately, but the callback is placed in the per-engine deferred queue
 and is called only from `ProcessDeferred`. This is an async API by contract, but not
-parallel I/O: real worker I/O is not yet implemented.
+parallel I/O: the F12 worker runtime does not make `fs` asynchronous.
 
 Limitations of the current version: UTF-8 text without a binary API; on Windows
 the symlink check is not implemented. There are no global `require`, `process` or
@@ -1915,11 +3059,687 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
   to be declared before the reference (forward references are not resolved);
   `u` and `v` are mutually exclusive; emoji string properties are out of scope.
-- `String.prototype.normalize`, `Intl`, `WeakRef`/
-  `FinalizationRegistry` and worker threads remain outside the current subset.
+- Browser `Worker` global/`importScripts`, growable `SharedArrayBuffer`, and
+  full CLDR/Intl remain outside the current subset.
 - RegExp: simple quantifiers (`a*`, `.*`, `[^z]*`, ...) are iterative and
   match 10^5+ code units. Complex grouped/alternation/lookbehind patterns are
   protected by per-match depth/step limits and throw a catchable
   `RangeError: regular expression too complex` instead of overflowing the
   stack. Full explicit-stack rework for 10^6 code units remains a separate
   spike; see `ARCHITECTURE.md` §24.5.
+
+## 12. Detailed examples of implemented JavaScript features
+
+Every `javascript` block below is a complete script for one `TJSEngine`.
+`JS` denotes a `UnicodeString` holding that block, `E.Evaluate(JS, 'name.js')`
+is the normal entry point (§2), and `print` is the host logger (§4). Where a
+script settles Promises, `E.ProcessDeferred` is called at an idle boundary
+(§8); no background threads are involved. WeakRef/FinalizationRegistry,
+SharedArrayBuffer/Atomics, `normalize`, `Intl`, and the worker runtime already
+have dedicated examples in §7.2–7.5 and §8.4; the unhandled-rejection hook is
+shown in §12.5.
+The module example in §12.9 relies on the loader callbacks from §2; the exact
+specifier-to-source mapping is application-defined.
+
+### 12.1. Syntax basics: `let`/`const`/TDZ, destructuring, parameters, spread, arrows, shorthand/computed, templates, numbers, hashbang
+
+```javascript
+// `var` is function-scoped; `let`/`const` live in the innermost block only.
+var level = 'global';
+{
+  let level = 'block';                // shadows the global inside this block
+  const limit = 3;                    // binding cannot be reassigned
+  print(level, limit);                // block 3
+}
+print(level);                         // global
+
+// A lexical binding exists before its initializer, but reading it is a TDZ error.
+try {
+  print(later);                       // ReferenceError, not `undefined`
+} catch (e) {
+  print(e instanceof ReferenceError); // true
+}
+let later = 20;
+print(later);                         // initialized after the catch
+
+// `for (let ...)` gives each iteration its own binding; arrows close over it.
+var readers = [];
+for (let i = 0; i < 2; i++) readers.push(() => i);
+print(readers[0](), readers[1]());    // 0 1, not 2 2
+```
+
+```javascript
+// Pattern parameters: defaults evaluate left-to-right; rest collects the tail.
+var host = 'api';                     // also used by the shorthand below
+function connect({host, port = 443} = {}, [first, ...segments], done = () => 0) {
+  print(host + ':' + port + ':' + first + ':' + segments.join('/') + ':' + done());
+  return arguments.length;            // unmapped when defaults/rest/patterns exist
+}
+connect({host: 'service'}, ['v1', 'users', '42']);
+
+// Destructuring assignment needs parentheses around an object pattern.
+var a, b;
+({a, b: {c = 9} = {}} = {a: 1, b: {}});
+print(a, c);                          // 1 9 (default from the nested pattern)
+
+// Spread copies entries; call/construct spread expands an argument list.
+var base = [1, 2];
+var extended = [0, ...base, 3];
+var opts = {retries: 2, ...{retries: 5, cache: true}}; // later keys win
+function sum(x, y) { return x + y; }
+class Point { constructor(x, y) { this.x = x; this.y = y; } }
+print(extended.join(','), opts.retries, sum(...[2, 3]), new Point(...[4, 5]).x);
+
+// Shorthand, computed names, methods and accessors are evaluated at creation.
+var key = 'dynamic';
+var obj = {
+  host,                               // shorthand for `host: host`
+  [key]: 7,                           // computed property name
+  ['m' + 1]() { return this.host; },  // computed method; `this` is `obj`
+  get size() { return 1; },           // getter
+  set size(v) { this.forced = v; }    // setter
+};
+print(obj.dynamic, obj.m1(), obj.size);
+obj.size = 2; print(obj.forced);      // assignment runs the setter
+
+// Arrows capture `this` lexically and have no `prototype` (not constructible).
+var counter = {n: 0, inc: function () { var f = () => ++this.n; return f(); }};
+print(counter.inc(), 'prototype' in (() => 0));
+```
+
+```javascript
+#!/usr/bin/env corvus
+// The hashbang must be the first line of its own script; the parser skips it.
+var name = 'Ada', n = 2;
+print(`hello ${name}, attempt ${n + 1}`); // interpolation evaluates expressions
+
+function tag(strings, value) {
+  // `strings[0]` is cooked (real newline); `strings.raw[0]` keeps backslash-n.
+  print(JSON.stringify(strings[0]), JSON.stringify(strings.raw[0]), value);
+  return 'tagged';
+}
+tag`a\n${'x'}`;                       // tagged template receives raw strings too
+
+// Binary/octal literals, exponentiation and digit separators are all supported.
+print(0b1010, 0o17, 2 ** 3 ** 2, 2 ** -1); // 10 15 512 0.5 (right-associative **)
+var budget = 1_000_000;               // separators do not change the value
+budget **= 2;                         // exponentiation assignment
+print(budget);
+```
+
+```pascal
+// Run each block separately; the name appears in errors and breakpoints (§2).
+E.Evaluate(JS, 'syntax.js');
+```
+
+### 12.2. Classes: `extends`/`super`, static, getters/setters, computed names, fields, private brand, static blocks; primitive wrappers and non-strict boxing
+
+```javascript
+const key = 'size';
+class Shape {
+  static kind = 'shape';               // static field on the constructor
+  static { this.registered = true; }   // static block runs once at definition
+  constructor(w, h) {
+    this.w = w; this.h = h;
+    this[key] = w * h;                 // computed instance field name
+  }
+  get area() { return this[key]; }     // getter
+  set area(v) { this[key] = v; }       // setter
+  describe() { return 'shape'; }       // base implementation used by super
+  static make(w, h) { return new Box(w, h); } // static method
+}
+class Box extends Shape {
+  #secret = 7;                         // private instance field
+  static #count = 0;                   // private static field
+  constructor(w, h) { super(w, h); Box.bump(); } // super() before `this`
+  static bump() { this.#count++; }     // private static access via the constructor
+  peek(o) { return o.#secret; }        // brand check: only a real Box works
+  has(o) { return #secret in o; }      // private-brand test
+  static total() { return this.#count; }
+  get area() { return super.area + 1; } // getter override through `super`
+  set area(v) { super.area = v - 1; }   // setter override through `super`
+  describe() { return super.describe() + ':' + this.#secret; }
+}
+var b = Box.make(3, 4);
+print(b.describe(), b.has(b), Box.total(), Shape.registered);
+try { b.peek({}); } catch (e) { print(e instanceof TypeError); } // brand failure
+```
+
+```javascript
+// Calling a wrapper as a function converts; `new` creates a wrapper object.
+var s = new String('ab'), n = new Number(5), f = new Boolean(false);
+print(typeof s, s instanceof String, s.length, s[0], n.valueOf(), f.toString());
+print(String(5), typeof Number('5'), Boolean(0)); // primitive results
+
+// Object(primitive) performs ToObject, the same conversion as non-strict `this`.
+var os = Object('xy'), on = Object(7), ob = Object(false);
+print(os instanceof String, os[1], on instanceof Number, ob.valueOf());
+function loose() { return typeof this; }          // boxes primitives in sloppy mode
+function strict() { 'use strict'; return typeof this; } // keeps the primitive
+print(loose.call(5), strict.call(5));             // object number
+print(Object.prototype.toString.call(5), Object.prototype.toString.call(null));
+
+// Base ES5.1 generic methods and exact formatting remain available.
+var list = {0: 'a', 1: 'b', length: 2};
+print(Array.prototype.slice.call(list).join(',')); // generic ToUint32 length
+print((1.005).toFixed(2), (123.456).toPrecision(4)); // decimal-aware rounding
+print('a,b,c'.split(',', 2).join('|'));           // limit is ToUint32
+print([3, 1, 2].sort((a, b) => a - b).join(','), new Date(NaN).getTime());
+```
+
+```pascal
+// Both blocks are ordinary scripts; no special host registration is needed.
+E.Evaluate(JS, 'classes.js');
+```
+
+### 12.3. `Symbol`/iterator/`for...of`, generators (`yield`, `yield*`, `next`, `return`, `throw`), well-known symbols, `Symbol.species`
+
+```javascript
+// Symbols have identity; Symbol.for uses a per-heap string-keyed registry.
+var local = Symbol('id'), same = Symbol('id'), shared = Symbol.for('id');
+print(local === same, local === shared, Symbol.keyFor(shared), local.description);
+
+// An iterable supplies a fresh iterator; `return` is called on early exit.
+var closed = false;
+var range = {
+  from: 1, to: 3,
+  [Symbol.iterator]() {
+    var i = this.from, to = this.to; // state is per iterator, not per iterable
+    return {
+      next() { return i <= to ? {value: i++, done: false}
+                              : {value: undefined, done: true}; },
+      return() { closed = true; return {done: true}; }
+    };
+  }
+};
+for (var x of range) { print('x', x); if (x === 2) break; } // break calls return
+print(closed, [...range].join(',')); // spread obtains a new iterator
+```
+
+```javascript
+// `yield*` delegates next/return/throw to the inner generator.
+function* inner() { yield 1; return 'inner-done'; }
+function* outer() {
+  var r = yield* inner();            // completes after the inner return value
+  var received = yield r;            // value sent by the next `next(arg)`
+  try { yield received; } catch (e) { yield 'caught:' + e; }
+}
+var it = outer();
+print(JSON.stringify(it.next()));           // {value:1,done:false}
+print(JSON.stringify(it.next('send')));     // yields 'inner-done'
+print(JSON.stringify(it.next('again')));    // yields 'again'
+print(JSON.stringify(it.throw('boom')));    // caught inside the generator
+
+// `return` runs `finally`; generator methods and symbols work as expected.
+function* cleanup() { try { yield 'a'; yield 'b'; } finally { print('finally'); } }
+var c = cleanup(); c.next();
+print(JSON.stringify(c.return(9)));          // finishes via return(), runs finally
+var obj = {*values() { yield 10; }};
+var g = obj.values();
+print(g[Symbol.iterator]() === g, Object.prototype.toString.call(g));
+```
+
+```javascript
+// Built-in string/array operations dispatch through well-known symbols.
+var matcher = {[Symbol.match](s) { return 'M:' + s; }};
+print('abc'.match(matcher));                 // custom String.prototype.match
+var prim = {[Symbol.toPrimitive](hint) { return hint; }};
+print(String(prim), +prim);                  // 'string' then 'number' hint
+print(Object.prototype.toString.call(Promise.resolve())); // Symbol.toStringTag
+var spreadable = {0: 'a', length: 1};
+spreadable[Symbol.isConcatSpreadable] = true;
+print([0].concat(spreadable).join(','));     // 0,a
+
+// Built-ins derive result objects from `constructor[Symbol.species]`.
+class MyArray extends Array {}
+var a = new MyArray(); a.push(1, 2);
+print(a.map(x => x * 2) instanceof MyArray); // true (species is inherited)
+function Factory(n) { this.n = n; }
+Factory[Symbol.species] = Factory;
+var plain = [1, 2]; plain.constructor = Factory;
+var mapped = plain.map(x => x + 1);
+print(mapped instanceof Factory, mapped.n, mapped[0]); // custom species ctor
+class MyPromise extends Promise {}
+print(new MyPromise(r => r(1)).then(v => v) instanceof MyPromise); // Promise species
+```
+
+```pascal
+// One script per block; generator results are plain JS values, no host setup.
+E.Evaluate(JS, 'symbols_generators.js');
+```
+
+### 12.4. `async`/`await`, `for await...of`, `Symbol.asyncIterator`, async generators, async iterator helpers
+
+```javascript
+// An async function returns a Promise; `await` suspends without blocking.
+print('before');
+(async function () {
+  print('start');
+  var value = await Promise.resolve(3); // continuation is a microtask
+  print('after-await', value);
+  try { await Promise.reject('bad'); } catch (e) { print('caught', e); }
+  var obj = {v: 4, async m() { return this.v + await 1; }}; // async method
+  print('method', await obj.m());
+})();
+print('after-call');                    // runs before 'after-await'
+```
+
+```javascript
+// Async iterables expose [Symbol.asyncIterator]; next() returns a Promise.
+var ticks = {
+  [Symbol.asyncIterator]() {
+    var i = 0;
+    return {
+      next() { return Promise.resolve(i < 2
+        ? {value: i++, done: false} : {done: true}); },
+      return() { return Promise.resolve({done: true}); } // for early break
+    };
+  }
+};
+(async function () {
+  for await (var x of ticks) print('async-for', x);             // async source
+  for await (var x of [Promise.resolve('p'), 'q']) print('sync', x); // awaited values
+  for await (var x of (function* () { yield 'g'; })()) print('sync-gen', x);
+})();                                    // Async-from-Sync wraps a sync generator
+```
+
+```javascript
+// Async generators yield Promises; return/throw also return Promise results.
+async function* feed() {
+  yield Promise.resolve(1);
+  await 0;                               // suspension inside the generator
+  yield 2;
+}
+(async function () {
+  var it = feed();
+  print(JSON.stringify(await it.next()));  // {value:1,done:false}
+  print(JSON.stringify(await it.return(9))); // finishes the generator
+
+  // Async iterator helpers are lazy; toArray()/reduce() consume the iterator.
+  var values = await AsyncIterator.from(feed()).take(1)
+    .map(async x => x * 10).toArray();   // async callbacks are awaited
+  print('map/take', values.join(','));
+  var tail = await AsyncIterator.from([1, 2, 3]).drop(1)
+    .flatMap(x => [x, x * 10]).toArray();
+  print('drop/flatMap', tail.join(','));  // 2,20,3,30
+  await AsyncIterator.from([1, 2]).forEach(x => print('forEach', x));
+  print('some/every/find',
+    await AsyncIterator.from([1, 2]).some(x => x === 2),
+    await AsyncIterator.from([1, 2]).every(x => x > 0),
+    await AsyncIterator.from([1, 2]).find(x => x > 1));
+  print('reduce', await AsyncIterator.from([1, 2, 3]).reduce((a, b) => a + b, 0));
+})();
+```
+
+```pascal
+// Microtasks drain at the end of Evaluate; host-gated work needs pumping.
+E.Evaluate(JS, 'async.js');
+E.ProcessDeferred;
+```
+
+### 12.5. `Promise`/`queueMicrotask`, modern Promise API, `Reflect`, prototype-cycle rejection
+
+```javascript
+// Promise callbacks are microtasks; the current script always finishes first.
+var order = ['sync'];
+var p = new Promise((resolve, reject) => resolve(7));
+p.then(v => { order.push('then:' + v); return v + 1; }) // chained fulfillment
+ .then(v => order.push('chain:' + v))
+ .catch(e => order.push('error:' + e));
+Promise.resolve({then(resolve) { resolve('thenable'); }}) // thenable assimilation
+  .then(v => order.push(v));
+Promise.all([Promise.resolve(1), 2]).then(v => order.push('all:' + v.join(',')));
+Promise.race([Promise.resolve('fast')]).then(v => order.push('race:' + v));
+queueMicrotask(() => order.push('microtask')); // same per-engine queue
+Promise.resolve().then(() => print(order.join(',')));
+```
+
+```javascript
+// ES2019-2026 additions compose without changing the base Promise contract.
+(async function () {
+  await Promise.resolve(1).finally(() => print('finally')); // runs either way
+  var settled = await Promise.allSettled([Promise.resolve(1), Promise.reject('x')]);
+  print('allSettled', settled[0].status, settled[1].status, settled[1].reason);
+  print('any', await Promise.any([Promise.reject('x'), Promise.resolve(2)]));
+  var deferred = Promise.withResolvers(); // {promise, resolve, reject}
+  deferred.promise.then(v => print('withResolvers', v));
+  deferred.resolve('ok');
+  print('try/args', await Promise.try((a, b) => a + b, 2, 3));
+  try { await Promise.try(() => { throw new Error('t'); }); }
+  catch (e) { print('try/throws', e.message); }
+})();
+```
+
+```javascript
+// Reflect methods return booleans for failures and expose internal operations.
+var target = {a: 1}, receiver = {a: 10};
+print(Reflect.get(target, 'a', receiver), Reflect.has(target, 'a')); // 10 true
+print(Reflect.set(target, 'a', 2, receiver), target.a, receiver.a); // receiver updated
+print(Reflect.defineProperty(target, 'b', {value: 3, enumerable: true}));
+print(Reflect.ownKeys(target).length, Object.getOwnPropertySymbols(target).length);
+function Base() {} function Derived() {}
+var made = Reflect.construct(Base, [], Derived); // newTarget selects the prototype
+print(made instanceof Base, made instanceof Derived);
+print(Reflect.apply(Math.max, null, [1, 5]));    // apply without Function.prototype
+
+// A cyclic prototype chain is rejected by both setters with TypeError.
+var a = {}, b = Object.create(a);                // b already inherits from a
+try { Object.setPrototypeOf(a, b); } catch (e) { print('cycle1', e instanceof TypeError); }
+try { Reflect.setPrototypeOf(a, b); } catch (e) { print('cycle2', e instanceof TypeError); }
+```
+
+```pascal
+// Host-side unhandled-rejection diagnostics; the reason is a borrowed value.
+type
+  THost = class
+  public
+    procedure Rejected(AEngine: TJSEngine; const AReason: TJSValue);
+  end;
+
+procedure THost.Rejected(AEngine: TJSEngine; const AReason: TJSValue);
+begin
+  WriteLn('unhandled: ', AReason.ToString); // valid only during this callback
+end;
+
+var E: TJSEngine;
+    Host: THost;
+begin
+  E := TJSEngine.Create;
+  Host := THost.Create;
+  try
+    E.OnUnhandledRejection := @Host.Rejected;
+    E.Evaluate('Promise.reject(new Error("boom"))', 'reject.js');
+    WriteLn(E.UnhandledRejectionCount); // incremented after the microtask drain
+  finally
+    Host.Free;
+    E.Free;
+  end;
+end;
+```
+
+### 12.6. `Map`/`Set`/`WeakMap`/`WeakSet`, `getOrInsert*`, ES2025 Set methods, `groupBy`, sync Iterator helpers
+
+```javascript
+// Map preserves insertion order and uses SameValueZero for keys.
+var m = new Map([['a', 1], ['b', 2]]);
+m.set('c', 3).set('a', 4);              // updating an existing key keeps its place
+print(m.size, m.get('a'), m.has('nope'));
+m.set(NaN, 'nan'); print(m.get(NaN));   // NaN equals NaN for Map/Set keys
+for (var [k, v] of m) print('entry', k + ':' + v); // destructured entries iterator
+
+// Set de-duplicates with the same key rule; keys() is an alias for values().
+var s = new Set([1, 2, 2, NaN]);
+print(s.size, s.has(NaN), s.has(-0) === s.has(0));
+print([...s.keys()].join(','));
+
+// Weak collections require object or unregistered-symbol keys and have no size.
+var key = {}, other = {};
+var wm = new WeakMap([[key, 'secret']]), ws = new WeakSet([key]);
+print(wm.get(key), wm.has(other), wm.get(1) === undefined, ws.has(key));
+wm.set(other, 2); ws.add(other);        // set/add require a valid weak key
+print(wm.delete(key), ws.delete(key));
+try { wm.set(Symbol.for('registered'), 1); } // registered symbols cannot be weak keys
+catch (e) { print('weak', e instanceof TypeError); }
+```
+
+```javascript
+// getOrInsert returns the existing value or stores the supplied default.
+var counts = new Map();
+counts.getOrInsert('a', 0);             // inserts 0
+counts.set('a', counts.get('a') + 1);
+print('count', counts.get('a'), counts.getOrInsert('b', 5)); // 1 5
+counts.getOrInsertComputed('c', k => k.length); // callback only when absent
+print('computed', counts.get('c'), counts.getOrInsertComputed('c', () => 99));
+var wm = new WeakMap(), k = {};
+print('weakDefault', wm.getOrInsert(k, 1), wm.getOrInsert(k, 2)); // 1 1
+
+// groupBy: Object.groupBy -> null-prototype object, Map.groupBy -> Map.
+var oddEven = Object.groupBy([1, 2, 3, 4], x => x % 2 ? 'odd' : 'even');
+var mapGroup = Map.groupBy([1, 2, 3, 4], x => x % 2);
+print(Object.getPrototypeOf(oddEven) === null, oddEven.odd.join(','),
+      mapGroup instanceof Map, mapGroup.get(1).join(','));
+
+// ES2025 Set methods also accept set-like objects (size/has/keys).
+var a = new Set([1, 2, 3]), b = new Set([3, 4]);
+print('setOps', a.union(b).size, a.intersection(b).size,
+      a.difference(b).size, a.symmetricDifference(b).size);
+print('setPred', a.isSubsetOf(new Set([1, 2])), a.isDisjointFrom(new Set([9])));
+
+// Sync iterator helpers are lazy; toArray()/reduce() are terminal operations.
+print('helpers',
+  [1, 2, 3, 4].values().filter(x => x % 2 === 0).map(x => x * 10).toArray().join(','),
+  Iterator.from([1, 2, 3]).take(2).reduce((x, y) => x + y));
+```
+
+```pascal
+// All collection/generator helpers here are synchronous: one Evaluate is enough.
+E.Evaluate(JS, 'collections.js');
+```
+
+### 12.7. ES2015-17 statics/methods, ES2019-21 syntax, ES2019-26 library, RegExp flags and Unicode, `BigInt`
+
+```javascript
+// ES2015-17 statics work on primitives and generic array-likes alike.
+print(Number.isFinite(1), Number.isNaN(NaN), Number.isInteger(2),
+      Number.isSafeInteger(2 ** 53), Number.parseInt('42px'),
+      Number.parseFloat('3.5'));
+print(Math.trunc(-1.9), Math.sign(-5), Math.cbrt(8), Math.hypot(3, 4));
+print(Array.from('ab', c => c + '!').join(''), Array.of(1, 2).length);
+print([1, 2, 3].find(x => x > 1), [1, 2, 3].findIndex(x => x > 1));
+var arr = [1, 2, 3]; arr.fill(0, 1); arr.copyWithin(0, 2);
+print([...arr.keys()].join(','), [...arr.entries()].length, arr.includes(0));
+var sym = Symbol('s'), o = {[sym]: 1, a: 2};
+print(Object.is(NaN, NaN), Object.assign({}, o).a, Object.values(o).join(','));
+print(Object.entries(o).length, Object.getOwnPropertySymbols(o).length,
+      !!Object.getOwnPropertyDescriptors(o)[sym]);
+print('abc'.includes('b'), 'abc'.startsWith('a'), 'abc'.endsWith('c'),
+      'x'.repeat(3), '😀'.codePointAt(0).toString(16),
+      '7'.padStart(3, '0'), '7'.padEnd(3, '-'));
+print(String.raw`a\nb`);                // raw text keeps the backslash-n
+
+// ES2019-21 syntax: separators, ??, logical assignment, catch {}, optional chain.
+var size = 1_000_000;                   // numeric separator
+var choice = null ?? 'fallback';        // ?? only short-circuits null/undefined
+var flags = {on: false};
+flags.on ||= true;                      // assigns because false is falsy
+flags.count ??= 0; flags.count &&= 5;   // first inserts 0, second keeps 0
+try { throw 'ignored'; } catch { print('caught'); } // optional catch binding
+var user = null;
+print(size, choice, flags.on, flags.count,
+      user?.profile?.name, user?.['x'], Math.max?.(1, 2)); // short-circuited
+```
+
+```javascript
+// ES2019-26 library: non-mutating array helpers and well-formed strings.
+var base = [3, 1, 2];
+print(globalThis === this, base.at(-1), base.findLast(x => x < 3),
+      base.findLastIndex(x => x < 3));
+print(base.toSorted().join(','), base.toReversed().join(','),
+      base.toSpliced(1, 1).join(','), base.with(0, 9).join(','),
+      base.join(','));                 // original array is unchanged
+print([1, [2, 3]].flat().join(','), [1, 2].flatMap(x => [x, x]).join(','));
+print(Object.fromEntries([['a', 1]]).a, Object.hasOwn({a: 1}, 'a'));
+var bad = 'a\uD800b';                   // lone surrogate
+print(bad.isWellFormed(), bad.toWellFormed().length,
+      '  x  '.trimStart().length, '  x  '.trimEnd().length);
+print('a-b-a'.replaceAll('a', 'x'),
+      [...'a1b2'.matchAll(/\d/g)].map(m => m[0]).join(','));
+print(typeof Symbol.matchAll, String.fromCodePoint(0x1F600).length);
+
+// Error, AggregateError, Math and well-formed JSON additions.
+var err = new Error('bad', {cause: 42});
+print(err.message, err.cause, Error.isError(err));
+print(new AggregateError([1, 2], 'many').errors.join(','));
+print(Math.f16round(1.337), Math.sumPrecise([0.1, 0.2, 0.3]));
+print(JSON.stringify('\uD800'));       // lone surrogate becomes an escape
+```
+
+```javascript
+// RegExp: `y` sticky, `s` dotAll, `d` indices, `u`/`v` Unicode sets, named groups.
+var sticky = /a/y; sticky.lastIndex = 1;
+print(sticky.test('ba'), sticky.lastIndex, sticky.flags, sticky.sticky); // true 2
+print(/a.b/s.test('a\nb'), /(?<=A)B/.test('AB'), /(?<!A)B/.test('CB'));
+var m = /(?<year>\d{4})-(?<month>\d{2})/d.exec('2026-12');
+print(m.groups.year, m.indices.groups.month.join('-'), m.hasIndices);
+print(/\p{L}/u.test('A'), /^[\p{L}&&\p{Lu}]$/v.test('A'),
+      /^[\q{ab|cd}]$/v.test('ab'));    // property escapes, set ops, strings
+print(/(?<x>a)|(?<x>b)/u.exec('b').groups.x); // duplicate names in alternatives
+print(/(?<x>a)\k<x>/.test('aa'), /(?i:a)/.test('A')); // backref, inline modifier
+print(RegExp.escape('a.b*c'));          // literal-safe pattern source
+
+// BigInt is a separate type: `n` literals never mix with Number operands.
+var big = 9007199254740993n;
+print(typeof big, big + 1n, big / 2n, big ** 2n, 255n.toString(16));
+print(BigInt.asIntN(8, 255n), BigInt.asUintN(8, -1n)); // wrapping to widths
+try { print(big + 1); } catch (e) { print('mixed', e instanceof TypeError); }
+```
+
+```pascal
+// Run each block separately; Promise microtasks drain at the Evaluate boundary.
+E.Evaluate(JS, 'library.js');
+```
+
+### 12.8. `ArrayBuffer`/`DataView`/typed arrays, `Float16`/base64/hex, resizable/transferable, `Proxy`, proper tail calls, `using`/`await using`/`SuppressedError`
+
+```javascript
+// Typed arrays are views over a buffer; DataView is explicit about byte order.
+var buf = new ArrayBuffer(8);
+var u8 = new Uint8Array(buf); u8[0] = 255;
+var u16 = new Uint16Array(buf, 2, 2); u16[0] = 0x1234;
+var dv = new DataView(buf); dv.setUint16(4, 0xabcd);
+print(u8.length, u16.byteOffset, u16[0], dv.getUint16(4),
+      dv.getUint16(4, true));          // big-endian vs little-endian read
+print(new BigInt64Array([1n, -1n])[1], new BigUint64Array([-1n])[0]);
+
+// Float16, base64 and hex conversions are ES2026 additions.
+var half = new Float16Array([1.5, 65504]);
+var dv16 = new DataView(new ArrayBuffer(2)); dv16.setFloat16(0, 1.5);
+print(half.join(','), dv16.getFloat16(0), Math.f16round(1.337));
+var bytes = new Uint8Array([72, 105, 33]); // "Hi!"
+print(bytes.toBase64(), Uint8Array.fromBase64('SGkh').join(','));
+print(bytes.toHex(), Uint8Array.fromHex('486921').join(','));
+var dest = new Uint8Array(4);
+var written = dest.setFromHex('4869');   // returns {read, written}
+print(written.read, written.written, dest.join(','));
+```
+
+```javascript
+// Resizable buffers stay within maxByteLength; existing views follow resizes.
+var b = new ArrayBuffer(4, {maxByteLength: 8});
+var view = new Uint8Array(b);
+b.resize(6); print(b.byteLength, view.length, b.resizable, b.maxByteLength);
+b.resize(2); print(view.length);          // view shrinks with the buffer
+var t = b.transfer(4);                    // detaches `b`, returns a new buffer
+print(b.detached, t.byteLength, t.resizable);
+var fixed = t.transferToFixedLength(4);   // fixed-length result
+print(fixed.resizable, t.detached);
+print(view[0]); // undefined: the view was detached with its source buffer
+```
+
+```javascript
+// Proxy traps intercept internal operations; the target still holds the data.
+var target = {a: 1};
+var p = new Proxy(target, {
+  get(t, k) { return k === 'a' ? 10 : t[k]; },   // overrides only `a`
+  set(t, k, v) { t[k] = v * 2; return true; },   // must return Boolean
+  has(t, k) { return k === 'hidden' || k in t; },
+  ownKeys() { return ['a']; },                  // Object.keys consults it
+  getOwnPropertyDescriptor(t, k) {
+    return {value: t[k], writable: true, enumerable: true, configurable: true};
+  },
+  deleteProperty(t, k) { return delete t[k]; }
+});
+print(p.a, 'hidden' in p, Object.keys(p).join(','));
+p.b = 4; print(target.b);                 // trap doubled the stored value
+var fn = new Proxy(x => x + 1, {
+  apply(t, thisArg, args) { return t(args[0]) * 2; } // callable trap
+});
+print(fn(3));
+var Ctor = new Proxy(function (x) { this.x = x; }, {
+  construct(t, args) { return {y: args[0]}; }        // `new` trap
+});
+print(new Ctor(7).y);
+var revocable = Proxy.revocable({z: 1}, {});
+revocable.revoke();                       // every subsequent trap throws
+try { print(revocable.proxy.z); } catch (e) { print('revoked', e instanceof TypeError); }
+```
+
+```javascript
+"use strict"; // proper tail calls are enabled only in strict mode
+function walk(n) {
+  if (n === 0) return 'done';
+  return walk(n - 1);                     // direct tail call: constant stack
+}
+function even(n) { if (n === 0) return true; return odd(n - 1); } // mutual PTC
+function odd(n) { if (n === 0) return false; return even(n - 1); }
+print(walk(100000), even(100001));
+```
+
+```javascript
+// `using` disposes in reverse order on block exit, return or throw.
+var log = [];
+{
+  using first = {[Symbol.dispose]: function () { log.push('first'); }};
+  using second = {[Symbol.dispose]: function () { log.push('second'); }};
+  log.push('body');
+}
+print(log.join(','));                     // body,second,first
+try {
+  using bad = {[Symbol.dispose]: function () { throw 'dispose'; }};
+  throw 'body';                           // original completion becomes `error`
+} catch (e) {
+  print(e instanceof SuppressedError, e.error, e.suppressed); // body, dispose
+}
+
+// `await using` awaits Symbol.asyncDispose when the async function exits.
+var asyncLog = [];
+async function work() {
+  await using r = {[Symbol.asyncDispose]: async function () {
+    await Promise.resolve(); asyncLog.push('closed'); // asynchronous cleanup
+  }};
+  asyncLog.push('body');
+}
+(async function () {
+  await work();                            // disposal completes before resuming
+  print(asyncLog.join(','));               // body,closed
+})();
+```
+
+```pascal
+// PTC and `using` are plain scripts; the async block needs the event loop.
+E.Evaluate(JS, 'resources.js');
+E.ProcessDeferred;
+```
+
+### 12.9. Modules: `import`/`export`, dynamic `import()`, `import.meta`, JSON modules, top-level await
+
+```javascript
+// app.js — source supplied by the host loader described in §2.
+export const answer = 42;                // live, immutable import binding
+export function inc(x) { return x + 1; }
+export default 'app';                    // default export
+```
+
+```javascript
+// main.js — static/default/namespace imports, dynamic import, TLA, import.meta.
+import def, {answer, inc} from 'app.js'; // default plus named bindings
+import * as ns from 'app.js';             // null-prototype namespace object
+export {answer as fortyTwo} from 'app.js'; // named re-export with an alias
+export * from 'app.js';                   // re-export all named exports
+
+const lazy = await import('app.js');      // top-level await: Promise<namespace>
+// The static JSON form is: import data from 'data.json' with { type: 'json' };
+const data = await import('data.json', {with: {type: 'json'}}); // dynamic attributes
+
+print(def, answer, inc(1), ns.answer, lazy.default, data.default.bonus);
+print(import.meta.url, import.meta.hostTag); // filled by OnModuleImportMeta (§2)
+```
+
+```pascal
+// Section 2 defines OnModuleResolve/OnModuleLoad/OnModuleImportMeta and the
+// loader host: data.json is supplied there as the JSON text {"bonus":5}.
+// `Evaluate` is for scripts; modules use EvaluateModule and return a Promise.
+var NS: TJSValue;                        // Promise<namespace>, see §2
+NS := E.EvaluateModule(JS, 'main.js');
+E.ProcessDeferred;                       // settles TLA and dynamic import()
+```

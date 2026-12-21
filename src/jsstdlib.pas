@@ -6,8 +6,9 @@ unit jsstdlib;
   Object statics и дескрипторы, generic Array extras для array-like/holes,
   locale-методы, Reflect, ES2015–ES2017 statics (Number/Math/String/Array/
   Object/Symbol/RegExp-флаги), глобальные parseInt/parseFloat/isNaN/isFinite/
-  encodeURI, URI-кодирование, escape/unescape, Function constructor; M58
-  wrappers, ES5 this-value checks и точный toFixed.
+  encodeURI, URI-кодирование, escape/unescape, Function constructor,
+  WeakRef/FinalizationRegistry; M58 wrappers, ES5 this-value checks и точный
+  toFixed.
   Устройство: нативные колбэки с кодами операций в UserData; доступ к прототипам
   через heap; для вызова пользовательских функций (callbacks, getters) и eval
   используется TJSVM; bound-функции — обычные TJSFunction с трассируемыми
@@ -17,7 +18,8 @@ unit jsstdlib;
   ES2015 ToLength/ArrayCreate. Связи: создаётся jsengine после jsvm;
   дополняет jsbuiltins.
   EN: Purpose: extended ES5/ES2015–ES2017 stdlib (String/Number/Boolean/Math/
-  EN: Function/Object/Array extras/Reflect/statics/globals/URI/eval helpers).
+  EN: Function/Object/Array extras/Reflect/statics/globals/URI/eval helpers,
+  EN: WeakRef/FinalizationRegistry).
   EN: Design: native callbacks with op codes in UserData; TJSVM used for user callbacks/getters/eval;
   EN: bound functions are traceable TJSFunction; string regex methods use jsregex.
   EN: Object.values/entries snapshot keys and re-check descriptors so a getter
@@ -40,7 +42,7 @@ interface
 
 uses
   {$IFDEF UNIX}cwstring,{$ENDIF}
-  SysUtils, Classes, Math, jscore, jsvm, jsregex, jsbigint;
+  SysUtils, Classes, Math, jscore, jsvm, jsregex, jsbigint, jsunidata;
 
 type
   TMathOp = (moAbs, moFloor, moCeil, moRound, moSqrt, moPow, moMax, moMin,
@@ -55,7 +57,7 @@ type
     soToLocaleUpperCase, soToLocaleLowerCase, soIncludes, soStartsWith,
     soEndsWith, soRepeat, soCodePointAt, soPadStart, soPadEnd,
     soTrimStart, soTrimEnd, soIsWellFormed, soToWellFormed, soReplaceAll,
-    soMatchAll);
+    soMatchAll, soNormalize);
 
   TNumberOp = (noToString, noValueOf, noToFixed, noToExponential,
     noToPrecision, noToLocaleString);
@@ -348,6 +350,16 @@ type
     procedure DefinePropertiesFromObject(AObject, AProps: TJSObject);
     function FunctionConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function LifetimePrototype(ADefault: TJSObject): TJSObject;
+    function WeakRefConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function WeakRefDeref(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function FinalizationRegistryConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function FinalizationRegistryCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure SetupLifetimeObjects;
     procedure DefineNative(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer; AUserData: Pointer);
     procedure DefineGlobal(const AName: AnsiString; AValue: TJSValue);
@@ -1380,6 +1392,144 @@ begin
   APrototype.DefineDataProperty('constructor', Result, True, False, True);
 end;
 
+// OrdinaryCreateFromConstructor: новый объект использует prototype из
+// newTarget, а при не-объектном значении — встроенный прототип. Конструкторы
+// WeakRef/FinalizationRegistry выставляют DeferPrototypeLookup, чтобы не
+// читать prototype до проверки аргументов.
+// EN: OrdinaryCreateFromConstructor: the new object uses newTarget.prototype,
+// EN: falling back to the intrinsic prototype for non-object values.
+// EN: WeakRef/FinalizationRegistry constructors set DeferPrototypeLookup so
+// EN: the prototype is not read before argument validation.
+function TJSStdlib.LifetimePrototype(ADefault: TJSObject): TJSObject;
+var
+  NT, P: TJSValue;
+begin
+  Result := ADefault;
+  NT := FHeap.NativeNewTarget;
+  if NT is TJSFunction then
+  begin
+    P := TJSFunction(NT).Get('prototype');
+    if P.IsObject then
+      Result := TJSObject(P);
+  end;
+end;
+
+function TJSStdlib.WeakRefConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Target: TJSValue;
+begin
+  if not FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
+  Target := ArgAt(AArgs, 0, FHeap.Undefined);
+  if not FHeap.CanBeHeldWeakly(Target) then
+    raise EJSThrow.Create('TypeError: WeakRef target cannot be held weakly',
+      nil, 0, 0);
+  Result := FHeap.NewWeakRef(LifetimePrototype(FHeap.WeakRefPrototype),
+    Target);
+end;
+
+function TJSStdlib.WeakRefDeref(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSWeakRefObject) then
+    raise EJSThrow.Create('TypeError: WeakRef.deref on incompatible receiver',
+      nil, 0, 0);
+  Result := TJSWeakRefObject(AThis).Deref;
+  if Result = nil then
+    Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.FinalizationRegistryConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Cleanup: TJSValue;
+begin
+  if not FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
+  Cleanup := ArgAt(AArgs, 0, FHeap.Undefined);
+  if not (Cleanup is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: FinalizationRegistry cleanup callback is not callable',
+      nil, 0, 0);
+  Result := FHeap.NewFinalizationRegistry(
+    LifetimePrototype(FHeap.FinalizationRegistryPrototype), Cleanup);
+end;
+
+function TJSStdlib.FinalizationRegistryCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Registry: TJSFinalizationRegistryObject;
+  Target, HeldValue, Token: TJSValue;
+begin
+  if not (AThis is TJSFinalizationRegistryObject) then
+    raise EJSThrow.Create(
+      'TypeError: FinalizationRegistry method on incompatible receiver',
+      nil, 0, 0);
+  Registry := TJSFinalizationRegistryObject(AThis);
+  if PtrInt(AUserData) = 0 then
+  begin
+    Target := ArgAt(AArgs, 0, FHeap.Undefined);
+    if not FHeap.CanBeHeldWeakly(Target) then
+      raise EJSThrow.Create(
+        'TypeError: FinalizationRegistry target cannot be held weakly',
+        nil, 0, 0);
+    HeldValue := ArgAt(AArgs, 1, FHeap.Undefined);
+    if JSSameValue(Target, HeldValue) then
+      raise EJSThrow.Create(
+        'TypeError: target and heldValue must not be the same value',
+        nil, 0, 0);
+    Token := ArgAt(AArgs, 2, FHeap.Undefined);
+    if Token.IsUndefined then
+      Token := nil
+    else if not FHeap.CanBeHeldWeakly(Token) then
+      raise EJSThrow.Create(
+        'TypeError: unregister token cannot be held weakly', nil, 0, 0);
+    Registry.Register(Target, HeldValue, Token);
+    Result := FHeap.Undefined;
+  end
+  else
+  begin
+    Token := ArgAt(AArgs, 0, FHeap.Undefined);
+    if not FHeap.CanBeHeldWeakly(Token) then
+      raise EJSThrow.Create(
+        'TypeError: unregister token cannot be held weakly', nil, 0, 0);
+    Result := FHeap.NewBoolean(Registry.Unregister(Token));
+  end;
+end;
+
+// Создаёт per-heap интринсики WeakRef/FinalizationRegistry: прототипы,
+// методы, toStringTag и глобальные конструкторы с DeferPrototypeLookup.
+// EN: Creates the per-heap WeakRef/FinalizationRegistry intrinsics: prototypes,
+// methods, toStringTag, and global constructors with DeferPrototypeLookup.
+procedure TJSStdlib.SetupLifetimeObjects;
+var
+  WRProto, FRProto: TJSObject;
+  WRCtor, FRCtor: TJSFunction;
+begin
+  WRProto := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.WeakRefPrototype := WRProto;
+  DefineNative(WRProto, 'deref', @WeakRefDeref, 0, nil);
+  WRProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('WeakRef'), False, False, True);
+  WRCtor := NewConstructor('WeakRef', @WeakRefConstructor, WRProto, 1);
+  WRCtor.DeferPrototypeLookup := True;
+  FGlobal.DefineDataProperty('WeakRef', WRCtor, True, False, True);
+
+  FRProto := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.FinalizationRegistryPrototype := FRProto;
+  DefineNative(FRProto, 'register', @FinalizationRegistryCallback, 2,
+    Pointer(PtrInt(0)));
+  DefineNative(FRProto, 'unregister', @FinalizationRegistryCallback, 1,
+    Pointer(PtrInt(1)));
+  FRProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('FinalizationRegistry'), False, False, True);
+  FRCtor := NewConstructor('FinalizationRegistry',
+    @FinalizationRegistryConstructor, FRProto, 1);
+  FRCtor.DeferPrototypeLookup := True;
+  FGlobal.DefineDataProperty('FinalizationRegistry', FRCtor, True, False, True);
+end;
+
 procedure TJSStdlib.AddArrayResult(AArray: TJSArray; AIndex: Int64;
   AValue: TJSValue);
 begin
@@ -1598,6 +1748,8 @@ begin
     Pointer(PtrInt(Ord(soReplaceAll))));
   DefineNative(StrProto, 'matchAll', @StringCallback, 1,
     Pointer(PtrInt(Ord(soMatchAll))));
+  DefineNative(StrProto, 'normalize', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soNormalize))));
   StrCtor := NewConstructor('String', @StringConstructor, StrProto, 1);
   StrCtor.DefineDataProperty('fromCharCode',
     FHeap.NewNativeFunction('fromCharCode', 1, @StringFromCharCode, nil),
@@ -2030,6 +2182,8 @@ begin
   DefineNative(ReflectObj, 'construct', @ReflectCallback, 2,
     Pointer(PtrInt(Ord(roConstruct))));
   DefineGlobal('Reflect', ReflectObj);
+
+  SetupLifetimeObjects;
 end;
 
 // Floor/Ceil из RTL возвращают 32-битный Integer и ломаются на больших
@@ -3202,6 +3356,28 @@ begin
           FHeap.Register(R);
         end;
         Result := CreateRegExpStringIterator(FHeap, R, S);
+      end;
+    soNormalize:
+      begin
+        if (AArgs = nil) or (AArgs.Count = 0) or
+          AArgs.ValueAt(0).IsUndefined then
+          Res := 'NFC'
+        else if AArgs.ValueAt(0).IsSymbol then
+          raise EJSThrow.Create('TypeError: cannot convert Symbol to string',
+            nil, 0, 0)
+        else
+          Res := AArgs.ValueAt(0).ToString;
+        if Res = 'NFC' then
+          Result := FHeap.NewString(JSUnicodeNormalize(S, unfNFC))
+        else if Res = 'NFD' then
+          Result := FHeap.NewString(JSUnicodeNormalize(S, unfNFD))
+        else if Res = 'NFKC' then
+          Result := FHeap.NewString(JSUnicodeNormalize(S, unfNFKC))
+        else if Res = 'NFKD' then
+          Result := FHeap.NewString(JSUnicodeNormalize(S, unfNFKD))
+        else
+          raise EJSThrow.Create('RangeError: invalid normalization form',
+            nil, 0, 0);
       end;
     // ES2015 String.prototype additions.
     soIncludes:

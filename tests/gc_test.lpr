@@ -3,15 +3,16 @@ program gc_test;
   EN: gc_test — GC, Protect/Unprotect, and prototype lifetime stress check.
   Purpose: public TJSEngine API, auto/manual collection, value protection,
   closure survival after prototype release, bound functions, suspended generator/async
-  frames, deferred collection in native callback, and unknown token handling.
+  frames, deferred collection in native callback, WeakRef/FinalizationRegistry
+  cleanup, and unknown token handling.
   Links: uses jsengine/jscore; run from tests/run_tests.sh.}{$H+}
 
 { gc_test — стресс-проверка GC, Protect/Unprotect и времени жизни прототипов. / GC stress tests.
   EN: Public TJSEngine API, automatic mark-sweep safe points, GCThreshold, object/function lifetime including prototype chains.
   Назначение: публичный API TJSEngine, авто/ручная сборка, защита значений,
   выживание замыканий после освобождения прототипа, bound-функции,
-  приостановленные generator/async-кадры, отложенная сборка в нативном callback и
-  обработка неизвестного токена.
+  приостановленные generator/async-кадры, отложенная сборка в нативном callback,
+  WeakRef/FinalizationRegistry cleanup и обработка неизвестного токена.
   Связи: использует jsengine/jscore; запускается из tests/run_tests.sh.
   EN: Purpose: public TJSEngine API, auto/manual GC, protected values, closure survival
   EN: after proto release, bound functions, deferred GC in native callback, unknown token handling.
@@ -271,6 +272,36 @@ begin
     V := E.Evaluate('weakSym.get(weakSymKey) + (weakSymSet.has(weakSymKey) ? 1 : 0)',
       'weak-symbol-check');
     Check(V.IsNumber and (V.NumberValue = 43), 'symbol weak keys survive GC');
+
+    // WeakRef не удерживает target; после сборки deref возвращает undefined.
+    // EN: WeakRef does not retain its target; deref returns undefined after GC.
+    E.Evaluate('var wrTarget={x:42}; var wr=new WeakRef(wrTarget); ' +
+      'wrTarget=null; 1;', 'weakref-init');
+    E.CollectGarbage;
+    V := E.Evaluate('wr.deref() === undefined;', 'weakref-deref');
+    Check(V.ToBoolean, 'WeakRef target collected');
+
+    // FinalizationRegistry: cleanup callback выполняется на idle-границе после
+    // sweep с heldValue; unregister удаляет ячейку до финализации.
+    // EN: FinalizationRegistry cleanup runs at the idle boundary after sweep
+    // with heldValue; unregister removes a cell before finalization.
+    E.Evaluate('var finHit=0, finArg=0; ' +
+      'var finReg=new FinalizationRegistry(function(v){ finHit++; finArg=v; }); ' +
+      '(function(){ var t={x:1}; finReg.register(t, 99); })(); 1;',
+      'finalization-init');
+    E.CollectGarbage;
+    V := E.Evaluate('finHit + ":" + finArg;', 'finalization-check');
+    Check(V.ToString = '1:99', 'FinalizationRegistry cleanup callback');
+
+    E.Evaluate('var finToken={}; var finTarget={}; ' +
+      'finReg.register(finTarget, 7, finToken); finTarget=null; 1;',
+      'finalization-unregister-init');
+    V := E.Evaluate('finReg.unregister(finToken);',
+      'finalization-unregister');
+    Check(V.ToBoolean, 'FinalizationRegistry unregister');
+    E.CollectGarbage;
+    V := E.Evaluate('finHit;', 'finalization-unregister-check');
+    Check(V.NumberValue = 1, 'unregistered target is not finalized');
 
     Before := E.GCLiveValueCount;
     for I := 1 to 20 do

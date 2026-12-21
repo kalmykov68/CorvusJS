@@ -11,10 +11,12 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2026 supported-subset Test262: **6175/6175 files,
-  12177/12177 runs** (typed arrays/base64/resizable, Proxy, Set methods,
-  explicit resource management; unsupported `Intl`/`normalize`/`WeakRef`/
-  `SharedArrayBuffer`/immutable buffers are excluded and listed in
+- Curated ES2015–ES2026 supported-subset Test262: **6604/6604 files,
+  13031/13031 runs** (typed arrays/base64/resizable, Proxy,
+  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource
+  management, fixed-length `SharedArrayBuffer`/`Atomics`,
+  `String.prototype.normalize`, practical `Intl` (en-US/root); unsupported
+  full CLDR/Intl, growable SAB and immutable buffers are excluded and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
 - ES2015–ES2026 subset: `let/const`, classes (`extends/super`, fields, private
@@ -30,13 +32,16 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   (`async function*`, async `yield`/`yield*`), ES2015 modules
   (`import`/`export`, live bindings, loader callbacks, top-level await with
   Promise<namespace>), template literals,
-  `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask` (capabilities,
+  `Map`/`Set`/`WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`,
+  `Promise`/`queueMicrotask` (capabilities,
   `all/race`, species-aware `then`, unhandled-rejection diagnostics, async
   iterator helpers, `using`/`await using`, `SuppressedError`, strict-mode
   proper tail calls), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
 - Also ES2019–ES2021 syntax: optional chaining `?.`, `??`, logical
   assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}` and hashbang.
+- `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and a practical `Intl`
+  subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`, en-US/root).
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -54,14 +59,18 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 - `BigInt` literals, arithmetic/comparison/bitwise operators,
   `asIntN`/`asUintN`.
 - `ArrayBuffer`, `DataView` and typed arrays, including BigInt/Float16 views,
-  base64/hex `Uint8Array` methods, and resizable/transferable buffers.
+  base64/hex `Uint8Array` methods, resizable/transferable buffers, plus
+  fixed-length `SharedArrayBuffer` and `Atomics` (including `Atomics.waitAsync`).
 - `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
-  `using`/`await using` and `%AsyncIteratorPrototype%[@@asyncDispose]`.
+  `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]`, and a
+  host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
+  and ArrayBuffer transfer).
 - Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
-- Not yet available: `Intl`, `String.prototype.normalize`,
-  `WeakRef`/`FinalizationRegistry`, worker threads, `SharedArrayBuffer` and
-  immutable ArrayBuffer. Unicode RegExp is implemented in the
+- Not yet available: browser `Worker` global/`importScripts`, growable
+  `SharedArrayBuffer`, full CLDR/Intl locales and immutable ArrayBuffer.
+  Unicode RegExp is
+  implemented in the
   practical scope (UCD 15.1, no emoji string properties); R-1 handles simple
   quantifiers iteratively on long subjects and protects complex grouped
   patterns with a catchable `RangeError` instead of stack overflow. Full R-1
@@ -121,7 +130,10 @@ end;
 
 A single instance of `TJSEngine` is used by one thread. Different instances
 are fully isolated and can run in parallel. Cross-thread posting of
-`PostCall`/`PostMessage` requires a prior `Protect`.
+`PostCall`/`PostMessage` requires a prior `Protect`. `TJSWorker` runs a separate
+engine on its own thread; `TJSWorker.Poll`/`TJSWorkerManager.Poll` must be
+called from the host event loop. `SharedArrayBuffer` storage is shared between
+worker engines and serialized by `Atomics`; no global scheduler is used.
 
 For untrusted scripts, set limits before `Evaluate`:
 

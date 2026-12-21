@@ -17,7 +17,9 @@ unit jscore;
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSEnv разрешают имена динамически, а per-heap TJSNameTable выдаёт стабильные
   NameId для быстрого сравнения bindings. TJSHeap выполняет точный mark & sweep
-  (значения и окружения), ведёт free-list примитивов и Protect-корни. Прототипы
+  (значения и окружения), ведёт free-list примитивов, Protect-корни и
+  post-sweep очередь FinalizationRegistry. WeakRef/FinalizationRegistry
+  очищаются через PruneWeakEntries после mark-фазы. Прототипы
   TJSFunctionCode учитываются refcount-ом, который удерживают функции.
   Установка [[Prototype]] проверяет цепочку и отклоняет цикл, иначе поиск
   отсутствующего свойства зацикливался бы. Горячие accessors TList-наследников
@@ -25,8 +27,9 @@ unit jscore;
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
-  EN: and Protect roots, stores well-known symbols, the Symbol.for registry and the microtask queue;
-  EN: weak collections are pruned via PruneWeakEntries after the mark phase. TJSFunctionCode prototypes
+  EN: and Protect roots, stores well-known symbols, the Symbol.for registry, the microtask queue,
+  EN: and the post-sweep FinalizationRegistry queue; WeakRef/FinalizationRegistry are pruned via
+  EN: PruneWeakEntries after the mark phase. TJSFunctionCode prototypes
   EN: are refcounted and retained by functions. [[Prototype]] assignment validates the chain and
   EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
@@ -336,6 +339,56 @@ type
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       const AValue: TJSValue);
     property Value: TJSValue read FValue;
+  end;
+
+  // WeakRef: [[Target]] не является GC-корнем. Цель очищается после mark,
+  // если она недостижима по сильным ссылкам.
+  // EN: WeakRef: [[Target]] is not a GC root. The target is cleared after mark
+  // when it is unreachable through strong references.
+  TJSWeakRefObject = class(TJSObject)
+  private
+    FTarget: TJSValue;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const ATarget: TJSValue);
+    function Deref: TJSValue;
+    procedure PruneWeakEntries; override;
+    property Target: TJSValue read FTarget;
+  end;
+
+  // Ячейка FinalizationRegistry: target и unregister token слабые,
+  // heldValue сильное, пока ячейка жива.
+  // EN: FinalizationRegistry cell: target and unregister token are weak;
+  // heldValue is strong while the cell is alive.
+  TJSFinalizationEntry = class
+  public
+    Target: TJSValue;
+    HeldValue: TJSValue;
+    UnregisterToken: TJSValue;
+    constructor Create(const ATarget, AHeldValue, AUnregisterToken: TJSValue);
+  end;
+
+  TJSFinalizationEntryList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): TJSFinalizationEntry;
+    procedure AddEntry(AEntry: TJSFinalizationEntry);
+    procedure RemoveEntry(AEntry: TJSFinalizationEntry);
+  end;
+
+  TJSFinalizationRegistryObject = class(TJSObject)
+  private
+    FCallback: TJSValue;
+    FEntries: TJSFinalizationEntryList;
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const ACallback: TJSValue);
+    destructor Destroy; override;
+    procedure Register(const ATarget, AHeldValue,
+      AUnregisterToken: TJSValue);
+    function Unregister(const AToken: TJSValue): Boolean;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+    procedure PruneWeakEntries; override;
+    property Callback: TJSValue read FCallback;
   end;
 
   TJSFunctionCode = class(TObject)
@@ -685,6 +738,24 @@ type
     function TakeFirst: TJSJob;
   end;
 
+  // Отложенный cleanup callback FinalizationRegistry. Callback и HeldValue
+  // являются GC-корнями до выполнения; очередь опустошается на idle-границе.
+  // EN: Deferred FinalizationRegistry cleanup callback. Callback and HeldValue
+  // are GC roots until execution; the queue is drained at an idle boundary.
+  TJSFinalizationJob = class
+  public
+    Callback: TJSValue;
+    HeldValue: TJSValue;
+    constructor Create(const ACallback, AHeldValue: TJSValue);
+  end;
+
+  TJSFinalizationJobList = class(TList)
+  public
+    function JobAt(AIndex: Integer): TJSFinalizationJob;
+    procedure AddJob(AJob: TJSFinalizationJob);
+    function TakeFirst: TJSFinalizationJob;
+  end;
+
   // Per-heap реестр Symbol.for: description -> Symbol. Реестр является
   // GC-корнем, но не использует глобального состояния.
   // EN: Per-heap Symbol.for registry: description -> Symbol. The registry is a
@@ -710,6 +781,7 @@ type
     FNames: TJSNameTable;
     FFreeValues: TJSValueList;
     FQuarantine: TJSValueList;
+    FKeptValues: TJSValueList;
     FDebugLifetime: Boolean;
     FProtected: TJSProtectedList;
     FMarkValues: TJSValueList;
@@ -737,6 +809,8 @@ type
     FDataViewPrototype: TJSObject;
     FTypedArrayPrototype: TJSObject;
     FTypedArrayPrototypes: TJSValueList;
+    FWeakRefPrototype: TJSObject;
+    FFinalizationRegistryPrototype: TJSObject;
     FNextProtectToken: Int64;
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
@@ -758,6 +832,7 @@ type
     FSymbolPrototype: TJSObject;
     FGlobalSymbols: TJSGlobalSymbolList;
     FMicrotasks: TJSJobList;
+    FFinalizationJobs: TJSFinalizationJobList;
     FNativeConstructing: Boolean;
     FNativeNewTarget: TJSValue;
     FAllocSinceGC: Int64;
@@ -807,6 +882,14 @@ type
       AArgs: TJSValueList);
     function HasMicrotasks: Boolean;
     function TakeMicrotask: TJSJob;
+    procedure EnqueueFinalizationJob(const ACallback,
+      AHeldValue: TJSValue);
+    function HasFinalizationJobs: Boolean;
+    function TakeFinalizationJob: TJSFinalizationJob;
+    function NewWeakRef(APrototype: TJSObject;
+      const ATarget: TJSValue): TJSWeakRefObject;
+    function NewFinalizationRegistry(APrototype: TJSObject;
+      const ACallback: TJSValue): TJSFinalizationRegistryObject;
     function NewObject(APrototype: TJSObject): TJSObject;
     function NewObjectWithClass(APrototype: TJSObject;
       const AClassName: UnicodeString): TJSObject;
@@ -837,6 +920,12 @@ type
 
     procedure MarkValue(AValue: TJSValue);
     procedure MarkEnv(AEnv: TJSEnv);
+    // KeepDuringJob для WeakRef.deref: значения доживают до конца текущей
+    // idle-границы даже без других сильных ссылок.
+    // EN: KeepDuringJob for WeakRef.deref: values survive until the current
+    // idle boundary even without other strong references.
+    procedure KeepValue(AValue: TJSValue);
+    procedure ClearKeptValues;
     function Protect(AValue: TJSValue): Int64;
     procedure Unprotect(AToken: Int64);
     function ProtectedCount: Integer;
@@ -911,6 +1000,10 @@ type
     property TypedArrayPrototype: TJSObject read FTypedArrayPrototype
       write FTypedArrayPrototype;
     property TypedArrayPrototypes: TJSValueList read FTypedArrayPrototypes;
+    property WeakRefPrototype: TJSObject read FWeakRefPrototype
+      write FWeakRefPrototype;
+    property FinalizationRegistryPrototype: TJSObject
+      read FFinalizationRegistryPrototype write FFinalizationRegistryPrototype;
   end;
 
 function JSIsWhitespaceChar(C: WideChar): Boolean;
@@ -4711,6 +4804,173 @@ begin
   Delete(0);
 end;
 
+constructor TJSFinalizationJob.Create(const ACallback,
+  AHeldValue: TJSValue);
+begin
+  inherited Create;
+  Callback := ACallback;
+  HeldValue := AHeldValue;
+end;
+
+function TJSFinalizationJobList.JobAt(
+  AIndex: Integer): TJSFinalizationJob;
+begin
+  Result := TJSFinalizationJob(Items[AIndex]);
+end;
+
+procedure TJSFinalizationJobList.AddJob(AJob: TJSFinalizationJob);
+begin
+  inherited Add(Pointer(AJob));
+end;
+
+function TJSFinalizationJobList.TakeFirst: TJSFinalizationJob;
+begin
+  if Count = 0 then
+    Exit(nil);
+  Result := TJSFinalizationJob(Items[0]);
+  Delete(0);
+end;
+
+constructor TJSWeakRefObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const ATarget: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'WeakRef');
+  FTarget := ATarget;
+end;
+
+function TJSWeakRefObject.Deref: TJSValue;
+begin
+  Result := FTarget;
+  // KeepDuringJob: target не должен исчезнуть до конца текущей границы,
+  // даже если возвращённое значение не сохранено в JS-переменной.
+  // EN: KeepDuringJob: the target must survive until the current boundary,
+  // even when the returned value is not stored in a JS variable.
+  FHeap.KeepValue(Result);
+end;
+
+procedure TJSWeakRefObject.PruneWeakEntries;
+begin
+  // Target не трассируется: если после mark он не помечен, ссылка
+  // становится пустой. Symbol-цели живут в FValues как корни и не очищаются.
+  // EN: The target is not traced: an unmarked target is emptied after mark.
+  // EN: Symbol targets live in FValues as roots and are never cleared.
+  if (FTarget <> nil) and (not FTarget.FMark) then
+    FTarget := nil;
+end;
+
+constructor TJSFinalizationEntry.Create(const ATarget, AHeldValue,
+  AUnregisterToken: TJSValue);
+begin
+  inherited Create;
+  Target := ATarget;
+  HeldValue := AHeldValue;
+  UnregisterToken := AUnregisterToken;
+end;
+
+function TJSFinalizationEntryList.EntryAt(
+  AIndex: Integer): TJSFinalizationEntry;
+begin
+  Result := TJSFinalizationEntry(Items[AIndex]);
+end;
+
+procedure TJSFinalizationEntryList.AddEntry(AEntry: TJSFinalizationEntry);
+begin
+  inherited Add(Pointer(AEntry));
+end;
+
+procedure TJSFinalizationEntryList.RemoveEntry(AEntry: TJSFinalizationEntry);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(AEntry));
+  if I >= 0 then
+    Delete(I);
+end;
+
+constructor TJSFinalizationRegistryObject.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; const ACallback: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'FinalizationRegistry');
+  FCallback := ACallback;
+  FEntries := TJSFinalizationEntryList.Create;
+end;
+
+destructor TJSFinalizationRegistryObject.Destroy;
+var
+  I: Integer;
+begin
+  if FEntries <> nil then
+  begin
+    for I := 0 to FEntries.Count - 1 do
+      FEntries.EntryAt(I).Free;
+    FEntries.Free;
+  end;
+  inherited Destroy;
+end;
+
+procedure TJSFinalizationRegistryObject.Register(const ATarget, AHeldValue,
+  AUnregisterToken: TJSValue);
+begin
+  FEntries.AddEntry(TJSFinalizationEntry.Create(ATarget, AHeldValue,
+    AUnregisterToken));
+end;
+
+function TJSFinalizationRegistryObject.Unregister(
+  const AToken: TJSValue): Boolean;
+var
+  I: Integer;
+  E: TJSFinalizationEntry;
+begin
+  Result := False;
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    E := FEntries.EntryAt(I);
+    if (E.UnregisterToken <> nil) and (E.UnregisterToken = AToken) then
+    begin
+      FEntries.Delete(I);
+      E.Free;
+      Result := True;
+    end;
+  end;
+end;
+
+procedure TJSFinalizationRegistryObject.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  E: TJSFinalizationEntry;
+begin
+  inherited TraceChildren(AHeap);
+  AHeap.MarkValue(FCallback);
+  // Target и UnregisterToken слабые; HeldValue должен жить до финализации.
+  // EN: Target and UnregisterToken are weak; HeldValue must live until cleanup.
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := FEntries.EntryAt(I);
+    AHeap.MarkValue(E.HeldValue);
+  end;
+end;
+
+procedure TJSFinalizationRegistryObject.PruneWeakEntries;
+var
+  I: Integer;
+  E: TJSFinalizationEntry;
+begin
+  // Мёртвые target удаляются из ячеек, а callback/heldValue попадают в
+  // post-sweep очередь. Сама очередь выполняется вне CollectGarbage.
+  // EN: Dead targets leave their cells, and callback/heldValue enter the
+  // post-sweep queue. The queue itself runs outside CollectGarbage.
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    E := FEntries.EntryAt(I);
+    if (E.Target <> nil) and (not E.Target.FMark) then
+    begin
+      FEntries.Delete(I);
+      FHeap.EnqueueFinalizationJob(FCallback, E.HeldValue);
+      E.Free;
+    end;
+  end;
+end;
+
 constructor TJSGlobalSymbolEntry.Create(const AName: UnicodeString;
   const AValue: TJSValue);
 begin
@@ -4747,6 +5007,7 @@ begin
   FNames := TJSNameTable.Create;
   FFreeValues := TJSValueList.Create;
   FQuarantine := TJSValueList.Create;
+  FKeptValues := TJSValueList.Create;
   FDebugLifetime := False;
   FProtected := TJSProtectedList.Create;
   FMarkValues := TJSValueList.Create;
@@ -4780,6 +5041,8 @@ begin
   FArrayBufferPrototype := nil;
   FDataViewPrototype := nil;
   FTypedArrayPrototype := nil;
+  FWeakRefPrototype := nil;
+  FFinalizationRegistryPrototype := nil;
   FNextProtectToken := 0;
   FNextPrivateId := 0;
   FNextSymbolId := 0;
@@ -4801,6 +5064,7 @@ begin
   FSymbolPrototype := nil;
   FGlobalSymbols := TJSGlobalSymbolList.Create;
   FMicrotasks := TJSJobList.Create;
+  FFinalizationJobs := TJSFinalizationJobList.Create;
   FNativeConstructing := False;
   FNativeNewTarget := nil;
   FAllocSinceGC := 0;
@@ -4865,12 +5129,16 @@ begin
   for I := 0 to FQuarantine.Count - 1 do
     FQuarantine.ValueAt(I).Free;
   FQuarantine.Free;
+  FKeptValues.Free;
   for I := 0 to FGlobalSymbols.Count - 1 do
     FGlobalSymbols.EntryAt(I).Free;
   FGlobalSymbols.Free;
   while FMicrotasks.Count > 0 do
     FMicrotasks.TakeFirst.Free;
   FMicrotasks.Free;
+  while FFinalizationJobs.Count > 0 do
+    FFinalizationJobs.TakeFirst.Free;
+  FFinalizationJobs.Free;
   FNames.Free;
   inherited Destroy;
 end;
@@ -5138,6 +5406,36 @@ begin
   Result := FMicrotasks.TakeFirst;
 end;
 
+procedure TJSHeap.EnqueueFinalizationJob(const ACallback,
+  AHeldValue: TJSValue);
+begin
+  FFinalizationJobs.AddJob(TJSFinalizationJob.Create(ACallback, AHeldValue));
+end;
+
+function TJSHeap.HasFinalizationJobs: Boolean;
+begin
+  Result := FFinalizationJobs.Count > 0;
+end;
+
+function TJSHeap.TakeFinalizationJob: TJSFinalizationJob;
+begin
+  Result := FFinalizationJobs.TakeFirst;
+end;
+
+function TJSHeap.NewWeakRef(APrototype: TJSObject;
+  const ATarget: TJSValue): TJSWeakRefObject;
+begin
+  Result := TJSWeakRefObject.Create(Self, APrototype, ATarget);
+  Register(Result);
+end;
+
+function TJSHeap.NewFinalizationRegistry(APrototype: TJSObject;
+  const ACallback: TJSValue): TJSFinalizationRegistryObject;
+begin
+  Result := TJSFinalizationRegistryObject.Create(Self, APrototype, ACallback);
+  Register(Result);
+end;
+
 function TJSHeap.NewObject(APrototype: TJSObject): TJSObject;
 begin
   Result := TJSObject.Create(Self, APrototype, 'Object');
@@ -5237,12 +5535,24 @@ begin
   FMarkEnvs.AddEnv(AEnv);
 end;
 
+procedure TJSHeap.KeepValue(AValue: TJSValue);
+begin
+  if (AValue <> nil) and (FKeptValues.IndexOf(Pointer(AValue)) < 0) then
+    FKeptValues.AddValue(AValue);
+end;
+
+procedure TJSHeap.ClearKeptValues;
+begin
+  FKeptValues.Clear;
+end;
+
 // Фиксированные корни heap и значения, защищённые хостом через Protect.
 // EN: Fixed heap roots and values protected by host via Protect.
 procedure TJSHeap.MarkFixedRoots;
 var
   I, J: Integer;
   Job: TJSJob;
+  FJob: TJSFinalizationJob;
 begin
   MarkValue(FUndefined);
   MarkValue(FNull);
@@ -5266,6 +5576,8 @@ begin
   MarkValue(FArrayBufferPrototype);
   MarkValue(FDataViewPrototype);
   MarkValue(FTypedArrayPrototype);
+  MarkValue(FWeakRefPrototype);
+  MarkValue(FFinalizationRegistryPrototype);
   for I := 0 to FTypedArrayPrototypes.Count - 1 do
     MarkValue(FTypedArrayPrototypes.ValueAt(I));
   MarkValue(FSymbolIterator);
@@ -5295,6 +5607,8 @@ begin
       MarkValue(FValues.ValueAt(I));
   for I := 0 to FProtected.Count - 1 do
     MarkValue(FProtected.EntryAt(I).Value);
+  for I := 0 to FKeptValues.Count - 1 do
+    MarkValue(FKeptValues.ValueAt(I));
   // Микрозадачи — сильные корни до выполнения.
   // EN: Microtasks are strong roots until executed.
   for I := 0 to FMicrotasks.Count - 1 do
@@ -5304,6 +5618,14 @@ begin
     MarkValue(Job.ThisValue);
     for J := 0 to Job.Args.Count - 1 do
       MarkValue(Job.Args.ValueAt(J));
+  end;
+  // Cleanup-задачи FinalizationRegistry — сильные корни до выполнения.
+  // EN: FinalizationRegistry cleanup jobs are strong roots until execution.
+  for I := 0 to FFinalizationJobs.Count - 1 do
+  begin
+    FJob := FFinalizationJobs.JobAt(I);
+    MarkValue(FJob.Callback);
+    MarkValue(FJob.HeldValue);
   end;
   if FDebugLifetime then
     for I := 0 to FQuarantine.Count - 1 do

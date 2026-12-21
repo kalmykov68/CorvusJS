@@ -6,10 +6,11 @@ unit jsengine;
   пользовательским программам на Lazarus/FPC.
   EN: Single public TJSEngine class for embedding in Lazarus/FPC applications.
   Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
-  встроенными библиотеками (включая jscollections/jspromise/jstypedarray);
+  встроенными библиотеками (jscollections/jspromise/jstypedarray/jsatomics);
   Evaluate/
   ExecuteFile разбирают и компилируют код, исполняют программу, опустошают
-  очередь микрозадач Promise/queueMicrotask и освобождают pending-прототипы
+  очередь микрозадач Promise/queueMicrotask, cleanup-очередь
+  FinalizationRegistry на idle-границе и освобождают pending-прототипы
   на следующей границе; EvaluateModule запускает module graph и возвращает
   completion Promise<namespace> (top-level await входит в контракт);
   OnModuleImportMeta наполняет стабильный import.meta модуля; JSON-модули
@@ -25,8 +26,9 @@ unit jsengine;
   выключено. Глобального изменяемого состояния нет, поэтому разные экземпляры
   изолированы и могут работать в разных потоках.
   EN: The instance owns TJSHeap, global object, TJSEnv, TJSVM and built-in
-  libraries; Evaluate/ExecuteFile parse/compile/execute code and release
-  pending prototypes on the next boundary; EvaluateModule provides the module
+  libraries (including typed arrays and Atomics); Evaluate/ExecuteFile parse/compile/execute code, drain Promise
+  microtasks and the FinalizationRegistry cleanup queue at idle boundaries,
+  and release pending prototypes on the next boundary; EvaluateModule provides the module
   goal with host loader callbacks and returns a completion Promise<namespace>
   (top-level await is supported); OnModuleImportMeta populates the module's
   stable import.meta; JSON modules use the engine JSON parser;
@@ -52,7 +54,7 @@ uses
   SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
   jsvm, jsbuiltins, jsstdlib, jscollections, jspromise, jsjson, jsdate,
   jsregex, jshost, jsdefer, jsdebug, jsfs, jsmodules, jstypedarray,
-  jsproxy;
+  jsatomics, jsintl, jsproxy;
 
 type
   TJSEventHandler = class
@@ -118,6 +120,8 @@ type
     FStdlib: TJSStdlib;
     FCollections: TJSCollections;
     FTypedArrays: TJSTypedArrays;
+    FAtomics: TJSAtomicsSupport;
+    FIntl: TJSIntlSupport;
     FProxy: TJSProxySupport;
     FPromise: TJSPromiseSupport;
     FJson: TJSJson;
@@ -130,6 +134,7 @@ type
     FNextDeferredToken: Int64;
     FDeferredErrors: Int64;
     FMicrotaskDepth: Integer;
+    FFinalizationDepth: Integer;
     FEventHandlers: TJSEventHandlerList;
     FNextEventToken: Int64;
     FEventCallbacks: TJSValueList;
@@ -148,6 +153,8 @@ type
     procedure PromiseUnhandled(const AReason: TJSValue);
     procedure SetLastError(const AMessage: UnicodeString);
     procedure DebugPauseNotify(AReason: TJSDebugPauseReason);
+    function GetAtomicsWaitAllowed: Boolean;
+    procedure SetAtomicsWaitAllowed(AValue: Boolean);
     function GetDebugEnabled: Boolean;
     procedure SetDebugEnabled(AValue: Boolean);
     function GetDebugPaused: Boolean;
@@ -183,6 +190,11 @@ type
     // Выполняет очередь микрозадач (Promise/queueMicrotask) до опустошения.
     // EN: Runs the microtask queue (Promise/queueMicrotask) until empty.
     procedure DrainMicrotasks;
+    // Выполняет post-GC cleanup callbacks FinalizationRegistry. Возвращает
+    // True, если была выполнена хотя бы одна задача.
+    // EN: Runs FinalizationRegistry post-GC cleanup callbacks. Returns True
+    // when at least one job was executed.
+    function DrainFinalizationJobs: Boolean;
     procedure MarkDeferredRoots(AHeap: TJSHeap);
     function GetDeferredCount: Integer;
     function GetDeferredErrorCount: Int64;
@@ -365,6 +377,12 @@ type
     procedure ResetCancel;
 
     property Global: TJSObject read FGlobal;
+    // Атомарный wait разрешён только на worker-потоке (или если host явно
+    // включил его); на UI/main-потоке он блокирует event loop.
+    // EN: Atomics.wait is allowed only on a worker thread (or when the host
+    // explicitly enables it); it would block the UI/main event loop.
+    property AtomicsWaitAllowed: Boolean read GetAtomicsWaitAllowed
+      write SetAtomicsWaitAllowed;
     property LastError: UnicodeString read FLastError;
   end;
 
@@ -525,6 +543,11 @@ begin
     Exit(0);
   ReleasePendingProtos;
   Result := FHeap.CollectGarbage;
+  // Cleanup callbacks не выполняются внутри CollectGarbage; ручная сборка —
+  // idle-граница, поэтому очередь можно опустошить сразу после sweep.
+  // EN: Cleanup callbacks never run inside CollectGarbage; manual collection
+  // is an idle boundary, so the queue can be drained right after sweep.
+  DrainFinalizationJobs;
 end;
 
 function TJSEngine.SetBreakpoint(const ASourceName: UnicodeString;
@@ -888,6 +911,7 @@ begin
   FNextDeferredToken := 0;
   FDeferredErrors := 0;
   FMicrotaskDepth := 0;
+  FFinalizationDepth := 0;
   FEventHandlers := TJSEventHandlerList.Create;
   FNextEventToken := 0;
   FEventCallbacks := nil;
@@ -909,6 +933,7 @@ begin
   FCollections.Setup;
   FTypedArrays := TJSTypedArrays.Create(FHeap, FGlobal, FVM);
   FTypedArrays.Setup;
+  FAtomics := TJSAtomicsSupport.Create(FHeap, FGlobal, FVM);
   FProxy := TJSProxySupport.Create(FHeap, FGlobal, FVM);
   FProxy.Setup;
   FPromise := TJSPromiseSupport.Create(FHeap, FGlobal, FVM);
@@ -918,6 +943,7 @@ begin
   FJson.Setup;
   FDate := TJSDateSupport.Create(FHeap, FGlobal);
   FDate.Setup;
+  FIntl := TJSIntlSupport.Create(FHeap, FGlobal, FVM);
   FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
   FRegExp.Host := FVM;
   FRegExp.Setup;
@@ -950,10 +976,12 @@ begin
     TJSEventHandler(FEventHandlers[I]).Free;
   FEventHandlers.Free;
   FRegExp.Free;
+  FIntl.Free;
   FDate.Free;
   FJson.Free;
   FPromise.Free;
   FProxy.Free;
+  FAtomics.Free;
   FTypedArrays.Free;
   FCollections.Free;
   FStdlib.Free;
@@ -997,6 +1025,16 @@ begin
     SetLastError(FDebugger.LastConditionError);
   if Assigned(FOnDebugPause) then
     FOnDebugPause(Self, AReason);
+end;
+
+function TJSEngine.GetAtomicsWaitAllowed: Boolean;
+begin
+  Result := FAtomics.AllowWait;
+end;
+
+procedure TJSEngine.SetAtomicsWaitAllowed(AValue: Boolean);
+begin
+  FAtomics.AllowWait := AValue;
 end;
 
 function TJSEngine.GetDebugEnabled: Boolean;
@@ -1128,6 +1166,8 @@ begin
     FModules.MarkRoots(AHeap);
   if FPromise <> nil then
     FPromise.MarkRoots(AHeap);
+  if FAtomics <> nil then
+    FAtomics.MarkRoots(AHeap);
   if FFileSystem <> nil then
     FFileSystem.Trace(AHeap);
   MarkDeferredRoots(AHeap);
@@ -1189,15 +1229,91 @@ begin
     Exit;
   Inc(FMicrotaskDepth);
   try
-    while FHeap.HasMicrotasks do
+    // Cleanup callbacks могут планировать Promise-микрозадачи, а микрозадачи
+    // могут вызвать GC и породить новые cleanup-задачи. Дренируем до
+    // устойчивого состояния на этой idle-границе.
+    // EN: Cleanup callbacks may enqueue Promise jobs, and jobs may trigger GC
+    // and produce more cleanup work. Drain until stable at this idle boundary.
+    repeat
+      while FHeap.HasMicrotasks do
+      begin
+        Job := FHeap.TakeMicrotask;
+        if Job = nil then
+          Break;
+        try
+          try
+            if Job.Callback is TJSFunction then
+              FVM.CallScript(TJSFunction(Job.Callback), Job.ThisValue, Job.Args);
+          except
+            on E: EJSBudgetExceeded do
+              raise;
+            on E: EJSThrow do
+            begin
+              if E.Value <> nil then
+                SetLastError(E.Value.ToString)
+              else
+                SetLastError(UnicodeString(E.Message));
+              FVM.ExceptionActive := False;
+            end;
+            on E: Exception do
+            begin
+              SetLastError(UnicodeString(E.Message));
+              FVM.ExceptionActive := False;
+            end;
+          end;
+        finally
+          Job.Free;
+        end;
+      end;
+      if FPromise <> nil then
+        FPromise.CheckUnhandledRejections;
+    until (not FAtomics.PumpAsync) and (not DrainFinalizationJobs);
+  finally
+    // Все KeptObjects из WeakRef.deref действуют только до конца job.
+    // EN: All WeakRef.deref KeptObjects live only until the end of the job.
+    FHeap.ClearKeptValues;
+    Dec(FMicrotaskDepth);
+  end;
+end;
+
+// Cleanup callback вызывается как обычная host-задача: this = undefined,
+// единственный аргумент — heldValue. Ошибка не ломает очередь; бюджет
+// исполнения пробрасывается хосту.
+// EN: Cleanup callbacks run as ordinary host jobs: this = undefined and the
+// only argument is heldValue. Errors do not break the queue; the execution
+// budget is propagated to the host.
+function TJSEngine.DrainFinalizationJobs: Boolean;
+var
+  Job: TJSFinalizationJob;
+  Args: TJSValueList;
+begin
+  Result := False;
+  if FFinalizationDepth > 0 then
+    Exit;
+  if FDebugger.Paused or (not FVM.CanCollect) then
+    Exit;
+  Inc(FFinalizationDepth);
+  try
+    while FHeap.HasFinalizationJobs do
     begin
-      Job := FHeap.TakeMicrotask;
+      Job := FHeap.TakeFinalizationJob;
       if Job = nil then
         Break;
+      Result := True;
+      Args := TJSValueList.Create;
       try
+        if Job.HeldValue <> nil then
+          Args.AddValue(Job.HeldValue)
+        else
+          Args.AddValue(FHeap.Undefined);
         try
-          if Job.Callback is TJSFunction then
-            FVM.CallScript(TJSFunction(Job.Callback), Job.ThisValue, Job.Args);
+          FVM.BeginExecutionBudget;
+          try
+            if Job.Callback is TJSFunction then
+              FVM.CallScript(TJSFunction(Job.Callback), FHeap.Undefined, Args);
+          finally
+            FVM.EndExecutionBudget;
+          end;
         except
           on E: EJSBudgetExceeded do
             raise;
@@ -1216,13 +1332,12 @@ begin
           end;
         end;
       finally
+        Args.Free;
         Job.Free;
       end;
     end;
-    if FPromise <> nil then
-      FPromise.CheckUnhandledRejections;
   finally
-    Dec(FMicrotaskDepth);
+    Dec(FFinalizationDepth);
   end;
 end;
 
@@ -1646,6 +1761,7 @@ begin
     if ProgramNode <> nil then
       ProgramNode.Free;
     Parser.Free;
+    FHeap.ClearKeptValues;
   end;
 end;
 
