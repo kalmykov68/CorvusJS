@@ -1,22 +1,37 @@
 unit jsintl;
 {$mode objfpc}{$H+}
 
-{ jsintl — практическое подмножество Intl (HOST-1).
-  Назначение: Intl.getCanonicalLocales, NumberFormat, DateTimeFormat,
-  Collator и PluralRules для en-US/root. Локали и CLDR-данные намеренно
-  ограничены; форматирование не использует глобального состояния.
-  EN: Practical Intl subset (HOST-1): getCanonicalLocales, NumberFormat,
-  DateTimeFormat, Collator, and PluralRules for en-US/root. Locale/CLDR data is
-  intentionally limited; formatting has no global state.
-  Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate.
-  EN: Used by jsengine after jsdate; depends on jscore/jsvm/jsdate. }
+{ jsintl — Intl для en-US/ru-RU/de-DE/fr-FR (HOST-1/C4b).
+  Назначение: getCanonicalLocales, NumberFormat, DateTimeFormat, Collator,
+  PluralRules и supportedLocalesOf. Форматирование берёт read-only данные из
+  jsintldata (CLDR 44/Unicode 15.1), не использует глобального состояния.
+  EN: Intl for en-US/ru-RU/de-DE/fr-FR (HOST-1/C4b): getCanonicalLocales,
+  EN: NumberFormat, DateTimeFormat, Collator, PluralRules and
+  EN: supportedLocalesOf. Formatting uses read-only jsintldata (CLDR 44/
+  EN: Unicode 15.1) and no global state.
+  Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate/
+  jsintldata.
+  EN: Used by jsengine after jsdate; depends on jscore/jsvm/jsdate/
+  EN: jsintldata. }
 
 interface
 
 uses
-  SysUtils, Classes, DateUtils, Math, jscore, jsvm, jsdate;
+  SysUtils, Classes, DateUtils, Math, jscore, jsvm, jsdate, jsintldata,
+  jsjson;
 
 type
+  TJSIntlSupport = class;
+  TIntlLocaleInfo = class
+  public
+    Name: UnicodeString;
+    Data: TIntlLocaleData;
+    Currencies: TStringList;
+    constructor Create(const AName: UnicodeString; const AData: TIntlLocaleData);
+    destructor Destroy; override;
+    function CurrencySymbol(const ACode: UnicodeString): UnicodeString;
+  end;
+
   TJSIntlBoundKind = (ibkNumberFormat, ibkDateFormat, ibkCollatorCompare);
   TJSIntlNumberStyle = (insDecimal, insPercent, insCurrency);
 
@@ -29,6 +44,7 @@ type
     UseGrouping: Boolean;
     Style: TJSIntlNumberStyle;
     Currency: UnicodeString;
+    Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function FormatValue(const AValue: TJSValue): UnicodeString;
     function FormatParts(const AValue: TJSValue): TJSArray;
@@ -41,6 +57,7 @@ type
     ShowYear, ShowMonth, ShowDay: Boolean;
     ShowHour, ShowMinute, ShowSecond: Boolean;
     Hour12: Boolean;
+    Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function FormatValue(const AValue: TJSValue): UnicodeString;
     function FormatParts(const AValue: TJSValue): TJSArray;
@@ -51,6 +68,7 @@ type
     Locale: UnicodeString;
     Sensitivity: UnicodeString;
     Numeric: Boolean;
+    Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function CompareValues(const ALeft, ARight: TJSValue): Integer;
   end;
@@ -59,6 +77,7 @@ type
   public
     Locale: UnicodeString;
     RuleType: UnicodeString;
+    Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function SelectValue(const AValue: TJSValue): UnicodeString;
   end;
@@ -86,6 +105,9 @@ type
     FDateTimeFormatPrototype: TJSObject;
     FCollatorPrototype: TJSObject;
     FPluralRulesPrototype: TJSObject;
+    FLocales: TList;
+    procedure AddBuiltinLocales;
+    function FindLocale(const AName: UnicodeString): TIntlLocaleInfo;
     property Heap: TJSHeap read FHeap;
     function ConstructorCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -111,6 +133,9 @@ type
       AUserData: Pointer): TJSValue;
     function CanonicalLocales(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function LocaleInfo(const AName: UnicodeString): TIntlLocaleInfo;
+    function ResolveLocale(const AName: UnicodeString): UnicodeString;
+    function LocaleSupported(const AName: UnicodeString): Boolean;
     function NewConstructor(const AName: AnsiString;
       ACallback: TJSFunctionCallback; APrototype: TJSObject;
       ALength: Integer): TJSFunction;
@@ -119,6 +144,8 @@ type
     procedure Setup;
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
+    destructor Destroy; override;
+    procedure RegisterLocaleJSON(const AJson: UnicodeString);
   end;
 
 function IntlCanonicalLocale(const S: UnicodeString): UnicodeString;
@@ -128,6 +155,33 @@ function IntlDateTimeFormatValue(const AFormat: TJSIntlDateTimeFormat;
   const AValue: TJSValue): UnicodeString;
 
 implementation
+
+constructor TIntlLocaleInfo.Create(const AName: UnicodeString;
+  const AData: TIntlLocaleData);
+begin
+  inherited Create;
+  Name := AName;
+  Data := AData;
+  Currencies := TStringList.Create;
+  Currencies.Values['USD'] := IntlCurrencySymbol('USD');
+  Currencies.Values['EUR'] := IntlCurrencySymbol('EUR');
+  Currencies.Values['RUB'] := IntlCurrencySymbol('RUB');
+  Currencies.Values['GBP'] := IntlCurrencySymbol('GBP');
+  Currencies.Values['JPY'] := IntlCurrencySymbol('JPY');
+end;
+
+destructor TIntlLocaleInfo.Destroy;
+begin
+  Currencies.Free;
+  inherited Destroy;
+end;
+
+function TIntlLocaleInfo.CurrencySymbol(const ACode: UnicodeString): UnicodeString;
+begin
+  Result := Currencies.Values[UpperCase(ACode)];
+  if Result = '' then
+    Result := IntlCurrencySymbol(ACode);
+end;
 
 function ArgAt(AArgs: TJSValueList; AIndex: Integer;
   const ADefault: TJSValue): TJSValue;
@@ -140,8 +194,8 @@ end;
 
 function IntlCanonicalLocale(const S: UnicodeString): UnicodeString;
 var
-  T: UnicodeString;
-  I: Integer;
+  T, Lang, Region: UnicodeString;
+  I, P: Integer;
 begin
   T := StringReplace(S, '_', '-', [rfReplaceAll]);
   if T = '' then
@@ -151,8 +205,28 @@ begin
       T[I] := WideChar(Ord(T[I]) + 32);
   if (T = 'en') or (T = 'root') or (T = 'en-us') then
     Result := 'en-US'
+  else if (T = 'ru') or (T = 'ru-ru') then
+    Result := 'ru-RU'
+  else if (T = 'de') or (T = 'de-de') then
+    Result := 'de-DE'
+  else if (T = 'fr') or (T = 'fr-fr') then
+    Result := 'fr-FR'
   else
-    Result := T;
+  begin
+    // Для загруженных локалей сохраняем канонический регистр: язык строчный,
+    // регион — заглавный (it-it → it-IT).
+    // EN: For loaded locales keep canonical case: lowercase language and
+    // uppercase region (it-it → it-IT).
+    P := Pos('-', T);
+    if P > 0 then
+    begin
+      Lang := Copy(T, 1, P - 1);
+      Region := UpperCase(Copy(T, P + 1, MaxInt));
+      Result := Lang + '-' + Region;
+    end
+    else
+      Result := T;
+  end;
 end;
 
 function LocaleFromArg(const AValue: TJSValue): UnicodeString;
@@ -299,8 +373,10 @@ var
   N: Double;
   FS: TFormatSettings;
   Pattern: string;
-  S, Sign, IntPart, Frac, ResultText: string;
-  P, I, Digits, MinInt: Integer;
+  S, Sign, IntPart, Frac: string;
+  D: TIntlLocaleData;
+  R, US, Sym: UnicodeString;
+  P, I, Digits: Integer;
   AddZero: Integer;
 begin
   N := AValue.ToNumber;
@@ -370,17 +446,45 @@ begin
       S := StringOfChar('0', AddZero) + IntPart + Frac;
     end;
   end;
+  if AFormat.Owner <> nil then
+    D := AFormat.Owner.LocaleInfo(AFormat.Locale).Data
+  else
+    D := IntlLocaleDataFor(AFormat.Locale);
+  US := UnicodeString(S);
+  R := '';
+  for I := 1 to Length(US) do
+  begin
+    if US[I] = ',' then
+      R := R + D.Number.GroupSep
+    else if US[I] = '.' then
+      R := R + D.Number.DecimalSep
+    else
+      R := R + US[I];
+  end;
   if AFormat.Style = insPercent then
-    S := S + '%'
+  begin
+    if D.Number.PercentSpace then
+      R := R + ' ' + D.Number.PercentSign
+    else
+      R := R + D.Number.PercentSign;
+  end
   else if AFormat.Style = insCurrency then
   begin
-    if AFormat.Currency = 'USD' then
-      S := '$' + S
+    if AFormat.Owner <> nil then
+      Sym := AFormat.Owner.LocaleInfo(AFormat.Locale).CurrencySymbol(AFormat.Currency)
     else
-      S := AFormat.Currency + ' ' + S;
+      Sym := IntlCurrencySymbol(AFormat.Currency);
+    if D.Number.CurrencyAfter then
+    begin
+      if D.Number.CurrencySpace then
+        R := R + ' ' + Sym
+      else
+        R := R + Sym;
+    end
+    else
+      R := Sym + R;
   end;
-  ResultText := Sign + S;
-  Result := UnicodeString(ResultText);
+  Result := UnicodeString(Sign) + R;
 end;
 
 function TJSIntlNumberFormat.FormatValue(const AValue: TJSValue): UnicodeString;
@@ -392,9 +496,10 @@ function TJSIntlNumberFormat.FormatParts(const AValue: TJSValue): TJSArray;
 var
   S: UnicodeString;
   Start, I: Integer;
-  Part: UnicodeString;
   Obj: TJSObject;
   ResultArr: TJSArray;
+  D: TIntlLocaleData;
+  Sym: UnicodeString;
   procedure AddPart(const AType, AValue: UnicodeString);
   var
     O: TJSObject;
@@ -406,11 +511,17 @@ var
   end;
 begin
   S := FormatValue(AValue);
+  if Owner <> nil then
+    D := Owner.LocaleInfo(Locale).Data
+  else
+    D := IntlLocaleDataFor(Locale);
+  if Owner <> nil then
+    Sym := Owner.LocaleInfo(Locale).CurrencySymbol(Currency)
+  else
+    Sym := IntlCurrencySymbol(Currency);
   ResultArr := Heap.NewArray(Heap.ArrayPrototype);
   Start := 1;
   I := 1;
-  // Разбиваем на integer/group/decimal/fraction/percent/currency literal.
-  // EN: Split into integer/group/decimal/fraction/percent/currency literals.
   while I <= Length(S) do
   begin
     if (S[I] >= '0') and (S[I] <= '9') then
@@ -419,31 +530,41 @@ begin
       while (I <= Length(S)) and (S[I] >= '0') and (S[I] <= '9') do Inc(I);
       AddPart('integer', Copy(S, Start, I - Start));
     end
-    else if S[I] = ',' then
+    else if (D.Number.GroupSep <> '') and
+      (Copy(S, I, Length(D.Number.GroupSep)) = D.Number.GroupSep) then
     begin
-      AddPart('group', ',');
-      Inc(I);
+      AddPart('group', D.Number.GroupSep);
+      Inc(I, Length(D.Number.GroupSep));
     end
-    else if S[I] = '.' then
+    else if (D.Number.DecimalSep <> '') and
+      (Copy(S, I, Length(D.Number.DecimalSep)) = D.Number.DecimalSep) then
     begin
-      AddPart('decimal', '.');
-      Inc(I);
+      AddPart('decimal', D.Number.DecimalSep);
+      Inc(I, Length(D.Number.DecimalSep));
     end
-    else if S[I] = '%' then
+    else if (D.Number.PercentSign <> '') and
+      (Copy(S, I, Length(D.Number.PercentSign)) = D.Number.PercentSign) then
     begin
-      AddPart('percentSign', '%');
-      Inc(I);
+      AddPart('percentSign', D.Number.PercentSign);
+      Inc(I, Length(D.Number.PercentSign));
     end
-    else if S[I] = '$' then
+    else if (Sym <> '') and (Copy(S, I, Length(Sym)) = Sym) then
     begin
-      AddPart('currency', '$');
-      Inc(I);
+      AddPart('currency', Sym);
+      Inc(I, Length(Sym));
     end
     else
     begin
       Start := I;
+      Inc(I);
       while (I <= Length(S)) and not ((S[I] >= '0') and (S[I] <= '9')) and
-        (S[I] <> ',') and (S[I] <> '.') and (S[I] <> '%') and (S[I] <> '$') do
+        ((D.Number.GroupSep = '') or
+         (Copy(S, I, Length(D.Number.GroupSep)) <> D.Number.GroupSep)) and
+        ((D.Number.DecimalSep = '') or
+         (Copy(S, I, Length(D.Number.DecimalSep)) <> D.Number.DecimalSep)) and
+        ((D.Number.PercentSign = '') or
+         (Copy(S, I, Length(D.Number.PercentSign)) <> D.Number.PercentSign)) and
+        ((Sym = '') or (Copy(S, I, Length(Sym)) <> Sym)) do
         Inc(I);
       AddPart('literal', Copy(S, Start, I - Start));
     end;
@@ -474,14 +595,31 @@ begin
     Result := AValue.ToNumber;
 end;
 
+function IntlPad2(const AValue: Integer): UnicodeString;
+begin
+  if AValue < 10 then
+    Result := '0' + UnicodeString(IntToStr(AValue))
+  else
+    Result := UnicodeString(IntToStr(AValue));
+end;
+
 function TJSIntlDateTimeFormat.FormatValue(
   const AValue: TJSValue): UnicodeString;
 var
   Ms, D: Double;
   Y, M, Da, H, Mi, Se, MsPart: Word;
   DatePart, TimePart: UnicodeString;
+  LD: TIntlLocaleData;
   Hour: Integer;
   Suffix: UnicodeString;
+
+  procedure AddDatePart(const APart: UnicodeString);
+  begin
+    if DatePart <> '' then
+      DatePart := DatePart + LD.Date.DateSep;
+    DatePart := DatePart + APart;
+  end;
+
 begin
   Ms := DateValue(AValue);
   if IsNaN(Ms) then
@@ -491,18 +629,22 @@ begin
     D := UniversalTimeToLocal(D);
   DecodeDate(D, Y, M, Da);
   DecodeTime(D, H, Mi, Se, MsPart);
+  if Owner <> nil then
+    LD := Owner.LocaleInfo(Locale).Data
+  else
+    LD := IntlLocaleDataFor(Locale);
   DatePart := '';
-  if ShowMonth then
-    DatePart := DatePart + IntToStr(M);
-  if ShowDay then
+  if LD.Date.Order = idoMDY then
   begin
-    if DatePart <> '' then DatePart := DatePart + '/';
-    DatePart := DatePart + IntToStr(Da);
-  end;
-  if ShowYear then
+    if ShowMonth then AddDatePart(UnicodeString(IntToStr(M)));
+    if ShowDay then AddDatePart(UnicodeString(IntToStr(Da)));
+    if ShowYear then AddDatePart(UnicodeString(IntToStr(Y)));
+  end
+  else
   begin
-    if DatePart <> '' then DatePart := DatePart + '/';
-    DatePart := DatePart + IntToStr(Y);
+    if ShowDay then AddDatePart(IntlPad2(Da));
+    if ShowMonth then AddDatePart(IntlPad2(M));
+    if ShowYear then AddDatePart(UnicodeString(IntToStr(Y)));
   end;
   TimePart := '';
   if ShowHour then
@@ -511,8 +653,8 @@ begin
     begin
       Hour := H mod 12;
       if Hour = 0 then Hour := 12;
-      Suffix := ' AM';
-      if H >= 12 then Suffix := ' PM';
+      Suffix := ' ' + LD.Date.AM;
+      if H >= 12 then Suffix := ' ' + LD.Date.PM;
       TimePart := IntToStr(Hour);
     end
     else
@@ -533,7 +675,7 @@ begin
   if Hour12 and ShowHour then
     TimePart := TimePart + Suffix;
   if (DatePart <> '') and (TimePart <> '') then
-    Result := DatePart + ', ' + TimePart
+    Result := DatePart + LD.Date.DateTimeSep + TimePart
   else if DatePart <> '' then
     Result := DatePart
   else
@@ -587,19 +729,12 @@ begin
 end;
 
 function TJSIntlPluralRules.SelectValue(const AValue: TJSValue): UnicodeString;
-var
-  N: Double;
 begin
-  N := AValue.ToNumber;
-  if IsNaN(N) then
-    Exit('other');
-  N := Abs(N);
-  if (RuleType = 'ordinal') then
-    Exit('other');
-  if (N = 1) and (Frac(N) = 0) then
-    Result := 'one'
+  if Owner <> nil then
+    Result := IntlPluralCategory(Owner.ResolveLocale(Locale), AValue.ToNumber,
+      RuleType = 'ordinal')
   else
-    Result := 'other';
+    Result := IntlPluralCategory(Locale, AValue.ToNumber, RuleType = 'ordinal');
 end;
 
 function TJSIntlSupport.NewConstructor(const AName: AnsiString;
@@ -629,7 +764,19 @@ begin
   FHeap := AHeap;
   FGlobal := AGlobal;
   FVM := AVM;
+  FLocales := TList.Create;
+  AddBuiltinLocales;
   Setup;
+end;
+
+destructor TJSIntlSupport.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FLocales.Count - 1 do
+    TObject(FLocales.Items[I]).Free;
+  FLocales.Free;
+  inherited Destroy;
 end;
 
 function TJSIntlSupport.ConstructorCallback(const AThis: TJSValue;
@@ -663,7 +810,8 @@ begin
   Opt := OptionsObject(OptionsArg);
   Obj := TJSIntlNumberFormat.Create(FHeap, FNumberFormatPrototype);
   Heap.Register(Obj);
-  Obj.Locale := LocaleFromArg(LocaleArg);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg));
   S := OptionString(Opt, 'style', 'decimal');
   if S = 'percent' then Obj.Style := insPercent
   else if S = 'currency' then Obj.Style := insCurrency;
@@ -704,9 +852,11 @@ begin
   Opt := OptionsObject(OptionsArg);
   Obj := TJSIntlDateTimeFormat.Create(FHeap, FDateTimeFormatPrototype);
   Heap.Register(Obj);
-  Obj.Locale := LocaleFromArg(LocaleArg);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg));
   Obj.TimeZone := OptionString(Opt, 'timeZone', 'local');
-  Obj.Hour12 := OptionBool(Opt, 'hour12', True);
+  Obj.Hour12 := OptionBool(Opt, 'hour12',
+    LocaleInfo(Obj.Locale).Data.Date.Hour12);
   Obj.ShowYear := OptionBool(Opt, 'year', False);
   Obj.ShowMonth := OptionBool(Opt, 'month', False);
   Obj.ShowDay := OptionBool(Opt, 'day', False);
@@ -739,7 +889,8 @@ begin
   end;
   Obj := TJSIntlCollator.Create(FHeap, FCollatorPrototype);
   Heap.Register(Obj);
-  Obj.Locale := LocaleFromArg(LocaleArg);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg));
   Obj.Sensitivity := OptionString(OptionsObject(OptionsArg), 'sensitivity',
     'variant');
   Obj.Numeric := OptionBool(OptionsObject(OptionsArg), 'numeric', False);
@@ -761,7 +912,8 @@ begin
   end;
   Obj := TJSIntlPluralRules.Create(FHeap, FPluralRulesPrototype);
   Heap.Register(Obj);
-  Obj.Locale := LocaleFromArg(LocaleArg);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg));
   Obj.RuleType := OptionString(OptionsObject(OptionsArg), 'type', 'cardinal');
   Result := Obj;
 end;
@@ -867,24 +1019,185 @@ begin
   Result := O;
 end;
 
+procedure TJSIntlSupport.AddBuiltinLocales;
+var
+  Names: array[0..3] of UnicodeString;
+  I: Integer;
+begin
+  Names[0] := 'en-US';
+  Names[1] := 'ru-RU';
+  Names[2] := 'de-DE';
+  Names[3] := 'fr-FR';
+  for I := 0 to High(Names) do
+    FLocales.Add(TIntlLocaleInfo.Create(Names[I],
+      IntlLocaleDataFor(Names[I])));
+end;
+
+function TJSIntlSupport.FindLocale(const AName: UnicodeString): TIntlLocaleInfo;
+var
+  I: Integer;
+begin
+  for I := 0 to FLocales.Count - 1 do
+    if SameText(TIntlLocaleInfo(FLocales.Items[I]).Name, AName) then
+      Exit(TIntlLocaleInfo(FLocales.Items[I]));
+  Result := nil;
+end;
+
+function TJSIntlSupport.LocaleInfo(const AName: UnicodeString): TIntlLocaleInfo;
+begin
+  Result := FindLocale(AName);
+  if Result = nil then
+    Result := FindLocale('en-US');
+end;
+
+function TJSIntlSupport.LocaleSupported(const AName: UnicodeString): Boolean;
+begin
+  Result := FindLocale(IntlCanonicalLocale(AName)) <> nil;
+end;
+
+function TJSIntlSupport.ResolveLocale(const AName: UnicodeString): UnicodeString;
+var
+  C: UnicodeString;
+begin
+  C := IntlCanonicalLocale(AName);
+  if FindLocale(C) <> nil then
+    Exit(C);
+  Result := 'en-US';
+end;
+
+procedure TJSIntlSupport.RegisterLocaleJSON(const AJson: UnicodeString);
+var
+  Json: TJSJson;
+  Root, NumberObj, DateObj, CurObj: TJSObject;
+  V, CV: TJSValue;
+  Info, Old: TIntlLocaleInfo;
+  Name: UnicodeString;
+  Data: TIntlLocaleData;
+
+  function ObjField(const AName: UnicodeString): TJSObject;
+  begin
+    V := Root.Get(AName);
+    if V.IsObject then Result := TJSObject(V) else Result := nil;
+  end;
+
+  function StrField(AObj: TJSObject; const AName: UnicodeString;
+    const ADefault: UnicodeString): UnicodeString;
+  begin
+    if AObj = nil then Exit(ADefault);
+    V := AObj.Get(AName);
+    if V.IsUndefined then Result := ADefault else Result := V.ToString;
+  end;
+
+  function BoolField(AObj: TJSObject; const AName: UnicodeString;
+    ADefault: Boolean): Boolean;
+  begin
+    if AObj = nil then Exit(ADefault);
+    V := AObj.Get(AName);
+    if V.IsUndefined then Result := ADefault else Result := V.ToBoolean;
+  end;
+
+begin
+  Json := TJSJson.Create(FHeap, FVM, FGlobal);
+  try
+    V := Json.ParseJSON(AJson);
+    if not V.IsObject then
+      raise EJSThrow.Create('TypeError: Intl locale data must be an object',
+        nil, 0, 0);
+    Root := TJSObject(V);
+    Name := IntlCanonicalLocale(StrField(Root, 'locale', ''));
+    if Name = '' then
+      raise EJSThrow.Create('TypeError: Intl locale data has no locale',
+        nil, 0, 0);
+    NumberObj := ObjField('number');
+    DateObj := ObjField('date');
+    Data := IntlLocaleDataFor('en-US');
+    Data.Name := Name;
+    Data.Number.DecimalSep := StrField(NumberObj, 'decimal',
+      Data.Number.DecimalSep);
+    Data.Number.GroupSep := StrField(NumberObj, 'group', Data.Number.GroupSep);
+    Data.Number.PercentSign := StrField(NumberObj, 'percent',
+      Data.Number.PercentSign);
+    Data.Number.PercentSpace := BoolField(NumberObj, 'percentSpace',
+      Data.Number.PercentSpace);
+    Data.Number.CurrencyAfter := BoolField(NumberObj, 'currencyAfter',
+      Data.Number.CurrencyAfter);
+    Data.Number.CurrencySpace := BoolField(NumberObj, 'currencySpace',
+      Data.Number.CurrencySpace);
+    if StrField(DateObj, 'order', 'MDY') = 'DMY' then
+      Data.Date.Order := idoDMY
+    else
+      Data.Date.Order := idoMDY;
+    Data.Date.DateSep := StrField(DateObj, 'dateSeparator', Data.Date.DateSep);
+    Data.Date.DateTimeSep := StrField(DateObj, 'dateTimeSeparator',
+      Data.Date.DateTimeSep);
+    Data.Date.Hour12 := BoolField(DateObj, 'hour12', Data.Date.Hour12);
+    Data.Date.AM := StrField(DateObj, 'am', Data.Date.AM);
+    Data.Date.PM := StrField(DateObj, 'pm', Data.Date.PM);
+    Info := TIntlLocaleInfo.Create(Name, Data);
+    try
+      CurObj := ObjField('currencies');
+      if CurObj <> nil then
+      begin
+        // TStringList не перечисляет ключи JSON-объекта; поддерживаем
+        // типовые коды, остальные остаются на fallback IntlCurrencySymbol.
+        CV := CurObj.Get('USD');
+        if not CV.IsUndefined then Info.Currencies.Values['USD'] := CV.ToString;
+        CV := CurObj.Get('EUR');
+        if not CV.IsUndefined then Info.Currencies.Values['EUR'] := CV.ToString;
+        CV := CurObj.Get('RUB');
+        if not CV.IsUndefined then Info.Currencies.Values['RUB'] := CV.ToString;
+        CV := CurObj.Get('GBP');
+        if not CV.IsUndefined then Info.Currencies.Values['GBP'] := CV.ToString;
+        CV := CurObj.Get('JPY');
+        if not CV.IsUndefined then Info.Currencies.Values['JPY'] := CV.ToString;
+      end;
+      Old := FindLocale(Name);
+      if Old <> nil then
+      begin
+        FLocales.Remove(Old);
+        Old.Free;
+      end;
+      FLocales.Add(Info);
+      Info := nil;
+    finally
+      Info.Free;
+    end;
+  finally
+    Json.Free;
+  end;
+end;
+
 function TJSIntlSupport.SupportedLocalesOf(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Arr: TJSArray;
   V: TJSValue;
+  I: Integer;
+  C: UnicodeString;
 begin
   Arr := Heap.NewArray(Heap.ArrayPrototype);
   V := ArgAt(AArgs, 0, Heap.Undefined);
   if V.IsObject then
   begin
-    V := TJSObject(V).Get('0');
-    if not V.IsUndefined then
-      AppendArrayValue(FHeap, Arr,
-        Heap.NewString(IntlCanonicalLocale(V.ToString)));
+    // Array-like без обязательного length: читаем последовательные индексы.
+    // EN: Array-like without requiring length: read consecutive indices.
+    for I := 0 to 63 do
+    begin
+      V := TJSObject(ArgAt(AArgs, 0, Heap.Undefined)).Get(
+        UnicodeString(IntToStr(I)));
+      if V.IsUndefined then
+        Break;
+      C := IntlCanonicalLocale(V.ToString);
+      if LocaleSupported(C) then
+        AppendArrayValue(FHeap, Arr, Heap.NewString(C));
+    end;
   end
   else if not V.IsUndefined then
-    AppendArrayValue(FHeap, Arr,
-      Heap.NewString(IntlCanonicalLocale(V.ToString)));
+  begin
+    C := IntlCanonicalLocale(V.ToString);
+    if LocaleSupported(C) then
+      AppendArrayValue(FHeap, Arr, Heap.NewString(C));
+  end;
   Result := Arr;
 end;
 

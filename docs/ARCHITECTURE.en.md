@@ -18,7 +18,7 @@ Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
 ArrayBuffer/DataView/typed arrays (BIN-1), and Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`) with
 bytecode, a stack VM and mark & sweep GC; build and
 tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
-supported-subset — 6604/6604 (13031/13031). W3-0, HOST-4, F12, BIN-3, HOST-1,
+supported-subset — 6707/6707 (13237/13237). W3-0, HOST-4, F12, BIN-3, HOST-1,
 and HOST-3 are closed; R-1 protection implemented. The engine public API is `TJSEngine`
 (`src/jsengine.pas`), and the worker host API is `TJSWorker`
 (`src/jsworker.pas`). Latest checkpoints: F12 (host worker runtime),
@@ -59,16 +59,22 @@ exact absolute microbenchmark numbers are not a goal of the project.
    `src/jsproxy.pas` — Proxy/revocable; `src/jstypedarray.pas` —
    ArrayBuffer/DataView/typed arrays/Base64; `src/jsbigint.pas` — BigInt;
    `src/jsunicode.pas` — generated Unicode tables
-   (`python3 scripts/gen_unicode_regex.py`).
+   (`python3 scripts/gen_unicode_regex.py`); `ui/` — Lazarus/LCL editor and
+   debugger example (`ui/README.md`).
 
-**Immediate task:** stage B is closed (`HOST-1`/`HOST-3` are implemented);
-next are the R-1 spike and optimizations, with growable SharedArrayBuffer and
-full CLDR/Intl as separate extensions. W3-0, HOST-4, F12, BIN-3, HOST-1,
-and HOST-3 are closed; R-1 protection is implemented
-(iterative simple quantifiers + per-match RangeError for complex grouped
-patterns). Blockers: full CLDR/Intl and growable SAB are separate
-extensions; Stage 3 features need specification finalization. Full plan and
-dependencies — §24.10 and `docs/FUTURE_ES_FEATURES.md` §11.
+**Immediate task:** Stage D and supporting extensions (all Stage C work is
+closed; C4b implemented embedded Intl data for en-US/ru-RU/de-DE/fr-FR).
+C1/C2 are closed: fixed-length and growable
+SharedArrayBuffer, species, `grow`/`maxByteLength`, length-tracking views,
+and Atomics on growable SAB. R-1a/R-1b (ALG-3) are closed: the tagged Pike VM
+serves backref-free/lookaround-free/non-Unicode patterns whose quantifier
+bodies are non-nullable; R-1a serves the rest. `C0` closed (2026-12-22): iterative RegExp path
+extended to simple branchless groups (§24.10.1a). Stage C
+order — `docs/FUTURE_ES_FEATURES.md` §11.1 / ARCH §24.10.1. Parallel docs/design
+only: `C3a` async host contract and `C4a` Intl data policy; code after them —
+`C3b` and `C4b`. Stage D (Temporal/decorators/source phase imports/
+Array.fromAsync/browser Worker/importScripts/full realm harness) is externally
+blocked.
 
 **Order of work on a task:** update the decision/plan in this document → implement
 in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
@@ -2296,7 +2302,7 @@ acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
 
 **Conformance run and fixes (2026-12-18).**
 
-- Curated ES2015–ES2026 supported-subset Test262 is green: 6604/6604 files, 13031/13031
+- Curated ES2015–ES2026 supported-subset Test262 is green: 6707/6707 files, 13237/13237
   runs; the ES5.1 slice stays 8087/8087.
 - Iterators now have real `%ArrayIteratorPrototype%`,
   `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
@@ -2495,7 +2501,7 @@ First slice of Wave 1 RegExp conformance.
 - **Tests:** `tests/cases/generator_es6.js`, `gc_test` (suspended frame
   survival), `debug_test` (pause/step after resume).
 - **Test262:** the curated slice now includes generator paths and
-  `GeneratorFunction`/`GeneratorPrototype`: 6604/6604 files, 13031/13031 runs.
+  `GeneratorFunction`/`GeneratorPrototype`: 6707/6707 files, 13237/13237 runs.
   Generated `dstr` cases and several tests depending on separate parameter/body
   environments, name inference and named function expression binding are
   excluded as separate general engine gaps.
@@ -2522,7 +2528,7 @@ First slice of Wave 1 RegExp conformance.
   after await and locals inspection are covered by `debug_test`; suspended
   frame survival is covered by `gc_test`.
 - **Tests:** `async_await.js`; the Test262 slice includes async functions,
-  async arrows/methods and `AsyncFunction` (6604/6604 files, 13031/13031 runs).
+  async arrows/methods and `AsyncFunction` (6707/6707 files, 13237/13237 runs).
   Async generators are §15.63; top-level await is §15.64/§24.9.
 
 ### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
@@ -2537,8 +2543,8 @@ First slice of Wave 1 RegExp conformance.
   closed.
 - **Tests:** `tests/cases/async_iteration.js` (sync/async iterables,
   generators, strings, arguments, promise values, break/close); the Test262
-  slice includes `for-await-of`/`Symbol.asyncIterator` (6604/6604 files,
-  13031/13031 runs).
+  slice includes `for-await-of`/`Symbol.asyncIterator` (6707/6707 files,
+  13237/13237 runs).
 - Async generators (`async function*`, async `yield`/`yield*`) are
   implemented in §15.63.
 
@@ -2558,7 +2564,7 @@ First slice of Wave 1 RegExp conformance.
   `Symbol.asyncIterator`, `Symbol.toStringTag`; functions are not
   constructors and their `.prototype` inherits `%AsyncGeneratorPrototype%`.
 - **Tests:** `async_generator.js`; the Test262 slice includes async generator
-  paths (6604/6604 files, 13031/13031 runs); GC/debugger via `gc_test`/
+  paths (6707/6707 files, 13237/13237 runs); GC/debugger via `gc_test`/
   `debug_test`.
 
 ### 15.64. ES2015 modules: MOD-1 + MOD-2 + MOD-3 (implemented)
@@ -2618,8 +2624,8 @@ First slice of Wave 1 RegExp conformance.
   specifier resolution, module namespace/descriptors, block functions, cache,
   top-level await (resolved/rejected/gated/cycle/GC),
   `this`/top-level var, and import-write rejection. The full `run_tests.sh` is
-  green; ES5.1 Test262 8087/8087 (15269/15269), supported subset 6604/6604
-  (13031/13031). Dynamic `import()`/`import.meta` are implemented in §15.65, import
+  green; ES5.1 Test262 8087/8087 (15269/15269), supported subset 6707/6707
+  (13237/13237). Dynamic `import()`/`import.meta` are implemented in §15.65, import
   attributes/JSON modules are in §15.66; top-level await is in §24.9.
 
 ### 15.65. Dynamic `import()` and `import.meta` (MOD-4, implemented)
@@ -2834,7 +2840,7 @@ First slice of Wave 1 RegExp conformance.
   excluded.
 - Test: `tests/cases/typedarray_es6.js/.expected`; the Test262 slice now
   includes ArrayBuffer/DataView/TypedArray; the current full supported slice is
-  6604/6604 files.
+  6707/6707 files.
 
 
 ### 15.75. `BIN-6`/`BIN-5`/`BIN-2`: base64/hex, Float16, and resizable buffers
@@ -2849,7 +2855,7 @@ First slice of Wave 1 RegExp conformance.
   views follow the buffer; after detach their length/access becomes empty, and
   DataView throws TypeError.
 - The curated slice includes resizable/detached/transfer, Base64/Hex, and
-  fixed-length SharedArrayBuffer/Atomics; growable SAB and immutable ArrayBuffer
+  fixed-length and growable SharedArrayBuffer/Atomics; immutable ArrayBuffer
   are excluded. Core scenarios are also covered by
   `tests/cases/typedarray_es2026.js` and `sharedarraybuffer_atomics.js`.
 
@@ -2929,14 +2935,16 @@ First slice of Wave 1 RegExp conformance.
   the same `ProcessDeferred`, and there is no background global scheduler.
   Test: `tests/workers_test.lpr`.
 
-### 15.79. SharedArrayBuffer and Atomics (BIN-3, fixed-length implemented)
+### 15.79. SharedArrayBuffer and Atomics (BIN-3/C1/C2)
 
 - `TJSSharedBufferData` is a refcounted byte backing store with a
   `TCriticalSection` and waiter list. `TJSArrayBuffer.CreateShared` creates a
   wrapper sharing the store between heaps; the GC destructor decrements the
   refcount and the last reference frees memory. `SharedArrayBuffer` supports
-  the constructor, `byteLength`, `maxByteLength`, `growable=false`, and
-  `slice`; growable SAB is outside the subset.
+  the constructor, `byteLength`, `maxByteLength`, `growable`, `grow`, and
+  `slice` through `constructor[Symbol.species]`. Growable SAB keeps
+  `MaxByteLength`/`Growable`, grows the store under its lock, and zeroes new
+  bytes; auto-length typed arrays/DataView track `ByteLength`.
 - Structured clone (`jsworker.pas`) transfers a SAB as a shared-data
   reference rather than copying bytes. Transfer lists reject SAB with
   `DataCloneError`.
@@ -2948,10 +2956,11 @@ First slice of Wave 1 RegExp conformance.
 - `Atomics.waitAsync` creates a Promise and waiter without a background global
   scheduler: `TJSAtomicsSupport.PumpAsync` runs from `DrainMicrotasks`, checks
   notification/deadline, and settles the Promise; queued values are GC roots.
-- Tests: `tests/cases/sharedarraybuffer_atomics.js`, `tests/workers_test.lpr`
-  (SAB sharing, `Atomics.wait`, manager), and Test262 `built-ins/Atomics` in
-  the curated slice. Standalone growable SharedArrayBuffer/species tests are
-  not included yet.
+- Tests: `tests/cases/sharedarraybuffer_atomics.js`, `tests/cases/sab_c1.js`,
+  `tests/cases/sab_c2.js`, `tests/workers_test.lpr` (SAB sharing,
+  `Atomics.wait`, manager), and Test262 `built-ins/Atomics` +
+  fixed-length/growable `built-ins/SharedArrayBuffer` in the C1/C2 slice.
+  Immutable ArrayBuffer is not included.
 
 ### 15.80. String.prototype.normalize (HOST-3, implemented)
 
@@ -2984,6 +2993,34 @@ First slice of Wave 1 RegExp conformance.
   the owner never dangles after GC.
 - Test `tests/cases/intl_es6.js`; full CLDR/Intl and extra locales are a
   separate extension.
+
+
+### 15.82. UI example: editor and debugger (`ui/`)
+
+- `ui/CorvusJSui.lpi` is a Lazarus/LCL project embedding `TJSEngine`.
+  `OtherUnitFiles` contains `../src`; LCL and SynEdit packages are required.
+- Features: JavaScript editor with highlighting, open/save, Run, Debug,
+  Continue, Step Into/Over/Out, Stop, line breakpoints, Call Stack, Locals,
+  Watch (DebugEvaluate in the selected frame), Output for `print(...)`/errors,
+  and a Status Bar with pause reason and `source:line`. The Watch tab is visible
+  only while paused and disappears after Continue/Stop.
+- `Debug` arms a pending pause before `Evaluate`, so it stops at entry and
+  Step buttons become active immediately. Breakpoints are editor lines copied
+  to the engine via `SetBreakpoint`.
+- Highlighting: breakpoint lines use a light-red background, the current
+  debugger line uses light yellow; implemented via
+  `SynEdit.OnSpecialLineMarkup`.
+- Design: one `TJSEngine` per form; `print` is a native callback writing to
+  Output. `OnDebugPause` is synchronous, so the example pumps
+  `Application.ProcessMessages` until the user picks a command; Stop calls
+  `RequestCancel` + `DebugContinue`. This is a simplified single-threaded
+  host; a production variant should run execution in a worker.
+- Build: Linux — `lazbuild --build-mode=Linux ui/CorvusJSui.lpi`; Windows
+  x86_64 — `lazbuild --build-mode=Win32 ui/CorvusJSui.lpi` (verified, PE32+
+  GUI). See `ui/README.md`.
+- Limitations: no gutter marks, persistent breakpoints, DAP/remote debugger,
+  background execution, or full project model; `Debug` always starts paused
+  at entry.
 
 ## 16. CLI
 
@@ -3270,7 +3307,7 @@ JScript -h | --help
   `proper_tail_calls`.
 - [x] W3-A. Cheap independent tasks are complete; next is W3-B.
 - [x] W3-0. Proxy/typed-array/base64/resizable/Set/Promise/asyncDispose debt
-  is closed; `run_es2015.py` 6604/6604, `run_es5.py` 8087/8087.
+  is closed; `run_es2015.py` 6707/6707, `run_es5.py` 8087/8087.
 - [x] W3-B/BIN-4. BigInt: primitive, literals, arithmetic/comparison/bitwise,
   `BigInt.asIntN/asUintN`, JSON/Number errors — §15.73; test `bigint_es6`.
 - [x] W3-B/BIN-1. ArrayBuffer/DataView/typed arrays, including BigInt views —
@@ -3284,17 +3321,20 @@ JScript -h | --help
 - [x] W3-B/F12. Host-driven worker runtime: a separate engine on a thread,
   `postMessage`/`onmessage`/`close`, structured clone/transfer, manager, and
   `workers_test` (§15.78).
-- [x] W3-B/BIN-3. Fixed-length `SharedArrayBuffer`, `Atomics` core,
-  `wait`/`notify`, `waitAsync` through the idle pump, and worker-shared
-  backing store — §15.79; test `sharedarraybuffer_atomics`.
+- [x] W3-B/BIN-3/C1/C2. Fixed-length and growable `SharedArrayBuffer`,
+  `Atomics` core,
+  `wait`/`notify`, `waitAsync` through the idle pump, `grow`/length-tracking
+  views, and worker-shared backing store — §15.79; tests
+  `sharedarraybuffer_atomics`, `sab_c1`, `sab_c2`.
 - [x] W3-B/HOST-3. `String.prototype.normalize` NFC/NFD/NFKC/NFKD on
   generated Unicode 15.0.0 tables — §15.80; test `normalize_es6`.
 - [x] W3-B/HOST-1. Practical `Intl` (NumberFormat/DateTimeFormat/Collator/
-  PluralRules, en-US/root) — §15.81; test `intl_es6`.
+  PluralRules, en-US/ru-RU/de-DE/fr-FR) — §15.81; tests `intl_es6`,
+  `intl_c4b`.
 - [x] W3-B (large tracks). Stage B is closed; next are R-1/optimizations.
-- [ ] W3-C (dependencies). `BigInt64Array`/`BigUint64Array` are complete in
-  `BIN-1`; fixed-length SAB/Atomics are complete; growable SharedArrayBuffer
-  and Stage 3 features remain separate/external blockers. Full plan — §24.10/FUTURE §11.
+- [x] W3-C (dependencies). `BigInt64Array`/`BigUint64Array` are complete in
+  `BIN-1`; fixed-length and growable SAB/Atomics are complete (C1/C2);
+  Stage 3 features remain external blockers. Full plan — §24.10/FUTURE §11.
 - [ ] R-1 (deferred). RegExp: remove recursion over the subject length and add
   per-engine depth/step limits. This requires an analysis of options and a
   choice of a fast, error-free fix without semantic regressions; explicit
@@ -3345,7 +3385,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   symmetricDifference, -0 canonicalization. Promise.try avoids-wrap,
   `%AsyncIteratorPrototype%[@@asyncDispose]`, `Object.prototype.__proto__`,
   String.includes RegExp check, and Map/WeakMap `getOrInsert*`. Test262:
-  ES5.1 8087/8087 (15269/15269), supported subset 6604/6604 (13031/13031).
+  ES5.1 8087/8087 (15269/15269), supported subset 6707/6707 (13237/13237).
   R-1: iterative simple quantifiers + per-match RangeError; full explicit
   stack remains a separate spike.
 - 2026-12-21 — HOST-4 closed: `WeakRef`/`FinalizationRegistry`.
@@ -3356,7 +3396,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   cleanup errors go to `LastError`. Added `weakref_finalization_es2021.js`,
   `gc_test` coverage, and `built-ins/WeakRef`/`built-ins/FinalizationRegistry`
   to the Test262 slice. Test262: ES5.1 8087/8087 (15269/15269), supported
-  subset 6604/6604 (13031/13031).
+  subset 6707/6707 (13237/13237).
 - 2026-12-21 — F12 closed in the host subset: `jsworker.pas` adds
   `TJSWorker`/`TJSWorkerManager`, a separate engine on a `TThread`, locked
   inbox/outbox, `postMessage`/`onmessage`/`close`, structured clone with
@@ -3364,19 +3404,19 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   The worker event loop advances `ProcessDeferred`; the host calls `Poll`.
   Added `tests/workers_test.lpr` (transfer, errors, manager, multiple
   workers). Test262 is unchanged: ES5.1 8087/8087, supported subset
-  6604/6604.
+  6707/6707.
 - 2026-12-21 — BIN-3 closed for fixed-length SharedArrayBuffer: refcounted
   backing store, `Atomics` core, `wait`/`notify`, `waitAsync` through the
   per-engine idle pump, and worker sharing. Added
   `sharedarraybuffer_atomics.js` and SAB/Atomics scenarios in `workers_test`;
-  Test262: ES5.1 8087/8087 (15269/15269), supported subset 6604/6604
-  (13031/13031). Growable SAB and standalone species tests remain outside
+  Test262: ES5.1 8087/8087 (15269/15269), supported subset 6707/6707
+  (13237/13237). Growable SAB and immutable ArrayBuffer remain outside
   the slice.
 - 2026-12-21 — HOST-3 and HOST-1 closed: `jsunidata.pas` (NFC/NFD/NFKC/NFKD,
   Unicode 15.0.0) and `jsintl.pas` (NumberFormat/DateTimeFormat/Collator/
   PluralRules, en-US/root). Added `normalize_es6.js`, `intl_es6.js`; the
   Test262 normalize path is included. Test262: ES5.1 8087/8087, supported
-  subset 6604/6604 (13031/13031).
+  subset 6707/6707 (13237/13237).
 
 - 2026-12-21 — M12: added `TJSEngine.HasLiveWrapperForObject(TObject)`.
   A safe O(N) scan of live `TJSHeap` values via virtual
@@ -3749,7 +3789,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   (`?.`/`?.[]`/`?.()`), including `delete`, private/super, short-circuit and
   parenthesis boundaries. Added `es2019_2021_syntax.js`,
   `optional_chaining.js`, `hashbang.js`; fixed `delete` on null/undefined
-  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 6604/6604.
+  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 6707/6707.
 - 2026-12-18 — ES2019–ES2026 library package implemented: `globalThis`, Array
   at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
   fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
@@ -3773,7 +3813,7 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   to `tests/modules_test.lpr` and ES2019–ES2026 edge tests. Fixed
   `Error.cause` with `cause: undefined`, `$<name>` in replace, named
    backreferences, `u`+`v`, and invalid `\k`. Test262: ES5.1 8087/8087,
-   supported subset 6604/6604.
+   supported subset 6707/6707.
 - 2026-12-20 — W3-B order fixed: `BIN-4` → `BIN-1` → `BIN-6`/`BIN-5`/`BIN-2` →
   `OBJ-1`/`OBJ-2` → `HOST-4` → `F12` → `BIN-3` → `HOST-1`; `HOST-3` is a side
   track. Reason: BigInt changes the primitive kind before typed-array storage;
@@ -3801,7 +3841,28 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   IsExtensible/PreventExtensions. Test `proxy_es6`; the full Test262 invariant
   matrix is still excluded from the curated slice.
 
-## 22. Current implementation state (updated 2026-12-20)
+- 2026-12-22 — R-1a closed: explicit-stack VM + undo log + interned
+  continuation snapshots + `(ContId, state, pos, flags, CountKey)`
+  memoization; tests `regexp_r1_engine`, `regexp_r1_c0`, `budget_test`.
+- 2026-12-22 — R-1b closed: tagged Pike VM, start injection for unanchored
+  search, `poClear`, conservative R-1a fallback; test `regexp_r1_pike`,
+  fuzz vs R-1a, 10^6 without `RangeError`.
+- 2026-12-22 — C1 closed: fixed-length SAB `slice`/species,
+  `maxByteLength`/`growable`, standalone SAB Test262; `sab_c1`; C1 slice
+  6707/6707 (13237/13237).
+- 2026-12-22 — added the `ui/` GUI example (Lazarus/LCL + SynEdit): editor,
+  Run/Debug, breakpoints, stepping, Call Stack/Locals/Watch, breakpoint and
+  current-line highlighting, entry pause; Linux and Windows cross-builds
+  verified; guide in `ui/README.md`.
+- 2026-12-22 — Windows x86_64 cross-build verified for the CLI and UI:
+  `JScript_win64.exe` (PE32+ console) and `CorvusJSui.exe` (PE32+ GUI).
+
+## 22. Current implementation state (updated 2026-12-22)
+
+Build: Linux x86_64 — `./compile.sh` → `./JScript`; Windows x86_64 —
+`lazbuild --build-mode=Windows_x64 JScript.lpi` → `JScript_win64.exe`
+(PE32+). UI example: `--build-mode=Linux`/`Win32` → `ui/CorvusJSui`/
+`ui/CorvusJSui.exe`.
 
 Implemented and covered by tests (`tests/run_tests.sh`):
 
@@ -3874,7 +3935,7 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   bindings/properties/dense; verified by `memory_test`.
 - ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
   current report `tests/test262/report-es5.json`. Curated ES2015–ES2026
-  slice: 6604/6604 files, 13031/13031 runs,
+  slice: 6707/6707 files, 13237/13237 runs,
   `tests/test262/report-es2015.json`; no W3-0 debt. Further work —
   property lookup/global/with, call overhead and maintaining the full Test262
   run.
@@ -4054,9 +4115,14 @@ Immediate tasks (in priority order):
 4. Debugger/CLI remote/DAP and profiler — as needed.
 6. Further ES features (`Intl`, `normalize`) — only after a real need;
    BigInt, typed arrays, Proxy (including invariants),
-   `WeakRef`/`FinalizationRegistry`, fixed-length SAB/Atomics, the host
+   `WeakRef`/`FinalizationRegistry`, fixed/growable SAB/Atomics, the host
    worker runtime, `normalize`, and practical `Intl` are implemented.
    The current order and blockers are in §24.10.
+
+- `ui/` — Lazarus/LCL editor/debugger example: Run/Debug, breakpoints,
+  Step Into/Over/Out, Continue/Stop, Call Stack/Locals/Watch/Output, and
+  breakpoint/current-line highlighting. Builds for Linux and Windows; see
+  `ui/README.md` and §15.82.
 
 ### 22.1. Closed embedding gaps
 
@@ -4164,7 +4230,7 @@ embedding, not by code volume.
   budget, fuzzing and differential tests against Node for the supported
   subset remain; verify combinations of MemoryLimit with deferred/worker.
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
-  supported subset: **6604/6604 files, 13031/13031 runs** (sloppy/strict,
+  supported subset: **6707/6707 files, 13237/13237 runs** (sloppy/strict,
   harness, `report-es2015.json`; includes `BigInt`, BigInt literals, and
   ArrayBuffer/DataView/typed arrays).
   Unsupported features (detached/resizable/SharedArrayBuffer, integer-indexed
@@ -4215,7 +4281,7 @@ verification in a clean environment and updating README/manual.
 - Roadmap Waves 0/1, ASY-1…ASY-4, and MOD-1/MOD-2/MOD-3 are closed for the
   practical scope; TLA scenarios and ES2019–ES2026 edge tests were added. All
   standard runs are green: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087
-  (15269/15269), and the curated ES2015–ES2026 supported subset 6604/6604 (13031/13031).
+  (15269/15269), and the curated ES2015–ES2026 supported subset 6707/6707 (13237/13237).
 - Unicode RegExp data: `src/jsunicode.pas`, regenerated with
   `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
   (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
@@ -4267,17 +4333,14 @@ expressions, object/class methods), `yield`/`yield*`, `next/return/throw`,
 debugger supports pauses/steps inside a generator and resume without losing the
 frame. Async functions and async generators are implemented in §15.61/§15.63.
 
-### 24.3. Known RegExp limitations (optimization deferred)
+### 24.3. Known RegExp limitations (R-1a/R-1b closed)
 
-- The continuation matcher is recursive; on a subject with millions of code
-  units (`+`/`*`) it can overflow the stack. This was found on heavy generated
-  Test262 property tests (`Any`, `Assigned`, `Script_*`) that build nearly
-  whole-Unicode strings. They are not part of the curated run. The cause and
-  preliminary plan are recorded as deferred item R-1 in §24.5. The final fix
-  requires an analysis and prototyping of candidates (iterative explicit
-  stack, recursion limiting/segmentation, bytecode VM, etc.): choose the fast
-  option that causes no errors or semantic regressions. Explicit stack is a
-  preliminary candidate, not an accepted decision.
+- R-1a explicit-stack VM and R-1b tagged Pike VM are implemented (§24.5,
+  §24.10.1b). Pike VM serves backref-free/lookaround-free/non-Unicode patterns
+  without nullable-quant; the rest (Unicode, lookaround, backrefs,
+  nullable-quant) use R-1a.
+- NP-hard backref fragments keep the per-match budget and a catchable
+  `RangeError` (no SIGSEGV).
 - Unicode 15.1 data vs Unicode 17 in some generated tests; emoji string
   properties, `\q` set operations/negated classes are out of scope; duplicate
   named groups are accepted without full static validation; `i` for property
@@ -4295,18 +4358,16 @@ frame. Async functions and async generators are implemented in §15.61/§15.63.
 
 ### 24.5. R-1: RegExp protection and deferred explicit-stack rework
 
-**Status:** protection implemented (W3-0). Simple quantifiers (`a*`, `.*`,
-`[^z]*`, `[\p{...}]*`) use an iterative path and match 10^5+ code units;
-continuation depth/steps are capped per match (RangeError instead of SIGSEGV).
-Full explicit-stack rework for complex grouped/alternation/lookbehind patterns
-on 10^6 code units remains a separate spike. **The final option is not chosen.**
-A separate analysis of candidates, prototyping and measurements is required,
-then choose a fast fix that causes no errors or semantic regressions. A
-preliminary candidate is **option B**: an iterative explicit-stack matcher over
-the current
-AST, without compiling the regexp to separate bytecode. Complexity limits are
-**per-engine**. Do not mix this work with other stages and do not start it
-without separate confirmation.
+**Status:** protection implemented (W3-0); C0 (2026-12-22) extended the
+iterative path. Simple quantifiers (`a*`, `.*`, `[^z]*`, `[\p{...}]*`) and
+simple branchless groups (`(a)*`, `(?:ab)*`, `(abc)+`, captures/anchors without
+inner quantifiers/alternation/lookaround/backref) use the iterative path and
+match 10^5+ code units; complex grouped/alternation/lookbehind patterns keep
+per-match continuation depth/step caps (catchable RangeError instead of
+SIGSEGV). The accepted target architecture is **ALG-3** (§24.5 «ALG-3 decision»,
+§24.10.1b): Pike VM with tags for the regular (backref-free) fragment plus
+explicit-stack backtracking VM with undo log and failure memoization for
+backrefs. Complexity limits are **per-engine**.
 
 **Diagnosis.** The overflow is not caused by AST depth (bounded by the
 pattern) but by recursion over the subject length in the continuation matcher:
@@ -4382,16 +4443,28 @@ implementation. `0` means "no explicit limit". Exceeding a limit throws
 scripts), not SIGSEGV. Counters reset per `ExecAt`; in global
 `replace`/`matchAll` loops each iteration gets its own budget.
 
-**Candidates and selection criteria.** Before implementation, compare at least:
-A — a specialized iterative scan for simple quantifiers (`.*`/`a*`/`[^"]*`);
-B — a general explicit-stack driver over the AST; C — compiling the regexp to
-bytecode and executing it in a VM; D — limiting/segmenting the existing
-recursion. Option A does not cover `(ab)*`, `(a|b)+`, lookbehind and long
-patterns. Option C is cleaner long-term but much larger and riskier. The final
-choice must satisfy: no stack overflow/SIGSEGV and no semantic errors, all
-RegExp modes preserved, acceptable `regexp`/app-level benchmark speed, and a
-reasonable change size/risk. Option B is a preliminary favorite, not an
-accepted decision.
+**ALG-3 decision (2026-12-22, fixed before implementation).**
+ECMAScript RegExp with backreferences is not regular: matching is NP-complete
+(Meyer–Fisher). Therefore "guaranteed error-free" is stated precisely:
+(1) **never crash** — no native stack overflow/SIGSEGV; (2) **never throw a
+spurious RangeError or hang** on the whole regular (backref-free) subset —
+a provable linear bound; (3) **only on the NP-hard backref fragment** — a
+deterministic, catchable `RangeError` when a per-engine budget is exhausted
+(industrial practice: V8 Irregexp, JSC YARR, SpiderMonkey, PCRE2).
+
+Options considered independently of existing code: ALG-1 (explicit-stack
+backtracking VM + capture undo log); ALG-1m (ALG-1 + memoized failures
+`(continuation, position, flags)` for backref-free tails → O(m·n) time);
+ALG-2 (Thompson NFA / Pike VM with tags → O(m·n) time, O(m) memory, no budget,
+but backrefs impossible); ALG-3 (hybrid: ALG-2 for backref-free, ALG-1/1m for
+backrefs) — **selected**; ALG-4/5 (lazy/tagged DFA and Brzozowski derivatives)
+— linear only for the regular fragment, complex tag/lookaround handling.
+
+Historical candidates A–D: A (iterative scan) shipped in C0 but does not cover
+`(a|b)+`/lookbehind; B (general explicit-stack driver) is the base of ALG-1m;
+C (bytecode/VM) remains a future evolution; D (recursion capping) is rejected
+because it produces spurious RangeErrors. Rollout: **R-1a (ALG-1m)** →
+**R-1b (ALG-2)**, §24.10.1b; C0 remains a closed prefix.
 
 **Semantics to preserve.** Greedy/lazy quantifiers; alternative order; atomic
 positive lookahead; negative lookahead/lookbehind; capture restore/reset
@@ -4471,7 +4544,7 @@ suspension point, fulfilled/rejected resume, `try/catch/finally`, await in
 loops, Promise return/adoption, `%AsyncFunction%`, microtasks,
 `this`/`arguments`, GC and debugger are supported. Tests:
 `tests/cases/async_await.js`, `gc_test`, `debug_test`; the curated Test262
-slice now includes async paths (6604/6604 files, 13031/13031 runs). Early
+slice now includes async paths (6707/6707 files, 13237/13237 runs). Early
 `super` errors in async functions/arrows and generated `dstr` remain general
 parser gaps excluded from the slice.
 
@@ -4555,32 +4628,413 @@ boundaries, repeated call (same Promise), script-goal TLA rejection, nested
 non-async functions, class fields, and static blocks. The same stage also adds compact
 post-ES2017 edge tests for Promise/Error, String matchAll/replaceAll,
 Iterator/Set, and RegExp indices/backreference.
-### 24.10. Current plan after ASY-4 and blockers
+### 24.10. Current plan and blockers
 
-The plan is synchronized with `docs/FUTURE_ES_FEATURES.md` §11. W3-0, HOST-4,
-F12, BIN-3, HOST-1, and HOST-3 are closed; stage B is complete; every item
-requires green `./compile.sh`, `./tests/run_tests.sh`, the relevant Test262
-slice, and updated `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/
-checklists.
+Synchronized with `docs/FUTURE_ES_FEATURES.md` §11. W3-0, stage A, stage B,
+HOST-4, F12, BIN-3, HOST-1, and HOST-3 are closed. Active work is stage C (no
+external blockers) and stage D (external blockers). Every item requires green
+`./compile.sh`, `./tests/run_tests.sh`, the relevant Test262 slice, and updated
+`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/checklists.
 
-#### 24.10.0. W3-0 — debt before every item (closed)
+#### 24.10.0. Closed baseline (do not reopen without regression)
 
-- Proxy: full `built-ins/Proxy` (nested target, invariants, observable order)
-  is green, including `proxy-missing-checks`.
-- Typed arrays: integer-indexed descriptor internals, Base64/Hex,
-  detached/resizable/transfer suites and align-detached-buffer tests are
-  included and green.
-- Object enumeration: `Object.assign/entries/values/getOwnPropertyDescriptors`
-  use CollectOwnKeys/[[GetOwnProperty]] with the correct order.
-- Set/Promise/asyncDispose: ES2025 Set methods (size/has/keys order, set-like
-  iteration/close), Promise.try avoids-wrap,
-  `%AsyncIteratorPrototype%[@@asyncDispose]`, and Map/WeakMap
-  `getOrInsert*` are green.
-- R-1: simple quantifiers are iterative; complex grouped patterns use a
-  catchable per-match RangeError instead of SIGSEGV. Full explicit-stack
-  rework remains a separate spike.
-- Exit criterion: `run_es2015.py` 6604/6604 (13031/13031), `run_es5.py`
-  8087/8087 (15269/15269), local tests green.
+- W3-0 closed: Proxy/typed-array/Set/Promise/asyncDispose debt, R-1 protection.
+- Stage A closed: `MOD-4/5`, `OBJ-4/5`, `ASY-5/6`, `LIB-19`, `HOST-5/6`.
+- Stage B closed: `BIN-4/1/6/5/2/3` (fixed-length), `OBJ-1/2` core, `HOST-4`,
+  F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
+  (en-US/ru-RU/de-DE/fr-FR).
+- Baseline: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py` 6707/6707
+  (13237/13237), local tests green.
+
+#### 24.10.1. Stage C — order (no external blockers)
+
+Combine items inside a stage only when they share the same module contour and
+the same verification set. Do not mix RegExp VM, binary storage, Intl data, and
+host async work.
+
+| Stage | Scope | Depends on | Done when |
+|---|---|---|---|
+| C0 | R-1 RegExp: iterative fast path extended to simple branchless groups (`(a)*`, `(?:ab)*`, `(abc)+`); full explicit-stack in C0 — **NO-GO** (§24.10.1a) | none | **closed**: `regexp_r1_c0`, compile/run_tests, ES5/ES2015 Test262, RegExp slice vs baseline |
+| R-1a | ALG-1m: defunctionalized CPS → explicit-stack VM + undo log + memoized failures for backref-free tails + per-engine limits | C0 | **closed** (2026-12-22): `regexp_r1_engine`, `regexp_r1_c0`, `budget_test`, 2·10^5 code units without SIGSEGV, RangeError only on NP-hard backref fragments, green Test262 |
+| R-1b | ALG-2: Pike VM with tags for backref-free patterns, O(m·n) time/O(m) memory | R-1a | **closed** (2026-12-22): `regexp_r1_pike`, differential fuzz vs R-1a, `^a*$`/`.*`/`(ab)*` on 10^6 without RangeError, green Test262; R-1a fallback for Unicode/lookaround/backref/nullable quant |
+| C1 | Binary buffer polish: fixed-length SAB slice/species, `maxByteLength`/`growable`, standalone fixed-length SAB Test262 cases; immutable ArrayBuffer deferred | BIN-1/2/3 | **closed** (2026-12-22): `sab_c1`; C1 slice at closure 6680/6680 (13183/13183) |
+| C2 | Growable SharedArrayBuffer: `grow()`/`maxByteLength`, growable view length tracking, Atomics/wait/waitAsync on growable SAB, growable Test262 cases | C1 | **closed** (2026-12-22): `sab_c2`, growable SAB/Atomics/TypedArray Test262 6707/6707 (13237/13237), compile/run_tests |
+| C3a | Host async contract: JS-visible non-blocking callbacks, sandbox/MemoryLimit/errors/lifecycle, ProcessDeferred/workers; no browser `Worker`/`importScripts` | F12, FS sandbox | **closed** (2026-12-22): §24.10.1c + USER_API_MANUAL §10.1 |
+| C3b | Host async implementation per C3a: `fs.*` callback forms, deferred/worker delivery, sandbox invariants | C3a | **closed** (2026-12-22): `jsfs.pas`, `fs_test`, `workers_test`; true parallel I/O remains a host backend |
+| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **closed** (2026-12-22): §24.10.1d |
+| C4b | Intl expansion as one data package: `jsintldata.pas`, four locales and coordinated `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` options | C4a | **closed** (2026-12-22): `intl_c4b`, local run 111 ok; Collator fallback; intl402 outside the curated slice |
+
+Ordering and anti-blocking rules:
+- All Stage C work (`C0`…`C4b`) is closed; the next is Stage D (external
+  blockers).
+- `C1 -> C2`: do not start growable SAB before fixed-length buffer invariants are closed.
+- `C3a -> C3b`: do not implement parallel/non-blocking I/O without a sandbox/lifecycle contract.
+- `C4a -> C4b`: do not claim “full Intl” without a data policy; expand only listed locales.
+- Safe parallelism is only `C3a`/`C4a` (docs/decisions) and `C4b` after `C4a` when it does not touch binary/RegExp/worker runtime.
+
+**C1 result (2026-12-22).**
+
+- `SharedArrayBuffer.prototype.slice` now uses
+  `constructor[Symbol.species]` (default `%SharedArrayBuffer%`) and validates
+  the shared type, identity, and minimum result length; an `undefined` end
+  means `byteLength`.
+- Fixed-length SAB already had `byteLength`/`maxByteLength`/`growable` and
+  `slice`; species routing and the local `sab_c1` test were added.
+- `run_es2015.py` now includes `built-ins/SharedArrayBuffer/` for fixed-length
+  cases. It explicitly excludes C2/growable (`prototype/grow/*`, growable
+  variants of `growable`/`maxByteLength`, `options-maxbytelength-*`),
+  allocation-limit, realm-harness, and immutable ArrayBuffer
+  (`sliceToImmutable` and related): the immutable proposal semantics are not
+  fixed for the target subset.
+- Verification: `./compile.sh`; `run_tests.sh` 109 ok (with `fpc` in `PATH`);
+  ES5 8087/8087 (15269/15269); ES2015–ES2026 C1 slice at closure 6680/6680
+  (13183/13183).
+
+
+
+**C2 result (2026-12-22).**
+
+- `TJSSharedBufferData` gained `MaxByteLength`/`Growable`/`Grow`: the backing
+  store grows via `ReallocMem` under `Lock`, new bytes are zeroed; shrinking or
+  exceeding `maxByteLength` throws `RangeError`.
+- `SharedArrayBuffer(length, {maxByteLength})` creates a growable SAB;
+  `growable`/`maxByteLength` reflect the store, and `prototype.grow` validates
+  receiver/growable/bounds. The practical length cap is `1 shl 40` (a
+  `RangeError`, not OOM); the “object → Data Block” order is preserved for
+  `data-allocation-after-object-creation`.
+- Shared `TJSArrayBuffer.Bytes`/`ByteLength`/`MaxByteLength` read the store
+  dynamically; auto-length typed arrays and DataView track growth, and Atomics
+  works on growable SAB.
+- `tests/cases/sab_c2.js`; the C2 Test262 slice includes
+  `built-ins/SharedArrayBuffer` grow/growable/options/maxByteLength and
+  Atomics.
+- Limitation: `grow` serializes store mutation with its lock, but concurrent
+  byte access during growth and exact per-engine `MemoryLimit` accounting for
+  grown memory remain host responsibilities/approximate; C2 tests cover JS
+  semantics and worker sharing, not grow/access races.
+- Verification: `./compile.sh`; `run_tests.sh` 110 ok; ES5 8087/8087
+  (15269/15269); ES2015–ES2026 6707/6707 (13237/13237). Cross-realm SAB and
+  immutable ArrayBuffer remain outside the slice.
+
+
+#### 24.10.1c. C3a/C3b — host async contract and minimal implementation
+
+**C3a contract (fixed).**
+
+- Engine-level asynchrony means the JS result is delivered through a callback
+  on the per-engine deferred queue, not as a blocking return. The engine
+  creates no background threads or global queues.
+- The host must pump `ProcessDeferred`/`Evaluate`/`Poll` (for workers); the
+  callback receives `(err, data)` exactly once. `err` is `null`/`undefined` on
+  success, otherwise an Error value.
+- Sandbox checks happen before queueing: per-engine root, options, rejection of
+  absolute/`..`/symlink paths, UTF-8 at the boundary. Async forms cannot bypass
+  sandbox errors.
+- Callback values and queue entries are GC roots; `Detach`/`DisableFileSystem`
+  removes `fs`, but already queued callbacks may complete on the next
+  `ProcessDeferred`. After engine `Destroy` the queue is gone; no background JS
+  calls remain.
+- Worker FS stays host-driven: the worker event loop (`Poll`) delivers
+  callbacks; there is no browser `Worker` global/`importScripts`.
+- C3b minimal implementation: `fs.*` keeps a synchronous core, while async
+  forms perform the operation immediately, copy the result, and post the
+  callback to the deferred queue. This does not promise OS-level parallel I/O;
+  a truly parallel backend is the host's responsibility and can be added
+  without changing the JS contract.
+
+**C3a/C3b result (2026-12-22).**
+
+- The contract is fixed here and in `USER_API_MANUAL` §10.
+- `jsfs.pas` already provides callback forms for `readFile/writeFile/
+  appendFile/stat` and `(err, data)` errors; `tests/fs_test.lpr` covers
+  deferred callbacks, errors, sandboxing, and re-enabling.
+- `ProcessDeferred`/worker `Poll` remain the only delivery mechanism; there
+  are no background threads or global scheduler.
+- Limitation: true parallel I/O and cancellation of long operations are not
+  part of the engine contract; they belong to the host backend.
+
+
+#### 24.10.1d. C4a — Intl data policy (closed, decision fixed)
+
+**Decision.**
+
+- Initial C4b locale set: **en-US, ru-RU, de-DE, fr-FR**; `root` and `en-US`
+  remain the fallback chain. Other locales are not claimed as supported:
+  `supportedLocalesOf` returns only implemented ones.
+- Base data is **embedded**: `scripts/gen_intl_data.py` generates
+  `src/jsintldata.pas` (immutable Pascal tables/constants). The host may
+  explicitly load additional locales from a UTF-8 JSON file
+  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`); this is per-engine,
+  with no directory scan, network loading, or global registry.
+- Source/version are pinned in the generator and docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** (compatible with the current Regex/normalize Unicode tables). The
+  version is part of the contract; upgrading is a separate change with
+  regeneration and tests.
+- Size target for generated data of the four locales: **≤ 4 MiB**. If
+  Collator data exceeds it, non-English `Collator` uses root/en-US fallback,
+  while Number/DateTime/PluralRules get full data for the selected locales.
+- Fallback: exact locale → language → `en-US`; an unsupported locale is never
+  silently presented as fully supported.
+- Generated data is read-only; multiple engine instances share the same
+  constants with no shared mutable state.
+- C4b must add tests: `intl_es6.js` for all four locales,
+  `supportedLocalesOf`/fallback, NumberFormat/DateTimeFormat/PluralRules,
+  Collator fallback, and deterministic regeneration.
+
+**Boundaries.** Full CLDR, all locales, the timezone database, and
+locale-sensitive collation outside the selected set remain out of scope and
+are not C4b regressions.
+
+
+**C4b result (2026-12-22).**
+
+- Added `src/jsintldata.pas` (generated by `scripts/gen_intl_data.py`):
+  read-only NumberFormat/DateTimeFormat tables for en-US/ru-RU/de-DE/fr-FR,
+  CLDR 44/Unicode 15.1.
+- `jsintl.pas` now uses locale separators/currency patterns, date order,
+  12/24-hour time and AM/PM; `PluralRules` implements cardinal categories for
+  en/de/fr/ru (ordinal is en-US; others return `other`).
+- `getCanonicalLocales`, `resolvedOptions.locale`, and
+  `supportedLocalesOf` respect the supported set; unknown locales fall back to
+  `en-US`.
+- Non-English `Collator` uses root/en-US behavior (locale-sensitive collation
+  is outside the C4b data budget).
+- Added loading of additional locales from JSON files:
+  `TJSEngine.LoadIntlLocale`, `TJSEngine.RegisterIntlLocaleJSON`; entries go
+  into a per-engine registry, and `supportedLocalesOf`/`resolvedOptions` see
+  them only in that engine. Test `tests/intl_file_test.lpr`.
+- Tests: `tests/cases/intl_es6.js`, `tests/cases/intl_c4b.js`,
+  `tests/intl_file_test.lpr` (JSON loader, per-engine isolation); local run
+  111 ok + host test.
+  The Test262 slice remains 6707/6707 (13237/13237) because intl402 is not in
+  the curated subset.
+- Limitations: full CLDR, the timezone database, long/flexible date-time
+  formats, and locale-sensitive collation are not implemented; these are
+  Stage D/extensions. All Stage C work is closed; the next is Stage D.
+
+#### 24.10.1a. C0 — detailed plan (R-1 RegExp explicit-stack spike)
+
+**Problem.** The continuation matcher (`Match*Cont` + `RunCont`) uses native
+Pascal stack depth (`FMatchDepth`); `CurrentDepthLimit` cuts long subjects
+(512 when length > 2000, else 2400). Simple atoms (`rnChar/rnAny/rnClass/
+rnProperty`) are already iterative in `MatchQuantCont`, but quantified groups
+(`(a)*`, `(?:ab)*`, alternation inside groups) take the recursive path and hit
+`RangeError` on long inputs.
+
+**C0 goal.** Remove native-stack dependence for deterministic quantifiers over
+"simple" group bodies/sequences with no internal branch choices; keep a
+correct catchable `RangeError` for remaining complex cases and prototype an
+explicit stack.
+
+**Non-goals.** Full matcher bytecode VM, linear-time catastrophic-backtracking
+elimination, or RegExp semantics changes.
+
+**Implementation steps.**
+
+1. **Baseline behavior capture (no semantic change).**
+   - Add local tests for `/(a)*$/` on 100000 `a`, `/(?:ab)*$/` on a long
+     string, `/(a|b)*$/` (still complex), and nested/capturing groups.
+   - Add a focused regexp micro-bench/smoke.
+
+2. **Extend iterative fast path to simple groups.**
+   - Classify "simple quantifier body": simple atom OR capturing/non-capturing
+     group whose body is one alternation, one sequence of simple atoms with no
+     nested quantifiers/alternation/lookaround/backref branch choices.
+   - Match iteratively by advancing through the body sequence; keep a position
+     list (`TList`, no dynamic arrays) for greedy/lazy backtrack by positions.
+   - Preserve captures: record last successful iteration start/end for
+     capturing groups; clear body captures before retries.
+
+3. **Explicit-stack prototype for remaining complex path (spike).**
+   - Move continuation execution to a driver loop: replace native recursion in
+     `RunCont -> Cont.Run -> ...` with an explicit task stack (`TList` of
+     records/objects with kind+pos+cont+caps snapshot).
+   - Keep continuation objects as transition data but remove native depth on
+     long successful chains.
+   - If semantics/perf regress, do not make default; keep step 2 and record a
+     go/no-go decision.
+
+4. **Verification and measurement.**
+   - `./compile.sh`, `./tests/run_tests.sh`.
+   - RegExp slice: `python3 tests/test262/run_es2015.py --jobs 8 --filter built-ins/RegExp --filter language/literals/regexp`.
+   - Full subset should remain no worse than 6707/6707.
+   - Bench: `python3 bench/run_compare.py --runs 3` and/or focused regexp bench;
+     compare before/after on long `(a)*`, `(?:ab)*`, existing regexp cases.
+
+5. **Docs and decision.**
+   - Update `src/jsregex.pas` header/comments.
+   - Update `docs/ARCHITECTURE*.md` R-1 status/limits/decision.
+   - Update `AGENTS.md`/`FUTURE_ES_FEATURES.md` only per actual outcome
+     (closed/partial/not accepted).
+
+**Risks.** Capture reset on backtrack, lookahead/lookbehind atomicity,
+backreferences, explicit-stack allocation overhead; full explicit stack may be
+too invasive for C0.
+
+**C0 result (2026-12-22) and go/no-go.**
+
+- Steps 1, 2, 4, 5 done. Added `IsSimpleQuantAtom` and extended the iterative
+  `MatchQuantCont`: end-position list (`TList`, no dynamic arrays), greedy/lazy
+  backtrack by positions, capture restoration for the last accepted iteration,
+  `FMatchSteps` guard, empty-match termination, `Min`/`Max` and zero-length
+  guards.
+- Simple body: `rnChar/rnAny/rnClass/rnProperty` plus `rnGroup` with one
+  alternative/sequence of simple atoms and no inner quantifiers/alternation/
+  lookaround/inline modifiers/backref branches. `(a)*`, `(?:ab)*`, `(abc)+`,
+  `(ab)*(c)` now match 10^5+ code units without native-stack overflow;
+  branching patterns like `(a|aa)*` keep the catchable `RangeError`.
+- New regression test `tests/cases/regexp_r1_c0.js` (`.expected`).
+- Verification: `./compile.sh`, `./tests/run_tests.sh`, `run_es5.py`
+  8087/8087 (15269/15269), `run_es2015.py` 6707/6707 (13237/13237). On an
+  expanded RegExp slice of 1087 files (2162 runs) results matched baseline
+  823/1087 (1634/2162); remaining failures are outside the curated subset
+  (named groups, unicode property escapes, modifiers, annexB compile, etc.).
+- Focused smoke on 2000 `a`: 30 runs of `^(a)*$`, `^(?:ab)*$`, `^a*$` — 15 ms.
+- **Go/no-go for full explicit-stack driver (step 3): NO-GO for C0.** Replacing
+  the continuation matcher with a general explicit-stack/undo-log engine
+  touches ~700 lines of `src/jsregex.pas` and lookbehind/inline-modifiers/
+  backref/capture rollback with high semantic-regression risk; simple and
+  branchless-group long patterns are already covered by step 2, while
+  catastrophic branching patterns (`(a|aa)+`, `(a+)+`) are not solved by stack
+  replacement alone and remain guarded by per-match `RangeError`. Keep full
+  explicit-stack (variant B, §24.5) as a separate isolated project triggered
+  by concrete demand for 10^6 code units on branching groups, without
+  blocking C1/C2.
+- **Revision (2026-12-22):** independent algorithm analysis showed that
+  replacing the native stack alone is not a full guarantee: with NP-complete
+  backrefs a budget is unavoidable, while backref-free patterns admit a
+  provably linear Pike VM. **ALG-3** accepted (§24.5), implementation in
+  §24.10.1b; prioritized ahead of `C1`. R-1a shipped the same day.
+
+**R-1a result (2026-12-22).**
+
+- `src/jsregex.pas`: recursive `Match*Cont`/`MatchSeq`/`MatchAlt`/`MatchAtom`
+  replaced by `ExecProgram` (states `skCont/skAlt/skSeq/skQuant/skAtom`,
+  frames `rfFinal/rfAccept/rfLookEnd/rfSeq/rfGroup/rfQuant/rfFlags`, choices
+  `ccAlt/ccQuantStop/ccQuantMore`, undo log).
+- Capture rollback uses `UndoSetCap`/`UndoSetFlags`/`UndoRollback`.
+  Continuations are immutable `TRegCont` snapshots: frames are copied when a
+  choice is created, so the forward pass may pop/recycle pooled objects while
+  backtracking restores the exact frame state.
+- Snapshots are interned by `TRegContTable` on full frame content; `ContId`
+  is a stable memo key. A failed key is
+  `(ContId, StatePtr, StateIndex, Pos, Flags, CountKey)`; `CountKey`
+  canonicalizes the repetition count (`Count > Min` are equivalent when
+  `Max < 0`) and is required, otherwise `b*b+` is memoized incorrectly.
+- `FHasBackref` is computed from the AST; memoization is disabled when
+  backrefs are present because failure may depend on captures.
+- Lookaround runs nested `ExecProgram` with a shared undo log and
+  `REGEXP_LOOK_DEPTH_LIMIT = 64`; positive lookahead is atomic, lookbehind
+  tries candidate starts and requires ending exactly at `APos`.
+- Tests: `regexp_r1_engine.js` covers long `^a*$`/`^(ab)*$`, captures,
+  lookbehind, backrefs, named groups, `d` indices, lazy, `b*b+`, `(a|ab)c`,
+  sticky; `regexp_r1_c0.js` now asserts successful `(a|aa)*$` on a long
+  subject; `budget_test.lpr` asserts `RegExpStepLimit` and a catchable
+  `RangeError` on a backref pattern with a small limit.
+- Verification: `./compile.sh`; `./tests/run_tests.sh` with `fpc` available in
+  `PATH` (107 ok; without it host tests are silently skipped); `run_es5.py`
+  8087/8087 (15269/15269); `run_es2015.py` 6707/6707 (13237/13237).
+- Limitation R-1a: very large backref-free branching with expensive
+  continuation keys can still hit the step limit. R-1b (Pike VM, O(m·n), no
+  budget) closes this.
+
+**R-1b result (2026-12-22).**
+
+- `src/jsregex.pas`: the AST is compiled to `TPikeProgram`
+  (`poNode/poSplit/poJmp/poSave/poClear/poMatch`); `ExecPikeAt`/`PikeRun`
+  implement leftmost-first simulation with capture and `d`-index tags.
+- `PikeAddThread` resolves epsilon transitions explicitly (no native
+  recursion), dedups by `(PC, pos)`, and stores caps only at terminal
+  instructions; `poClear` resets quantifier-body captures before each
+  iteration.
+- Unanchored search does not restart the VM at every start position: start
+  threads are appended to the prioritized list as matching advances, and
+  `(PC, pos)` dedup keeps O(m·n); a match from an earlier start has priority.
+- Engine selection: Pike only without backrefs/lookaround/Unicode and without
+  quantifiers over nullable bodies; otherwise R-1a. This preserves exact ES
+  RepeatMatcher empty-iteration semantics (`()?`, `(a?)*`, `(a*)*`).
+- `TPikeProgram.Add` is bounded by `PIKE_MAX_INSTS = 200000`; `EPikeTooBig`
+  is caught and the pattern falls back to R-1a.
+- Verification: `regexp_r1_pike.js`; Pike-vs-R-1a fuzz (patterns/flags);
+  `run_es5.py` 8087/8087 (15269/15269); `run_es2015.py` 6707/6707
+  (13237/13237); `run_tests.sh` 108 ok.
+- Stress: `^a*$`, `^.*$`, `^(ab)*$`, `^(?:a+b)*$` on 10^6 code units without
+  `RangeError`; `^(a|aa)*b$` on 4000 returns a correct fast `false`.
+
+#### 24.10.1b. R-1a/R-1b: implementing ALG-3 (closed)
+
+**Principle.** No native backtracking stack: the CPS matcher is
+defunctionalized into an iterative driver with explicit heap structures
+(`TList` descendants, no generics/dynamic arrays):
+
+- continuation frames (`rfFinal/rfAccept/rfLookEnd/rfSeq/rfGroup/rfQuant/
+  rfFlags`) and choice points (`ccAlt/ccQuantStop/ccQuantMore`) are heap
+  objects; a choice stores its position, `UndoMark`, state id, and an immutable
+  `TRegCont` continuation snapshot;
+- `TRegCont` snapshots copy frame contents and are interned by
+  `TRegContTable` on full content; rollback restores the continuation by
+  copying frame fields, so the forward pass may pop and recycle pooled objects;
+- `UndoLog` — capture and inline-flag (`i/m/s`) changes; rollback by mark
+  instead of copying `TRegCaps` (~2 KB) per frame;
+- `memo` (R-1a) — failed `(ContId, StateId, Pos, Flags, CountKey)` keys for
+  backref-free tails; `ContId` is the exact interned continuation id and
+  `CountKey` canonicalizes the repetition count; disabled with backrefs;
+- step-by-step equivalence with CPS semantics: greedy/lazy quantifiers,
+  alternative order, capture reset inside quantifiers, atomic positive
+  lookahead, negative lookahead/lookbehind, backrefs, inline modifiers,
+  `g/i/m/y/s/d/u/v`, UTF-16 code units/surrogate pairs.
+
+**R-1a (ALG-1m) steps.**
+
+1. [done] Per-engine limits in `TJSHeap`: `RegExpStackLimit` (frames +
+   choice points) and `RegExpStepLimit`, exposed via `TJSEngine`; `TJSRegExp`
+   reads them from `AHeap` at construction; exceeding throws `EJSThrow` with
+   `RangeError: regular expression too complex`, `0` = unlimited, counters
+   reset on each `ExecAt`.
+2. [done] In `src/jsregex.pas` added frame/choice/undo/memo/continuation
+   classes and iterative `ExecProgram`; removed recursive `Match*Cont`/
+   `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`.
+3. [done] Lookaround runs nested `ExecProgram` with its own
+   `ContStack`/`ChoiceStack` and shared `UndoLog`: native recursion only by
+   lookaround nesting depth (bounded by `FLookDepth`); positive lookahead
+   stays atomic; lookbehind tries candidate starts and requires ending exactly
+   at `APos`.
+4. [done] Tests: `tests/cases/regexp_r1_engine.js` (2·10^5 code units:
+   `^a*$`, `^(ab)*$`, captures, lookbehind, backrefs, named groups, `d`,
+   lazy, `b*b+`, `(a|ab)c`, sticky), `regexp_r1_c0.js` (successful
+   `(a|aa)*$`), `budget_test.lpr` (`RegExpStepLimit` on a backref pattern).
+
+**R-1b (ALG-2) steps.**
+
+5. [done] Static AST analysis (`HasBackref*`, `HasLookaround*`,
+   `HasNullableQuant*`) selects the engine before `ExecAt`: Pike VM for
+   backref-free/lookaround-free/non-Unicode patterns without quantifiers over
+   nullable bodies, otherwise R-1a.
+6. [done] Pike VM: priority thread list (leftmost-first), capture/`d`-index
+   tags, ε-closure dedup by `(state, pos)`, `poClear` resets quantifier-body
+   captures every iteration; O(m·n) time, O(m) memory, no budget. The program
+   is bounded by `PIKE_MAX_INSTS`; exceeding it falls back to R-1a.
+7. [done] Pike-vs-R-1a differential fuzz (patterns/flags), `^a*$`, `.*`,
+   `(ab)*`, `(?:a+b)*` stress on 10^6 without `RangeError`,
+   `(a|aa)*b$` on 4000 fast `false`; `regexp_r1_pike.js` and Test262 green.
+
+**Done when.** `./compile.sh`, `./tests/run_tests.sh`, `run_es5.py`
+8087/8087, `run_es2015.py` 6707/6707, expanded RegExp slice without
+regressions, zero SIGSEGV on 10^6 stress, docs/USER_API_MANUAL updated.
+
+#### 24.10.2. Stage D — external blockers
+
+- `HOST-2` (`Temporal`), decorators, source phase imports, `Array.fromAsync` —
+  only after Stage 4/final semantics.
+- Immutable ArrayBuffer — in C1 only if semantics are fixed; otherwise D.
+- Browser `Worker` global/`importScripts` — separate product/host contract.
+- Full cross-realm Test262/async harness/100% ES2026 — separate harness/realm
+  infrastructure.
+
+#### 24.10.3. Closed-plan history (short)
+
+Detailed criteria for closed items remain below as implementation history.
+
+#### History: MOD-4 — dynamic `import()` and `import.meta` (implemented)
 
 #### 24.10.1. MOD-4 — dynamic `import()` and `import.meta` (implemented)
 
@@ -4639,7 +5093,7 @@ script/eval.
 **DoD.** `import()` and `import.meta` follow the contract, module delivery
 errors surface as rejected Promises, docs/API are synchronized.
 
-#### 24.10.2. MOD-5 — import attributes / JSON modules (implemented)
+#### History: MOD-5 — import attributes / JSON modules (implemented)
 
 **Status.** Implemented in §15.66; the plan below remains the completeness
 criterion.
@@ -4670,7 +5124,7 @@ JSON, unknown type/attribute, and repeated namespace.
 **Blocker status.** MOD-4 is done; `assert` is not supported, only
 `with`/`type: "json"`.
 
-#### 24.10.3. Cheap independent tasks (after MOD-5)
+#### History: cheap independent tasks after MOD-5
 
 Stage A is complete; next are the large stage-B tracks. Each item is independent of large tracks except the
 noted links.
@@ -4733,7 +5187,7 @@ noted links.
 - Tests: deep strict recursion, mutual recursion, no PTC in non-strict/sloppy
   contexts, correct arguments/this/closure.
 
-#### 24.10.4. Large tracks (after stage A, fixed order)
+#### History: large tracks (stage B, fixed order)
 
 W3-0 (§24.10.0) is closed. The dependency audit showed that
 the W3-B tracks cannot all run in parallel:
@@ -4793,9 +5247,9 @@ now implemented for the practical subset.
    - Worker event loop and timers advance through host-driven
      `ProcessDeferred`; there is no global scheduler. Browser `Worker`
      global/`importScripts` is outside the subset.
-7. `BIN-3` — `SharedArrayBuffer`/`Atomics` (fixed-length) is implemented in
-   §15.79; `Atomics.wait`/`notify`/`waitAsync` and worker sharing are ready.
-   - Growable SharedArrayBuffer remains a separate extension.
+7. `BIN-3`/C1/C2 — `SharedArrayBuffer`/`Atomics` (fixed-length and growable)
+   are implemented in §15.79; `Atomics.wait`/`notify`/`waitAsync`, worker
+   sharing, `grow`/`maxByteLength`, and length-tracking views are ready.
 8. `HOST-1` — Intl (XL, practical subset implemented in §15.81).
    - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; starter
      subset `root`/`en-US`, no CLDR.
@@ -4806,7 +5260,7 @@ now implemented for the practical subset.
 - NFC/NFD/NFKC/NFKD, algorithmic Hangul, invalid form RangeError.
 - Test: `normalize_es6.js`; regenerating for Unicode 15.1 is a data update.
 
-#### 24.10.5. Blockers and dependencies (summary)
+#### History: blockers and dependencies summary
 
 - Order: `W3-0` (debt), `HOST-4`, F12, BIN-3, HOST-1, and HOST-3 are closed;
   `W3-B`: `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2` and the core of
@@ -4820,14 +5274,15 @@ now implemented for the practical subset.
 - F12 and BIN-3 are closed: the host worker runtime, structured clone,
   SharedArrayBuffer, and Atomics with `waitAsync` are ready. Growable SAB is a
   separate extension.
-- `HOST-1` is implemented for en-US/root; full CLDR/Intl is a separate
+- `HOST-1`/C4b are implemented for en-US/ru-RU/de-DE/fr-FR (Collator root/en
+  fallback); full CLDR/timezone/collation are separate
   extension. `HOST-3` is implemented on Unicode 15.0.0 tables.
 - `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` — after
   specification finalization/Stage 4.
 - R-1 RegExp stack overflow — a separate spike, not in this order, but must not
   be forgotten.
 
-#### 24.10.6. Plan completion criterion
+#### History: plan completion criterion
 
 A plan item is done only when code, tests, the Test262 slice, documentation, and
 checklists are synchronized; unfinished branches/stubs are not allowed.

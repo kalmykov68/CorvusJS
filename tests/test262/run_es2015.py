@@ -9,12 +9,12 @@ iteration (`for await...of`/`Symbol.asyncIterator`) and ASY-3b async
 generators (`async function*`/async `yield`), and deliberately skips tests
 that require modules, Intl, normalize, heavy Unicode RegExp generated tests
 (R-1: long-subject simple patterns are handled iteratively; complex grouped
-patterns are protected by a catchable RangeError), SharedArrayBuffer,
-immutable ArrayBuffer or cross-realm/realm harness helpers. BigInt, BigInt
+patterns are protected by a catchable RangeError), immutable ArrayBuffer or
+cross-realm/realm harness helpers. BigInt, BigInt
 literals, ArrayBuffer, DataView, typed arrays (including integer-indexed
 descriptor internals), Float16Array, base64/hex, detached/resizable/transfer
-suites, Proxy, WeakRef/FinalizationRegistry, fixed-length SharedArrayBuffer/
-Atomics (including waitAsync), ES2025 Set methods,
+suites, Proxy, WeakRef/FinalizationRegistry, fixed-length and growable
+SharedArrayBuffer/Atomics (including waitAsync/grow options), ES2025 Set methods,
 Promise.try/withResolvers, explicit-resource-management
 (`using`/`Symbol.asyncDispose`) and Map/WeakMap
 getOrInsert/getOrInsertComputed are included.
@@ -205,6 +205,7 @@ ALLOWED_PREFIXES = (
     "built-ins/BigInt/",
     "built-ins/Proxy/",
     "built-ins/ArrayBuffer/",
+    "built-ins/SharedArrayBuffer/",
     "built-ins/DataView/",
     "built-ins/TypedArray/",
     "built-ins/TypedArrayConstructors/",
@@ -311,9 +312,18 @@ def numeric_literal_selected(rel: str) -> bool:
     return ("binary" in name or "octal" in name) and "separator" not in name
 
 
+SAB_SKIP_PREFIXES = (
+    "built-ins/SharedArrayBuffer/proto-from-ctor-realm.js",
+)
+
 def selected_by_path(rel: str) -> bool:
     if rel.startswith(UNSUPPORTED_PREFIXES):
         return False
+    # Cross-realm SAB constructor tests still need a realm harness; the rest
+    # of built-ins/SharedArrayBuffer is in the C2 slice.
+    if rel.startswith("built-ins/SharedArrayBuffer/"):
+        if any(rel.startswith(pfx) for pfx in SAB_SKIP_PREFIXES):
+            return False
     # Generated destructuring-binding cases exercise the separate iterator
     # destructuring engine; generator ASY-1 covers generator semantics, not
     # that pre-existing gap.

@@ -28,7 +28,7 @@ Free Pascal/ObjFPC, без дженериков и динамических ма
 | F8 | `String.prototype.normalize` — **готово** (HOST-3) | — | M | низкий |
 | F9 | Proper tail calls (strict) — **готово** | — | M | средний |
 | F10 | `WeakRef` / `FinalizationRegistry` — **готово** (HOST-4) | GC | M | высокий |
-| F11 | `Intl` — **готово** (HOST-1, en-US/root) | — | XL | средний |
+| F11 | `Intl` — **готово** (HOST-1/C4b, en-US/ru-RU/de-DE/fr-FR; Collator fallback) | — | XL | средний |
 | F12 | Worker-потоки / async I/O — **готово** (host subset) | F3, event loop | XL | высокий |
 
 Декомпозиция ES2018–ES2026+ и топологический порядок без блокировок —
@@ -36,7 +36,7 @@ Free Pascal/ObjFPC, без дженериков и динамических ма
 
 ## F1. Генераторы (`function*`, `yield`, `yield*`) — реализовано
 
-**Статус.** ASY-1 реализован: resumable `RunFrameCore`, `TJSFrame.SuspendedStack`, `opGeneratorStart/opYield/opYieldStar/opYieldCheckReturn`, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка приостановленного кадра и debugger-resume. Тесты: `generator_es6.js`, `gc_test`, `debug_test`; supported-subset 6604/6604 файлов, 13031/13031 запусков. Подробности — `ARCHITECTURE.md` §15.60/§24.2.
+**Статус.** ASY-1 реализован: resumable `RunFrameCore`, `TJSFrame.SuspendedStack`, `opGeneratorStart/opYield/opYieldStar/opYieldCheckReturn`, `%GeneratorPrototype%`/`%GeneratorFunction%`, GC-трассировка приостановленного кадра и debugger-resume. Тесты: `generator_es6.js`, `gc_test`, `debug_test`; supported-subset 6707/6707 файлов, 13237/13237 запусков. Подробности — `ARCHITECTURE.md` §15.60/§24.2.
 
 **Почему рефакторинг.** Сейчас `TJSVM.RunFrame` — рекурсивный вызов без
 приостановки: кадр живёт только во время выполнения функции. Генератору нужен
@@ -59,7 +59,7 @@ runner-а).
 
 ## F2. `async`/`await` — реализовано
 
-**Статус.** ASY-2 реализован: async functions/arrows/methods, `opAwait`, `TJSAsyncContext`, `TJSAsyncHost`, микрозадачный resume, `%AsyncFunction%`, GC/debugger. Тесты: `async_await.js`, `gc_test`, `debug_test`; supported-subset 6604/6604 файлов, 13031/13031 запусков. Подробности — `ARCHITECTURE.md` §15.61/§24.6. `for await...of`/`Symbol.asyncIterator` — ASY-3a (реализовано); async generators — ASY-3b (реализовано); top-level await — ASY-4
+**Статус.** ASY-2 реализован: async functions/arrows/methods, `opAwait`, `TJSAsyncContext`, `TJSAsyncHost`, микрозадачный resume, `%AsyncFunction%`, GC/debugger. Тесты: `async_await.js`, `gc_test`, `debug_test`; supported-subset 6707/6707 файлов, 13237/13237 запусков. Подробности — `ARCHITECTURE.md` §15.61/§24.6. `for await...of`/`Symbol.asyncIterator` — ASY-3a (реализовано); async generators — ASY-3b (реализовано); top-level await — ASY-4
 (реализовано, §24.9).
 
 **Почему рефакторинг.** `async`-функция — это генератор + Promise: нужна
@@ -227,7 +227,7 @@ legacy-escape-совместимость без `u`, `lastIndex` в UTF-16/code 
 
 ## F11. `Intl` — реализовано (HOST-1, практическое подмножество)
 
-**Статус.** HOST-1 реализован в §15.81: NumberFormat/DateTimeFormat/Collator/PluralRules, en-US/root; тест `intl_es6`. Полный CLDR и дополнительные локали — отдельное расширение.
+**Статус.** HOST-1 + C4b реализованы в §15.81: NumberFormat/DateTimeFormat/Collator/PluralRules для en-US/ru-RU/de-DE/fr-FR (Collator root/en fallback); тесты `intl_es6`, `intl_c4b`. Полный CLDR/timezone/collation — отдельное расширение.
 
 **Почему рефакторинг.** Нужны locale-данные (collation, number/date
 formatting), которых нет в RTL в нужном объёме; это отдельная подсистема
@@ -276,13 +276,13 @@ top-level await (ASY-4) реализован по плану `ARCHITECTURE.md` �
 `BIN-4` (BigInt) реализован в §15.73, `WeakRef`/`FinalizationRegistry` —
 в §15.77.
 Ядро `Proxy`, `WeakRef`/`FinalizationRegistry`, host worker runtime,
-`normalize` и практическое `Intl` готовы; полный CLDR/Intl, growable SAB и
-перечисленные выше расширения остаются в этом документе как будущие этапы.
+`normalize` и практическое `Intl` готовы; полный CLDR/Intl и перечисленные
+выше расширения остаются в этом документе как будущие этапы.
 
 ## Roadmap: ES2018–ES2026+ (дополнение к F1–F12)
 
 Статус: **план/backlog**, не обязательство по срокам. Из F1–F12 остаются
-только расширения: полный CLDR/Intl и growable SharedArrayBuffer; генераторы,
+только расширения: полный CLDR/Intl; генераторы,
 async, модули, `BigInt`, typed arrays, `Proxy`,
 `WeakRef`/`FinalizationRegistry`, host worker runtime (F12), `normalize` и
 практическое `Intl` закрыты.
@@ -309,7 +309,7 @@ string properties. ASY-1 (генераторы), ASY-2 (`async`/`await`), ASY-3a
 attributes/JSON-модули), `BIN-4` (BigInt), `BIN-1` (ArrayBuffer/DataView/
 typed arrays), `BIN-6`/`BIN-5`/`BIN-2`, `HOST-4`
 (`WeakRef`/`FinalizationRegistry`), F12 (host workers) и `BIN-3`
-(fixed-length SAB/Atomics), HOST-1 (Intl, en-US/root) и HOST-3 (normalize)
+(fixed-length SAB/Atomics), HOST-1 (Intl/C4b, четыре локали) и HOST-3 (normalize)
 реализованы; этап A закрыт. Этап B завершён; остались R-1 spike/оптимизации
 и расширения вне текущего подмножества. Полный порядок и блокеры — §11 и
 `ARCHITECTURE.md` §24.10.
@@ -346,7 +346,7 @@ grouped-паттерны защищены per-match RangeError. Полная exp
 
 | Версия | Статус в CorvusJS | Чего не хватает |
 |---|---|---|
-| ES2015 | да для практического подмножества (модули, typed arrays, Proxy, species, proper tail calls, `normalize`, `Intl` en-US/root) | полный CLDR/Intl, полная Proxy invariant-матрица |
+| ES2015 | да для практического подмножества (модули, typed arrays, Proxy, species, proper tail calls, `normalize`, `Intl` en-US/ru-RU/de-DE/fr-FR) | полный CLDR/Intl, полная Proxy invariant-матрица |
 | ES2016 | да | — (`**`, `Array.includes`) |
 | ES2017 | да (async/await, SharedArrayBuffer/Atomics) | — |
 | ES2018 | да (`Promise.finally`, RegExp `s`/named groups/lookbehind/`\p{...}`, generators, async iteration, async generators) | — |
@@ -355,7 +355,7 @@ grouped-паттерны защищены per-match RangeError. Полная exp
 | ES2021 | да (logical assignment, numeric separators, `replaceAll`, `Promise.any`/`AggregateError`, `WeakRef`/`FinalizationRegistry`) | — |
 | ES2022 | частично (классы, `Array.at`, `Object.hasOwn`, `Error.cause`, RegExp `d`, top-level await) | — |
 | ES2023 | да (hashbang, `findLast/findLastIndex`, `toSorted/toReversed/toSpliced/with`, symbols as WeakMap keys) | — |
-| ES2024 | частично (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp `v`, resizable/transferable `ArrayBuffer`, `Float16Array`, `Atomics.waitAsync`) | growable `SharedArrayBuffer` |
+| ES2024 | реализовано (groupBy, withResolvers, isWellFormed/toWellFormed, Math.f16round, RegExp `v`, resizable/transferable `ArrayBuffer`, `Float16Array`, `Atomics.waitAsync`, growable `SharedArrayBuffer`) | — |
 | ES2025/2026 | частично (Iterator helpers (sync/async), Set methods, `Promise.try`, `RegExp.escape`, `Error.isError`, `Math.sumPrecise`, duplicate named groups, RegExp modifiers, import attributes, base64/hex `Uint8Array`) | — |
 | вне ES | — | `Temporal` (Stage 3), decorators (Stage 3), `Array.fromAsync`, source phase imports; включать только после стандартизации |
 
@@ -532,8 +532,8 @@ Test262-набор Unicode 17 не входят.
 
 - `BIN-4` и `BIN-1` реализованы, включая `BigInt64Array`/`BigUint64Array`.
   Typed-array storage учитывается в `MemoryLimit`; detached/resizable/
-  fixed-length SharedArrayBuffer/Atomics реализованы в `BIN-3`; growable SAB
-  остаётся отдельным расширением.
+  fixed-length и growable SharedArrayBuffer/Atomics реализованы в `BIN-3`/
+  C1/C2.
 - `BigInt` — новый `jvk` (реализовано), отдельная арифметика, запрет смешивания
   с Number, `BigInt.asIntN/asUintN`; typed-array-интеграция (`BigInt64Array`)
   остаётся в `BIN-1`.
@@ -548,7 +548,7 @@ Test262-набор Unicode 17 не входят.
 | HOST-3 | `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) — **готово** | ES2015 (F8) | — | `jsunidata.pas`, stdlib | M |
 | HOST-4 | `WeakRef`/`FinalizationRegistry` — **готово** | ES2021 (F10) | — | jscore/VM/engine | L |
 | HOST-5 | `using` (sync Explicit Resource Management) — **готово** | ES2026 | — | lexer/parse/ast/comp/VM | M |
-| HOST-1 | `Intl` (Collator/NumberFormat/DateTimeFormat/PluralRules) — **готово** (en-US/root) | ES2015+ (F11) | — | `jsintl.pas`, jsdate/stdlib | XL |
+| HOST-1 | `Intl` (Collator/NumberFormat/DateTimeFormat/PluralRules) — **готово** (C4b: en-US/ru-RU/de-DE/fr-FR; Collator fallback) | ES2015+ (F11) | — | `jsintl.pas`, `jsintldata.pas`, jsdate/stdlib | XL |
 | HOST-6 | `await using` — **готово** | ES2026 | HOST-5 + ASY-2 | lexer/parse/ast/comp/VM | M |
 | HOST-2 | `Temporal` | Stage 3 | финализация спецификации | новый `jstemporal.pas` | XL |
 
@@ -577,124 +577,80 @@ Test262-набор Unicode 17 не входят.
 
 ### 11. Порядок работ с учётом блокировок
 
-Ниже — топологическая сортировка: задача попадает на уровень `N`, только если
-все её зависимости лежат на уровнях `< N` (или уже реализованы). Внутри уровня
-задачи независимы и могут выполняться параллельно; порядок строк не задаёт
-очерёдность.
+Ниже — топологическая сортировка. Задача берётся только когда закрыты её
+зависимости. Внутри одного этапа задачи можно объединять, если они меняют
+один и тот же модульный контур и проверяются одним набором тестов; risky/крупные
+дорожки (RegExp VM, binary storage, Intl data, host async) не смешивать.
 
-`BIN-4` (BigInt), `ASY-5` (tail calls), `ASY-6` (unhandled rejection),
-`HOST-4` (`WeakRef`/`FinalizationRegistry`), F12 (host workers), BIN-3,
-`HOST-1` (Intl, en-US/root) и `HOST-3` (normalize) готовы.
-**Этап B закрыт.** Остались R-1 spike/оптимизации и расширения вне
-текущего подмножества.
+`W3-0`, этап A, этап B, `HOST-4`, F12, `BIN-3`, `HOST-1` и `HOST-3` закрыты.
+Актуальный план — этап C (без внешних блокеров) и этап D (внешние блокеры).
 
-#### 11.0. W3-0 — долги перед всеми пунктами (закрыт)
+#### 11.0. Закрытые этапы (не переоткрывать без регрессии)
 
-- Proxy: полный `built-ins/Proxy` зелёный (nested target, invariants,
-  Object observable order).
-- Typed arrays: integer-indexed descriptor internals, base64/hex,
-  detached/resizable/transfer suites включены; 6604/6604 файлов,
-  13031/13031 запусков.
-- R-1: защита внедрена (итеративные простые кванторы + per-match RangeError);
-  полная explicit-stack переработка для 10^6 code units — отдельный spike.
-- Выход: `run_es5.py` 8087/8087 и `run_es2015.py` 6604/6604, локальные
-  тесты зелёные; W3-0 закрыт.
+- **W3-0** — Proxy/typed-array/Set/Promise/asyncDispose долги закрыты;
+  R-1 защита внедрена (итеративные простые кванторы + per-match RangeError).
+- **Этап A** — `MOD-4`, `MOD-5`, `OBJ-5`, `OBJ-4`, `ASY-6`, `LIB-19`,
+  `HOST-5`/`HOST-6`, `ASY-5` закрыты.
+- **Этап B** — `BIN-4`, `BIN-1`, `BIN-6`/`BIN-5`/`BIN-2`, ядро `OBJ-1`/`OBJ-2`,
+  `HOST-4`, F12, fixed-length `BIN-3`, `HOST-1` (позже расширен C4b), `HOST-3` закрыты.
 
-#### 11.1. Критический путь и параллельные дорожки после ASY-4
+Базовая линия: `./compile.sh`, `./tests/run_tests.sh`, `run_es5.py` 8087/8087
+(15269/15269), `run_es2015.py` 6707/6707 (13237/13237).
 
-| Дорожка | Путь | Что разблокирует |
+#### 11.1. Этап C — актуальный порядок (без внешних блокеров)
+
+| Этап | Что входит (можно объединять) | Зависит от | Блокирует | Проверка |
+|---|---|---|---|---|
+| C0 | R-1 RegExp: итеративный fast path расширен на простые branchless-группы (`(a)*`, `(?:ab)*`, `(abc)+`); полный explicit-stack в C0 — **NO-GO** (ARCH §24.10.1a) | нет | **закрыт** | `regexp_r1_c0`, compile, run_tests, RegExp slice, baseline-сравнение |
+| R-1a | ALG-1m: explicit-stack backtracking VM + undo-log + мемоизация провалов для backref-free хвостов + continuation-снимки/интернирование + per-engine лимиты (`RegExpStackLimit`/`RegExpStepLimit`); ARCH §24.10.1b | C0 | **закрыт** (2026-12-22) | `regexp_r1_engine`, `regexp_r1_c0`, `budget_test`, 2·10^5 code units без SIGSEGV, RangeError только на NP-трудных backref-фрагментах, ES5/ES2015 Test262 |
+| R-1b | ALG-2: Pike VM с тегами для backref-free/lookaround-free/non-Unicode паттернов без nullable-quant (O(m·n) время, O(m) память, без бюджета); fallback на R-1a для остального; ARCH §24.10.1b | R-1a | **закрыт** (2026-12-22) | `regexp_r1_pike`, differential fuzz vs R-1a, 10^6 без RangeError, ES5/ES2015 Test262 |
+| C1 | Binary buffer conformance: fixed-length SAB slice/species, `maxByteLength`/`growable`, standalone fixed-length SAB Test262 cases; immutable ArrayBuffer отложен; без growable SAB | BIN-1/BIN-2/BIN-3 | **закрыт** (2026-12-22) | `sab_c1`, C1 Test262 на момент закрытия 6680/6680 (13183/13183), compile/run_tests |
+| C2 | Growable SharedArrayBuffer: `grow()`/`maxByteLength`, growable views length tracking, Atomics/wait/waitAsync на growable SAB, growable Test262 cases | C1 | **закрыт** (2026-12-22) | `sab_c2`, C2 Test262 6707/6707 (13237/13237), compile/run_tests |
+| C3a | Host async contract: JS-visible non-blocking callbacks, sandbox/MemoryLimit/ошибки/lifecycle, ProcessDeferred/workers; без browser `Worker`/importScripts | F12, FS sandbox | **закрыт** (2026-12-22) | §24.10.1c, USER_API_MANUAL §10.1 |
+| C3b | Host async implementation: callback-формы `fs.*`, deferred/worker delivery, sandbox invariants | C3a | **закрыт** (2026-12-22) | `jsfs.pas`, `fs_test`, `workers_test`; true parallel I/O — host backend |
+| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB | HOST-1/HOST-3 | **закрыт** (2026-12-22) | ARCH §24.10.1d |
+| C4b | Intl expansion: `jsintldata.pas`, четыре локали и опции `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` | C4a | **закрыт** (2026-12-22) | `intl_c4b`, локальный прогон 111 ok; intl402 вне курируемого среза |
+
+Порядок и правила:
+- Все этапы C (`C0`…`C4b`) закрыты; **ALG-3**, host async contract и Intl
+  data policy реализованы. Следующий — Stage D (внешние блокеры).
+- `C1` → `C2` закрыто; growable SAB реализован после стабилизации fixed-length buffer/typed-array инвариантов.
+- `C3a` → `C3b` закрыто: callback-формы `fs.*` используют deferred-доставку и sandbox; true parallel I/O остаётся host backend.
+- `C4a` → `C4b`: решение по упаковке данных зафиксировано (embedded Pascal,
+  CLDR 44/Unicode 15.1 (ICU 74.2), en-US/ru-RU/de-DE/fr-FR, ≤ 4 MiB).
+- `C3` можно вести параллельно с `C1`/`C2` только после C3a и при отсутствии пересечений по binary/RegExp; реально безопасный параллелизм — документация/дизайн, не код.
+- `C4` независим от `C1`-`C3` по коду, но блокирован продуктовым решением по данным.
+
+#### 11.2. Этап D — внешние блокеры / после стабилизации спеки
+
+| Пункт | Условие старта | Почему не сейчас |
 |---|---|---|
-| A. VM/async | `ASY-1`…`ASY-6` и async iterator helpers готовы | этап A закрыт |
-| B. Модули | `MOD-1`/`MOD-2`/`MOD-3`, `ASY-4`, `MOD-4`, `MOD-5` готовы | модульная подсистема закрыта |
-| C. Объектная модель | `OBJ-3`/`OBJ-4`/`OBJ-5` готовы; `OBJ-1` → `OBJ-2` | revocable Proxy |
-| D. Бинарные данные | `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2`/`BIN-3` и F12 готовы | BigInt, typed arrays, Float16Array, resizable/base64/Atomics |
-| E. RegExp | функциональные `RE-*` готовы; R-1 защита внедрена | полная explicit-stack переработка сложных grouped-паттернов |
-| F. Ресурсы/locale | `HOST-5`/`HOST-6`/`HOST-4`/F12/BIN-3 готовы; `HOST-1`/`HOST-3` готовы для en-US/root и Unicode 15.0.0 | полный CLDR/Intl |
+| `Temporal` (HOST-2) | Stage 4 / финальная семантика + объём данных/алгоритмов приемлем | большой объём и высокий риск churn |
+| Decorators | Stage 4 / стабильный синтаксис и semantics | синтаксис/семантика менялись |
+| Source phase imports | финализация спецификации module phases | зависит от module-loading semantics |
+| `Array.fromAsync` / другие Stage 3 | Stage 4 или явное решение о поддержке stage-3 subset | внешний churn спецификации |
+| Immutable ArrayBuffer | если не вошёл в C1 как зафиксированный subset | проверить статус/семантику перед реализацией |
+| Full cross-realm Test262 / async harness / 100% ES2026 | после harness/realm архитектуры и закрытия целевых gaps | требует отдельной инфраструктуры, не одной фичи |
+| Browser `Worker` global / `importScripts` | отдельный host/product контракт | текущий runtime — host-driven subset, не browser API |
 
-#### 11.2. Этап A — дешёвые независимые задачи (рекомендуемый старт)
+#### 11.3. Критерии перехода между этапами
 
-Подробные шаги и критерии — `ARCHITECTURE.md` §24.10.1–24.10.3. Порядок:
+- Этап закрыт только при зелёных `./compile.sh`, `./tests/run_tests.sh`,
+  релевантном Test262-срезе и обновлённых `ARCHITECTURE.md`,
+  `USER_API_MANUAL.md`, `AGENTS.md`, `FUTURE_ES_FEATURES.md`.
+- Для `C0` benchmark/go-no-go зафиксирован в ARCH §24.10.1a: branchless-группы
+  итеративны, сложные ветвящиеся паттерны защищены per-match RangeError.
+  Для `R-1a`/`R-1b` принят ALG-3 (ARCH §24.5, §24.10.1b): доказательная
+  линейность на backref-free (Pike VM), на backrefs — explicit-stack +
+  бюджет + catchable RangeError (NP-полнота).
+- `C2` закрыт: growable SAB включён в runner только после зелёных growable
+  Atomics/TypedArray/Test262 кейсов (6707/6707, 13237/13237).
+- Для `C3b` любой async FS API обязан сохранять sandbox-root, UTF-8 границы,
+  per-engine состояние и отсутствие фоновых глобальных очередей.
+- Для `C4b` нельзя заявлять «полный Intl»: только явно перечисленные локали,
+  данные и опции.
 
-1. `MOD-4` — реализовано (§15.65): AST/parser → compiler/opcode →
-   VM/module manager → Promise-contract/referrer → тесты и docs. Проверено:
-   script и module goal, повторный namespace, reject при load/link/eval,
-   referrer, стабильный `import.meta`, GC/ProcessDeferred, forbidden syntax.
-2. `MOD-5` — реализовано (§15.66): parser/attributes → options в
-   compiler/VM → JSON module record в module manager → tests. Проверено:
-   `with { type: "json" }`, unknown type, invalid JSON, повторный импорт.
-3. `OBJ-5` — реализовано (§15.67): key validation → storage path → survival.
-   Проверено: registered/unregistered symbol, TypeError для примитивов,
-   survival в `gc_test`.
-4. `OBJ-4` — реализовано (§15.68): species-маршрутизация Array/Promise/RegExp,
-   ArraySpeciesCreate и Array-subclass prototype. Проверено: subclass,
-   custom/null/invalid species, Promise subclass.
-5. `ASY-6` — реализовано (§15.69): per-engine tracking → checkpoint/late-handler
-   → host diagnostic. Проверено: unhandled/handled later, async/await,
-   порядок microtasks.
-6. `LIB-19` — реализовано (§15.70): async iterator helpers и close protocol.
-   Проверено: chain, rejection, close.
-7. `HOST-5` → `HOST-6` — реализовано (§15.71): `using`/`await using`,
-   reverse order, suppressed errors и async dispose. Проверено: sync/async
-   dispose, nested scopes, exception suppression.
-8. `ASY-5` — реализовано (§15.72): strict mode/PTC-позиции, переиспользование
-   кадра. Проверено: глубокая рекурсия, mutual, this/arguments/closures.
-
-#### 11.3. Этап B — фиксированный порядок с ограниченным параллелизмом
-
-Подробные шаги и критерии — `ARCHITECTURE.md` §24.10.4. W3-0 (§11.0) закрыт;
-продолжается W3-B. Порядок зафиксирован по зависимостям: несколько дорожек
-меняют одну и ту же объектную модель, GC или контракт маршалинга, поэтому
-«всё параллельно» сразу создаёт повторные аудиты.
-
-0. Подготовка контрактов: владение binary backing store и `MemoryLimit`,
-   internal-method dispatch, post-GC cleanup queue, structured clone/transfer
-   policy, минимальный набор локалей Intl.
-1. `BIN-4` base BigInt — реализовано: primitive kind/literal → arithmetic/
-   comparison/bitwise → constructor/JSON errors → tests. `BigInt64Array`/
-   `BigUint64Array` переносятся в `BIN-1` после появления typed-array storage.
-2. `BIN-1` typed arrays/ArrayBuffer/DataView — реализовано: storage kind → constructors/
-   prototypes → DataView/endianness → detached/bounds/MemoryLimit → tests.
-   Сразу включать BigInt-виды и species-зависимые методы, отложенные в `OBJ-4`.
-3. `BIN-6` → `BIN-5` → `BIN-2` — реализовано: base64/hex methods →
-   `Float16Array` → resizable/transferable/detached `ArrayBuffer`. Transfer в
-   `postMessage` реализован в F12.
-4. `OBJ-1` Proxy → `OBJ-2` — ядро реализовано: traps, fast path, revocable;
-   полная invariant-матрица остаётся отдельным аудитом. После `BIN-1` трапы
-   покрывают array/function/typed-array internal methods.
-5. `HOST-4` WeakRef/FinalizationRegistry — реализовано (§15.77):
-   post-sweep cleanup queue в `TJSHeap`, idle-boundary drain, weak target,
-   unregister и тесты cleanup/no-resurrection.
-6. `F12` workers/event loop — реализовано (§15.78): engine isolation,
-   structured clone/transfer, host-driven scheduler, `workers_test`. Теперь
-   `BIN-3` разблокирован.
-7. `BIN-3` `SharedArrayBuffer`/`Atomics` и `Atomics.waitAsync` — реализовано (fixed-length).
-8. `HOST-1` Intl — реализовано (§15.81) для `Collator`/`NumberFormat`/
-   `DateTimeFormat`/`PluralRules`, стартовый набор `root`/`en-US`.
-   Полный CLDR/дополнительные локали — отдельное расширение.
-
-`HOST-3` normalize реализован в §15.80 на Unicode 15.0.0 таблицах.
-
-#### 11.4. Этап C — заблокированные до зависимостей
-
-Сводка зависимостей продублирована в `ARCHITECTURE.md` §24.10.5.
-
-- Порядок: `W3-0`, `HOST-4`, F12, BIN-3, HOST-1 и HOST-3 закрыты;
-  `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2` и ядро `OBJ-1`/`OBJ-2` готовы;
-  этап B завершён.
-- `postMessage`-transfer — реализован в F12.
-- `BigInt64Array`/`BigUint64Array` готовы в `BIN-1`.
-- `OBJ-1` — после `BIN-1`, чтобы трапы один раз покрыли typed-array internal
-  methods; `OBJ-2` — после `OBJ-1`.
-- `HOST-4` закрыт: post-sweep cleanup queue в `TJSHeap`, finalizers вне
-  `CollectGarbage`, drain на idle-границе.
-- Fixed-length SAB/Atomics и `Atomics.waitAsync` готовы; growable SAB —
-  отдельное расширение.
-- `HOST-1` реализован для en-US/root; полный CLDR/Intl — отдельное
-  расширение. `HOST-3` реализован на Unicode 15.0.0 таблицах.
-- `HOST-2` (`Temporal`), `Decorators`, `Source phase imports`,
-  `Array.fromAsync` — только после финализации спецификации/Stage 4.
-
-#### 11.5. Внешние и архитектурные блокеры
+#### 11.4. Внешние и архитектурные блокеры
 
 - **Proxy (`OBJ-1`)**: нужна единая диспетчеризация внутренних методов и
   защита hot-path обычных объектов; риск замедления базовых операций.
@@ -710,7 +666,7 @@ Test262-набор Unicode 17 не входят.
   `return call(...)` в strict mode, без conditional/logical.
 - **`HOST-2`/Stage 3**: внешний блокер — незафинализированная спецификация.
 - **Данные**: `normalize` реализован на Unicode 15.0.0-таблицах; `Intl`
-  реализован для en-US/root. Полный CLDR/locale-набор и его размер остаются
+  реализован для en-US/ru-RU/de-DE/fr-FR (C4b). Полный CLDR/locale-набор и его размер остаются
   отдельным расширением.
 - **Dynamic import (`MOD-4`)**: реализовано — referrer для script/eval,
   rejected Promise на load/link-ошибках и per-module `import.meta`.

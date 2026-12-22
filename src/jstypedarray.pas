@@ -58,10 +58,14 @@ type
   public
     Bytes: PByte;
     ByteLength: Int64;
+    MaxByteLength: Int64;
+    Growable: Boolean;
     Lock: TCriticalSection;
     Waiters: TJSAtomicsWaiterList;
-    constructor Create(AByteLength: Int64);
+    constructor Create(AByteLength: Int64; AMaxByteLength: Int64 = -1;
+      AGrowable: Boolean = False);
     destructor Destroy; override;
+    procedure Grow(ANewLength: Int64);
     procedure AddRef;
     procedure Release;
     function AddWaiter(AWithEvent: Boolean = True): TJSAtomicsWaiter;
@@ -87,13 +91,19 @@ type
     destructor Destroy; override;
     procedure ResizeBuffer(ANewLength: Int64);
     procedure DetachBuffer;
-    property Bytes: PByte read FBytes;
-    property ByteLength: Int64 read FByteLength;
-    property MaxByteLength: Int64 read FMaxByteLength;
+    function GetBytes: PByte;
+    function GetByteLength: Int64;
+    function GetMaxByteLength: Int64;
+    function GetGrowable: Boolean;
+    procedure GrowShared(ANewLength: Int64);
+    property Bytes: PByte read GetBytes;
+    property ByteLength: Int64 read GetByteLength;
+    property MaxByteLength: Int64 read GetMaxByteLength;
     property Resizable: Boolean read FCreatedResizable;
     property CreatedResizable: Boolean read FCreatedResizable;
     property Detached: Boolean read FDetached;
     property SharedData: TJSSharedBufferData read FShared;
+    property Growable: Boolean read GetGrowable;
     function GetIsShared: Boolean;
     property IsShared: Boolean read GetIsShared;
   end;
@@ -227,6 +237,10 @@ type
     function ArrayBufferSpeciesGetter(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArrayBufferSpecies(const AThis: TJSArrayBuffer;
+      ALength: Int64): TJSArrayBuffer;
+    function NewSharedArrayBuffer(AByteLength: Int64;
+      AMaxByteLength: Int64 = -1; AGrowable: Boolean = False): TJSArrayBuffer;
+    function SharedArrayBufferSpecies(const AThis: TJSArrayBuffer;
       ALength: Int64): TJSArrayBuffer;
     function DataViewConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -868,18 +882,62 @@ begin
     Delete(I);
 end;
 
-constructor TJSSharedBufferData.Create(AByteLength: Int64);
+constructor TJSSharedBufferData.Create(AByteLength: Int64;
+  AMaxByteLength: Int64; AGrowable: Boolean);
 begin
   inherited Create;
+  if AMaxByteLength < AByteLength then
+    AMaxByteLength := AByteLength;
+  if not AGrowable then
+    AMaxByteLength := AByteLength;
   ByteLength := AByteLength;
+  MaxByteLength := AMaxByteLength;
+  Growable := AGrowable;
   Bytes := nil;
   FRefCount := 1;
   Lock := TCriticalSection.Create;
   Waiters := TJSAtomicsWaiterList.Create;
   if AByteLength > 0 then
   begin
-    GetMem(Bytes, AByteLength);
+    try
+      GetMem(Bytes, AByteLength);
+    except
+      on EOutOfMemory do
+        raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large',
+          nil, 0, 0);
+    end;
     FillChar(Bytes^, AByteLength, 0);
+  end;
+end;
+
+// Grow только увеличивает длину; вызывающая сторона уже проверила growable.
+// EN: Grow only increases length; the caller has already checked growable.
+procedure TJSSharedBufferData.Grow(ANewLength: Int64);
+var
+  OldLength: Int64;
+begin
+  Lock.Enter;
+  try
+    if ANewLength < ByteLength then
+      raise EJSThrow.Create('RangeError: SharedArrayBuffer cannot shrink',
+        nil, 0, 0);
+    if ANewLength > MaxByteLength then
+      raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large',
+        nil, 0, 0);
+    if ANewLength = ByteLength then
+      Exit;
+    OldLength := ByteLength;
+    try
+      ReallocMem(Bytes, ANewLength);
+    except
+      on EOutOfMemory do
+        raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large',
+          nil, 0, 0);
+    end;
+    FillChar(Bytes[OldLength], ANewLength - OldLength, 0);
+    ByteLength := ANewLength;
+  finally
+    Lock.Leave;
   end;
 end;
 
@@ -979,6 +1037,48 @@ begin
   Result := FShared <> nil;
 end;
 
+function TJSArrayBuffer.GetBytes: PByte;
+begin
+  if FShared <> nil then
+    Result := FShared.Bytes
+  else
+    Result := FBytes;
+end;
+
+function TJSArrayBuffer.GetByteLength: Int64;
+begin
+  if FShared <> nil then
+    Result := FShared.ByteLength
+  else
+    Result := FByteLength;
+end;
+
+function TJSArrayBuffer.GetMaxByteLength: Int64;
+begin
+  if FShared <> nil then
+    Result := FShared.MaxByteLength
+  else
+    Result := FMaxByteLength;
+end;
+
+function TJSArrayBuffer.GetGrowable: Boolean;
+begin
+  if FShared <> nil then
+    Result := FShared.Growable
+  else
+    Result := FCreatedResizable;
+end;
+
+procedure TJSArrayBuffer.GrowShared(ANewLength: Int64);
+begin
+  if FShared = nil then
+    raise EJSThrow.Create('TypeError: not a SharedArrayBuffer', nil, 0, 0);
+  if not FShared.Growable then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer is not growable',
+      nil, 0, 0);
+  FShared.Grow(ANewLength);
+end;
+
 constructor TJSArrayBuffer.Create(AHeap: TJSHeap; APrototype: TJSObject;
   AByteLength: Int64; AMaxByteLength: Int64; AResizable: Boolean);
 begin
@@ -1020,9 +1120,9 @@ begin
   FShared.AddRef;
   FBytes := AData.Bytes;
   FByteLength := AData.ByteLength;
-  FMaxByteLength := AData.ByteLength;
-  FResizable := False;
-  FCreatedResizable := False;
+  FMaxByteLength := AData.MaxByteLength;
+  FResizable := AData.Growable;
+  FCreatedResizable := AData.Growable;
   FDetached := False;
   try
     AHeap.NoteMemory(FByteLength);
@@ -1666,6 +1766,21 @@ begin
   FHeap.Register(Result);
 end;
 
+function TJSTypedArrays.NewSharedArrayBuffer(AByteLength: Int64;
+  AMaxByteLength: Int64; AGrowable: Boolean): TJSArrayBuffer;
+var
+  Data: TJSSharedBufferData;
+begin
+  Data := TJSSharedBufferData.Create(AByteLength, AMaxByteLength, AGrowable);
+  try
+    Result := TJSArrayBuffer.CreateShared(FHeap, FSharedArrayBufferPrototype,
+      Data);
+    FHeap.Register(Result);
+  finally
+    Data.Release;
+  end;
+end;
+
 function TJSTypedArrays.NewTypedArray(APrototype: TJSObject;
   AKind: TJSTypedArrayKind; ABuffer: TJSArrayBuffer;
   AByteOffset, ALength: Int64; AAutoLength: Boolean): TJSTypedArray;
@@ -2096,6 +2211,44 @@ begin
   if TJSArrayBuffer(V).ByteLength < ALength then
     raise EJSThrow.Create('TypeError: ArrayBuffer species returned too small buffer',
       nil, 0, 0);
+  Result := TJSArrayBuffer(V);
+end;
+
+function TJSTypedArrays.SharedArrayBufferSpecies(const AThis: TJSArrayBuffer;
+  ALength: Int64): TJSArrayBuffer;
+var
+  C, S, V: TJSValue;
+  Args: TJSValueList;
+begin
+  C := AThis.Get('constructor');
+  if C.IsUndefined then
+    Exit(NewSharedArrayBuffer(ALength));
+  if not C.IsObject then
+    raise EJSThrow.Create('TypeError: SharedArrayBuffer species is not an object',
+      nil, 0, 0);
+  S := TJSObject(C).Get(FHeap.SymbolSpecies.StringValue);
+  if S.IsUndefined or S.IsNull then
+    Exit(NewSharedArrayBuffer(ALength));
+  if (not (S is TJSFunction)) or (not TJSFunction(S).IsConstructor) then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer species is not a constructor', nil, 0, 0);
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(FHeap.NewNumber(ALength));
+    V := FVM.ConstructScriptFunction(TJSFunction(S), Args);
+  finally
+    Args.Free;
+  end;
+  if not (V is TJSArrayBuffer) or (not TJSArrayBuffer(V).IsShared) then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer species returned non-SharedArrayBuffer',
+      nil, 0, 0);
+  if TJSArrayBuffer(V) = AThis then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer species returned the same buffer', nil, 0, 0);
+  if TJSArrayBuffer(V).ByteLength < ALength then
+    raise EJSThrow.Create(
+      'TypeError: SharedArrayBuffer species returned too small buffer', nil, 0, 0);
   Result := TJSArrayBuffer(V);
 end;
 
@@ -3369,9 +3522,11 @@ end;
 function TJSTypedArrays.SharedArrayBufferConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  Len: Int64;
+  Len, MaxLen: Int64;
   Data: TJSSharedBufferData;
   P: TJSObject;
+  Opt, V: TJSValue;
+  Growable: Boolean;
 begin
   if not FHeap.NativeConstructing then
     raise EJSThrow.Create('TypeError: SharedArrayBuffer requires new', nil, 0, 0);
@@ -3379,8 +3534,33 @@ begin
     Len := 0
   else
     Len := ToIndexValue(AArgs.ValueAt(0));
+  MaxLen := Len;
+  Growable := False;
+  if (AArgs <> nil) and (AArgs.Count > 1) and AArgs.ValueAt(1).IsObject then
+  begin
+    Opt := AArgs.ValueAt(1);
+    V := TJSObject(Opt).Get('maxByteLength');
+    if not V.IsUndefined then
+    begin
+      MaxLen := ToIndexValue(V);
+      if MaxLen < Len then
+        raise EJSThrow.Create('RangeError: maxByteLength is smaller than length',
+          nil, 0, 0);
+      if MaxLen > (Int64(1) shl 40) then
+        raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large',
+          nil, 0, 0);
+      Growable := True;
+    end;
+  end;
+  // Создание объекта (и чтение newTarget.prototype) по спецификации идёт
+  // раньше выделения Data Block, поэтому практический лимит длины проверяем
+  // после PrototypeForNewTarget.
+  // EN: Object creation (and newTarget.prototype lookup) precedes Data Block
+  // allocation, so the practical length cap is checked after that lookup.
   P := PrototypeForNewTarget(FSharedArrayBufferPrototype);
-  Data := TJSSharedBufferData.Create(Len);
+  if Len > (Int64(1) shl 40) then
+    raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large', nil, 0, 0);
+  Data := TJSSharedBufferData.Create(Len, MaxLen, Growable);
   try
     Result := TJSArrayBuffer.CreateShared(FHeap, P, Data);
     FHeap.Register(Result);
@@ -3398,7 +3578,7 @@ begin
       'TypeError: SharedArrayBuffer getter on incompatible receiver', nil, 0, 0);
   case PtrInt(AUserData) of
     1: Result := FHeap.NewNumber(TJSArrayBuffer(AThis).MaxByteLength);
-    2: Result := FHeap.NewBoolean(False);
+    2: Result := FHeap.NewBoolean(TJSArrayBuffer(AThis).Growable);
   else
     Result := FHeap.NewNumber(TJSArrayBuffer(AThis).ByteLength);
   end;
@@ -3407,9 +3587,8 @@ end;
 function TJSTypedArrays.SharedArrayBufferCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  B, N: TJSArrayBuffer;
-  Data: TJSSharedBufferData;
-  StartPos, EndPos, I, Len: Int64;
+  B: TJSArrayBuffer;
+  StartPos, EndPos, Len: Int64;
 begin
   if not (AThis is TJSArrayBuffer) or
     (TJSArrayBuffer(AThis).SharedData = nil) then
@@ -3417,6 +3596,14 @@ begin
       'TypeError: SharedArrayBuffer method on incompatible receiver',
       nil, 0, 0);
   B := TJSArrayBuffer(AThis);
+  if PtrInt(AUserData) = 1 then
+  begin
+    if (AArgs = nil) or (AArgs.Count = 0) then
+      B.GrowShared(ToIndexValue(FHeap.Undefined))
+    else
+      B.GrowShared(ToIndexValue(AArgs.ValueAt(0)));
+    Exit(FHeap.Undefined);
+  end;
   if PtrInt(AUserData) <> 0 then
     raise EJSThrow.Create('TypeError: SharedArrayBuffer method is not supported',
       nil, 0, 0);
@@ -3424,7 +3611,8 @@ begin
     StartPos := ToIntegerValue(AArgs.ValueAt(0))
   else
     StartPos := 0;
-  if (AArgs <> nil) and (AArgs.Count > 1) then
+  if (AArgs <> nil) and (AArgs.Count > 1) and
+    (not AArgs.ValueAt(1).IsUndefined) then
     EndPos := ToIntegerValue(AArgs.ValueAt(1))
   else
     EndPos := B.ByteLength;
@@ -3438,16 +3626,9 @@ begin
   if EndPos > B.ByteLength then EndPos := B.ByteLength;
   if EndPos < StartPos then EndPos := StartPos;
   Len := EndPos - StartPos;
-  Data := TJSSharedBufferData.Create(Len);
-  try
-    Result := TJSArrayBuffer.CreateShared(FHeap,
-      PrototypeForNewTarget(FSharedArrayBufferPrototype), Data);
-    FHeap.Register(Result);
-    if Len > 0 then
-      Move(B.Bytes[StartPos], TJSArrayBuffer(Result).Bytes[0], Len);
-  finally
-    Data.Release;
-  end;
+  Result := SharedArrayBufferSpecies(B, Len);
+  if Len > 0 then
+    Move(B.Bytes[StartPos], TJSArrayBuffer(Result).Bytes[0], Len);
 end;
 
 procedure TJSTypedArrays.SetupSharedArrayBuffer;
@@ -3473,6 +3654,8 @@ begin
     False, True);
   DefineNative(FSharedArrayBufferPrototype, 'slice', @SharedArrayBufferCallback,
     2, Pointer(PtrInt(0)));
+  DefineNative(FSharedArrayBufferPrototype, 'grow', @SharedArrayBufferCallback,
+    1, Pointer(PtrInt(1)));
   Ctor := NewConstructor('SharedArrayBuffer', @SharedArrayBufferConstructor,
     FSharedArrayBufferPrototype, 1, True);
   Fn := FHeap.NewNativeFunction('get [Symbol.species]', 0,

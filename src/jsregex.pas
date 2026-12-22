@@ -1,33 +1,45 @@
 unit jsregex;
 {$mode objfpc}{$H+}
 
-{ jsregex — регулярные выражения ECMAScript 5.
-  Назначение: разбор шаблона, backtracking-матчер и объект TJSRegExp с
-  exec/test/toString, свойствами source/global/ignoreCase/multiline/lastIndex.
+{ jsregex — регулярные выражения ECMAScript (R-1a/ALG-3).
+  Назначение: разбор шаблона, итеративный backtracking-матчер и объект
+  TJSRegExp с exec/test/toString, свойствами source/global/ignoreCase/
+  multiline/lastIndex и флагами y/s/d/u/v.
   Устройство: шаблон компилируется в дерево alternation/sequence/term/node;
-  матчер рекурсивно перебирает варианты, поддерживает классы, группы,
-  числовые/именованные backrefs, lookahead, якоря, жадные/ленивые квантификаторы и флаги g/i/m/y (sticky);
-  захваты хранятся в фиксированном массиве TRegCaps; простые кванторы
-  обходятся итеративно, а глубина/шаги continuation-матчера ограничены
-  per-match (RangeError вместо stack overflow).
+  CPS-матчер дефункционализован в итеративный драйвер ExecProgram с явными
+  структурами на куче: кадры продолжения, точки возврата и UndoLog (откат
+  захватов и inline-флагов по метке вместо копирования TRegCaps). Точки
+  возврата хранят неизменяемые снимки продолжения TRegCont; снимки
+  интернируются по полному содержимому кадров, поэтому backtracking
+  восстанавливает стек и после того, как прямой проход снял кадры.
+  Нативная рекурсия отсутствует по длине subject; вложенный запуск
+  используется только для lookaround с ограничением глубины. Для шаблонов
+  без backrefs провалы мемоизируются по (интернированный континуум,
+  состояние, позиция, флаги, канонический счётчик повторов); на NP-трудном
+  фрагменте с backrefs работают per-engine лимиты RegExpStackLimit/
+  RegExpStepLimit и перехватываемый RangeError. Для паттернов без backrefs/
+  lookaround/Unicode с непустым телом квантификаторов выбирается tagged Pike
+  VM (R-1b): O(m·n) времени, O(m) памяти, без бюджета; остальные паттерны
+  обслуживает R-1a.
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
-  replace/split использует jsstdlib.
-  EN: Purpose: pattern parser, backtracking matcher, TJSRegExp with exec/test/toString/properties.
-  EN: Design: compiles pattern to alt/seq/term/node tree; supports classes/groups/named backrefs/lookahead/
-  EN: anchors/greedy-lazy quantifiers and g/i/m/y (sticky) flags; captures in
-  EN: fixed TRegCaps. Simple quantifiers use an iterative path; continuation
-  EN: depth/steps are per-match capped (RangeError instead of stack overflow).
-  EN: Links: literals created by jsvm; string match/search/replace/split used by jsstdlib.
+  replace/split использует jsstdlib; лимиты задаются через TJSEngine/TJSHeap.
 
-  EN: jsregex — ECMAScript 5 regular expressions.
-  Purpose: pattern parsing, backtracking matcher, and TJSRegExp object with
-  exec/test/toString and source/global/ignoreCase/multiline/lastIndex properties.
-  Design: pattern compiles to an alternation/sequence/term/node tree; matcher
-  recursively explores alternatives, supports classes, groups, backrefs, lookahead,
-  anchors, greedy/lazy quantifiers, and g/i/m flags; captures are stored in a
-  fixed TRegCaps array (up to 31 groups).
-  Links: literals are created by jsvm via CreateRegExp; string match/search/replace/
-  split is used by jsstdlib. }
+  EN: Purpose: pattern parser, iterative backtracking matcher (ALG-3/R-1a),
+  TJSRegExp with exec/test/toString/properties and y/s/d/u/v flags.
+  EN: Design: pattern compiles to an alt/seq/term/node tree; the CPS matcher is
+  EN: defunctionalized into ExecProgram with explicit heap frame/choice stacks
+  EN: and a capture/flag UndoLog. Choices store immutable TRegCont continuation
+  EN: snapshots interned by full frame content, so backtracking restores the
+  EN: stack after the forward pass popped frames. No native recursion over
+  EN: subject length; nested runs are only for lookaround (bounded depth).
+  EN: Backref-free failures are memoized by (interned continuation, state,
+  EN: position, flags, canonical repeat count); NP-hard backref patterns use
+  EN: per-engine RegExpStackLimit/RegExpStepLimit and a catchable RangeError.
+  EN: Patterns without backrefs/lookaround/Unicode and without quantifiers
+  EN: over nullable bodies use the tagged Pike VM (R-1b): O(m·n) time, O(m)
+  EN: memory, no budget; R-1a serves the rest.
+  EN: Links: literals created by jsvm; string match/search/replace/split used
+  EN: by jsstdlib; limits exposed by TJSEngine/TJSHeap. }
 
 interface
 
@@ -99,13 +111,6 @@ type
 
   TJSRegExp = class;
 
-  TRegCont = class
-  public
-    FRegExp: TJSRegExp;
-    constructor Create(ARegExp: TJSRegExp);
-    function Run(APos: Integer): Boolean; virtual; abstract;
-  end;
-
   TRegCap = packed record
     Valid: Boolean;
     StartPos: Int32;
@@ -114,6 +119,210 @@ type
 
   TRegCaps = array[0..200] of TRegCap;
 
+// Вспомогательные структуры итеративного матчера (ALG-1m):
+// кадры продолжения, точки возврата, undo-журнал и множество провалов.
+type
+  TRegFrameKind = (rfFinal, rfAccept, rfLookEnd, rfSeq, rfGroup,
+    rfQuant, rfFlags);
+  TRegChoiceKind = (ccAlt, ccQuantStop, ccQuantMore);
+  TRegUndoKind = (ukCap, ukFlags);
+  TRegStateKind = (skCont, skAlt, skSeq, skQuant, skAtom);
+
+  TRegFrame = class
+  public
+    Kind: TRegFrameKind;
+    Seq: TRegSequence;
+    Term: TRegTerm;
+    Index, GroupIndex, StartPos, PrevPos, Count, EndCheck: Integer;
+    OldI, OldM, OldS: Boolean;
+    procedure AssignFrom(AFrame: TRegFrame);
+    function SameAs(AFrame: TRegFrame): Boolean;
+  end;
+
+  // Неизменяемый снимок continuation-стека. Choice хранит на него ссылку,
+  // поэтому backtracking восстанавливает стек независимо от того, какие
+  // кадры успел снять прямой проход. Идентификатор снимка используется как
+  // стабильный ключ мемоизации.
+  // EN: Immutable continuation snapshot. A choice keeps a reference, so
+  // EN: backtracking restores the stack even after forward execution popped
+  // EN: frames; the snapshot id is a stable memoization key.
+  TRegCont = class
+  public
+    Frames: TList;
+    Id: PtrUInt;
+    Hash: LongWord;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TRegChoice = class
+  public
+    Kind: TRegChoiceKind;
+    Alt: TRegAlternation;
+    Seq: TRegSequence;
+    Term: TRegTerm;
+    Index, Pos, Count: Integer;
+    Cont: TRegCont;
+    UndoMark: Integer;
+    StatePtr: PtrUInt;
+    StateIndex, Flags, CountKey: Integer;
+    MemoTried: Boolean;
+  end;
+
+  TRegUndoEntry = class
+  public
+    Kind: TRegUndoKind;
+    Index: Integer;
+    OldCap: TRegCap;
+    OldI, OldM, OldS: Boolean;
+  end;
+
+  // Список с пулом: при усечении объекты не уничтожаются, а переиспользуются,
+  // чтобы длинные subject не порождали миллионы аллокаций.
+  // EN: Pooled list: truncated objects are recycled instead of freed, so long
+  // EN: subjects do not cause millions of heap allocations.
+  TRegPoolList = class(TList)
+  private
+    FPool: TList;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure RecycleLast;
+    procedure TruncateTo(ACount: Integer);
+  end;
+
+  TRegFrameList = class(TRegPoolList)
+  public
+    function NewFrame: TRegFrame;
+    function TopFrame: TRegFrame;
+    function FrameAt(AIndex: Integer): TRegFrame;
+  end;
+
+  TRegChoiceList = class(TRegPoolList)
+  public
+    function NewChoice: TRegChoice;
+    function TopChoice: TRegChoice;
+  end;
+
+  TRegUndoList = class(TRegPoolList)
+  public
+    function NewEntry: TRegUndoEntry;
+  end;
+
+  TRegContTable = class
+  private
+    FBuckets: TList;
+    FNextId: PtrUInt;
+    function BucketFor(AHash: LongWord): TList;
+    function HashFrames(Frames: TRegFrameList): LongWord;
+    function SameFrames(A, B: TList): Boolean;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Intern(Frames: TRegFrameList): TRegCont;
+  end;
+
+  TRegMemoEntry = class
+  public
+    ContId, StatePtr: PtrUInt;
+    StateIndex, Pos, Flags, CountKey: Integer;
+  end;
+
+  TRegMemoBucket = class(TList)
+  public
+    destructor Destroy; override;
+  end;
+
+  // Множество проваленных состояний для backref-free continuation-хвостов.
+  // Ключ включает идентификатор кадра континуума, узел/альтернативу, позицию
+  // и inline-флаги: при отсутствии backrefs провал не зависит от захватов.
+  // EN: Failed-state set for backref-free continuation tails. The key includes
+  // EN: continuation frame identity, AST node, position, and inline flags:
+  // EN: without backrefs a failure cannot depend on captures.
+  TRegMemoSet = class
+  private
+    FBuckets: TList;
+    FCount: Integer;
+    FLimit: Integer;
+    function BucketFor(AContId, AStatePtr: PtrUInt;
+      AStateIndex, APos, AFlags, ACountKey: Integer): TRegMemoBucket;
+  public
+    constructor Create(ALimit: Integer);
+    destructor Destroy; override;
+    function Has(AContId, AStatePtr: PtrUInt;
+      AStateIndex, APos, AFlags, ACountKey: Integer): Boolean;
+    procedure Add(AContId, AStatePtr: PtrUInt;
+      AStateIndex, APos, AFlags, ACountKey: Integer);
+  end;
+
+  // --- R-1b: Pike VM с тегами (backref-free, без lookaround/Unicode) ---
+  // EN: --- R-1b: tagged Pike VM (backref-free, no lookaround/Unicode) ---
+  EPikeTooBig = class(Exception);
+
+  TPikeOp = (poNode, poSplit, poJmp, poSave, poClear, poMatch);
+
+  TPikeInst = class
+  public
+    Op: TPikeOp;
+    Node: TRegNode;
+    Flags: Byte;
+    X, Y, Slot: Integer;
+  end;
+
+  TPikeProgram = class
+  public
+    Insts: TList;
+    constructor Create;
+    destructor Destroy; override;
+    function Count: Integer;
+    function InstAt(AIndex: Integer): TPikeInst;
+    function Add(AOp: TPikeOp): TPikeInst;
+  end;
+
+  TPikeThread = class
+  public
+    PC: Integer;
+    StartPos: Integer;
+    Caps: TRegCaps;
+  end;
+
+  TPikeThreadPool = class
+  private
+    FFree: TList;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Acquire: TPikeThread;
+    function AcquireCopy(ASrc: TPikeThread): TPikeThread;
+    procedure Release(AThread: TPikeThread);
+  end;
+
+  TPikeSlot = class
+  public
+    Stamp: Integer;
+    Thread: TPikeThread;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TPikeSlotList = class
+  public
+    Slots: TList;
+    Order: TList;
+    Gen: Integer;
+    constructor Create(ACount: Integer);
+    destructor Destroy; override;
+    procedure Reset;
+    function SlotAt(AIndex: Integer): TPikeSlot;
+    procedure AddSlot(ASlot: TPikeSlot);
+  end;
+
+const
+  REGEXP_MEMO_BUCKETS = 4096;
+  REGEXP_MEMO_LIMIT = 2000000;
+  REGEXP_LOOK_DEPTH_LIMIT = 64;
+
+type
   TJSRegExp = class(TJSObject)
   private
     FAlt: TRegAlternation;
@@ -132,28 +341,65 @@ type
     FGroupNames: TStringList;
     FSubject: UnicodeString;
     FCaps: TRegCaps;
-    FMatchDepth: Int64;
     FMatchSteps: Int64;
+    FStackLimit: Int64;
+    FStepLimit: Int64;
+    FLookDepth: Integer;
+    FHasBackref: Boolean;
+    FHasLookaround: Boolean;
+    FHasNullableQuant: Boolean;
+    FPike: TPikeProgram;
     procedure ResetCaps;
-    function MatchAlt(AAlt: TRegAlternation; APos: Integer;
+    procedure CheckStep;
+    procedure CheckFrameCount(ACount: Int64);
+    procedure UndoSetCap(AUndo: TRegUndoList; AIndex: Integer;
+      AValid: Boolean; AStart, AEnd: Integer);
+    procedure UndoSetFlags(AUndo: TRegUndoList;
+      AOldI, AOldM, AOldS: Boolean);
+    procedure UndoRollback(AUndo: TRegUndoList; AMark: Integer);
+    procedure ClearCapsInNode(ANode: TRegNode; AUndo: TRegUndoList);
+    procedure ClearCapsInSeq(ASeq: TRegSequence; AUndo: TRegUndoList);
+    procedure ClearCapsInAlt(AAlt: TRegAlternation; AUndo: TRegUndoList);
+    procedure ApplyModifiers(ANode: TRegNode; out AOldI, AOldM, AOldS: Boolean);
+    function CurrentFlags: Integer;
+    function TryMatchSimpleAtom(ANode: TRegNode; APos: Integer;
       out AEndPos: Integer): Boolean;
-    function MatchSeq(ASeq: TRegSequence; AIndex, APos: Integer;
+    function ExecProgram(AAlt: TRegAlternation; AStart, AEndCheck: Integer;
+      ARequireEnd: Boolean; AUndo: TRegUndoList; AMemo: TObject;
       out AEndPos: Integer): Boolean;
-    function TryQuant(ASeq: TRegSequence; AIndex: Integer; ATerm: TRegTerm;
-      APos, ACount: Integer; out AEndPos: Integer): Boolean;
-    function MatchAtom(ANode: TRegNode; APos: Integer;
+    function ExecLookaround(ANode: TRegNode; APos: Integer;
+      AUndo: TRegUndoList; out AOK: Boolean): Boolean;
+    function HasBackrefNode(ANode: TRegNode): Boolean;
+    function HasBackrefSeq(ASeq: TRegSequence): Boolean;
+    function HasBackrefAlt(AAlt: TRegAlternation): Boolean;
+    function HasLookaroundNode(ANode: TRegNode): Boolean;
+    function HasLookaroundSeq(ASeq: TRegSequence): Boolean;
+    function HasLookaroundAlt(AAlt: TRegAlternation): Boolean;
+    function NullableNode(ANode: TRegNode): Boolean;
+    function NullableSeq(ASeq: TRegSequence): Boolean;
+    function NullableAlt(AAlt: TRegAlternation): Boolean;
+    function HasNullableQuantNode(ANode: TRegNode): Boolean;
+    function HasNullableQuantSeq(ASeq: TRegSequence): Boolean;
+    function HasNullableQuantAlt(AAlt: TRegAlternation): Boolean;
+    procedure PikeCompileNode(ANode: TRegNode; AFlags: Byte);
+    procedure PikeCompileAlt(AAlt: TRegAlternation; AFlags: Byte);
+    procedure PikeCompileSeq(ASeq: TRegSequence; AFlags: Byte);
+    procedure PikeCompileQuant(ATerm: TRegTerm; AFlags: Byte);
+    function PikeGroupRangeNode(ANode: TRegNode; out ALo, AHi: Integer): Boolean;
+    function PikeGroupRangeAlt(AAlt: TRegAlternation;
+      out ALo, AHi: Integer): Boolean;
+    procedure PikeEmitClear(ANode: TRegNode);
+    procedure PikeCompile;
+    function PikeNodeMatch(ANode: TRegNode; APos: Integer; AFlags: Byte;
       out AEndPos: Integer): Boolean;
-    function MatchAltCont(AAlt: TRegAlternation; APos: Integer;
-      ACont: TRegCont): Boolean;
-    function MatchSeqCont(ASeq: TRegSequence; AIndex, APos: Integer;
-      ACont: TRegCont): Boolean;
-    function MatchQuantCont(ASeq: TRegSequence; AIndex: Integer;
-      ATerm: TRegTerm; APos, ACount: Integer; ACont: TRegCont): Boolean;
-    function MatchAtomCont(ANode: TRegNode; APos: Integer;
-      ACont: TRegCont): Boolean;
-    procedure ClearCapsInAlt(AAlt: TRegAlternation);
-    procedure ClearCapsInSeq(ASeq: TRegSequence);
-    procedure ClearCapsInNode(ANode: TRegNode);
+    procedure PikeAddThread(ASlots: TPikeSlotList; APC: Integer;
+      const ACaps: TRegCaps; APos: Integer; APool: TPikeThreadPool;
+      AStartPos: Integer);
+    function PikeSearch(AStart: Integer; ACList, ANList: TPikeSlotList;
+      APool: TPikeThreadPool; AInjectStarts: Boolean; out AMatchStart,
+      AEndPos: Integer; out ACaps: TRegCaps): Boolean;
+    function ExecPikeAt(const S: UnicodeString; AStart: Integer;
+      out AMatchStart, AMatchEnd: Integer): Boolean;
     function CharEq(A, B: WideChar): Boolean;
     function CodeCharEq(A, B: LongWord): Boolean;
     function SubjectAt(APos: Integer; out ACode: LongWord;
@@ -173,10 +419,6 @@ type
       AThrow: Boolean); override;
     function ExecAt(const S: UnicodeString; AStart: Integer;
       out AMatchStart, AMatchEnd: Integer): Boolean;
-    function RunCont(ACont: TRegCont; APos: Integer): Boolean;
-    function CurrentDepthLimit: Int64;
-    procedure EnterOldRecursion;
-    procedure LeaveOldRecursion;
     function GroupStart(AGroup: Integer): Integer;
     function GroupEnd(AGroup: Integer): Integer;
     property GroupCount: Integer read FGroupCount;
@@ -447,199 +689,6 @@ begin
     end;
     Inc(I);
   end;
-end;
-
-type
-  TRegFinalCont = class(TRegCont)
-  public
-    EndPos: Integer;
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-  TRegAcceptCont = class(TRegCont)
-  public
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-  TRegSeqCont = class(TRegCont)
-  public
-    Sequence: TRegSequence;
-    Index: Integer;
-    Outer: TRegCont;
-    constructor Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
-      AIndex: Integer; AOuter: TRegCont);
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-  TRegGroupCont = class(TRegCont)
-  public
-    GroupIndex: Integer;
-    StartPos: Integer;
-    Outer: TRegCont;
-    constructor Create(ARegExp: TJSRegExp; AGroupIndex, AStartPos: Integer;
-      AOuter: TRegCont);
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-  TRegQuantCont = class(TRegCont)
-  public
-    Sequence: TRegSequence;
-    Index: Integer;
-    Term: TRegTerm;
-    PrevPos: Integer;
-    Count: Integer;
-    Outer: TRegCont;
-    constructor Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
-      AIndex: Integer; ATerm: TRegTerm; APrevPos, ACount: Integer;
-      AOuter: TRegCont);
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-  TRegLookCont = class(TRegCont)
-  public
-    StartPos: Integer;
-    Outer: TRegCont;
-    constructor Create(ARegExp: TJSRegExp; AStartPos: Integer;
-      AOuter: TRegCont);
-    function Run(APos: Integer): Boolean; override;
-  end;
-
-constructor TRegCont.Create(ARegExp: TJSRegExp);
-begin
-  inherited Create;
-  FRegExp := ARegExp;
-end;
-
-// Continuation recursion guard: depth capped so the native stack cannot
-// overflow; exceeding it throws a catchable RangeError.
-// Для длинных subject лимит ниже: нативный стек не должен переполниться.
-// EN: For long subjects the limit is lower so the native stack cannot overflow.
-function TJSRegExp.CurrentDepthLimit: Int64;
-begin
-  if Length(FSubject) > 2000 then
-    Result := 512
-  else
-    Result := 2400;
-end;
-
-function TJSRegExp.RunCont(ACont: TRegCont; APos: Integer): Boolean;
-begin
-  Inc(FMatchDepth);
-  Inc(FMatchSteps);
-  try
-    if FMatchDepth > CurrentDepthLimit then
-      raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
-    if FMatchSteps > 100000000 then
-      raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
-    Result := ACont.Run(APos);
-  finally
-    Dec(FMatchDepth);
-  end;
-end;
-
-procedure TJSRegExp.EnterOldRecursion;
-begin
-  Inc(FMatchDepth);
-  Inc(FMatchSteps);
-  if FMatchDepth > CurrentDepthLimit then
-    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
-  if FMatchSteps > 100000000 then
-    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
-end;
-
-procedure TJSRegExp.LeaveOldRecursion;
-begin
-  Dec(FMatchDepth);
-end;
-
-function TRegFinalCont.Run(APos: Integer): Boolean;
-begin
-  EndPos := APos;
-  Result := True;
-end;
-
-function TRegAcceptCont.Run(APos: Integer): Boolean;
-begin
-  Result := True;
-end;
-
-constructor TRegSeqCont.Create(ARegExp: TJSRegExp; ASequence: TRegSequence;
-  AIndex: Integer; AOuter: TRegCont);
-begin
-  inherited Create(ARegExp);
-  Sequence := ASequence;
-  Index := AIndex;
-  Outer := AOuter;
-end;
-
-function TRegSeqCont.Run(APos: Integer): Boolean;
-begin
-  Result := FRegExp.MatchSeqCont(Sequence, Index, APos, Outer);
-end;
-
-constructor TRegGroupCont.Create(ARegExp: TJSRegExp;
-  AGroupIndex, AStartPos: Integer; AOuter: TRegCont);
-begin
-  inherited Create(ARegExp);
-  GroupIndex := AGroupIndex;
-  StartPos := AStartPos;
-  Outer := AOuter;
-end;
-
-function TRegGroupCont.Run(APos: Integer): Boolean;
-begin
-  if GroupIndex > 0 then
-  begin
-    FRegExp.FCaps[GroupIndex].Valid := True;
-    FRegExp.FCaps[GroupIndex].StartPos := StartPos;
-    FRegExp.FCaps[GroupIndex].EndPos := APos;
-  end;
-  Result := FRegExp.RunCont(Outer, APos);
-end;
-
-constructor TRegQuantCont.Create(ARegExp: TJSRegExp;
-  ASequence: TRegSequence; AIndex: Integer; ATerm: TRegTerm;
-  APrevPos, ACount: Integer; AOuter: TRegCont);
-begin
-  inherited Create(ARegExp);
-  Sequence := ASequence;
-  Index := AIndex;
-  Term := ATerm;
-  PrevPos := APrevPos;
-  Count := ACount;
-  Outer := AOuter;
-end;
-
-// Zero-length атом не повторяем сверх Min: это защищает от бесконечности и
-// соответствует поведению `(a?)*` (лишние пустые захваты не создаются).
-// EN: Zero-length atom is not repeated beyond Min: protects from infinite loop and matches `(a?)*`
-// EN: behavior (extra empty captures are not created).
-function TRegQuantCont.Run(APos: Integer): Boolean;
-begin
-  if APos = PrevPos then
-  begin
-    if Count > Term.Min then
-      Exit(False);
-    Result := FRegExp.MatchQuantCont(Sequence, Index, Term, APos, Count, Outer);
-  end
-  else
-    Result := FRegExp.MatchQuantCont(Sequence, Index, Term, APos, Count, Outer);
-end;
-
-constructor TRegLookCont.Create(ARegExp: TJSRegExp; AStartPos: Integer;
-  AOuter: TRegCont);
-begin
-  inherited Create(ARegExp);
-  StartPos := AStartPos;
-  Outer := AOuter;
-end;
-
-// Positive lookahead: inner captures сохраняются, но outer продолжает с
-// исходной позиции.
-// EN: Positive lookahead: inner captures are preserved, but outer continues from original position.
-function TRegLookCont.Run(APos: Integer): Boolean;
-begin
-  Result := FRegExp.RunCont(Outer, StartPos);
 end;
 
 constructor TRegParser.Create(const APattern: UnicodeString; AUnicode,
@@ -1932,6 +1981,11 @@ begin
   FSource := APattern;
   FFlags := AFlags;
   FLastIndex := 0;
+  FMatchSteps := 0;
+  FLookDepth := 0;
+  FPike := nil;
+  FStackLimit := AHeap.RegExpStackLimit;
+  FStepLimit := AHeap.RegExpStepLimit;
   Parser := TRegParser.Create(APattern, FUnicode, FUnicodeSets);
   try
     FAlt := Parser.ParseAlternation;
@@ -1944,6 +1998,27 @@ begin
   finally
     Parser.Free;
   end;
+  FHasBackref := HasBackrefAlt(FAlt);
+  FHasLookaround := HasLookaroundAlt(FAlt);
+  FHasNullableQuant := HasNullableQuantAlt(FAlt);
+  // R-1b: Pike VM выбирается только для подмножества без backrefs,
+  // lookaround и Unicode-режима; остальные паттерны обслуживает R-1a.
+  // EN: R-1b: the Pike VM is selected only for the subset without backrefs,
+  // EN: lookaround, and Unicode mode; R-1a serves everything else.
+  if (not FHasBackref) and (not FHasLookaround) and
+    (not FHasNullableQuant) and (not FUnicode) and (not FUnicodeSets) then
+  begin
+    try
+      FPike := TPikeProgram.Create;
+      PikeCompile;
+    except
+      on E: EPikeTooBig do
+      begin
+        FPike.Free;
+        FPike := nil;
+      end;
+    end;
+  end;
   // ES2015: source/global/ignoreCase/multiline/sticky — accessor-свойства
   // RegExp.prototype; own остаётся только lastIndex. Get переопределён ниже.
   // EN: ES2015: source/global/ignoreCase/multiline/sticky are accessors on
@@ -1953,6 +2028,8 @@ end;
 
 destructor TJSRegExp.Destroy;
 begin
+  if FPike <> nil then
+    FPike.Free;
   if FAlt <> nil then
     FAlt.Free;
   if FGroupNames <> nil then
@@ -2018,21 +2095,6 @@ begin
   inherited Put(AName, AValue, AThrow);
 end;
 
-procedure TJSRegExp.ResetCaps;
-var
-  I: Integer;
-begin
-  for I := 0 to 200 do
-  begin
-    FCaps[I].Valid := False;
-    FCaps[I].StartPos := -1;
-    FCaps[I].EndPos := -1;
-  end;
-end;
-
-// Сравнение кодовых единиц с учётом ignoreCase; Unicode case folding ограничен
-// ASCII (см. §22).
-// EN: Code-unit comparison with ignoreCase; Unicode case folding is limited to ASCII (see §22).
 function TJSRegExp.CharEq(A, B: WideChar): Boolean;
 begin
   if A = B then
@@ -2193,497 +2255,1324 @@ end;
 // Сопоставление одного атома. Захваты/lookahead сохраняют FCaps и
 // восстанавливают их при неудаче, чтобы backtracking не оставлял мусор.
 // EN: Match one atom. Captures/lookahead save FCaps and restore them on failure so backtracking does
-// EN: not leave garbage.
-function TJSRegExp.MatchAtom(ANode: TRegNode; APos: Integer;
-  out AEndPos: Integer): Boolean;
+procedure TJSRegExp.ResetCaps;
 var
-  C, C2: WideChar;
-  I, J: Integer;
-  Saved: TRegCaps;
-  Dummy: Integer;
-  Code: LongWord;
-  Units: Integer;
-  OldI, OldM, OldS: Boolean;
-  OK: Boolean;
+  I: Integer;
 begin
-  AEndPos := APos;
-  case ANode.Kind of
-    rnChar:
-      begin
-        if SubjectAt(APos, Code, Units) and CodeCharEq(Code, ANode.Code) then
-        begin
-          AEndPos := APos + Units;
-          Exit(True);
-        end;
-        Exit(False);
-      end;
-    rnAny:
-      begin
-        if SubjectAt(APos, Code, Units) and
-          (FDotAll or (Code > $FFFF) or
-           (not IsLineTerm(WideChar(Code)))) then
-        begin
-          AEndPos := APos + Units;
-          Exit(True);
-        end;
-        Exit(False);
-      end;
-    rnClass:
-      begin
-        if MatchClass(ANode, APos, AEndPos) then
-          Exit(True);
-        Exit(False);
-      end;
-    rnProperty:
-      begin
-        if SubjectAt(APos, Code, Units) and
-          PropertyMatch(ANode, Code) then
-        begin
-          AEndPos := APos + Units;
-          Exit(True);
-        end;
-        Exit(False);
-      end;
-    rnStart:
-      begin
-        if (APos = 0) or (FMultiline and (APos > 0) and
-          IsLineTerm(FSubject[APos])) then
-          Exit(True);
-        Exit(False);
-      end;
-    rnEnd:
-      begin
-        if (APos = Length(FSubject)) or (FMultiline and (APos < Length(FSubject)) and
-          IsLineTerm(FSubject[APos + 1])) then
-          Exit(True);
-        Exit(False);
-      end;
-    rnWordBoundary, rnNotWordBoundary:
-      begin
-        OK := False;
-        if APos > 0 then OK := IsWordChar(FSubject[APos]);
-        if APos < Length(FSubject) then
-          OK := OK xor IsWordChar(FSubject[APos + 1]);
-        if ANode.Kind = rnNotWordBoundary then
-          OK := not OK;
-        Exit(OK);
-      end;
-    rnGroup:
-      begin
-        Saved := FCaps;
-        OldI := FIgnoreCase;
-        OldM := FMultiline;
-        OldS := FDotAll;
-        if (ANode.ModAdd and 1) <> 0 then FIgnoreCase := True;
-        if (ANode.ModRemove and 1) <> 0 then FIgnoreCase := False;
-        if (ANode.ModAdd and 2) <> 0 then FMultiline := True;
-        if (ANode.ModRemove and 2) <> 0 then FMultiline := False;
-        if (ANode.ModAdd and 4) <> 0 then FDotAll := True;
-        if (ANode.ModRemove and 4) <> 0 then FDotAll := False;
-        try
-        if MatchAlt(ANode.Child, APos, AEndPos) then
-        begin
-          if ANode.GroupIndex > 0 then
-          begin
-            FCaps[ANode.GroupIndex].Valid := True;
-            FCaps[ANode.GroupIndex].StartPos := APos;
-            FCaps[ANode.GroupIndex].EndPos := AEndPos;
-          end;
-          Exit(True);
-        end;
-        finally
-          FIgnoreCase := OldI;
-          FMultiline := OldM;
-          FDotAll := OldS;
-        end;
-        FCaps := Saved;
-        AEndPos := APos;
-        Exit(False);
-      end;
-    rnBackref:
-      begin
-        if not FCaps[ANode.GroupIndex].Valid then
-          Exit(APos = APos);
-        I := FCaps[ANode.GroupIndex].StartPos;
-        J := FCaps[ANode.GroupIndex].EndPos - I;
-        if APos + J > Length(FSubject) then
-          Exit(False);
-        while I < FCaps[ANode.GroupIndex].EndPos do
-        begin
-          if not CharEq(FSubject[I + 1], FSubject[APos + 1]) then
-            Exit(False);
-          Inc(I);
-          Inc(APos);
-        end;
-        AEndPos := APos;
-        Exit(True);
-      end;
-    rnLookbehind:
-      begin
-        Saved := FCaps;
-        OK := False;
-        for I := 0 to APos do
-          if MatchAlt(ANode.Child, I, Dummy) and (Dummy = APos) then
-          begin
-            OK := True;
-            Break;
-          end;
-        if ANode.LookNegative then
-        begin
-          FCaps := Saved;
-          Exit(not OK);
-        end;
-        if not OK then
-          FCaps := Saved;
-        Exit(OK);
-      end;
-    rnLookahead:
-      begin
-        Saved := FCaps;
-        OK := MatchAlt(ANode.Child, APos, Dummy);
-        if ANode.LookNegative then
-        begin
-          FCaps := Saved;
-          Exit(not OK);
-        end;
-        if not OK then
-          FCaps := Saved;
-        Exit(OK);
-      end;
-  else
-    Result := True;
+  for I := 0 to 200 do
+  begin
+    FCaps[I].Valid := False;
+    FCaps[I].StartPos := -1;
+    FCaps[I].EndPos := -1;
   end;
 end;
 
-// Рекурсивное сопоставление последовательности; терм без квантора просто
-// передаёт позицию следующему.
-// EN: Recursive sequence matching; a term without quantifier simply passes position to next.
-function TJSRegExp.MatchSeq(ASeq: TRegSequence; AIndex, APos: Integer;
-  out AEndPos: Integer): Boolean;
-var
-  Term: TRegTerm;
-  P1: Integer;
+constructor TRegPoolList.Create;
 begin
-  if AIndex >= ASeq.Count then
-  begin
-    AEndPos := APos;
-    Exit(True);
-  end;
-  Term := ASeq.TermAt(AIndex);
-  if not Term.HasQuant then
-  begin
-    if MatchAtom(Term.Atom, APos, P1) then
-      Exit(MatchSeq(ASeq, AIndex + 1, P1, AEndPos));
-    AEndPos := APos;
-    Exit(False);
-  end;
-  Result := TryQuant(ASeq, AIndex, Term, APos, 0, AEndPos);
+  inherited Create;
+  FPool := TList.Create;
 end;
 
-// Backtracking для жадных/ленивых кванторов: сначала пытается набрать/не
-// набрать повторения, затем продолжить последовательность.
-// EN: Backtracking for greedy/lazy quantifiers: first try to consume/not consume repetitions, then
-// EN: continue sequence.
-function TJSRegExp.TryQuant(ASeq: TRegSequence; AIndex: Integer;
-  ATerm: TRegTerm; APos, ACount: Integer; out AEndPos: Integer): Boolean;
+destructor TRegPoolList.Destroy;
 var
-  Saved: TRegCaps;
-  P1: Integer;
+  I: Integer;
 begin
-  if ATerm.Greedy then
+  for I := 0 to Count - 1 do
+    TObject(Items[I]).Free;
+  for I := 0 to FPool.Count - 1 do
+    TObject(FPool.Items[I]).Free;
+  FPool.Free;
+  inherited Destroy;
+end;
+
+procedure TRegPoolList.RecycleLast;
+var
+  Obj: TObject;
+begin
+  Obj := TObject(Items[Count - 1]);
+  Delete(Count - 1);
+  FPool.Add(Obj);
+end;
+
+procedure TRegPoolList.TruncateTo(ACount: Integer);
+begin
+  while Count > ACount do
+    RecycleLast;
+end;
+
+function TRegFrameList.NewFrame: TRegFrame;
+begin
+  if FPool.Count > 0 then
   begin
-    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
-    begin
-      Saved := FCaps;
-      if MatchAtom(ATerm.Atom, APos, P1) and
-        ((P1 <> APos) or (ACount = 0)) then
-      begin
-        EnterOldRecursion;
-        try
-          if TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
-            Exit(True);
-        finally
-          LeaveOldRecursion;
-        end;
-      end;
-      FCaps := Saved;
-    end;
-    if ACount >= ATerm.Min then
-      Exit(MatchSeq(ASeq, AIndex + 1, APos, AEndPos));
+    Result := TRegFrame(FPool.Items[FPool.Count - 1]);
+    FPool.Delete(FPool.Count - 1);
   end
   else
+    Result := TRegFrame.Create;
+  Add(Result);
+end;
+
+function TRegFrameList.TopFrame: TRegFrame;
+begin
+  Result := TRegFrame(Items[Count - 1]);
+end;
+
+function TRegFrameList.FrameAt(AIndex: Integer): TRegFrame;
+begin
+  Result := TRegFrame(Items[AIndex]);
+end;
+
+procedure TRegFrame.AssignFrom(AFrame: TRegFrame);
+begin
+  Kind := AFrame.Kind;
+  Seq := AFrame.Seq;
+  Term := AFrame.Term;
+  Index := AFrame.Index;
+  GroupIndex := AFrame.GroupIndex;
+  StartPos := AFrame.StartPos;
+  PrevPos := AFrame.PrevPos;
+  Count := AFrame.Count;
+  EndCheck := AFrame.EndCheck;
+  OldI := AFrame.OldI;
+  OldM := AFrame.OldM;
+  OldS := AFrame.OldS;
+end;
+
+function TRegFrame.SameAs(AFrame: TRegFrame): Boolean;
+begin
+  Result := (Kind = AFrame.Kind) and (Seq = AFrame.Seq) and
+    (Term = AFrame.Term) and (Index = AFrame.Index) and
+    (GroupIndex = AFrame.GroupIndex) and (StartPos = AFrame.StartPos) and
+    (PrevPos = AFrame.PrevPos) and (Count = AFrame.Count) and
+    (EndCheck = AFrame.EndCheck) and (OldI = AFrame.OldI) and
+    (OldM = AFrame.OldM) and (OldS = AFrame.OldS);
+end;
+
+constructor TRegCont.Create;
+begin
+  inherited Create;
+  Frames := TList.Create;
+end;
+
+destructor TRegCont.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Frames.Count - 1 do
+    TObject(Frames.Items[I]).Free;
+  Frames.Free;
+  inherited Destroy;
+end;
+
+function TRegChoiceList.NewChoice: TRegChoice;
+begin
+  if FPool.Count > 0 then
   begin
-    if ACount >= ATerm.Min then
-      if MatchSeq(ASeq, AIndex + 1, APos, AEndPos) then
-        Exit(True);
-    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
-    begin
-      Saved := FCaps;
-      if MatchAtom(ATerm.Atom, APos, P1) and
-        ((P1 <> APos) or (ACount = 0)) then
-      begin
-        EnterOldRecursion;
-        try
-          if TryQuant(ASeq, AIndex, ATerm, P1, ACount + 1, AEndPos) then
-            Exit(True);
-        finally
-          LeaveOldRecursion;
-        end;
-      end;
-      FCaps := Saved;
-    end;
+    Result := TRegChoice(FPool.Items[FPool.Count - 1]);
+    FPool.Delete(FPool.Count - 1);
+  end
+  else
+    Result := TRegChoice.Create;
+  Add(Result);
+  Result.MemoTried := False;
+end;
+
+function TRegChoiceList.TopChoice: TRegChoice;
+begin
+  Result := TRegChoice(Items[Count - 1]);
+end;
+
+function TRegUndoList.NewEntry: TRegUndoEntry;
+begin
+  if FPool.Count > 0 then
+  begin
+    Result := TRegUndoEntry(FPool.Items[FPool.Count - 1]);
+    FPool.Delete(FPool.Count - 1);
+  end
+  else
+    Result := TRegUndoEntry.Create;
+  Add(Result);
+end;
+
+const
+  PIKE_MAX_INSTS = 200000;
+
+constructor TPikeProgram.Create;
+begin
+  inherited Create;
+  Insts := TList.Create;
+end;
+
+destructor TPikeProgram.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Insts.Count - 1 do
+    TObject(Insts.Items[I]).Free;
+  Insts.Free;
+  inherited Destroy;
+end;
+
+function TPikeProgram.Count: Integer;
+begin
+  Result := Insts.Count;
+end;
+
+function TPikeProgram.InstAt(AIndex: Integer): TPikeInst;
+begin
+  Result := TPikeInst(Insts.Items[AIndex]);
+end;
+
+function TPikeProgram.Add(AOp: TPikeOp): TPikeInst;
+begin
+  if Insts.Count >= PIKE_MAX_INSTS then
+    raise EPikeTooBig.Create('pike program too big');
+  Result := TPikeInst.Create;
+  Result.Op := AOp;
+  Result.X := -1;
+  Result.Y := -1;
+  Result.Slot := -1;
+  Result.Flags := 0;
+  Insts.Add(Result);
+end;
+
+constructor TPikeThreadPool.Create;
+begin
+  inherited Create;
+  FFree := TList.Create;
+end;
+
+destructor TPikeThreadPool.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FFree.Count - 1 do
+    TObject(FFree.Items[I]).Free;
+  FFree.Free;
+  inherited Destroy;
+end;
+
+function TPikeThreadPool.Acquire: TPikeThread;
+begin
+  if FFree.Count > 0 then
+  begin
+    Result := TPikeThread(FFree.Items[FFree.Count - 1]);
+    FFree.Delete(FFree.Count - 1);
+  end
+  else
+    Result := TPikeThread.Create;
+end;
+
+function TPikeThreadPool.AcquireCopy(ASrc: TPikeThread): TPikeThread;
+begin
+  Result := Acquire;
+  Result.PC := ASrc.PC;
+  Result.StartPos := ASrc.StartPos;
+  Result.Caps := ASrc.Caps;
+end;
+
+procedure TPikeThreadPool.Release(AThread: TPikeThread);
+begin
+  FFree.Add(AThread);
+end;
+
+constructor TPikeSlot.Create;
+begin
+  inherited Create;
+  Stamp := 0;
+  Thread := TPikeThread.Create;
+end;
+
+destructor TPikeSlot.Destroy;
+begin
+  Thread.Free;
+  inherited Destroy;
+end;
+
+constructor TPikeSlotList.Create(ACount: Integer);
+var
+  I: Integer;
+begin
+  inherited Create;
+  Slots := TList.Create;
+  Order := TList.Create;
+  Gen := 0;
+  for I := 0 to ACount - 1 do
+    Slots.Add(TPikeSlot.Create);
+end;
+
+destructor TPikeSlotList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Slots.Count - 1 do
+    TObject(Slots.Items[I]).Free;
+  Slots.Free;
+  Order.Free;
+  inherited Destroy;
+end;
+
+procedure TPikeSlotList.Reset;
+var
+  I: Integer;
+begin
+  Inc(Gen);
+  if Gen = High(Integer) then
+  begin
+    for I := 0 to Slots.Count - 1 do
+      SlotAt(I).Stamp := 0;
+    Gen := 1;
   end;
-  AEndPos := APos;
+  Order.Clear;
+end;
+
+function TPikeSlotList.SlotAt(AIndex: Integer): TPikeSlot;
+begin
+  Result := TPikeSlot(Slots.Items[AIndex]);
+end;
+
+procedure TPikeSlotList.AddSlot(ASlot: TPikeSlot);
+begin
+  Order.Add(ASlot);
+end;
+
+destructor TRegMemoBucket.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TObject(Items[I]).Free;
+  inherited Destroy;
+end;
+
+function MemoHash(AContId, AStatePtr: PtrUInt;
+  AStateIndex, APos, AFlags, ACountKey: Integer): LongWord;
+begin
+  Result := LongWord(AContId) xor LongWord(AStatePtr shr 3) xor
+    (LongWord(AStateIndex) * 2654435761) xor
+    (LongWord(APos) * 2246822519) xor
+    (LongWord(AFlags) * 3266489917) xor
+    (LongWord(ACountKey) * 374761393);
+end;
+
+constructor TRegMemoSet.Create(ALimit: Integer);
+var
+  I: Integer;
+begin
+  inherited Create;
+  FLimit := ALimit;
+  FCount := 0;
+  FBuckets := TList.Create;
+  for I := 0 to REGEXP_MEMO_BUCKETS - 1 do
+    FBuckets.Add(TRegMemoBucket.Create);
+end;
+
+destructor TRegMemoSet.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FBuckets.Count - 1 do
+    TObject(FBuckets.Items[I]).Free;
+  FBuckets.Free;
+  inherited Destroy;
+end;
+
+function TRegMemoSet.BucketFor(AContId, AStatePtr: PtrUInt;
+  AStateIndex, APos, AFlags, ACountKey: Integer): TRegMemoBucket;
+begin
+  Result := TRegMemoBucket(FBuckets.Items[
+    MemoHash(AContId, AStatePtr, AStateIndex, APos, AFlags, ACountKey) mod
+      REGEXP_MEMO_BUCKETS]);
+end;
+
+// Проверка точного совпадения всех полей ключа: хеш служит только для
+// выбора бакета, коллизии не приводят к ложным провалам.
+// EN: Exact tuple comparison; the hash only selects a bucket, so collisions
+// EN: cannot produce false failures.
+function TRegMemoSet.Has(AContId, AStatePtr: PtrUInt;
+  AStateIndex, APos, AFlags, ACountKey: Integer): Boolean;
+var
+  B: TRegMemoBucket;
+  E: TRegMemoEntry;
+  I: Integer;
+begin
+  B := BucketFor(AContId, AStatePtr, AStateIndex, APos, AFlags, ACountKey);
+  for I := 0 to B.Count - 1 do
+  begin
+    E := TRegMemoEntry(B.Items[I]);
+    if (E.ContId = AContId) and (E.StatePtr = AStatePtr) and
+       (E.StateIndex = AStateIndex) and (E.Pos = APos) and
+       (E.Flags = AFlags) and (E.CountKey = ACountKey) then
+      Exit(True);
+  end;
   Result := False;
 end;
 
-// Continuation-passing matcher: каждый узел получает продолжение остатка
-// pattern и пробует варианты до тех пор, пока continuation не согласится.
-// Сбрасывает captures, принадлежащие атому quantifier-а, перед каждой
-// повторной попыткой: иначе `((a)|b)+` сохраняет group2 от предыдущей итерации.
-// EN: Continuation-passing matcher: each node receives continuation of remaining
-// EN: pattern and tries alternatives until continuation agrees. Resets captures
-// EN: belonging to quantifier atom before each retry: otherwise `((a)|b)+`
-// EN: keeps group2 from previous iteration.
-procedure TJSRegExp.ClearCapsInNode(ANode: TRegNode);
+procedure TRegMemoSet.Add(AContId, AStatePtr: PtrUInt;
+  AStateIndex, APos, AFlags, ACountKey: Integer);
+var
+  B: TRegMemoBucket;
+  E: TRegMemoEntry;
+begin
+  if FCount >= FLimit then
+    Exit;
+  if Has(AContId, AStatePtr, AStateIndex, APos, AFlags, ACountKey) then
+    Exit;
+  B := BucketFor(AContId, AStatePtr, AStateIndex, APos, AFlags, ACountKey);
+  E := TRegMemoEntry.Create;
+  E.ContId := AContId;
+  E.StatePtr := AStatePtr;
+  E.StateIndex := AStateIndex;
+  E.Pos := APos;
+  E.Flags := AFlags;
+  E.CountKey := ACountKey;
+  B.Add(E);
+  Inc(FCount);
+end;
+
+constructor TRegContTable.Create;
 var
   I: Integer;
+begin
+  inherited Create;
+  FNextId := 1;
+  FBuckets := TList.Create;
+  for I := 0 to REGEXP_MEMO_BUCKETS - 1 do
+    FBuckets.Add(TList.Create);
+end;
+
+destructor TRegContTable.Destroy;
+var
+  I, J: Integer;
+  B: TList;
+begin
+  for I := 0 to FBuckets.Count - 1 do
+  begin
+    B := TList(FBuckets.Items[I]);
+    for J := 0 to B.Count - 1 do
+      TObject(B.Items[J]).Free;
+    B.Free;
+  end;
+  FBuckets.Free;
+  inherited Destroy;
+end;
+
+function TRegContTable.BucketFor(AHash: LongWord): TList;
+begin
+  Result := TList(FBuckets.Items[AHash mod REGEXP_MEMO_BUCKETS]);
+end;
+
+function TRegContTable.HashFrames(Frames: TRegFrameList): LongWord;
+var
+  I: Integer;
+  H: LongWord;
+  F: TRegFrame;
+begin
+  H := 2166136261;
+  for I := 0 to Frames.Count - 1 do
+  begin
+    F := Frames.FrameAt(I);
+    H := (H xor LongWord(Ord(F.Kind))) * 16777619;
+    H := (H xor PtrUInt(Pointer(F.Seq))) * 16777619;
+    H := (H xor PtrUInt(Pointer(F.Term))) * 16777619;
+    H := (H xor LongWord(F.Index)) * 16777619;
+    H := (H xor LongWord(F.GroupIndex)) * 16777619;
+    H := (H xor LongWord(F.StartPos)) * 16777619;
+    H := (H xor LongWord(F.PrevPos)) * 16777619;
+    H := (H xor LongWord(F.Count)) * 16777619;
+    H := (H xor LongWord(F.EndCheck)) * 16777619;
+    H := (H xor LongWord(Ord(F.OldI) or (Ord(F.OldM) shl 1) or
+      (Ord(F.OldS) shl 2))) * 16777619;
+  end;
+  Result := H;
+end;
+
+function TRegContTable.SameFrames(A, B: TList): Boolean;
+var
+  I: Integer;
+begin
+  if A.Count <> B.Count then
+    Exit(False);
+  for I := 0 to A.Count - 1 do
+    if not TRegFrame(A.Items[I]).SameAs(TRegFrame(B.Items[I])) then
+      Exit(False);
+  Result := True;
+end;
+
+function TRegContTable.Intern(Frames: TRegFrameList): TRegCont;
+var
+  H: LongWord;
+  B: TList;
+  I: Integer;
+  C: TRegCont;
+  F: TRegFrame;
+begin
+  H := HashFrames(Frames);
+  B := BucketFor(H);
+  for I := 0 to B.Count - 1 do
+  begin
+    C := TRegCont(B.Items[I]);
+    if (C.Hash = H) and SameFrames(C.Frames, Frames) then
+      Exit(C);
+  end;
+  C := TRegCont.Create;
+  C.Hash := H;
+  C.Id := FNextId;
+  Inc(FNextId);
+  for I := 0 to Frames.Count - 1 do
+  begin
+    F := TRegFrame.Create;
+    F.AssignFrom(Frames.FrameAt(I));
+    C.Frames.Add(F);
+  end;
+  B.Add(C);
+  Result := C;
+end;
+
+procedure TJSRegExp.CheckStep;
+begin
+  Inc(FMatchSteps);
+  if (FStepLimit > 0) and (FMatchSteps > FStepLimit) then
+    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+end;
+
+procedure TJSRegExp.CheckFrameCount(ACount: Int64);
+begin
+  if (FStackLimit > 0) and (ACount > FStackLimit) then
+    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+end;
+
+procedure TJSRegExp.UndoSetCap(AUndo: TRegUndoList; AIndex: Integer;
+  AValid: Boolean; AStart, AEnd: Integer);
+var
+  E: TRegUndoEntry;
+begin
+  if (AIndex < 0) or (AIndex > 200) then
+    Exit;
+  E := AUndo.NewEntry;
+  E.Kind := ukCap;
+  E.Index := AIndex;
+  E.OldCap := FCaps[AIndex];
+  FCaps[AIndex].Valid := AValid;
+  FCaps[AIndex].StartPos := AStart;
+  FCaps[AIndex].EndPos := AEnd;
+end;
+
+procedure TJSRegExp.UndoSetFlags(AUndo: TRegUndoList;
+  AOldI, AOldM, AOldS: Boolean);
+var
+  E: TRegUndoEntry;
+begin
+  E := AUndo.NewEntry;
+  E.Kind := ukFlags;
+  E.OldI := AOldI;
+  E.OldM := AOldM;
+  E.OldS := AOldS;
+end;
+
+// Откат захватов и inline-флагов до сохранённой метки журнала.
+// EN: Roll back captures and inline flags to a saved undo-log mark.
+procedure TJSRegExp.UndoRollback(AUndo: TRegUndoList; AMark: Integer);
+var
+  I: Integer;
+  E: TRegUndoEntry;
+begin
+  for I := AUndo.Count - 1 downto AMark do
+  begin
+    E := TRegUndoEntry(AUndo.Items[I]);
+    if E.Kind = ukCap then
+      FCaps[E.Index] := E.OldCap
+    else
+    begin
+      FIgnoreCase := E.OldI;
+      FMultiline := E.OldM;
+      FDotAll := E.OldS;
+    end;
+  end;
+  AUndo.TruncateTo(AMark);
+end;
+
+// Сброс захватов внутри тела квантификатора перед новой итерацией;
+// каждое изменение логируется, чтобы откат точки возврата был точным.
+// EN: Reset captures inside a quantifier atom before each retry; every write
+// EN: is logged so choice-point rollback is exact.
+procedure TJSRegExp.ClearCapsInNode(ANode: TRegNode; AUndo: TRegUndoList);
 begin
   if ANode = nil then
     Exit;
   // Backreference хранит номер группы, но не должен сбрасывать её capture.
   // EN: Backreference stores group number but must not reset its capture.
   if (ANode.Kind = rnGroup) and (ANode.GroupIndex > 0) then
-  begin
-    FCaps[ANode.GroupIndex].Valid := False;
-    FCaps[ANode.GroupIndex].StartPos := -1;
-    FCaps[ANode.GroupIndex].EndPos := -1;
-  end;
+    UndoSetCap(AUndo, ANode.GroupIndex, False, -1, -1);
   if ANode.Child <> nil then
-    ClearCapsInAlt(ANode.Child);
+    ClearCapsInAlt(ANode.Child, AUndo);
 end;
 
-procedure TJSRegExp.ClearCapsInSeq(ASeq: TRegSequence);
+procedure TJSRegExp.ClearCapsInSeq(ASeq: TRegSequence; AUndo: TRegUndoList);
 var
   I: Integer;
 begin
   for I := 0 to ASeq.Count - 1 do
-    ClearCapsInNode(ASeq.TermAt(I).Atom);
+    ClearCapsInNode(ASeq.TermAt(I).Atom, AUndo);
 end;
 
-procedure TJSRegExp.ClearCapsInAlt(AAlt: TRegAlternation);
+procedure TJSRegExp.ClearCapsInAlt(AAlt: TRegAlternation; AUndo: TRegUndoList);
 var
   I: Integer;
 begin
   for I := 0 to AAlt.Count - 1 do
-    ClearCapsInSeq(AAlt.SeqAt(I));
+    ClearCapsInSeq(AAlt.SeqAt(I), AUndo);
 end;
 
-function TJSRegExp.MatchAltCont(AAlt: TRegAlternation; APos: Integer;
-  ACont: TRegCont): Boolean;
+procedure TJSRegExp.ApplyModifiers(ANode: TRegNode;
+  out AOldI, AOldM, AOldS: Boolean);
+begin
+  AOldI := FIgnoreCase;
+  AOldM := FMultiline;
+  AOldS := FDotAll;
+  if (ANode.ModAdd and 1) <> 0 then FIgnoreCase := True;
+  if (ANode.ModRemove and 1) <> 0 then FIgnoreCase := False;
+  if (ANode.ModAdd and 2) <> 0 then FMultiline := True;
+  if (ANode.ModRemove and 2) <> 0 then FMultiline := False;
+  if (ANode.ModAdd and 4) <> 0 then FDotAll := True;
+  if (ANode.ModRemove and 4) <> 0 then FDotAll := False;
+end;
+
+function TJSRegExp.CurrentFlags: Integer;
+begin
+  Result := (Ord(FIgnoreCase) shl 2) or (Ord(FMultiline) shl 1) or Ord(FDotAll);
+end;
+
+function TJSRegExp.HasBackrefNode(ANode: TRegNode): Boolean;
+begin
+  if ANode = nil then
+    Exit(False);
+  if ANode.Kind = rnBackref then
+    Exit(True);
+  Result := HasBackrefAlt(ANode.Child);
+end;
+
+function TJSRegExp.HasBackrefSeq(ASeq: TRegSequence): Boolean;
 var
   I: Integer;
-  Saved: TRegCaps;
 begin
-  for I := 0 to AAlt.Count - 1 do
-  begin
-    Saved := FCaps;
-    if MatchSeqCont(AAlt.SeqAt(I), 0, APos, ACont) then
+  for I := 0 to ASeq.Count - 1 do
+    if HasBackrefNode(ASeq.TermAt(I).Atom) then
       Exit(True);
-    FCaps := Saved;
-  end;
   Result := False;
 end;
 
-function TJSRegExp.MatchSeqCont(ASeq: TRegSequence; AIndex, APos: Integer;
-  ACont: TRegCont): Boolean;
+function TJSRegExp.HasBackrefAlt(AAlt: TRegAlternation): Boolean;
 var
-  Term: TRegTerm;
-  Cont: TRegSeqCont;
+  I: Integer;
 begin
-  if AIndex >= ASeq.Count then
-    Exit(RunCont(ACont, APos));
-  Term := ASeq.TermAt(AIndex);
-  if not Term.HasQuant then
-  begin
-    Cont := TRegSeqCont.Create(Self, ASeq, AIndex + 1, ACont);
-    try
-      Result := MatchAtomCont(Term.Atom, APos, Cont);
-    finally
-      Cont.Free;
-    end;
-    Exit;
-  end;
-  Result := MatchQuantCont(ASeq, AIndex, Term, APos, 0, ACont);
+  if AAlt = nil then
+    Exit(False);
+  for I := 0 to AAlt.Count - 1 do
+    if HasBackrefSeq(AAlt.SeqAt(I)) then
+      Exit(True);
+  Result := False;
 end;
 
-function TJSRegExp.MatchQuantCont(ASeq: TRegSequence; AIndex: Integer;
-  ATerm: TRegTerm; APos, ACount: Integer; ACont: TRegCont): Boolean;
-var
-  Cont: TRegQuantCont;
-  SeqCont: TRegSeqCont;
-  Saved: TRegCaps;
-  P, Q, Cnt, I: Integer;
-  PosList: TList;
+
+// --- R-1b: компиляция AST в программу Pike VM и симуляция с тегами ---
+// EN: --- R-1b: AST-to-Pike-program compilation and tagged simulation ---
+
+function TJSRegExp.HasLookaroundNode(ANode: TRegNode): Boolean;
 begin
-  // Быстрый итеративный путь для простых атомов (char/any/class/property):
-  // не углубляет continuation-стек на длинных subject.
-  // EN: Fast iterative path for simple atoms (char/any/class/property): does
-  // EN: not deepen the continuation stack on long subjects.
-  if (ACount = 0) and
-    (ATerm.Atom.Kind in [rnChar, rnAny, rnClass, rnProperty]) then
-  begin
-    PosList := TList.Create;
-    try
-      P := APos;
-      Cnt := 0;
-      while (ATerm.Max < 0) or (Cnt < ATerm.Max) do
-      begin
-        if not MatchAtom(ATerm.Atom, P, Q) or (Q = P) then
-          Break;
-        PosList.Add(Pointer(PtrInt(Q)));
-        Inc(Cnt);
-        P := Q;
-      end;
-      SeqCont := TRegSeqCont.Create(Self, ASeq, AIndex + 1, ACont);
-      try
-        if ATerm.Greedy then
-        begin
-          if Cnt >= ATerm.Min then
-            for I := Cnt downto ATerm.Min do
-            begin
-              if I = 0 then
-                P := APos
-              else
-                P := Integer(PosList[I - 1]);
-              if RunCont(SeqCont, P) then
-                Exit(True);
-            end;
-        end
-        else if Cnt >= ATerm.Min then
-          for I := ATerm.Min to Cnt do
-          begin
-            if I = 0 then
-              P := APos
-            else
-              P := Integer(PosList[I - 1]);
-            if RunCont(SeqCont, P) then
-              Exit(True);
-          end;
-      finally
-        SeqCont.Free;
-      end;
-      Result := False;
-      Exit;
-    finally
-      PosList.Free;
-    end;
-  end;
-  if ATerm.Greedy then
-  begin
-    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
-    begin
-      Saved := FCaps;
-      Cont := TRegQuantCont.Create(Self, ASeq, AIndex, ATerm, APos,
-        ACount + 1, ACont);
-      try
-        ClearCapsInNode(ATerm.Atom);
-        if MatchAtomCont(ATerm.Atom, APos, Cont) then
-          Exit(True);
-      finally
-        Cont.Free;
-      end;
-      FCaps := Saved;
-    end;
-    if ACount >= ATerm.Min then
-      Exit(MatchSeqCont(ASeq, AIndex + 1, APos, ACont));
-  end
+  if ANode = nil then
+    Exit(False);
+  if (ANode.Kind = rnLookahead) or (ANode.Kind = rnLookbehind) then
+    Exit(True);
+  Result := HasLookaroundAlt(ANode.Child);
+end;
+
+function TJSRegExp.HasLookaroundSeq(ASeq: TRegSequence): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to ASeq.Count - 1 do
+    if HasLookaroundNode(ASeq.TermAt(I).Atom) then
+      Exit(True);
+  Result := False;
+end;
+
+function TJSRegExp.HasLookaroundAlt(AAlt: TRegAlternation): Boolean;
+var
+  I: Integer;
+begin
+  if AAlt = nil then
+    Exit(False);
+  for I := 0 to AAlt.Count - 1 do
+    if HasLookaroundSeq(AAlt.SeqAt(I)) then
+      Exit(True);
+  Result := False;
+end;
+
+
+// Может ли узел/последовательность/альтернатива совпасть с пустой строкой.
+// Нужно для консервативного выбора: квантификатор над nullable-телом требует
+// точной ES RepeatMatcher-семантики пустых итераций, которую обслуживает R-1a.
+// EN: Whether a node/sequence/alternation can match an empty string. Used for
+// EN: conservative engine selection: a quantifier over a nullable body needs
+// EN: exact ES RepeatMatcher empty-iteration semantics, served by R-1a.
+function TJSRegExp.NullableNode(ANode: TRegNode): Boolean;
+begin
+  if ANode = nil then
+    Exit(True);
+  case ANode.Kind of
+    rnEmpty, rnStart, rnEnd, rnWordBoundary, rnNotWordBoundary,
+    rnBackref, rnLookahead, rnLookbehind:
+      Result := True;
+    rnGroup:
+      Result := NullableAlt(ANode.Child);
   else
+    Result := False;
+  end;
+end;
+
+function TJSRegExp.NullableSeq(ASeq: TRegSequence): Boolean;
+var
+  I: Integer;
+  Term: TRegTerm;
+begin
+  for I := 0 to ASeq.Count - 1 do
   begin
-    if ACount >= ATerm.Min then
-      if MatchSeqCont(ASeq, AIndex + 1, APos, ACont) then
-        Exit(True);
-    if (ATerm.Max < 0) or (ACount < ATerm.Max) then
+    Term := ASeq.TermAt(I);
+    if Term.HasQuant then
     begin
-      Saved := FCaps;
-      Cont := TRegQuantCont.Create(Self, ASeq, AIndex, ATerm, APos,
-        ACount + 1, ACont);
-      try
-        ClearCapsInNode(ATerm.Atom);
-        if MatchAtomCont(ATerm.Atom, APos, Cont) then
-          Exit(True);
-      finally
-        Cont.Free;
-      end;
-      FCaps := Saved;
-    end;
+      if Term.Min > 0 then
+        Exit(False);
+    end
+    else if not NullableNode(Term.Atom) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+function TJSRegExp.NullableAlt(AAlt: TRegAlternation): Boolean;
+var
+  I: Integer;
+begin
+  if AAlt = nil then
+    Exit(True);
+  for I := 0 to AAlt.Count - 1 do
+    if NullableSeq(AAlt.SeqAt(I)) then
+      Exit(True);
+  Result := False;
+end;
+
+function TJSRegExp.HasNullableQuantNode(ANode: TRegNode): Boolean;
+begin
+  if ANode = nil then
+    Exit(False);
+  Result := HasNullableQuantAlt(ANode.Child);
+end;
+
+function TJSRegExp.HasNullableQuantSeq(ASeq: TRegSequence): Boolean;
+var
+  I: Integer;
+  Term: TRegTerm;
+begin
+  for I := 0 to ASeq.Count - 1 do
+  begin
+    Term := ASeq.TermAt(I);
+    if Term.HasQuant and NullableNode(Term.Atom) then
+      Exit(True);
+    if HasNullableQuantNode(Term.Atom) then
+      Exit(True);
   end;
   Result := False;
 end;
 
-function TJSRegExp.MatchAtomCont(ANode: TRegNode; APos: Integer;
-  ACont: TRegCont): Boolean;
+function TJSRegExp.HasNullableQuantAlt(AAlt: TRegAlternation): Boolean;
 var
-  Saved: TRegCaps;
-  ChildCont: TRegGroupCont;
-  LookCont: TRegLookCont;
-  Accept: TRegAcceptCont;
-  C, C2: WideChar;
-  I, J, P, Dummy, Units: Integer;
-  Code: LongWord;
-  OldI, OldM, OldS: Boolean;
-  OK: Boolean;
+  I: Integer;
+begin
+  if AAlt = nil then
+    Exit(False);
+  for I := 0 to AAlt.Count - 1 do
+    if HasNullableQuantSeq(AAlt.SeqAt(I)) then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TJSRegExp.PikeCompileNode(ANode: TRegNode; AFlags: Byte);
+var
+  Inst: TPikeInst;
+  NewFlags: Byte;
+  GroupSlot: Integer;
 begin
   case ANode.Kind of
     rnEmpty:
-      Result := RunCont(ACont, APos);
+      Exit;
+    rnGroup:
+      begin
+        NewFlags := AFlags;
+        if (ANode.ModAdd and 1) <> 0 then NewFlags := NewFlags or 4;
+        if (ANode.ModRemove and 1) <> 0 then NewFlags := NewFlags and not 4;
+        if (ANode.ModAdd and 2) <> 0 then NewFlags := NewFlags or 2;
+        if (ANode.ModRemove and 2) <> 0 then NewFlags := NewFlags and not 2;
+        if (ANode.ModAdd and 4) <> 0 then NewFlags := NewFlags or 1;
+        if (ANode.ModRemove and 4) <> 0 then NewFlags := NewFlags and not 1;
+        GroupSlot := ANode.GroupIndex;
+        if (GroupSlot > 0) and (GroupSlot <= High(TRegCaps)) then
+        begin
+          Inst := FPike.Add(poSave);
+          Inst.Slot := GroupSlot;
+          Inst.Y := 0;
+        end;
+        PikeCompileAlt(ANode.Child, NewFlags);
+        if (GroupSlot > 0) and (GroupSlot <= High(TRegCaps)) then
+        begin
+          Inst := FPike.Add(poSave);
+          Inst.Slot := GroupSlot;
+          Inst.Y := 1;
+        end;
+      end;
+    rnBackref, rnLookahead, rnLookbehind:
+      Exit;
+  else
+    begin
+      Inst := FPike.Add(poNode);
+      Inst.Node := ANode;
+      Inst.Flags := AFlags;
+    end;
+  end;
+end;
+
+function TJSRegExp.PikeGroupRangeNode(ANode: TRegNode;
+  out ALo, AHi: Integer): Boolean;
+var
+  Lo, Hi: Integer;
+begin
+  ALo := 0;
+  AHi := -1;
+  if ANode = nil then
+    Exit(False);
+  Result := False;
+  if ANode.Kind = rnGroup then
+  begin
+    Result := True;
+    if ANode.GroupIndex > 0 then
+    begin
+      ALo := ANode.GroupIndex;
+      AHi := ANode.GroupIndex;
+    end;
+  end;
+  if PikeGroupRangeAlt(ANode.Child, Lo, Hi) then
+  begin
+    if not Result then
+    begin
+      ALo := Lo;
+      AHi := Hi;
+      Result := True;
+    end
+    else
+    begin
+      if Lo < ALo then ALo := Lo;
+      if Hi > AHi then AHi := Hi;
+    end;
+  end;
+end;
+
+function TJSRegExp.PikeGroupRangeAlt(AAlt: TRegAlternation;
+  out ALo, AHi: Integer): Boolean;
+var
+  I, J, Lo, Hi: Integer;
+  Seq: TRegSequence;
+  Term: TRegTerm;
+begin
+  ALo := 0;
+  AHi := -1;
+  Result := False;
+  if AAlt = nil then
+    Exit;
+  for I := 0 to AAlt.Count - 1 do
+  begin
+    Seq := AAlt.SeqAt(I);
+    for J := 0 to Seq.Count - 1 do
+    begin
+      Term := Seq.TermAt(J);
+      if PikeGroupRangeNode(Term.Atom, Lo, Hi) then
+      begin
+        if not Result then
+        begin
+          ALo := Lo;
+          AHi := Hi;
+          Result := True;
+        end
+        else
+        begin
+          if Lo < ALo then ALo := Lo;
+          if Hi > AHi then AHi := Hi;
+        end;
+      end;
+    end;
+  end;
+end;
+
+// Сброс captures тела квантификатора перед новой итерацией (ES RepeatMatcher).
+// EN: Clear captures of a quantifier body before a new iteration (ES RepeatMatcher).
+procedure TJSRegExp.PikeEmitClear(ANode: TRegNode);
+var
+  Lo, Hi: Integer;
+  Inst: TPikeInst;
+begin
+  if PikeGroupRangeNode(ANode, Lo, Hi) and (Hi >= Lo) then
+  begin
+    Inst := FPike.Add(poClear);
+    Inst.X := Lo;
+    Inst.Y := Hi;
+  end;
+end;
+
+procedure TJSRegExp.PikeCompileQuant(ATerm: TRegTerm; AFlags: Byte);
+var
+  I: Integer;
+  Split, Jmp, PrevSplit: TPikeInst;
+  LoopStart, BodyStart, AfterPos: Integer;
+begin
+  if (ATerm.Max >= 0) and (ATerm.Max <= 0) then
+    Exit;
+  for I := 1 to ATerm.Min do
+  begin
+    PikeEmitClear(ATerm.Atom);
+    PikeCompileNode(ATerm.Atom, AFlags);
+  end;
+  if ATerm.Max < 0 then
+  begin
+    // A* / A{m,}: цикл с priorirty-порядком greedy/lazy.
+    // EN: A* / A{m,}: loop with greedy/lazy priority order.
+    LoopStart := FPike.Count;
+    Split := FPike.Add(poSplit);
+    BodyStart := FPike.Count;
+    PikeEmitClear(ATerm.Atom);
+    PikeCompileNode(ATerm.Atom, AFlags);
+    Jmp := FPike.Add(poJmp);
+    Jmp.X := LoopStart;
+    AfterPos := FPike.Count;
+    if ATerm.Greedy then
+    begin
+      Split.X := BodyStart;
+      Split.Y := AfterPos;
+    end
+    else
+    begin
+      Split.X := AfterPos;
+      Split.Y := BodyStart;
+    end;
+  end
+  else if ATerm.Max > ATerm.Min then
+  begin
+    // A? / A{n,m}: последовательность независимых опциональных копий,
+    // каждая при пропуске переходит к следующей, последняя — за предел.
+    // EN: A? / A{n,m}: independent optional copies; skipping one goes to the
+    // EN: next, the last one goes past the quantifier.
+    PrevSplit := nil;
+    for I := ATerm.Min + 1 to ATerm.Max do
+    begin
+      if PrevSplit <> nil then
+      begin
+        if ATerm.Greedy then
+          PrevSplit.Y := FPike.Count
+        else
+          PrevSplit.X := FPike.Count;
+      end;
+      Split := FPike.Add(poSplit);
+      if ATerm.Greedy then
+        Split.X := FPike.Count
+      else
+        Split.Y := FPike.Count;
+      PikeEmitClear(ATerm.Atom);
+      PikeCompileNode(ATerm.Atom, AFlags);
+      PrevSplit := Split;
+    end;
+    AfterPos := FPike.Count;
+    if PrevSplit <> nil then
+    begin
+      if ATerm.Greedy then
+        PrevSplit.Y := AfterPos
+      else
+        PrevSplit.X := AfterPos;
+    end;
+  end;
+end;
+
+procedure TJSRegExp.PikeCompileSeq(ASeq: TRegSequence; AFlags: Byte);
+var
+  I: Integer;
+  Term: TRegTerm;
+begin
+  for I := 0 to ASeq.Count - 1 do
+  begin
+    Term := ASeq.TermAt(I);
+    if Term.HasQuant then
+      PikeCompileQuant(Term, AFlags)
+    else
+      PikeCompileNode(Term.Atom, AFlags);
+  end;
+end;
+
+procedure TJSRegExp.PikeCompileAlt(AAlt: TRegAlternation; AFlags: Byte);
+var
+  I: Integer;
+  Split, Jmp: TPikeInst;
+  Jmps: TList;
+begin
+  Jmps := TList.Create;
+  try
+    for I := 0 to AAlt.Count - 1 do
+    begin
+      if I < AAlt.Count - 1 then
+      begin
+        Split := FPike.Add(poSplit);
+        Split.X := FPike.Count;
+        PikeCompileSeq(AAlt.SeqAt(I), AFlags);
+        Jmp := FPike.Add(poJmp);
+        Jmps.Add(Jmp);
+        Split.Y := FPike.Count;
+      end
+      else
+        PikeCompileSeq(AAlt.SeqAt(I), AFlags);
+    end;
+    for I := 0 to Jmps.Count - 1 do
+      TPikeInst(Jmps.Items[I]).X := FPike.Count;
+  finally
+    Jmps.Free;
+  end;
+end;
+
+procedure TJSRegExp.PikeCompile;
+begin
+  PikeCompileAlt(FAlt, Byte(CurrentFlags));
+  FPike.Add(poMatch);
+end;
+
+// Сопоставление узла Pike-программы с временной установкой inline-флагов.
+// EN: Match a Pike program node, temporarily applying its inline flags.
+function TJSRegExp.PikeNodeMatch(ANode: TRegNode; APos: Integer; AFlags: Byte;
+  out AEndPos: Integer): Boolean;
+var
+  OldI, OldM, OldS: Boolean;
+begin
+  OldI := FIgnoreCase;
+  OldM := FMultiline;
+  OldS := FDotAll;
+  FIgnoreCase := (AFlags and 4) <> 0;
+  FMultiline := (AFlags and 2) <> 0;
+  FDotAll := (AFlags and 1) <> 0;
+  try
+    Result := TryMatchSimpleAtom(ANode, APos, AEndPos);
+  finally
+    FIgnoreCase := OldI;
+    FMultiline := OldM;
+    FDotAll := OldS;
+  end;
+end;
+
+// Добавляет поток в список для одной позиции: проходит epsilon-переходы
+// (Split/Jmp/Save/assertions), дедуплицирует по PC и сохраняет caps только в
+// терминальных инструкциях. DFS-порядок сохраняет leftmost-first приоритет.
+// EN: Add a thread for one position: resolves epsilon transitions
+// EN: (Split/Jmp/Save/assertions), dedups by PC, and stores caps only at
+// EN: terminal instructions. DFS order preserves leftmost-first priority.
+procedure TJSRegExp.PikeAddThread(ASlots: TPikeSlotList; APC: Integer;
+  const ACaps: TRegCaps; APos: Integer; APool: TPikeThreadPool;
+  AStartPos: Integer);
+var
+  Stack: TList;
+  T, Branch: TPikeThread;
+  Inst: TPikeInst;
+  Slot: TPikeSlot;
+  EndPos: Integer;
+begin
+  Stack := TList.Create;
+  try
+    T := APool.Acquire;
+    T.PC := APC;
+    T.StartPos := AStartPos;
+    T.Caps := ACaps;
+    Stack.Add(T);
+    while Stack.Count > 0 do
+    begin
+      T := TPikeThread(Stack.Items[Stack.Count - 1]);
+      Stack.Delete(Stack.Count - 1);
+      while T.PC >= 0 do
+      begin
+        Slot := ASlots.SlotAt(T.PC);
+        if Slot.Stamp = ASlots.Gen then
+          Break;
+        Slot.Stamp := ASlots.Gen;
+        Inst := FPike.InstAt(T.PC);
+        case Inst.Op of
+          poJmp:
+            T.PC := Inst.X;
+          poSplit:
+            begin
+              Branch := APool.AcquireCopy(T);
+              Branch.PC := Inst.Y;
+              Stack.Add(Branch);
+              T.PC := Inst.X;
+            end;
+          poSave:
+            begin
+              if (Inst.Slot >= 0) and (Inst.Slot <= High(TRegCaps)) then
+              begin
+                T.Caps[Inst.Slot].Valid := True;
+                if Inst.Y = 0 then
+                  T.Caps[Inst.Slot].StartPos := APos
+                else
+                  T.Caps[Inst.Slot].EndPos := APos;
+              end;
+              T.PC := T.PC + 1;
+            end;
+          poNode:
+            begin
+              case Inst.Node.Kind of
+                rnStart, rnEnd, rnWordBoundary, rnNotWordBoundary:
+                  begin
+                    if PikeNodeMatch(Inst.Node, APos, Inst.Flags, EndPos) then
+                      T.PC := T.PC + 1
+                    else
+                      Break;
+                  end;
+              else
+                begin
+                  if PikeNodeMatch(Inst.Node, APos, Inst.Flags, EndPos) then
+                  begin
+                    Slot.Thread.PC := T.PC;
+                    Slot.Thread.StartPos := T.StartPos;
+                    Slot.Thread.Caps := T.Caps;
+                    ASlots.AddSlot(Slot);
+                  end;
+                  Break;
+                end;
+              end;
+            end;
+          poClear:
+            begin
+              if Inst.X >= 0 then
+                for EndPos := Inst.X to Inst.Y do
+                  if EndPos <= High(TRegCaps) then
+                  begin
+                    T.Caps[EndPos].Valid := False;
+                    T.Caps[EndPos].StartPos := -1;
+                    T.Caps[EndPos].EndPos := -1;
+                  end;
+              T.PC := T.PC + 1;
+            end;
+          poMatch:
+            begin
+              Slot.Thread.PC := T.PC;
+              Slot.Thread.StartPos := T.StartPos;
+              Slot.Thread.Caps := T.Caps;
+              ASlots.AddSlot(Slot);
+              Break;
+            end;
+        end;
+      end;
+      APool.Release(T);
+    end;
+    while Stack.Count > 0 do
+    begin
+      APool.Release(TPikeThread(Stack.Items[Stack.Count - 1]));
+      Stack.Delete(Stack.Count - 1);
+    end;
+  finally
+    Stack.Free;
+  end;
+end;
+
+// Один проход Pike VM от AStart. Возвращает лучший (leftmost-first) матч:
+// более приоритетные потоки могут перекрыть уже найденный более поздним
+// концом; потоки ниже найденного Match отбрасываются.
+// EN: One Pike VM run from AStart. Returns the best (leftmost-first) match:
+// EN: higher-priority threads may override an earlier match with a later end;
+// EN: threads below a found Match are discarded.
+function TJSRegExp.PikeSearch(AStart: Integer; ACList, ANList: TPikeSlotList;
+  APool: TPikeThreadPool; AInjectStarts: Boolean; out AMatchStart,
+  AEndPos: Integer; out ACaps: TRegCaps): Boolean;
+var
+  Tmp: TPikeSlotList;
+  I, Pos, EndPos: Integer;
+  Slot: TPikeSlot;
+  Inst: TPikeInst;
+  Caps: TRegCaps;
+  Matched: Boolean;
+begin
+  ACList.Reset;
+  ANList.Reset;
+  Matched := False;
+  AMatchStart := -1;
+  AEndPos := -1;
+  Pos := AStart;
+  for I := 0 to High(TRegCaps) do
+  begin
+    Caps[I].Valid := False;
+    Caps[I].StartPos := -1;
+    Caps[I].EndPos := -1;
+  end;
+  if AStart <= Length(FSubject) then
+    PikeAddThread(ACList, 0, Caps, AStart, APool, AStart);
+  while (Pos <= Length(FSubject)) or (ACList.Order.Count > 0) do
+  begin
+    // Новый стартовый поток добавляется последним: более ранний старт имеет
+    // приоритет. После первого матча более поздние старты уже не нужны.
+    // EN: A new start thread is appended last: an earlier start has priority.
+    // EN: After the first match later starts are no longer needed.
+    if AInjectStarts and (not Matched) and (Pos > AStart) and
+      (Pos <= Length(FSubject)) then
+    begin
+      for I := 0 to High(TRegCaps) do
+      begin
+        Caps[I].Valid := False;
+        Caps[I].StartPos := -1;
+        Caps[I].EndPos := -1;
+      end;
+      PikeAddThread(ACList, 0, Caps, Pos, APool, Pos);
+    end;
+    for I := 0 to ACList.Order.Count - 1 do
+    begin
+      Slot := TPikeSlot(ACList.Order.Items[I]);
+      Inst := FPike.InstAt(Slot.Thread.PC);
+      if Inst.Op = poMatch then
+      begin
+        ACaps := Slot.Thread.Caps;
+        AMatchStart := Slot.Thread.StartPos;
+        AEndPos := Pos;
+        Matched := True;
+        Break;
+      end;
+      if PikeNodeMatch(Inst.Node, Pos, Inst.Flags, EndPos) then
+        PikeAddThread(ANList, Slot.Thread.PC + 1, Slot.Thread.Caps, Pos + 1,
+          APool, Slot.Thread.StartPos);
+    end;
+    if ANList.Order.Count = 0 then
+    begin
+      if Matched or (not AInjectStarts) then
+        Break;
+      ACList.Reset;
+      ANList.Reset;
+      Inc(Pos);
+      Continue;
+    end;
+    Tmp := ACList;
+    ACList := ANList;
+    ANList := Tmp;
+    ANList.Reset;
+    Inc(Pos);
+  end;
+  Result := Matched;
+end;
+
+function TJSRegExp.ExecPikeAt(const S: UnicodeString; AStart: Integer;
+  out AMatchStart, AMatchEnd: Integer): Boolean;
+var
+  Pool: TPikeThreadPool;
+  CList, NList: TPikeSlotList;
+  StartPos, EndPos: Integer;
+  Caps: TRegCaps;
+begin
+  FMatchSteps := 0;
+  FSubject := S;
+  if AStart < 0 then
+    AStart := 0;
+  Pool := TPikeThreadPool.Create;
+  CList := TPikeSlotList.Create(FPike.Count);
+  NList := TPikeSlotList.Create(FPike.Count);
+  try
+    if FSticky then
+    begin
+      if (AStart <= Length(S)) and
+        PikeSearch(AStart, CList, NList, Pool, False, StartPos, EndPos,
+          Caps) then
+      begin
+        FCaps := Caps;
+        FCaps[0].Valid := True;
+        FCaps[0].StartPos := StartPos;
+        FCaps[0].EndPos := EndPos;
+        AMatchStart := StartPos;
+        AMatchEnd := EndPos;
+        Exit(True);
+      end;
+      ResetCaps;
+      AMatchStart := -1;
+      AMatchEnd := -1;
+      Exit(False);
+    end;
+    if PikeSearch(AStart, CList, NList, Pool, True, StartPos, EndPos, Caps) then
+    begin
+      FCaps := Caps;
+      FCaps[0].Valid := True;
+      FCaps[0].StartPos := StartPos;
+      FCaps[0].EndPos := EndPos;
+      AMatchStart := StartPos;
+      AMatchEnd := EndPos;
+      Exit(True);
+    end;
+  finally
+    CList.Free;
+    NList.Free;
+    Pool.Free;
+  end;
+  ResetCaps;
+  AMatchStart := -1;
+  AMatchEnd := -1;
+  Result := False;
+end;
+
+// Сопоставление одного atoms без захватов/lookaround: чистый предикат,
+// не меняющий состояние матчера (кроме чтения FSubject/флагов).
+// EN: Match one capture-free/lookaround-free atom: pure predicate on the
+// EN: current subject position and flags.
+function TJSRegExp.TryMatchSimpleAtom(ANode: TRegNode; APos: Integer;
+  out AEndPos: Integer): Boolean;
+var
+  I, J, P, Units: Integer;
+  Code: LongWord;
+  OK: Boolean;
+begin
+  AEndPos := APos;
+  case ANode.Kind of
+    rnEmpty:
+      Exit(True);
     rnChar:
       begin
         if SubjectAt(APos, Code, Units) and CodeCharEq(Code, ANode.Code) then
-          Result := RunCont(ACont, APos + Units)
-        else
-          Result := False;
+        begin
+          AEndPos := APos + Units;
+          Exit(True);
+        end;
+        Exit(False);
       end;
     rnAny:
       begin
         if SubjectAt(APos, Code, Units) and
-          (FDotAll or (Code > $FFFF) or
-           (not IsLineTerm(WideChar(Code)))) then
-          Result := RunCont(ACont, APos + Units)
-        else
-          Result := False;
+          (FDotAll or (Code > $FFFF) or (not IsLineTerm(WideChar(Code)))) then
+        begin
+          AEndPos := APos + Units;
+          Exit(True);
+        end;
+        Exit(False);
       end;
     rnClass:
-      begin
-        if MatchClass(ANode, APos, P) then
-          Result := RunCont(ACont, P)
-        else
-          Result := False;
-      end;
+      Exit(MatchClass(ANode, APos, AEndPos));
     rnProperty:
       begin
-        if SubjectAt(APos, Code, Units) and
-          PropertyMatch(ANode, Code) then
-          Result := RunCont(ACont, APos + Units)
-        else
-          Result := False;
+        if SubjectAt(APos, Code, Units) and PropertyMatch(ANode, Code) then
+        begin
+          AEndPos := APos + Units;
+          Exit(True);
+        end;
+        Exit(False);
       end;
     rnStart:
-      begin
-        if (APos = 0) or (FMultiline and (APos > 0) and
-          IsLineTerm(FSubject[APos])) then
-          Result := RunCont(ACont, APos)
-        else
-          Result := False;
-      end;
+      Exit((APos = 0) or (FMultiline and (APos > 0) and
+        IsLineTerm(FSubject[APos])));
     rnEnd:
-      begin
-        if (APos = Length(FSubject)) or (FMultiline and
-          (APos < Length(FSubject)) and IsLineTerm(FSubject[APos + 1])) then
-          Result := RunCont(ACont, APos)
-        else
-          Result := False;
-      end;
+      Exit((APos = Length(FSubject)) or (FMultiline and
+        (APos < Length(FSubject)) and IsLineTerm(FSubject[APos + 1])));
     rnWordBoundary, rnNotWordBoundary:
       begin
         OK := False;
@@ -2692,40 +3581,13 @@ begin
           OK := OK xor IsWordChar(FSubject[APos + 1]);
         if ANode.Kind = rnNotWordBoundary then
           OK := not OK;
-        if OK then
-          Result := RunCont(ACont, APos)
-        else
-          Result := False;
-      end;
-    rnGroup:
-      begin
-        Saved := FCaps;
-        OldI := FIgnoreCase;
-        OldM := FMultiline;
-        OldS := FDotAll;
-        if (ANode.ModAdd and 1) <> 0 then FIgnoreCase := True;
-        if (ANode.ModRemove and 1) <> 0 then FIgnoreCase := False;
-        if (ANode.ModAdd and 2) <> 0 then FMultiline := True;
-        if (ANode.ModRemove and 2) <> 0 then FMultiline := False;
-        if (ANode.ModAdd and 4) <> 0 then FDotAll := True;
-        if (ANode.ModRemove and 4) <> 0 then FDotAll := False;
-        ChildCont := TRegGroupCont.Create(Self, ANode.GroupIndex, APos, ACont);
-        try
-          Result := MatchAltCont(ANode.Child, APos, ChildCont);
-        finally
-          ChildCont.Free;
-          FIgnoreCase := OldI;
-          FMultiline := OldM;
-          FDotAll := OldS;
-        end;
-        if not Result then
-          FCaps := Saved;
+        Exit(OK);
       end;
     rnBackref:
       begin
         if (ANode.GroupIndex < 0) or (ANode.GroupIndex > 200) or
           (not FCaps[ANode.GroupIndex].Valid) then
-          Exit(RunCont(ACont, APos));
+          Exit(True);
         I := FCaps[ANode.GroupIndex].StartPos;
         J := FCaps[ANode.GroupIndex].EndPos - I;
         if APos + J > Length(FSubject) then
@@ -2738,95 +3600,483 @@ begin
           Inc(I);
           Inc(P);
         end;
-        Result := RunCont(ACont, P);
-      end;
-    rnLookbehind:
-      begin
-        Saved := FCaps;
-        OK := False;
-        for I := 0 to APos do
-          if MatchAlt(ANode.Child, I, Dummy) and (Dummy = APos) then
-          begin
-            OK := True;
-            Break;
-          end;
-        if ANode.LookNegative then
-        begin
-          FCaps := Saved;
-          if OK then
-            Result := False
-          else
-            Result := RunCont(ACont, APos);
-        end
-        else
-        begin
-          if not OK then
-            FCaps := Saved;
-          if OK then
-            Result := RunCont(ACont, APos)
-          else
-            Result := False;
-        end;
-      end;
-    rnLookahead:
-      begin
-        Saved := FCaps;
-        if ANode.LookNegative then
-        begin
-          Accept := TRegAcceptCont.Create(Self);
-          try
-            OK := MatchAltCont(ANode.Child, APos, Accept);
-          finally
-            Accept.Free;
-          end;
-          FCaps := Saved;
-          if OK then
-            Result := False
-          else
-            Result := RunCont(ACont, APos);
-        end
-        else
-        begin
-          // Positive lookahead атомарен: внутренние альтернативы не
-          // пересматриваются, если внешний continuation не сработал.
-          // EN: Positive lookahead is atomic: inner alternatives are not retried if outer continuation failed.
-          Accept := TRegAcceptCont.Create(Self);
-          try
-            OK := MatchAltCont(ANode.Child, APos, Accept);
-          finally
-            Accept.Free;
-          end;
-          if not OK then
-          begin
-            FCaps := Saved;
-            Result := False;
-          end
-          else
-            Result := RunCont(ACont, APos);
-        end;
+        AEndPos := P;
+        Exit(True);
       end;
   else
-    Result := RunCont(ACont, APos);
+    Result := True;
   end;
 end;
 
-// Перебор альтернатив с восстановлением захватов при неудаче ветви.
-// EN: Iterate alternatives restoring captures on branch failure.
-function TJSRegExp.MatchAlt(AAlt: TRegAlternation; APos: Integer;
+// Вложенный запуск для lookaround: собственные ContStack/ChoiceStack, общий
+// UndoLog. Positive lookahead атомарен; lookbehind перебирает стартовые
+// позиции и требует окончания ровно на APos.
+// EN: Nested run for lookaround: private ContStack/ChoiceStack, shared UndoLog.
+// EN: Positive lookahead is atomic; lookbehind tries candidate starts and
+// EN: requires the match to end exactly at APos.
+function TJSRegExp.ExecLookaround(ANode: TRegNode; APos: Integer;
+  AUndo: TRegUndoList; out AOK: Boolean): Boolean;
+var
+  Mark, I, DummyEnd: Integer;
+begin
+  if FLookDepth >= REGEXP_LOOK_DEPTH_LIMIT then
+    raise EJSThrow.Create('RangeError: regular expression too complex', nil, 0, 0);
+  Inc(FLookDepth);
+  try
+    Mark := AUndo.Count;
+    if ANode.Kind = rnLookahead then
+      AOK := ExecProgram(ANode.Child, APos, 0, False, AUndo,
+        TObject(1), DummyEnd)
+    else
+    begin
+      AOK := False;
+      for I := 0 to APos do
+      begin
+        if ExecProgram(ANode.Child, I, APos, True, AUndo,
+          TObject(1), DummyEnd) then
+        begin
+          AOK := True;
+          Break;
+        end;
+        UndoRollback(AUndo, Mark);
+      end;
+    end;
+    if ANode.LookNegative then
+    begin
+      UndoRollback(AUndo, Mark);
+      AOK := not AOK;
+    end
+    else if not AOK then
+      UndoRollback(AUndo, Mark);
+    Result := True;
+  finally
+    Dec(FLookDepth);
+  end;
+end;
+
+// Итеративный дефункционализованный CPS-матчер (ALG-1m).
+// Никакой рекурсии по длине subject: ContStack/ChoiceStack/UndoLog лежат
+// на куче, объекты переиспользуются через пулы.
+// EN: Iterative defunctionalized CPS matcher (ALG-1m). No recursion over
+// EN: subject length; stacks live on the heap with recycled objects.
+function TJSRegExp.ExecProgram(AAlt: TRegAlternation; AStart, AEndCheck: Integer;
+  ARequireEnd: Boolean; AUndo: TRegUndoList; AMemo: TObject;
   out AEndPos: Integer): Boolean;
 var
-  I: Integer;
-  Saved: TRegCaps;
-begin
-  for I := 0 to AAlt.Count - 1 do
+  Frames: TRegFrameList;
+  Choices: TRegChoiceList;
+  Memo: TRegMemoSet;
+  MemoEnabled: Boolean;
+  State: TRegStateKind;
+  CurAlt: TRegAlternation;
+  CurSeq: TRegSequence;
+  CurTerm: TRegTerm;
+  CurNode: TRegNode;
+  CurIndex, CurPos, CurCount: Integer;
+  F: TRegFrame;
+  CP: TRegChoice;
+  OldI, OldM, OldS: Boolean;
+  NextPos, PrevPos: Integer;
+  Accepted, OK: Boolean;
+  CurFlags: Integer;
+  ContTable: TRegContTable;
+  BaseI, BaseM, BaseS: Boolean;
+
+  // Канонический счётчик повторений для мемоизации: при неограниченном Max
+  // состояния с Count>Min эквивалентны, при конечном Max важен точный Count.
+  // EN: Canonical repetition counter for memoization: with unbounded Max all
+  // EN: Count>Min states are equivalent; a finite Max needs the exact Count.
+  function QuantCountKey(ATerm: TRegTerm; ACount: Integer): Integer;
   begin
-    Saved := FCaps;
-    if MatchSeq(AAlt.SeqAt(I), 0, APos, AEndPos) then
-      Exit(True);
-    FCaps := Saved;
+    if (ATerm.Max < 0) and (ACount > ATerm.Min) then
+      Result := ATerm.Min + 1
+    else
+      Result := ACount;
   end;
-  AEndPos := APos;
-  Result := False;
+
+  // Восстанавливает continuation из неизменяемого снимка: копирует поля
+  // кадров, поэтому объекты пула могут быть переиспользованы между
+  // прямым проходом и backtracking без потери состояния.
+  // EN: Restores a continuation from its immutable snapshot. Frame fields are
+  // EN: copied so pooled objects may be reused between the forward pass and
+  // EN: backtracking without losing state.
+  procedure RestoreContinuation(ACont: TRegCont);
+  var
+    I: Integer;
+  begin
+    Frames.TruncateTo(ACont.Frames.Count);
+    while Frames.Count < ACont.Frames.Count do
+      Frames.NewFrame;
+    for I := 0 to ACont.Frames.Count - 1 do
+      Frames.FrameAt(I).AssignFrom(TRegFrame(ACont.Frames.Items[I]));
+  end;
+
+  function Backtrack: Boolean;
+  var
+    C: TRegChoice;
+  begin
+    while Choices.Count > 0 do
+    begin
+      C := Choices.TopChoice;
+      if C.MemoTried then
+      begin
+        Choices.RecycleLast;
+        if MemoEnabled then
+          Memo.Add(C.Cont.Id, C.StatePtr, C.StateIndex, C.Pos, C.Flags, C.CountKey);
+        UndoRollback(AUndo, C.UndoMark);
+        RestoreContinuation(C.Cont);
+        Continue;
+      end;
+      C.MemoTried := True;
+      if MemoEnabled and
+        Memo.Has(C.Cont.Id, C.StatePtr, C.StateIndex, C.Pos, C.Flags, C.CountKey) then
+      begin
+        Choices.RecycleLast;
+        UndoRollback(AUndo, C.UndoMark);
+        RestoreContinuation(C.Cont);
+        Continue;
+      end;
+      UndoRollback(AUndo, C.UndoMark);
+      RestoreContinuation(C.Cont);
+      case C.Kind of
+        ccAlt:
+          begin
+            State := skAlt;
+            CurAlt := C.Alt;
+            CurIndex := C.Index;
+            CurPos := C.Pos;
+            Exit(True);
+          end;
+        ccQuantStop:
+          begin
+            if C.Count >= C.Term.Min then
+            begin
+              State := skSeq;
+              CurSeq := C.Seq;
+              CurIndex := C.Index + 1;
+              CurPos := C.Pos;
+              Exit(True);
+            end;
+            Choices.RecycleLast;
+            if MemoEnabled then
+              Memo.Add(C.Cont.Id, C.StatePtr, C.StateIndex, C.Pos, C.Flags, C.CountKey);
+            Continue;
+          end;
+        ccQuantMore:
+          begin
+            if (C.Term.Max < 0) or (C.Count < C.Term.Max) then
+            begin
+              ClearCapsInNode(C.Term.Atom, AUndo);
+              F := Frames.NewFrame;
+              CheckFrameCount(Frames.Count + Choices.Count);
+              F.Kind := rfQuant;
+              F.Seq := C.Seq;
+              F.Term := C.Term;
+              F.Index := C.Index;
+              F.PrevPos := C.Pos;
+              F.Count := C.Count + 1;
+              State := skAtom;
+              CurNode := C.Term.Atom;
+              CurPos := C.Pos;
+              Exit(True);
+            end;
+            Choices.RecycleLast;
+            if MemoEnabled then
+              Memo.Add(C.Cont.Id, C.StatePtr, C.StateIndex, C.Pos, C.Flags, C.CountKey);
+            Continue;
+          end;
+      end;
+    end;
+    Result := False;
+  end;
+
+begin
+  AEndPos := AStart;
+  BaseI := FIgnoreCase;
+  BaseM := FMultiline;
+  BaseS := FDotAll;
+  Frames := TRegFrameList.Create;
+  Choices := TRegChoiceList.Create;
+  Memo := nil;
+  ContTable := TRegContTable.Create;
+  MemoEnabled := (AMemo = nil) and (not FHasBackref);
+  if MemoEnabled then
+    Memo := TRegMemoSet.Create(REGEXP_MEMO_LIMIT);
+  try
+    F := Frames.NewFrame;
+    if ARequireEnd then F.Kind := rfLookEnd else F.Kind := rfFinal;
+    F.EndCheck := AEndCheck;
+    State := skAlt;
+    CurAlt := AAlt;
+    CurIndex := 0;
+    CurPos := AStart;
+    CurCount := 0;
+    CurSeq := nil;
+    CurTerm := nil;
+    CurNode := nil;
+    Accepted := False;
+    while not Accepted do
+    begin
+      CheckStep;
+      case State of
+        skAlt:
+          begin
+            if CurIndex < CurAlt.Count then
+            begin
+              CurFlags := CurrentFlags;
+              CP := Choices.NewChoice;
+              CheckFrameCount(Frames.Count + Choices.Count);
+              CP.Kind := ccAlt;
+              CP.Alt := CurAlt;
+              CP.Index := CurIndex + 1;
+              CP.Pos := CurPos;
+              CP.Cont := ContTable.Intern(Frames);
+              CP.UndoMark := AUndo.Count;
+              CP.StatePtr := PtrUInt(Pointer(CurAlt));
+              CP.StateIndex := CurIndex;
+              CP.Flags := CurFlags;
+              CP.CountKey := 0;
+              CurSeq := CurAlt.SeqAt(CurIndex);
+              CurIndex := 0;
+              State := skSeq;
+            end
+            else
+              if not Backtrack then
+                Exit(False);
+          end;
+        skSeq:
+          begin
+            if CurIndex >= CurSeq.Count then
+              State := skCont
+            else
+            begin
+              CurTerm := CurSeq.TermAt(CurIndex);
+              if CurTerm.HasQuant then
+              begin
+                State := skQuant;
+                CurCount := 0;
+              end
+              else
+              begin
+                F := Frames.NewFrame;
+                CheckFrameCount(Frames.Count + Choices.Count);
+                F.Kind := rfSeq;
+                F.Seq := CurSeq;
+                F.Index := CurIndex + 1;
+                State := skAtom;
+                CurNode := CurTerm.Atom;
+              end;
+            end;
+          end;
+        skQuant:
+          begin
+            CurFlags := CurrentFlags;
+            if CurTerm.Greedy then
+            begin
+              if (CurTerm.Max < 0) or (CurCount < CurTerm.Max) then
+              begin
+                CP := Choices.NewChoice;
+                CheckFrameCount(Frames.Count + Choices.Count);
+                CP.Kind := ccQuantStop;
+                CP.Seq := CurSeq;
+                CP.Term := CurTerm;
+                CP.Index := CurIndex;
+                CP.Pos := CurPos;
+                CP.Count := CurCount;
+                CP.Cont := ContTable.Intern(Frames);
+                CP.UndoMark := AUndo.Count;
+                CP.StatePtr := PtrUInt(Pointer(CurTerm));
+                // Stop и More — разные состояния одного term; отрицательный
+                // StateIndex разводит их в ключе мемоизации.
+                // EN: Stop and More are distinct states of the same term; the
+                // EN: negative StateIndex separates them in the memo key.
+                CP.StateIndex := -1 - Ord(CP.Kind);
+                CP.Flags := CurFlags;
+                CP.CountKey := QuantCountKey(CurTerm, CurCount);
+                ClearCapsInNode(CurTerm.Atom, AUndo);
+                F := Frames.NewFrame;
+                CheckFrameCount(Frames.Count + Choices.Count);
+                F.Kind := rfQuant;
+                F.Seq := CurSeq;
+                F.Term := CurTerm;
+                F.Index := CurIndex;
+                F.PrevPos := CurPos;
+                F.Count := CurCount + 1;
+                State := skAtom;
+                CurNode := CurTerm.Atom;
+              end
+              else if CurCount >= CurTerm.Min then
+              begin
+                State := skSeq;
+                Inc(CurIndex);
+              end
+              else
+                if not Backtrack then
+                  Exit(False);
+            end
+            else
+            begin
+              if CurCount >= CurTerm.Min then
+              begin
+                CP := Choices.NewChoice;
+                CheckFrameCount(Frames.Count + Choices.Count);
+                CP.Kind := ccQuantMore;
+                CP.Seq := CurSeq;
+                CP.Term := CurTerm;
+                CP.Index := CurIndex;
+                CP.Pos := CurPos;
+                CP.Count := CurCount;
+                CP.Cont := ContTable.Intern(Frames);
+                CP.UndoMark := AUndo.Count;
+                CP.StatePtr := PtrUInt(Pointer(CurTerm));
+                CP.StateIndex := -1 - Ord(CP.Kind);
+                CP.Flags := CurFlags;
+                CP.CountKey := QuantCountKey(CurTerm, CurCount);
+                State := skSeq;
+                Inc(CurIndex);
+              end
+              else if (CurTerm.Max < 0) or (CurCount < CurTerm.Max) then
+              begin
+                ClearCapsInNode(CurTerm.Atom, AUndo);
+                F := Frames.NewFrame;
+                CheckFrameCount(Frames.Count + Choices.Count);
+                F.Kind := rfQuant;
+                F.Seq := CurSeq;
+                F.Term := CurTerm;
+                F.Index := CurIndex;
+                F.PrevPos := CurPos;
+                F.Count := CurCount + 1;
+                State := skAtom;
+                CurNode := CurTerm.Atom;
+              end
+              else
+                if not Backtrack then
+                  Exit(False);
+            end;
+          end;
+        skAtom:
+          begin
+            case CurNode.Kind of
+              rnEmpty, rnChar, rnAny, rnClass, rnProperty,
+              rnStart, rnEnd, rnWordBoundary, rnNotWordBoundary, rnBackref:
+                begin
+                  if TryMatchSimpleAtom(CurNode, CurPos, NextPos) then
+                  begin
+                    CurPos := NextPos;
+                    State := skCont;
+                  end
+                  else
+                    if not Backtrack then
+                      Exit(False);
+                end;
+              rnGroup:
+                begin
+                  ApplyModifiers(CurNode, OldI, OldM, OldS);
+                  UndoSetFlags(AUndo, OldI, OldM, OldS);
+                  F := Frames.NewFrame;
+                  CheckFrameCount(Frames.Count + Choices.Count);
+                  F.Kind := rfFlags;
+                  F.OldI := OldI;
+                  F.OldM := OldM;
+                  F.OldS := OldS;
+                  F := Frames.NewFrame;
+                  CheckFrameCount(Frames.Count + Choices.Count);
+                  F.Kind := rfGroup;
+                  F.GroupIndex := CurNode.GroupIndex;
+                  F.StartPos := CurPos;
+                  State := skAlt;
+                  CurAlt := CurNode.Child;
+                  CurIndex := 0;
+                end;
+              rnLookahead, rnLookbehind:
+                begin
+                  if ExecLookaround(CurNode, CurPos, AUndo, OK) and OK then
+                    State := skCont
+                  else
+                    if not Backtrack then
+                      Exit(False);
+                end;
+            else
+              State := skCont;
+            end;
+          end;
+        skCont:
+          begin
+            F := Frames.TopFrame;
+            case F.Kind of
+              rfFinal, rfAccept:
+                begin
+                  AEndPos := CurPos;
+                  Accepted := True;
+                end;
+              rfLookEnd:
+                begin
+                  if CurPos = F.EndCheck then
+                  begin
+                    AEndPos := CurPos;
+                    Accepted := True;
+                  end
+                  else
+                    if not Backtrack then
+                      Exit(False);
+                end;
+              rfSeq:
+                begin
+                  CurSeq := F.Seq;
+                  CurIndex := F.Index;
+                  Frames.RecycleLast;
+                  State := skSeq;
+                end;
+              rfGroup:
+                begin
+                  UndoSetCap(AUndo, F.GroupIndex, True, F.StartPos, CurPos);
+                  Frames.RecycleLast;
+                  State := skCont;
+                end;
+              rfFlags:
+                begin
+                  FIgnoreCase := F.OldI;
+                  FMultiline := F.OldM;
+                  FDotAll := F.OldS;
+                  Frames.RecycleLast;
+                  State := skCont;
+                end;
+              rfQuant:
+                begin
+                  CurTerm := F.Term;
+                  CurSeq := F.Seq;
+                  CurIndex := F.Index;
+                  CurCount := F.Count;
+                  PrevPos := F.PrevPos;
+                  Frames.RecycleLast;
+                  // Zero-length атом не повторяем сверх Min (ES RepeatMatcher).
+                  // EN: Zero-length atom is not repeated beyond Min (ES RepeatMatcher).
+                  if (CurPos = PrevPos) and (CurCount > CurTerm.Min) then
+                  begin
+                    if not Backtrack then
+                      Exit(False);
+                  end
+                  else
+                    State := skQuant;
+                end;
+            end;
+          end;
+      end;
+    end;
+    Result := True;
+  finally
+    Memo.Free;
+    Choices.Free;
+    Frames.Free;
+    ContTable.Free;
+    // Неудачный проход мог оставить inline-флаги изменёнными (например,
+    // группа (?i:...) до точки отказа); сбрасываем их к входным значениям.
+    // EN: A failed pass may leave inline flags modified (e.g. a (?i:...)
+    // EN: group before the failure point); restore the entry values.
+    FIgnoreCase := BaseI;
+    FMultiline := BaseM;
+    FDotAll := BaseS;
+  end;
 end;
 
 // Поиск совпадения с AStart: для неглобального regexp перебирает стартовые
@@ -2836,59 +4086,59 @@ end;
 function TJSRegExp.ExecAt(const S: UnicodeString; AStart: Integer;
   out AMatchStart, AMatchEnd: Integer): Boolean;
 var
-  StartPos: Integer;
-  Final: TRegFinalCont;
+  StartPos, EndPos: Integer;
+  Undo: TRegUndoList;
 begin
-  FMatchDepth := 0;
+  if FPike <> nil then
+    Exit(ExecPikeAt(S, AStart, AMatchStart, AMatchEnd));
   FMatchSteps := 0;
   FSubject := S;
   if AStart < 0 then AStart := 0;
-  // Sticky-режим (ES2015 `y`) не перебирает стартовые позиции: совпадение
-  // допускается только ровно с lastIndex.
-  // EN: Sticky mode (ES2015 `y`) does not iterate start positions: a match is
-  // EN: allowed only exactly at lastIndex.
-  if FSticky then
-  begin
-    if AStart <= Length(S) then
+  Undo := TRegUndoList.Create;
+  try
+    // Sticky-режим (ES2015 `y`) не перебирает стартовые позиции: совпадение
+    // допускается только ровно с lastIndex.
+    // EN: Sticky mode (ES2015 `y`) does not iterate start positions: a match is
+    // EN: allowed only exactly at lastIndex.
+    if FSticky then
     begin
-      ResetCaps;
-      Final := TRegFinalCont.Create(Self);
-      try
-        if MatchAltCont(FAlt, AStart, Final) then
+      if AStart <= Length(S) then
+      begin
+        ResetCaps;
+        Undo.TruncateTo(0);
+        if ExecProgram(FAlt, AStart, 0, False, Undo, nil, EndPos) then
         begin
           AMatchStart := AStart;
-          AMatchEnd := Final.EndPos;
+          AMatchEnd := EndPos;
           FCaps[0].Valid := True;
           FCaps[0].StartPos := AStart;
-          FCaps[0].EndPos := Final.EndPos;
+          FCaps[0].EndPos := EndPos;
           Exit(True);
         end;
-      finally
-        Final.Free;
       end;
+      ResetCaps;
+      AMatchStart := -1;
+      AMatchEnd := -1;
+      Exit(False);
     end;
-    AMatchStart := -1;
-    AMatchEnd := -1;
-    Exit(False);
-  end;
-  for StartPos := AStart to Length(S) do
-  begin
-    ResetCaps;
-    Final := TRegFinalCont.Create(Self);
-    try
-      if MatchAltCont(FAlt, StartPos, Final) then
+    for StartPos := AStart to Length(S) do
+    begin
+      ResetCaps;
+      Undo.TruncateTo(0);
+      if ExecProgram(FAlt, StartPos, 0, False, Undo, nil, EndPos) then
       begin
         AMatchStart := StartPos;
-        AMatchEnd := Final.EndPos;
+        AMatchEnd := EndPos;
         FCaps[0].Valid := True;
         FCaps[0].StartPos := StartPos;
-        FCaps[0].EndPos := Final.EndPos;
+        FCaps[0].EndPos := EndPos;
         Exit(True);
       end;
-    finally
-      Final.Free;
     end;
+  finally
+    Undo.Free;
   end;
+  ResetCaps;
   AMatchStart := -1;
   AMatchEnd := -1;
   Result := False;

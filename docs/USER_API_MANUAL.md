@@ -85,11 +85,11 @@
   unregister-токены и cleanup callbacks на idle-границе;
 - host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
   clone и transfer ArrayBuffer;
-- fixed-length `SharedArrayBuffer` и `Atomics` (включая `waitAsync`);
-- `String.prototype.normalize` и практическое `Intl` (en-US/root).
+- fixed-length и growable `SharedArrayBuffer` и `Atomics` (включая `waitAsync`);
+- `String.prototype.normalize` и практическое `Intl` (en-US/ru-RU/de-DE/fr-FR).
 
-Пока **не реализованы**: браузерный `Worker` global/`importScripts`, growable
-`SharedArrayBuffer`, полный CLDR/Intl и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
+Пока **не реализованы**: браузерный `Worker` global/`importScripts`, полный
+CLDR/Intl и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
 (с комментариями и ожидаемыми результатами) — §12.
@@ -1004,7 +1004,8 @@ end;
 `SharedArrayBuffer` хранит байты в refcounted backing store, который может
 разделяться между движками одного worker runtime. Обычные typed arrays и
 DataView работают как views; `Atomics` выполняет атомарные операции над
-integer views. Поддерживается fixed-length SAB; growable SAB пока нет.
+integer views. Поддерживаются fixed-length и growable SAB (`grow`,
+`maxByteLength`, length-tracking views) и Atomics на growable SAB.
 
 ```pascal
 var
@@ -1056,8 +1057,11 @@ end;
   будит до `count` waiters (по умолчанию — всех).
 - SAB — shared backing store: structured clone в `TJSWorker` передаёт ссылку
   на store, а не копию байтов. Передача SAB в transfer list запрещена.
-- `SharedArrayBuffer.slice` создаёт новый SAB-копию. Species/growable-семантика
-  SAB в текущее подмножество не входит.
+- `SharedArrayBuffer.slice` создаёт новый SAB-копию через
+  `constructor[Symbol.species]` (по умолчанию `SharedArrayBuffer`), проверяет
+  shared-тип, identity и достаточную длину результата. Для growable SAB
+  доступны `grow(newLength)`, `maxByteLength`, `growable`; auto-length
+  typed arrays/DataView отслеживают длину, Atomics работает после роста.
 
 Управление блокирующим `Atomics.wait` задаётся свойством:
 
@@ -1139,9 +1143,12 @@ end;
 ## 7.5. Intl (практическое подмножество)
 
 Поддерживаются `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`; локали —
-`en-US`/`root`, без CLDR. `format`/`compare` — traced bound-функции, поэтому
-их можно сохранять в JS-переменной.
+`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`. Текущее
+подмножество — `en-US`/`root` без полного CLDR. C4a зафиксировала следующий
+пакет: embedded Pascal-данные CLDR 44/Unicode 15.1 (ICU 74.2) для en-US/ru-RU/de-DE/
+fr-FR (≤ 4 MiB, fallback exact→language→en-US); его реализация — C4b.
+`format`/`compare` — traced bound-функции, поэтому их можно сохранять в
+JS-переменной.
 
 ```pascal
 var
@@ -1201,6 +1208,45 @@ end;
   cardinal one/other.
 - Полный CLDR, дополнительные локали, полный набор опций и
   `RelativeTimeFormat` остаются отдельным расширением.
+
+### 7.5.1. Загрузка дополнительных Intl-локалей (C4b)
+
+Встроенный набор — en-US/ru-RU/de-DE/fr-FR. Хост может добавить локаль из
+UTF-8 JSON-файла в конкретный engine:
+
+```pascal
+E.LoadIntlLocale('locales/it-IT.json');
+// или передать JSON строкой:
+E.RegisterIntlLocaleJSON(JsonText);
+```
+
+Загруженная локаль сразу видна в `Intl.*`, `supportedLocalesOf` и
+`resolvedOptions().locale` этого engine и не влияет на другие экземпляры.
+
+```json
+{
+  "locale": "it-IT",
+  "number": {
+    "decimal": ",", "group": ".", "percent": "%",
+    "percentSpace": true, "currencyAfter": true, "currencySpace": true
+  },
+  "date": {
+    "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
+    "hour12": false, "am": "AM", "pm": "PM"
+  },
+  "currencies": { "EUR": "€", "USD": "$" }
+}
+```
+
+- `number`/`date`/`currencies` необязательны; отсутствующие поля берутся из
+  en-US.
+- Поддерживаемые `currencies` в JSON: USD/EUR/RUB/GBP/JPY; для остальных
+  используется код.
+- PluralRules для загруженной локали без встроенных правил использует
+  en-US cardinal; Collator — root/en fallback.
+- Файлы читает host по явному пути; автоматического сканирования каталогов,
+  загрузки из сети и глобального реестра нет. Ошибки чтения/JSON
+  пробрасываются вызывающему.
 
 ## 8. Очередь отложенных вызовов и timers (M13/M13.4/M17)
 
@@ -1482,7 +1528,34 @@ begin
 end;
 ```
 
-### 8.1.1. Лимит памяти
+### 8.1.1. Лимиты RegExp (R-1a/ALG-3)
+
+Per-engine лимиты сложности сопоставления RegExp (без глобального состояния):
+
+```pascal
+property RegExpStackLimit: Int64; // кадры+точки возврата на один ExecAt, 0 = без лимита
+property RegExpStepLimit: Int64;  // шаги матчера на один ExecAt, 0 = без лимита
+```
+
+- Значения хранятся в `TJSHeap` и читаются каждым `TJSRegExp` при создании;
+  по умолчанию `RegExpStackLimit = 1000000`, `RegExpStepLimit = 100000000`.
+- Счётчики сбрасываются на каждый вызов `ExecAt` (в циклах `g`/`matchAll`
+  каждый шаг получает собственный бюджет).
+- R-1a использует explicit-stack VM с undo-log и мемоизацией: нативный стек
+  не растёт с длиной subject, а типовые ветвящиеся backref-free кванторы
+  (`(a|aa)*`, `b*b+`) считаются полиномиально и завершаются без ошибки.
+- Превышение лимита (в первую очередь на NP-трудном фрагменте с
+  backreferences, а до R-1b — и на очень больших backref-free ветвлениях)
+  выбрасывает `EJSThrow` с `RangeError: regular expression too complex` — это
+  перехватываемое исключение JavaScript, а не падение процесса/SIGSEGV
+  (поведение V8/JSC/PCRE2).
+- R-1b выбирает tagged Pike VM для backref-free/lookaround-free/non-Unicode
+  паттернов без квантификаторов над nullable-телом: время O(m·n), память
+  O(m), без бюджета. Для Unicode, lookaround, backrefs и nullable-quant
+  используется R-1a; NP-трудные backref-фрагменты по-прежнему дают
+  перехватываемый `RangeError`.
+
+### 8.1.2. Лимит памяти
 
 ```pascal
 type
@@ -2744,6 +2817,9 @@ worker-ов и отдельного сетевого/fetch API; файловый
 
 ## 9. Отладчик (M14/M57)
 
+Готовый пример встраивания с редактором, breakpoint-ами, шагами, Call Stack,
+Locals, Watch и подсветкой строк — `ui/` (`ui/README.md`).
+
 Отладчик встроен в `TJSEngine`; режим выключен по умолчанию. Включение:
 
 ```pascal
@@ -3023,6 +3099,20 @@ fs.writeFile('b.txt', 'x', function (err) {});
 fs.stat('b.txt', function (err, st) {});
 ```
 
+### 10.1. Контракт async-форм (C3a/C3b)
+
+- Async-форма — последний аргумент-функция: `callback(err, data)`, ровно один
+  вызов. Успех — `err === null`/`undefined`, ошибка — Error-значение.
+- Операция и sandbox-проверки выполняются до постановки callback-а; результат
+  копируется, callback ставится в per-engine deferred-очередь.
+- Host обязан вызвать `ProcessDeferred` (в worker — `Poll`); без этого
+  callback не выполнится. Фоновых потоков и глобального scheduler-а нет.
+- Очередь и значения callback-а — GC-корни. После `DisableFileSystem` уже
+  поставленные callbacks могут завершиться на ближайшем `ProcessDeferred`.
+- Это JS-видимая асинхронность, а не гарантия OS-level параллельного I/O;
+  параллельный backend — ответственность host-а.
+
+
 Операция выполняется сразу, но callback ставится в per-engine deferred-очередь
 и вызывается только из `ProcessDeferred`. Это async API по контракту, но не
 параллельный I/O: F12 worker runtime не делает `fs` асинхронным.
@@ -3086,7 +3176,7 @@ symlink-проверка не реализована. Глобальных `requ
   catchable `RangeError: regular expression too complex` вместо stack
   overflow. Полная explicit-stack переработка для 10^6 code units и тяжёлых
   generated property-тестов Test262 — отдельный spike (§24.5).
-- Браузерный `Worker` global/`importScripts`, growable `SharedArrayBuffer`
+- Браузерный `Worker` global/`importScripts`
   и полный CLDR/Intl остаются вне текущего подмножества.
 
 ## 12. Подробные примеры реализованных возможностей JavaScript

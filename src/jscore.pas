@@ -848,7 +848,11 @@ type
     FMemoryLimit: Int64;
     FUsedMemory: Int64;
     FPeakMemory: Int64;
+    FRegExpStackLimit: Int64;
+    FRegExpStepLimit: Int64;
     procedure SetMemoryLimit(AValue: Int64);
+    procedure SetRegExpStackLimit(AValue: Int64);
+    procedure SetRegExpStepLimit(AValue: Int64);
     function EstimateValueMemory(AValue: TJSValue): Int64;
     function EstimateEnvMemory(AEnv: TJSEnv): Int64;
     procedure MarkFixedRoots;
@@ -931,6 +935,8 @@ type
     function ProtectedCount: Integer;
     procedure NoteMemory(ADelta: Int64);
     property MemoryLimit: Int64 read FMemoryLimit write SetMemoryLimit;
+    property RegExpStackLimit: Int64 read FRegExpStackLimit write SetRegExpStackLimit;
+    property RegExpStepLimit: Int64 read FRegExpStepLimit write SetRegExpStepLimit;
     property MemoryUsed: Int64 read FUsedMemory;
     property PeakMemory: Int64 read FPeakMemory;
     function CollectGarbage: Int64;
@@ -5080,6 +5086,8 @@ begin
   FMemoryLimit := 0;
   FUsedMemory := 0;
   FPeakMemory := 0;
+  FRegExpStackLimit := 1000000;
+  FRegExpStepLimit := 100000000;
   FSymbolIterator := NewSymbol('Symbol.iterator');
   FSymbolAsyncIterator := NewSymbol('Symbol.asyncIterator');
   FSymbolToPrimitive := NewSymbol('Symbol.toPrimitive');
@@ -5196,6 +5204,20 @@ begin
   if AValue < 0 then
     raise EArgumentException.Create('MemoryLimit must be >= 0');
   FMemoryLimit := AValue;
+end;
+
+procedure TJSHeap.SetRegExpStackLimit(AValue: Int64);
+begin
+  if AValue < 0 then
+    raise EArgumentException.Create('RegExpStackLimit must be >= 0');
+  FRegExpStackLimit := AValue;
+end;
+
+procedure TJSHeap.SetRegExpStepLimit(AValue: Int64);
+begin
+  if AValue < 0 then
+    raise EArgumentException.Create('RegExpStepLimit must be >= 0');
+  FRegExpStepLimit := AValue;
 end;
 
 procedure TJSHeap.NoteMemory(ADelta: Int64);

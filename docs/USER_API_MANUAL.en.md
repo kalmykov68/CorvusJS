@@ -83,11 +83,11 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   tokens, and cleanup callbacks at idle boundaries;
 - host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
   clone, and ArrayBuffer transfer;
-- fixed-length `SharedArrayBuffer` and `Atomics` (including `waitAsync`);
-- `String.prototype.normalize` and practical `Intl` (en-US/root).
+- fixed-length and growable `SharedArrayBuffer` and `Atomics` (including `waitAsync`);
+- `String.prototype.normalize` and practical `Intl` (en-US/ru-RU/de-DE/fr-FR).
 
 The following are **not yet implemented**: browser `Worker`
-global/`importScripts`, growable `SharedArrayBuffer`, full CLDR/Intl, and
+global/`importScripts`, full CLDR/Intl, and
 immutable ArrayBuffer. ES2015 modules
 (`import`/`export`) and top-level await are implemented; the backlog for large
 stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
@@ -1004,7 +1004,8 @@ end;
 `SharedArrayBuffer` stores bytes in a refcounted backing store that can be
 shared between engines in one worker runtime. Ordinary typed arrays and
 DataView work as views; `Atomics` performs atomic operations on integer views.
-Fixed-length SAB is supported; growable SAB is not.
+Fixed-length and growable SAB are supported (`grow`, `maxByteLength`,
+length-tracking views), including Atomics on growable SAB.
 
 ```pascal
 var
@@ -1056,8 +1057,12 @@ end;
   it wakes up to `count` waiters (all by default).
 - SAB uses a shared backing store: structured clone in `TJSWorker` transfers
   a reference to the store, not a byte copy. SAB is rejected in transfer lists.
-- `SharedArrayBuffer.slice` creates a new SAB copy. SAB species/growable
-  semantics are outside the current subset.
+- `SharedArrayBuffer.slice` creates a new SAB copy via
+  `constructor[Symbol.species]` (default `SharedArrayBuffer`) and validates the
+  shared type, identity, and minimum result length. Fixed-length
+  `maxByteLength`/`growable` are available; `grow(newLength)` grows the
+  store, auto-length typed arrays/DataView track it, and Atomics works after
+  growth.
 
 Blocking `Atomics.wait` is controlled by a public property:
 
@@ -1139,9 +1144,11 @@ end;
 ## 7.5. Intl (practical subset)
 
 Supported: `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-`Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`; locales are
-`en-US`/`root`, without CLDR. `format`/`compare` are traced bound functions, so
-they can be stored in a JS variable.
+`Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`. C4b implemented
+embedded Pascal CLDR 44/Unicode 15.1 (ICU 74.2) data for en-US/ru-RU/
+de-DE/fr-FR (≤ 4 MiB, fallback exact→language→en-US); non-English Collator uses
+root/en fallback. `format`/`compare` are traced bound functions, so they can be
+stored in a JS variable.
 
 ```pascal
 var
@@ -1201,6 +1208,44 @@ end;
   cardinal one/other.
 - Full CLDR, extra locales, the full option set, and `RelativeTimeFormat`
   remain a separate extension.
+
+### 7.5.1. Loading additional Intl locales (C4b)
+
+The built-in set is en-US/ru-RU/de-DE/fr-FR. The host may add a locale from a
+UTF-8 JSON file to one engine:
+
+```pascal
+E.LoadIntlLocale('locales/it-IT.json');
+// or pass JSON directly:
+E.RegisterIntlLocaleJSON(JsonText);
+```
+
+The loaded locale is immediately visible to `Intl.*`,
+`supportedLocalesOf`, and `resolvedOptions().locale` of that engine and does
+not affect other instances.
+
+```json
+{
+  "locale": "it-IT",
+  "number": {
+    "decimal": ",", "group": ".", "percent": "%",
+    "percentSpace": true, "currencyAfter": true, "currencySpace": true
+  },
+  "date": {
+    "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
+    "hour12": false, "am": "AM", "pm": "PM"
+  },
+  "currencies": { "EUR": "€", "USD": "$" }
+}
+```
+
+- `number`/`date`/`currencies` are optional; missing fields come from en-US.
+- Supported JSON `currencies` keys: USD/EUR/RUB/GBP/JPY; other codes use the
+  code itself.
+- PluralRules for a loaded locale without built-in rules uses en-US cardinal;
+  Collator uses root/en fallback.
+- The host reads files by explicit path; there is no directory scan, network
+  loading, or global registry. Read/JSON errors propagate to the caller.
 
 ## 8. Deferred call queue and timers (M13/M13.4/M17)
 
@@ -1477,7 +1522,32 @@ begin
 end;
 ```
 
-### 8.1.1. Memory limit
+### 8.1.1. RegExp limits (R-1a/ALG-3)
+
+Per-engine complexity limits for RegExp matching (no global state):
+
+```pascal
+property RegExpStackLimit: Int64; // frames+choice points per ExecAt, 0 = unlimited
+property RegExpStepLimit: Int64;  // matcher steps per ExecAt, 0 = unlimited
+```
+
+- Stored in `TJSHeap` and read by each `TJSRegExp` at construction; defaults
+  are `RegExpStackLimit = 1000000`, `RegExpStepLimit = 100000000`.
+- Counters reset on each `ExecAt` (each step of a `g`/`matchAll` loop gets its
+  own budget).
+- R-1a uses an explicit-stack VM with an undo log and memoization: the native
+  stack does not grow with subject length, and typical branching backref-free
+  quantifiers (`(a|aa)*`, `b*b+`) are polynomial and complete without error.
+- Exceeding a limit (primarily on the NP-hard backreference fragment, and
+  before R-1b also on very large backref-free branching) throws `EJSThrow`
+  with `RangeError: regular expression too complex` — a catchable JavaScript
+  exception, never a process crash/SIGSEGV (V8/JSC/PCRE2 practice).
+- R-1b selects the tagged Pike VM for backref-free/lookaround-free/non-Unicode
+  patterns without quantifiers over nullable bodies: O(m·n) time, O(m) memory,
+  no budget. Unicode, lookaround, backrefs, and nullable-quant patterns use
+  R-1a; NP-hard backref fragments still throw a catchable `RangeError`.
+
+### 8.1.2. Memory limit
 
 ```pascal
 type
@@ -3018,6 +3088,21 @@ fs.writeFile('b.txt', 'x', function (err) {});
 fs.stat('b.txt', function (err, st) {});
 ```
 
+### 10.1. Async-form contract (C3a/C3b)
+
+- An async form uses a trailing callback function: `callback(err, data)`,
+  called exactly once. Success means `err === null`/`undefined`; failure is an
+  Error value.
+- The operation and sandbox checks run before queueing the callback; the result
+  is copied, then the callback is posted to the per-engine deferred queue.
+- The host must call `ProcessDeferred` (or `Poll` in a worker); otherwise the
+  callback never runs. There are no background threads or global scheduler.
+- Queue entries and callback values are GC roots. After `DisableFileSystem`,
+  already queued callbacks may complete on the next `ProcessDeferred`.
+- This is JS-visible asynchrony, not a guarantee of OS-level parallel I/O; a
+  parallel backend is the host's responsibility.
+
+
 The operation is performed immediately, but the callback is placed in the per-engine deferred queue
 and is called only from `ProcessDeferred`. This is an async API by contract, but not
 parallel I/O: the F12 worker runtime does not make `fs` asynchronous.
@@ -3059,7 +3144,7 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
   to be declared before the reference (forward references are not resolved);
   `u` and `v` are mutually exclusive; emoji string properties are out of scope.
-- Browser `Worker` global/`importScripts`, growable `SharedArrayBuffer`, and
+- Browser `Worker` global/`importScripts`, and
   full CLDR/Intl remain outside the current subset.
 - RegExp: simple quantifiers (`a*`, `.*`, `[^z]*`, ...) are iterative and
   match 10^5+ code units. Complex grouped/alternation/lookbehind patterns are

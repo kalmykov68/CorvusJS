@@ -44,6 +44,29 @@ begin
     end;
     E.TimeLimitMs := 0;
 
+    // R-1a: backref-фрагмент NP-труден, поэтому защищён per-engine step
+    // бюджетом и перехватываемым RangeError. Проверяем на маленьком лимите,
+    // чтобы тест не зависел от абсолютной скорости машины.
+    // EN: Backrefs make the fragment NP-hard, so it is protected by the
+    // EN: per-engine step budget and a catchable RangeError. A small limit
+    // EN: keeps this test independent of machine speed.
+    E.RegExpStepLimit := 10000;
+    try
+      E.Evaluate('/^(a|aa)*\1b$/.test(Array(61).join("a"))', 'budget-regexp');
+      WriteLn('FAIL: regexp step budget did not fire');
+      Failed := True;
+    except
+      on Ex: EJSThrow do
+        if Pos('regular expression too complex', Ex.Message) > 0 then
+          WriteLn('regexp budget ok')
+        else
+        begin
+          WriteLn('FAIL: unexpected regexp exception: ', Ex.Message);
+          Failed := True;
+        end;
+    end;
+    E.RegExpStepLimit := 100000000;
+
     E.Evaluate('function __loop(){ while (true) {} }', 'budget-deferred-def');
     F := E.GetGlobal('__loop');
     E.StepLimit := 10000;
