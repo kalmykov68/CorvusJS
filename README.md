@@ -1,3 +1,5 @@
+**Last updated:** 2026-12-22
+
 > English version. Russian original: [README.ru.md](README.ru.md).
 
 Forum discussion: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
@@ -10,15 +12,27 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 
 ## Status
 
-- ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2026 supported-subset Test262: **6707/6707 files,
-  13237/13237 runs** (typed arrays/base64/resizable, Proxy,
-  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource
-  management, fixed-length and growable `SharedArrayBuffer`/`Atomics`,
-  `String.prototype.normalize`, practical `Intl` (en-US/ru-RU/de-DE/fr-FR);
-  unsupported full CLDR/Intl and immutable buffers are excluded and listed in
+- Base standard: **ECMA-262 5.1** is complete; ES5.1 Test262 slice:
+  **8087/8087 files, 15269/15269 runs**.
+- ES2015–ES2026 is a **practical supported subset**, not a claim of full
+  conformance to every edition. Curated Test262 slice: **6707/6707 files,
+  13237/13237 runs** (typed arrays/base64/resizable, Proxy invariants,
+  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management,
+  fixed-length and growable `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
+  practical `Intl` for `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`, plus
+  programmatic locale parameters/JSON/default locale and practical JS options;
+  immutable buffers and full CLDR/Intl are excluded/out of plan and listed in
   `docs/ARCHITECTURE.md` §22.2).
-- Build and `tests/run_tests.sh` are green.
+- Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
+  see **Verification** for the fuzzer command.
+- Recent additions (2026-12-22): `TJSEngineRunner` (threaded host wrapper with
+  `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/modules);
+  `scripts/fuzz_compare.py` and `tests/cases/differential_regressions.js`;
+  Intl locales `tr-TR` and `be-BY`, `RegisterIntlLocale`/`IntlDefaultLocale` and
+  JS options (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`,
+  `currencyDisplay`, `signDisplay`, `numeric`, `caseFirst`, `usage`);
+  `String.prototype.at`, negative-boundary `Array.prototype.slice`, and
+  RegExp `split` edge-case fixes.
 - ES2015–ES2026 subset: `let/const`, classes (`extends/super`, fields, private
   `#names`, static blocks), arrow functions, spread, destructuring,
   default/rest parameters, object literals with computed keys/accessors,
@@ -38,22 +52,28 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   iterator helpers, `using`/`await using`, `SuppressedError`, strict-mode
   proper tail calls), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
   many ES2015–2017 library statics/methods.
-- Also ES2019–ES2021 syntax: optional chaining `?.`, `??`, logical
-  assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}` and hashbang.
+- Also ES2019–ES2026 syntax: optional chaining `?.`, `??`, logical
+  assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}`, hashbang,
+  top-level await, RegExp inline modifiers, `using`/`await using`.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and a practical `Intl`
   subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
-  en-US/ru-RU/de-DE/fr-FR; Collator root/en fallback). Additional locales can
-  be loaded per engine from UTF-8 JSON (`TJSEngine.LoadIntlLocale`).
+  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; Collator root/en fallback).
+  Locale parameters can be set programmatically (`RegisterIntlLocale`), loaded
+  per engine from UTF-8 JSON (`TJSEngine.LoadIntlLocale`), or selected as the
+  per-engine default (`IntlDefaultLocale`); practical JS options such as
+  `numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`
+  and `signDisplay` are supported.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
-  String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
+  String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
   `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`, `RegExp.escape`,
   `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
-  finally/allSettled/any/withResolvers/try, Set methods, RegExp
-  `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
-  and Symbol dispatch.
+  finally/allSettled/any/withResolvers/try, Set methods, Map/WeakMap
+  `getOrInsert*`, RegExp `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`,
+  inline modifiers and Symbol dispatch.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
-  `MemoryLimit` (approximate JS-heap limit).
+  `MemoryLimit` (approximate JS-heap limit), atomic cancel/pause in
+  `TJSEngine`, and `TJSEngineRunner` for a separate engine thread.
 - Host JSON helpers: `ParseJSON`, `StringifyJSON` (`UnicodeString`) and
   `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
 - Dynamic `import()`/`import.meta`, import attributes/JSON modules, and
@@ -64,25 +84,29 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   base64/hex `Uint8Array` methods, resizable/transferable buffers, plus
   fixed-length and growable `SharedArrayBuffer` and `Atomics` (including
   `Atomics.waitAsync`).
-- `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
+- `Proxy`/`Proxy.revocable` (full trap set and Test262 invariant matrix),
+  ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
   `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]`, and a
   host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
   and ArrayBuffer transfer).
 - Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
-- Not yet available: browser `Worker` global/`importScripts`, full CLDR/Intl
-  locales and immutable ArrayBuffer.
-  Unicode RegExp is
-  implemented in the
-  practical scope (UCD 15.1, no emoji string properties); R-1a uses an
-  iterative explicit-stack matcher with an undo log and memoization, so long
-  subjects and typical backref-free branching quantifiers (`(a)*`, `(?:ab)*`,
-  `(abc)+`, `(a|aa)*`, `b*b+`) avoid native-stack overflow and complete
-  without a spurious `RangeError`; the tagged Pike VM (R-1b) covers
-  backref-free/lookaround-free/non-Unicode patterns linearly, while NP-hard
-  backreference fragments remain protected by a catchable `RangeError`.
-  See `docs/ARCHITECTURE.md` §24.5/§24.10.1b. Large-stage backlog:
-  `docs/FUTURE_ES_FEATURES.md`.
+- Not implemented / not planned: browser `Worker` global/`importScripts`,
+  immutable `ArrayBuffer`, full CLDR/Intl (not planned: six built-in locales +
+  programmatic parameters/JSON/default locale), Stage 3 proposals (`Temporal`,
+  decorators, source phase imports, `Array.fromAsync`), full cross-realm/async
+  Test262 harness and full ES2026 conformance. Symbols are GC roots, so
+  weak-symbol collection semantics are simplified; very heavy backreference
+  RegExp patterns may raise a catchable `RangeError` under the step budget.
+  Unicode RegExp uses UCD 15.1 in the practical scope (no emoji string
+  properties); R-1a uses an iterative explicit-stack matcher with an undo log
+  and memoization, so long subjects and typical backref-free branching
+  quantifiers (`(a)*`, `(?:ab)*`, `(abc)+`, `(a|aa)*`, `b*b+`) avoid
+  native-stack overflow and complete without a spurious `RangeError`; the
+  tagged Pike VM (R-1b) covers backref-free/lookaround-free/non-Unicode
+  patterns linearly, while NP-hard backreference fragments remain protected by
+  a catchable `RangeError` (see `docs/ARCHITECTURE.md` §24.5/§24.10.1b).
+  Large-stage backlog: `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.
@@ -102,6 +126,8 @@ Run, Debug, Continue, Step Into/Over/Out, Stop and breakpoint toggling.
 `F5` runs, `F9` starts debugging, `F8`/`F7`/`Shift+F8` step, and
 `Ctrl+F8` toggles a breakpoint at the caret. Watch is shown only while the
 debugger is paused; see [`ui/README.md`](ui/README.md) for the detailed guide.
+The `TJSEngineRunner` host wrapper for running the engine on a separate thread
+is described in [`docs/USER_API_MANUAL.md`](docs/USER_API_MANUAL.md) §8.5.
 
 ## Requirements
 
@@ -207,6 +233,12 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 `tests/test262/report-es2015.json`, and explicitly excludes unsupported
 features instead of counting them as failures.
 
+Differential fuzzing against Node (skipped if `node` is absent):
+
+```sh
+python3 scripts/fuzz_compare.py --cases 200
+```
+
 ## Benchmarks
 
 Cross-engine ES5.1 suite:
@@ -281,6 +313,7 @@ SKIP_TESTS=1 ./scripts/package_release.sh
   bindings and current limits of lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.en.md` — comparison with Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.en.md` — profiling log and identified hotspots.
+- `docs/FUTURE_ES_FEATURES.md` — roadmap/backlog beyond the implemented subset.
 
 ## License
 

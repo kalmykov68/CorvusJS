@@ -61,7 +61,7 @@
   hashbang `#!` в первой строке, optional chaining `?.`/`?.[]`/`?.()`;
 - ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
   flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
-  hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
+  hasOwn/groupBy`, `Map.groupBy`, `String.at/trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
@@ -86,10 +86,16 @@
 - host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
   clone и transfer ArrayBuffer;
 - fixed-length и growable `SharedArrayBuffer` и `Atomics` (включая `waitAsync`);
-- `String.prototype.normalize` и практическое `Intl` (en-US/ru-RU/de-DE/fr-FR).
+- host-обёртка потока `TJSEngineRunner` (отдельный `TThread`, `Poll`/`OnEvent`,
+  `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`, модули/top-level await);
+- `String.prototype.normalize` и практическое `Intl`
+  (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; программные параметры локали, JSON,
+  `IntlDefaultLocale` и практические JS-опции).
 
-Пока **не реализованы**: браузерный `Worker` global/`importScripts`, полный
-CLDR/Intl и immutable ArrayBuffer. ES2015-модули (`import`/`export`)
+Пока **не реализованы**: браузерный `Worker` global/`importScripts` и
+immutable ArrayBuffer. Полный CLDR/Intl в план не входит (решение
+2026-12-22: достаточно встроенных локалей + программных параметров/JSON).
+ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
 (с комментариями и ожидаемыми результатами) — §12.
@@ -1143,12 +1149,17 @@ end;
 ## 7.5. Intl (практическое подмножество)
 
 Поддерживаются `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`. Текущее
-подмножество — `en-US`/`root` без полного CLDR. C4a зафиксировала следующий
-пакет: embedded Pascal-данные CLDR 44/Unicode 15.1 (ICU 74.2) для en-US/ru-RU/de-DE/
-fr-FR (≤ 4 MiB, fallback exact→language→en-US); его реализация — C4b.
+`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`. Встроенный набор
+данных — CLDR 44/Unicode 15.1 (ICU 74.2) для `en-US`, `ru-RU`, `de-DE`,
+`fr-FR`, `tr-TR`, `be-BY` (≤ 4 MiB, read-only Pascal-таблицы `jsintldata.pas`).
 `format`/`compare` — traced bound-функции, поэтому их можно сохранять в
 JS-переменной.
+
+Полный CLDR в план не входит: фиксированного набора достаточно, а параметры
+конкретной локали можно задать программно (`RegisterIntlLocale`), загрузить
+из JSON (`LoadIntlLocale`/`RegisterIntlLocaleJSON`) или выбрать локаль по
+умолчанию для экземпляра (`IntlDefaultLocale`). Это per-engine состояние,
+без глобального реестра и фоновых потоков.
 
 ```pascal
 var
@@ -1200,19 +1211,205 @@ begin
 end;
 ```
 
-- `NumberFormat` поддерживает decimal/percent/currency, grouping,
-  min/max fraction и integer digits, `formatToParts`/`resolvedOptions`.
-- `DateTimeFormat` поддерживает year/month/day/hour/minute/second,
-  `timeZone:"UTC"`/local и `hour12`.
-- `Collator` поддерживает `sensitivity` base/variant; `PluralRules` —
-  cardinal one/other.
-- Полный CLDR, дополнительные локали, полный набор опций и
-  `RelativeTimeFormat` остаются отдельным расширением.
+### 7.5.1. Встроенные локали и fallback
 
-### 7.5.1. Загрузка дополнительных Intl-локалей (C4b)
+| Локаль | Числа | Дата | Процент | Валюта |
+|---|---|---|---|---|
+| `en-US` | `1,234.5` | `M/D/YYYY` | `42%` | `$1,234.50` |
+| `ru-RU` | `1 234,5` (NBSP) | `DD.MM.YYYY` | `42 %` | `1 234,50 ₽` |
+| `de-DE` | `1.234,5` | `DD.MM.YYYY` | `42 %` | `1.234,50 €` |
+| `fr-FR` | `1 234,5` (NARROW NBSP) | `DD/MM/YYYY` | `42 %` | `1 234,50 €` |
+| `tr-TR` | `1.234,5` | `DD.MM.YYYY` | `%42` | `₺1.234,50` |
+| `be-BY` | `1 234,5` (NBSP) | `DD.MM.YYYY` | `42 %` | `1 234,50 Br` |
 
-Встроенный набор — en-US/ru-RU/de-DE/fr-FR. Хост может добавить локаль из
-UTF-8 JSON-файла в конкретный engine:
+Порядок разрешения локали: точное совпадение → язык (`tr-CY` → `tr-TR`,
+`be` → `be-BY`) →
+`IntlDefaultLocale` → `en-US`. `IntlDefaultLocale` по умолчанию равен
+`en-US`; изменение затрагивает только текущий `TJSEngine`. Неизвестная
+локаль при установке `IntlDefaultLocale` отклоняется `EInvalidOp`.
+`supportedLocalesOf` по-прежнему проверяет точное наличие локали в наборе
+движка.
+
+### 7.5.2. Программное задание параметров локали
+
+`TJSEngine.RegisterIntlLocale` принимает запись `TJSIntlLocaleParams` и
+добавляет/заменяет локаль в конкретном движке без JSON-файла. Начинайте с
+`DefaultIntlLocaleParams` (значения en-US): строковые поля, оставленные
+пустыми, берутся из en-US; булевы поля применяются как заданы, поэтому
+`Default(TJSIntlLocaleParams)` без инициализации даст `Hour12=False` и
+пустые разделители.
+
+| Поле | Назначение |
+|---|---|
+| `DecimalSeparator`, `GroupSeparator`, `PercentSign` | разделители и знак процента |
+| `PercentSpace`, `PercentBefore` | пробел перед процентом и позиция знака `%` |
+| `CurrencyAfter`, `CurrencySpace` | позиция символа валюты и пробел перед ним |
+| `DateOrder` | `'MDY'` или `'DMY'` |
+| `DateSeparator`, `DateTimeSeparator` | разделители даты и даты/времени |
+| `Hour12`, `HourCycle` | 12/24-часовой режим; `HourCycle` — `h11`/`h12`/`h23`/`h24`, пусто — из `Hour12` |
+| `AM`, `PM` | обозначения до/после полудня |
+| `NumberingSystem` | `latn`/`arab`/`arabext`/`deva`/`beng`/`thai`/`fullwide`; иначе `latn` |
+| `Calendar` | `gregory`/`iso8601`; форматирование всегда григорианское |
+| `CurrencyUSD/EUR/RUB/GBP/JPY/TRY/BYN` | символы семи поддерживаемых валют |
+
+```pascal
+function DefaultIntlLocaleParams: TJSIntlLocaleParams;
+procedure TJSEngine.RegisterIntlLocale(const ALocale: UnicodeString;
+  const AParams: TJSIntlLocaleParams);
+// Чтение/запись локальной локали по умолчанию для этого экземпляра.
+property TJSEngine.IntlDefaultLocale: UnicodeString;
+```
+
+```pascal
+var
+  E: TJSEngine;
+  P: TJSIntlLocaleParams;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // 1. Берём en-US значения за основу, чтобы задать только отличия.
+    P := DefaultIntlLocaleParams;
+
+    // 2. Итальянские разделители и позиция процента/валюты.
+    P.DecimalSeparator := ',';
+    P.GroupSeparator := '.';
+    P.PercentSign := '%';
+    P.PercentBefore := True;       // 42% → %42
+    P.PercentSpace := False;
+    P.CurrencyAfter := True;       // 1.234,50 EUR
+    P.CurrencySpace := True;
+    P.CurrencyEUR := 'EUR';
+
+    // 3. Дата DD.MM.YYYY и 24-часовое время.
+    P.DateOrder := 'DMY';
+    P.DateSeparator := '.';
+    P.DateTimeSeparator := ' ';
+    P.Hour12 := False;
+    P.HourCycle := 'h23';
+
+    // 4. Регистрируем локаль только в этом экземпляре движка.
+    E.RegisterIntlLocale('it-IT', P);
+
+    // 5. Делаем её локалью по умолчанию: вызовы без locale используют её.
+    E.IntlDefaultLocale := 'it-IT';
+    V := E.Evaluate('new Intl.NumberFormat().format(1234.5);',
+      'intl-programmatic-number.js');
+    // V.ToString = '1.234,5'
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat(undefined, {style:"percent"}).format(0.42);',
+      'intl-programmatic-percent.js');
+    // V.ToString = '%42'
+
+    V := E.Evaluate(
+      'new Intl.DateTimeFormat({timeZone:"UTC", year:"numeric",' +
+      ' month:"numeric", day:"numeric"}).' +
+      'format(new Date(Date.UTC(2020,0,2)));',
+      'intl-programmatic-date.js');
+    // V.ToString = '02.01.2020'
+
+    // 6. Встроенные tr-TR и be-BY можно выбрать без регистрации.
+    E.IntlDefaultLocale := 'tr';
+    // E.IntlDefaultLocale теперь 'tr-TR'
+    E.IntlDefaultLocale := 'be';
+    // E.IntlDefaultLocale теперь 'be-BY'
+
+    // 7. Неизвестную локаль нельзя назначить локалью по умолчанию.
+    try
+      E.IntlDefaultLocale := 'xx-YY';
+    except
+      on EInvalidOp do
+        ; // ожидаемая ошибка: локаль не зарегистрирована
+    end;
+  finally
+    E.Free;
+  end;
+end;
+```
+
+### 7.5.3. JS-опции Intl
+
+Опции передаются вторым аргументом конструктора (или единственным
+объектом, если локаль опущена) и отражаются в `resolvedOptions()`.
+Неподдерживаемые значения откатываются к безопасному значению по умолчанию.
+
+```js
+// NumberFormat: система счисления (цифры), стиль и позиция валюты,
+// знак и группировка. numberingSystem меняет только цифры, разделители
+// остаются от локали.
+var nf = new Intl.NumberFormat('en-US', {numberingSystem: 'arab'});
+print(nf.format(1234.5)); // ١,٢٣٤.٥
+print(JSON.stringify(nf.formatToParts(12.5)));
+// [{"type":"integer","value":"١٢"},{"type":"decimal","value":"."},
+//  {"type":"integer","value":"٥"}]
+
+// currencyDisplay: symbol (по умолчанию), code, narrowSymbol.
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'code'
+}).format(1234.5)); // USD 1,234.50
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol'
+}).format(1234.5)); // $1,234.50
+
+// signDisplay: auto, always, never, exceptZero.
+print(new Intl.NumberFormat('en-US', {signDisplay: 'always'}).format(12.5));
+// +12.5
+print(new Intl.NumberFormat('en-US', {signDisplay: 'never'}).format(-12.5));
+// 12.5
+print(new Intl.NumberFormat('en-US', {signDisplay: 'exceptZero'}).format(0));
+// 0
+
+// DateTimeFormat: timeZone (UTC без учёта регистра или локальный),
+// calendar (gregory/iso8601), hour12 и hourCycle (h11/h12/h23/h24).
+var d0 = new Date(Date.UTC(2020, 0, 2, 0, 4, 5));
+var d3 = new Date(Date.UTC(2020, 0, 2, 3, 4, 5));
+function dt(d, hc) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC', hour: 'numeric', minute: 'numeric', hourCycle: hc
+  }).format(d);
+}
+print(dt(d0, 'h11'), dt(d3, 'h11')); // 0:04 AM 3:04 AM
+print(dt(d0, 'h12'), dt(d3, 'h12')); // 12:04 AM 3:04 AM
+print(dt(d0, 'h23'), dt(d3, 'h23')); // 00:04 03:04
+print(dt(d0, 'h24'), dt(d3, 'h24')); // 24:04 03:04
+print(new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC', hour: 'numeric', minute: 'numeric',
+  hourCycle: 'h23', hour12: true
+}).format(d3)); // 3:04 AM — hour12 имеет приоритет
+
+// Collator: numeric включает естественный порядок чисел,
+// sensitivity — base/accent/variant, caseFirst — false/upper/lower.
+var col = new Intl.Collator('en-US', {numeric: true});
+print(col.compare('a2', 'a10') < 0); // true
+print(new Intl.Collator('en-US', {caseFirst: 'lower'}).compare('a', 'A') < 0);
+// true
+print(JSON.stringify(new Intl.Collator('en-US', {
+  usage: 'search', numeric: true, caseFirst: 'upper', collation: 'default'
+}).resolvedOptions()));
+
+// PluralRules: type cardinal/ordinal и min/max digits сохраняются
+// в resolvedOptions(); правила категорий — для встроенных локалей,
+// для загруженных без правил используется en-US cardinal.
+print(JSON.stringify(new Intl.PluralRules('en-US', {
+  type: 'ordinal', minimumIntegerDigits: 2,
+  minimumFractionDigits: 1, maximumFractionDigits: 2
+}).resolvedOptions()));
+```
+
+Ограничения опций: `numberingSystem` поддерживает только перечисленные
+системы цифр; `currencyDisplay:"name"` не реализован (используйте
+`symbol`/`code`); `calendar` влияет на `resolvedOptions`, но форматирование
+даты всегда григорианское; `timeZone` поддерживает `UTC` и локальное время
+(базы IANA timezone нет); `collation` сохраняется в `resolvedOptions`, но
+сортировка использует встроенное сравнение; `RelativeTimeFormat` и полный
+набор locale-опций не входят в подмножество.
+
+### 7.5.4. Загрузка дополнительных Intl-локалей из JSON
+
+Встроенный набор — `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`. Для загрузки
+внешней локали из UTF-8 JSON-файла в конкретный engine (удобно для
+локализации из ресурсов/конфигурации; программный аналог — `RegisterIntlLocale`):
 
 ```pascal
 E.LoadIntlLocale('locales/it-IT.json');
@@ -1222,26 +1419,33 @@ E.RegisterIntlLocaleJSON(JsonText);
 
 Загруженная локаль сразу видна в `Intl.*`, `supportedLocalesOf` и
 `resolvedOptions().locale` этого engine и не влияет на другие экземпляры.
+Локаль по умолчанию задаётся отдельно: `E.IntlDefaultLocale := 'it-IT'`.
 
 ```json
 {
   "locale": "it-IT",
+  "numberingSystem": "latn",
+  "calendar": "gregory",
   "number": {
     "decimal": ",", "group": ".", "percent": "%",
-    "percentSpace": true, "currencyAfter": true, "currencySpace": true
+    "percentSpace": false, "percentBefore": true,
+    "currencyAfter": true, "currencySpace": true
   },
   "date": {
     "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
-    "hour12": false, "am": "AM", "pm": "PM"
+    "hour12": false, "hourCycle": "h23", "am": "AM", "pm": "PM"
   },
   "currencies": { "EUR": "€", "USD": "$" }
 }
 ```
 
 - `number`/`date`/`currencies` необязательны; отсутствующие поля берутся из
-  en-US.
-- Поддерживаемые `currencies` в JSON: USD/EUR/RUB/GBP/JPY; для остальных
+  en-US. Для булевых полей отсутствие означает en-US default; чтобы получить
+  `percentBefore`/`hour12:false`, задайте поле явно.
+- Поддерживаемые `currencies` в JSON: USD/EUR/RUB/GBP/JPY/TRY/BYN; для остальных
   используется код.
+- `numberingSystem` и `calendar` — необязательные поля верхнего уровня;
+  допустимые значения те же, что у JS-опций и `TJSIntlLocaleParams`.
 - PluralRules для загруженной локали без встроенных правил использует
   en-US cardinal; Collator — root/en fallback.
 - Файлы читает host по явному пути; автоматического сканирования каталогов,
@@ -1473,7 +1677,9 @@ procedure ResetCancel;
   а исполняющий поток получит исключение на ближайшем safe point. После
   отмены вызовите `ResetCancel` перед следующим запуском.
 - Бюджет — не замена event loop: долгий скрипт всё равно занимает поток, пока
-  не сработает лимит. Для UI рекомендуется worker-поток или малый TimeLimitMs.
+  не сработает лимит. Для UI рекомендуется отдельный поток или малый
+  TimeLimitMs; `TJSEngineRunner` (§8.5) инкапсулирует запуск в отдельном
+  потоке вместе с `Cancel`/`Pause`.
 - `ProcessDeferred` проверяет бюджет для каждого callback и не оставляет
   очередь в некорректном состоянии при отмене.
 
@@ -2815,6 +3021,113 @@ FinalizationRegistry, Promise и Proxy дают `DataCloneError`.
 worker-ов и отдельного сетевого/fetch API; файловый I/O внутри worker-а
 синхронный; worker event loop не заменяет host event loop.
 
+## 8.5. Запуск движка в отдельном потоке: `TJSEngineRunner`
+
+`TJSEngine` остаётся синхронным классом без собственных потоков: простой
+запуск в основном потоке не меняется. Для GUI-хостов `TJSEngineRunner`
+(`src/jsenginerunner.pas`, ARCH §15.83) владеет приватным `TJSEngine` на
+отдельном `TThread` и сериализует все обращения к нему через inbox/outbox по
+образцу `TJSWorker`. `TJSValue` **не пересекает границу потока**.
+
+```pascal
+type
+  TJSRunnerResultKind = (rrText, rrClone, rrBoth);
+  TJSRunnerStatus = (jrsCreated, jrsStarting, jrsRunning, jrsStopped, jrsFailed);
+  TJSRunnerEventKind = (jrekReady, jrekResult, jrekError, jrekPause,
+    jrekDebugResult, jrekOutput, jrekBreakpoint);
+  TJSRunnerDebugCommandKind = (jrdcContinue, jrdcStepInto, jrdcStepOver,
+    jrdcStepOut, jrdcRunToLine, jrdcSetBreakpoint, jrdcSetBreakpointEx,
+    jrdcSetFunctionBreakpoint, jrdcClearBreakpoint,
+    jrdcSetBreakpointEnabled, jrdcClearAllBreakpoints, jrdcDebugEvaluate,
+    jrdcSetVariable);
+
+  TJSEngineRunner = class
+    constructor Create;
+    destructor Destroy; override;
+    procedure Start(AOwnerThread: TThread = nil);
+    procedure Shutdown;
+    function PostEvaluate(const ASource, ASourceName: UnicodeString;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostExecuteFile(const AFileName: UTF8String;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostEvaluateModule(const ASource, ASpecifier: UnicodeString;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostDebugEvaluate(const AExpr: UnicodeString; AFrame: Integer;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    procedure PostDebugCommand(ACommand: TJSRunnerDebugCommand);
+    procedure Cancel;
+    procedure Pause;
+    function Poll(AMaxEvents: Integer = 0): Integer;
+    property Status: TJSRunnerStatus read ...;
+    property LastError: UnicodeString read ...;
+    property OnEvent: TJSRunnerEventEvent read ... write ...;
+    property OnOutput: TJSRunnerOutputEvent read ... write ...;
+    property OnModuleResolve/OnModuleLoad/OnModuleImportMeta ...;
+    property DebugEnabled: Boolean read ... write ...; // только до Start
+    property StepLimit/TimeLimitMs/MemoryLimit/RegExpStackLimit/
+      RegExpStepLimit/GCThreshold/AutoGC ...;         // до Start
+  end;
+```
+
+- **Запуск и завершение.** `Start` вызывается один раз; `Shutdown`
+  потокобезопасно отменяет выполнение, разблокирует паузу/debug-команды и
+  ждёт завершения потока. `PostEvaluate`, `PostExecuteFile`,
+  `PostEvaluateModule`, `PostDebugEvaluate` и `PostDebugCommand` допустимы
+  только в состояниях `jrsStarting`/`jrsRunning`. `Start(AOwnerThread)`
+  задаёт поток для `TThread.Queue`; при `nil` используется главный поток
+  (FPC 3.2.2).
+- **Уведомления.** `Poll` забирает готовые события на потоке владельца и
+  синхронно вызывает `OnEvent`/`OnOutput`; при назначенном `OnEvent` события
+  также доставляются через `TThread.Queue`. Outbox один, поэтому событие
+  доставляется ровно один раз — либо через `Poll`, либо через очередь.
+  `OnOutput` получает текст `print`; без него output приходит в `OnEvent`.
+  Модульные callbacks `OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta`
+  вызываются в потоке движка.
+- **События.** `TJSRunnerEvent` содержит `Kind`, `CommandId`, `Tag`,
+  `ResultKind`, `Text`, `Json`, `Clone`, `ErrorKind`, `ErrorLine`,
+  `ErrorColumn`, `PauseReason`, `SourceName/Line/Column`, `Frames`,
+  `BreakpointId`, `OutputText`. `Frames` — снимок кадров с `ThisText` и
+  `Locals` (`Name`, `State`, `Text`) без `TJSValue`. Для `rrText` заполняются
+  `Text` (`ToString`) и `Json` (`StringifyJSON`); для `rrClone`/`rrBoth` —
+  `Clone` (`TJSStructuredClone`), который хост забирает через `TakeClone` или
+  материализует в своём engine вызовом `Instantiate(AHeap)` не более одного
+  раза. `ErrorKind`: `Throw`, `SyntaxError`, `CompileError`,
+  `BudgetExceeded`, `Cancelled`, `MemoryLimit`, `CloneError`, `DeferredError`,
+  `ThreadError`, `Exception`.
+- **Остановка и пауза.** `Cancel` потокобезопасно выставляет atomic-флаг;
+  VM бросает `EJSBudgetExceeded` на ближайшем safe point, после команды
+  обёртка вызывает `ResetCancel`. `Pause` требует `DebugEnabled=True`
+  (задаётся до `Start`); пауза публикует `jrekPause` со snapshot и ждёт
+  `PostDebugCommand` (`Continue`, шаги, `RunToLine`, breakpoint-ы,
+  `DebugEvaluate`, `SetVariable`), не блокируя UI.
+- **Модули.** `PostEvaluateModule` запускает `EvaluateModule`, навешивает
+  `then`-callbacks на Promise модуля и крутит `ProcessDeferred` до settle,
+  включая top-level await; namespace-результат приходит как обычный
+  `jrekResult`.
+- **Потоки и `TJSValue`.** Все вызовы `Evaluate`, `ProcessDeferred`,
+  `Debug*`, `Protect`, `CollectGarbage` выполняются только внутри потока
+  обёртки; `ProcessDeferred` и таймеры крутятся там же, хост не обязан их
+  прокручивать. `StepLimit`/`TimeLimitMs`/`MemoryLimit`/`RegExpStackLimit`/
+  `RegExpStepLimit`/`GCThreshold`/`AutoGC` применяются при создании движка.
+- **Ограничения.** Нет синхронного `Evaluate` на обёртке, DAP, source maps и
+  совмещения с `TJSWorker`; остановка только на safe points VM, не внутри
+  долгих нативных вызовов. Проверка — `tests/threaded_runner_test.lpr`.
+
+Пример:
+
+```pascal
+Runner := TJSEngineRunner.Create;
+try
+  Runner.DebugEnabled := True;
+  Runner.OnEvent := @HandleRunnerEvent;
+  Runner.Start;
+  Runner.PostEvaluate('1 + 2', 'sample.js', rrBoth, 42);
+  // В GUI: CheckSynchronize в главном потоке или Runner.Poll в цикле хоста.
+finally
+  Runner.Free;
+end;
+```
+
 ## 9. Отладчик (M14/M57)
 
 Готовый пример встраивания с редактором, breakpoint-ами, шагами, Call Stack,
@@ -3136,7 +3449,8 @@ symlink-проверка не реализована. Глобальных `requ
   `Object.getOwnPropertyNames` могут их показать. Это диагностическая деталь,
   не API и не средство безопасности.
 - Отладчик не является remote-сервером: `OnDebugPause` синхронный и
-  однопоточный. Для UI/сетевого протокола нужен собственный слой.
+  однопоточный. `TJSEngineRunner` (§8.5) выносит движок в отдельный поток;
+  для сетевого протокола нужен собственный host-адаптер (DAP не реализован).
 - FS async-формы не создают фоновых потоков: callback-и выполняются только
   через `ProcessDeferred` в event loop хоста.
 - Локальные bindings оптимизированы (`NameId` + sorted-index, единый lookup,
@@ -3176,8 +3490,9 @@ symlink-проверка не реализована. Глобальных `requ
   catchable `RangeError: regular expression too complex` вместо stack
   overflow. Полная explicit-stack переработка для 10^6 code units и тяжёлых
   generated property-тестов Test262 — отдельный spike (§24.5).
-- Браузерный `Worker` global/`importScripts`
-  и полный CLDR/Intl остаются вне текущего подмножества.
+- Браузерный `Worker` global/`importScripts` остаётся вне подмножества;
+  полный CLDR/Intl в план не входит (используйте встроенные локали,
+  `RegisterIntlLocale`/JSON и `IntlDefaultLocale`).
 
 ## 12. Подробные примеры реализованных возможностей JavaScript
 

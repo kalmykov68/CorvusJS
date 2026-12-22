@@ -1,3 +1,5 @@
+**Последнее обновление:** 2026-12-22
+
 > Русская версия. English version: [README.md](README.md).
 
 Обсуждение на форуме: https://forum.lazarus.freepascal.org/index.php/topic,75382.0.html
@@ -10,50 +12,67 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 
 ## Состояние
 
-- ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2026 supported-subset Test262: **6707/6707 файлов,
-  13237/13237 запусков** (включая typed arrays/base64/resizable, Proxy,
-  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management;
-  fixed-length и growable `SharedArrayBuffer`/`Atomics`,
-  `String.prototype.normalize`, практическое `Intl`
-  (en-US/ru-RU/de-DE/fr-FR);
-  неподдерживаемые полный CLDR/Intl и immutable buffers исключены и
-  перечислены в `docs/ARCHITECTURE.md` §22.2).
-- Сборка и `tests/run_tests.sh` зелёные.
+- База — **ECMA-262 5.1** полностью; ES5.1-срез Test262:
+  **8087/8087 файлов, 15269/15269 запусков**.
+- ES2015–ES2026 — **практическое поддерживаемое подмножество**, а не заявление
+  о полном конформансе каждого выпуска. Курируемый Test262-срез:
+  **6707/6707 файлов, 13237/13237 запусков** (typed arrays/base64/resizable,
+  инварианты Proxy, `WeakRef`/`FinalizationRegistry`, Set methods, explicit
+  resource management, fixed-length и growable `SharedArrayBuffer`/`Atomics`,
+  `String.prototype.normalize`, практическое `Intl` для
+  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY` + программные параметры/JSON/
+  default locale и практические JS-опции; immutable buffers и полный
+  CLDR/Intl исключены/вне плана и перечислены в `docs/ARCHITECTURE.md` §22.2).
+- Сборка, `tests/run_tests.sh` и differential-фаззинг против Node зелёные;
+  команда фаззера — в разделе **Проверка**.
+- Последние добавления (2026-12-22): `TJSEngineRunner` (потоковая host-обёртка
+  с `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/модули);
+  `scripts/fuzz_compare.py` и `tests/cases/differential_regressions.js`;
+  локали Intl `tr-TR` и `be-BY`, `RegisterIntlLocale`/`IntlDefaultLocale` и
+  JS-опции (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`,
+  `currencyDisplay`, `signDisplay`, `numeric`, `caseFirst`, `usage`);
+  `String.prototype.at`, отрицательные границы `Array.prototype.slice` и
+  исправления `split` для RegExp.
 - ES2015–ES2026-подмножество: `let/const`, классы (`extends/super`, поля,
   private `#names`, static blocks), стрелочные функции, spread, destructuring,
   default/rest-параметры, объектные литералы с вычисляемыми ключами и
   accessor-ами, `Symbol`/well-known символы (включая `isConcatSpreadable`/
-  `unscopables`, wrapper-объекты и `description`), итераторы со стандартными прототипами и `for...of`,
-  генераторы (`function*`, `yield`/`yield*`, `next/return/throw`, generator
-  methods и интринсики), `async`/`await` (async functions/arrows/methods,
-  интеграция с Promise и порядок микрозадач), async iteration
-  (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync wrapper),
-  async generators (`async function*`, async `yield`/`yield*`), ES2015-модули
-  (`import`/`export`, live bindings, loader callbacks, top-level await с
-  Promise<namespace>), template literals, `Map`/`Set`/`WeakMap`/`WeakSet`,
-  `WeakRef`/`FinalizationRegistry`, `Promise`/
-  `queueMicrotask` (capabilities, `all/race`, species-aware `then`,
+  `unscopables`, wrapper-объекты и `description`), итераторы со стандартными
+  прототипами и `for...of`, генераторы (`function*`, `yield`/`yield*`,
+  `next/return/throw`, generator methods и интринсики), `async`/`await`
+  (async functions/arrows/methods, интеграция с Promise и порядок микрозадач),
+  async iteration (`for await...of`, `Symbol.asyncIterator`, Async-from-Sync
+  wrapper), async generators (`async function*`, async `yield`/`yield*`),
+  ES2015-модули (`import`/`export`, live bindings, loader callbacks,
+  top-level await с Promise<namespace>), template literals,
+  `Map`/`Set`/`WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`,
+  `Promise`/`queueMicrotask` (capabilities, `all/race`, species-aware `then`,
   unhandled-rejection диагностика, async iterator helpers, `using`/`await using`,
   `SuppressedError`, proper tail calls в strict mode), `Reflect`,
   `0b/0o`, `**`, RegExp `y` и многие ES2015–ES2017 statics/методы.
-- Дополнительно ES2019–ES2021 syntax: optional chaining `?.`, `??`,
+- Дополнительно ES2019–ES2026 syntax: optional chaining `?.`, `??`,
   логические присваивания `||=`/`&&=`/`??=`, numeric separators,
-  `catch {}` и hashbang.
+  `catch {}`, hashbang, top-level await, inline modifiers RegExp,
+  `using`/`await using`.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) и практическое подмножество
   `Intl` (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
-  en-US/ru-RU/de-DE/fr-FR; Collator root/en fallback). Дополнительные локали
-  можно загрузить per-engine из UTF-8 JSON (`TJSEngine.LoadIntlLocale`).
+  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; Collator root/en fallback).
+  Параметры локали задаются программно (`RegisterIntlLocale`), загружаются
+  per-engine из UTF-8 JSON (`TJSEngine.LoadIntlLocale`) или выбираются локалью
+  по умолчанию (`IntlDefaultLocale`); поддержаны практические JS-опции
+  (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`,
+  `signDisplay`).
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
-  String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`, `RegExp.escape`,
-  `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
-  finally/allSettled/any/withResolvers/try, Set methods, RegExp
-  `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`, inline modifiers
-  и Symbol dispatch.
+  String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
+  `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`,
+  `RegExp.escape`, `Error.cause/isError`, `AggregateError`,
+  Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
+  Set methods, Map/WeakMap `getOrInsert*`, RegExp `s`/named groups/lookbehind/
+  `d`, `u`/`v`, `\p{...}`, inline modifiers и Symbol dispatch.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
-  `MemoryLimit` (приблизительный лимит JS-heap).
+  `MemoryLimit` (приблизительный лимит JS-heap), atomic cancel/pause в
+  `TJSEngine`, а также `TJSEngineRunner` для отдельного потока движка.
 - JSON helpers для хоста: `ParseJSON`, `StringifyJSON` (`UnicodeString`) и
   `StringifyJSONValue` (`TJSValue`) с `toJSON`, проверкой циклов и `LastError`.
 - Dynamic `import()`/`import.meta`, import attributes/JSON-модули и
@@ -64,22 +83,29 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   base64/hex-методы `Uint8Array`, resizable/transferable buffers, а также
   fixed-length и growable `SharedArrayBuffer` и `Atomics` (включая
   `Atomics.waitAsync`).
-- `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
+- `Proxy`/`Proxy.revocable` (полный набор ловушек и invariant-матрица Test262),
+  ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
   `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]` и
   host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
   и transfer ArrayBuffer).
 - Host API объектов: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` и `HasLiveWrapperForObject` (безопасный O(N)-запрос живого wrapper-а).
-- Пока нет браузерного `Worker` global/`importScripts`, полного CLDR/Intl и
-  immutable ArrayBuffer. Unicode RegExp
-  реализован в практическом объёме (UCD 15.1, без emoji string properties).
-  R-1a: итеративный explicit-stack-матчер с undo-log и мемоизацией, поэтому
-  длинные subject и типовые backref-free ветвления (`(a)*`, `(?:ab)*`,
-  `(abc)+`, `(a|aa)*`, `b*b+`) не переполняют нативный стек и завершаются без
-  ложного `RangeError`; tagged Pike VM (R-1b) линейно обрабатывает
-  backref-free/lookaround-free/non-Unicode паттерны, а NP-трудные
-  backref-фрагменты по-прежнему защищены перехватываемым `RangeError`.
-  См. `docs/ARCHITECTURE.md` §24.5/§24.10.1b. Backlog — `docs/FUTURE_ES_FEATURES.md`.
+- Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
+  immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
+  локалей + программные параметры/JSON/default locale), Stage 3 (`Temporal`,
+  decorators, source phase imports, `Array.fromAsync`), полный cross-realm/
+  async harness Test262 и полный конформанс ES2026. Символы являются GC-корнями,
+  поэтому сборка weak-symbol упрощена; очень тяжёлые backreference-паттерны
+  RegExp могут дать перехватываемый `RangeError` по бюджету шагов.
+  Unicode RegExp реализован в практическом объёме UCD 15.1 (без emoji string
+  properties); R-1a — итеративный explicit-stack-матчер с undo-log и
+  мемоизацией, поэтому длинные subject и типовые backref-free ветвления
+  (`(a)*`, `(?:ab)*`, `(abc)+`, `(a|aa)*`, `b*b+`) не переполняют нативный
+  стек и завершаются без ложного `RangeError`; tagged Pike VM (R-1b) линейно
+  обрабатывает backref-free/lookaround-free/non-Unicode паттерны, а NP-трудные
+  backref-фрагменты по-прежнему защищены перехватываемым `RangeError`
+  (см. `docs/ARCHITECTURE.md` §24.5/§24.10.1b). Backlog —
+  `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
 `docs/USER_API_MANUAL.md`.
@@ -98,7 +124,9 @@ Output/Call Stack/Locals/Watch и кнопки/меню Run, Debug, Continue,
 Step Into/Over/Out, Stop и переключения breakpoint-а. `F5` — запуск,
 `F9` — отладка, `F8`/`F7`/`Shift+F8` — шаги, `Ctrl+F8` — breakpoint
 в текущей строке. Watch виден только на паузе отладчика. Подробная
-инструкция: [`ui/README.md`](ui/README.md).
+инструкция: [`ui/README.md`](ui/README.md). Host-обёртка `TJSEngineRunner`
+для запуска движка в отдельном потоке описана в
+[`docs/USER_API_MANUAL.md`](docs/USER_API_MANUAL.md) §8.5.
 
 ## Требования
 
@@ -205,6 +233,12 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 `tests/test262/report-es2015.json` и явно исключает неподдерживаемые
 возможности, не считая их ошибками.
 
+Differential-фаззинг против Node (пропускается при отсутствии `node`):
+
+```sh
+python3 scripts/fuzz_compare.py --cases 200
+```
+
 ## Бенчмарки
 
 Кросс-движковый ES5.1-набор:
@@ -279,6 +313,7 @@ SKIP_TESTS=1 ./scripts/package_release.sh
   bindings и актуальные ограничения lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.md` — журнал профилирования и найденные hotspots.
+- `docs/FUTURE_ES_FEATURES.md` — план/backlog за пределами реализованного подмножества.
 
 ## Лицензия
 

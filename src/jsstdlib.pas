@@ -57,7 +57,7 @@ type
     soToLocaleUpperCase, soToLocaleLowerCase, soIncludes, soStartsWith,
     soEndsWith, soRepeat, soCodePointAt, soPadStart, soPadEnd,
     soTrimStart, soTrimEnd, soIsWellFormed, soToWellFormed, soReplaceAll,
-    soMatchAll, soNormalize);
+    soMatchAll, soNormalize, soAt);
 
   TNumberOp = (noToString, noValueOf, noToFixed, noToExponential,
     noToPrecision, noToLocaleString);
@@ -1750,6 +1750,8 @@ begin
     Pointer(PtrInt(Ord(soMatchAll))));
   DefineNative(StrProto, 'normalize', @StringCallback, 0,
     Pointer(PtrInt(Ord(soNormalize))));
+  DefineNative(StrProto, 'at', @StringCallback, 1,
+    Pointer(PtrInt(Ord(soAt))));
   StrCtor := NewConstructor('String', @StringConstructor, StrProto, 1);
   StrCtor.DefineDataProperty('fromCharCode',
     FHeap.NewNativeFunction('fromCharCode', 1, @StringFromCharCode, nil),
@@ -2798,6 +2800,17 @@ begin
         else
           Result := FHeap.NewString(Copy(S, I + 1, 1));
       end;
+    soAt:
+      begin
+        I := ToIntInRange(ArgAt(AArgs, 0, FHeap.Undefined),
+          -Int64(Length(S)) - 1, Int64(Length(S)) + 1);
+        if I < 0 then
+          I := I + Length(S);
+        if (I < 0) or (I >= Length(S)) then
+          Result := FHeap.Undefined
+        else
+          Result := FHeap.NewString(Copy(S, I + 1, 1));
+      end;
     soCharCodeAt:
       begin
         I := ToIntInRange(ArgAt(AArgs, 0, FHeap.Undefined),
@@ -3005,37 +3018,53 @@ begin
           end
           else
             Limit := 4294967295;
+          if Limit = 0 then
+            Exit(Arr);
+          // ES: пустая строка при совпадении разделителя даёт [], иначе [""];
+          // захваты при этом не добавляются.
+          // EN: An empty subject with a matching separator yields [], otherwise [""];
+          // EN: capture groups are not appended in this case.
+          if Length(S) = 0 then
+          begin
+            if R.ExecAt(S, 0, MS, ME) then
+              Exit(Arr);
+            AddArrayResult(Arr, 0, FHeap.NewString(''));
+            Exit(Arr);
+          end;
           Count := 0;
           StartPos := 0;
           LastEnd := 0;
           LastEmpty := False;
-          while (Count < Limit) and R.ExecAt(S, StartPos, MS, ME) do
+          while (Count < Limit) and (StartPos < Length(S)) and
+            R.ExecAt(S, StartPos, MS, ME) do
           begin
             // Пустое совпадение в текущей позиции не создаёт пустой префикс;
-            // пустой regexp должен резать строку посимвольно.
+            // пустой regexp должен резать строку посимвольно. Захваты
+            // добавляются только вместе с реально созданным сегментом.
             // EN: Empty match at current position does not create empty prefix;
-            // EN: empty regexp must split string character by character.
+            // EN: empty regexp must split string character by character. Captures
+            // EN: are appended only together with an emitted segment.
             if (ME <> MS) or (MS > LastEnd) then
             begin
               AddArrayResult(Arr, Count, FHeap.NewString(Copy(S, LastEnd + 1,
                 MS - LastEnd)));
               Inc(Count);
-            end;
-            for I := 1 to R.GroupCount do
-            begin
-              if Count >= Limit then Break;
-              GS := R.GroupStart(I);
-              GE := R.GroupEnd(I);
-              if GS < 0 then
-                AddArrayResult(Arr, Count, FHeap.Undefined)
-              else
-                AddArrayResult(Arr, Count, FHeap.NewString(Copy(S, GS + 1, GE - GS)));
-              Inc(Count);
+              for I := 1 to R.GroupCount do
+              begin
+                if Count >= Limit then Break;
+                GS := R.GroupStart(I);
+                GE := R.GroupEnd(I);
+                if GS < 0 then
+                  AddArrayResult(Arr, Count, FHeap.Undefined)
+                else
+                  AddArrayResult(Arr, Count, FHeap.NewString(Copy(S, GS + 1,
+                    GE - GS)));
+                Inc(Count);
+              end;
             end;
             LastEnd := ME;
             LastEmpty := ME = MS;
             if ME = MS then StartPos := ME + 1 else StartPos := ME;
-            if StartPos > Length(S) then Break;
           end;
           if (Count < Limit) and
             not (LastEmpty and (LastEnd >= Length(S))) then
@@ -7602,7 +7631,10 @@ begin
         if EndPos < 0 then EndPos := 0;
         if StartPos > Len then StartPos := Len;
         if EndPos > Len then EndPos := Len;
-        OutObj := Self.ArraySpeciesCreate(Obj, EndPos - StartPos);
+        NewLen := EndPos - StartPos;
+        if NewLen < 0 then
+          NewLen := 0;
+        OutObj := Self.ArraySpeciesCreate(Obj, NewLen);
         OutCount := 0;
         for I := StartPos to EndPos - 1 do
           if Obj.HasProperty(IntToStr(I)) then
@@ -7610,7 +7642,7 @@ begin
             Self.AddArrayLikeResult(OutObj, I - StartPos, Obj.Get(IntToStr(I)));
             Inc(OutCount);
           end;
-        OutObj.Put('length', FHeap.NewNumber(EndPos - StartPos), True);
+        OutObj.Put('length', FHeap.NewNumber(NewLen), True);
         Result := OutObj;
       end;
     aoForEach, aoMap, aoFilter, aoEvery, aoSome:

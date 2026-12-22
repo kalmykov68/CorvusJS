@@ -39,3 +39,5 @@ publish_release.sh
 /tests/test262/report.json
 /tests/test262/report-es5.json
 /tests/test262/report-es2015.json
+/docs/FORUM_POST_EN.bbcode
+/docs/FORUM_POST_RU.bbcode

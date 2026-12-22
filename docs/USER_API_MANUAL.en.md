@@ -60,7 +60,7 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   first line, optional chaining `?.`/`?.[]`/`?.()`;
 - ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
   flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
-  hasOwn/groupBy`, `Map.groupBy`, `String.trimStart/trimEnd/replaceAll/
+  hasOwn/groupBy`, `Map.groupBy`, `String.at/trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, `Error.cause/isError`, `AggregateError`, `Math.f16round/
   sumPrecise`, `Promise.finally/allSettled/any/withResolvers/try`, Set methods,
@@ -84,11 +84,16 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
 - host-driven worker runtime: `TJSWorker`/`TJSWorkerManager`, structured
   clone, and ArrayBuffer transfer;
 - fixed-length and growable `SharedArrayBuffer` and `Atomics` (including `waitAsync`);
-- `String.prototype.normalize` and practical `Intl` (en-US/ru-RU/de-DE/fr-FR).
+- host thread wrapper `TJSEngineRunner` (separate `TThread`, `Poll`/`OnEvent`,
+  `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`, modules/top-level await);
+- `String.prototype.normalize` and practical `Intl`
+  (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; programmatic locale parameters, JSON,
+  `IntlDefaultLocale`, and practical JS options).
 
 The following are **not yet implemented**: browser `Worker`
-global/`importScripts`, full CLDR/Intl, and
-immutable ArrayBuffer. ES2015 modules
+global/`importScripts` and immutable ArrayBuffer. Full CLDR/Intl is not on
+the plan (decision 2026-12-22: the built-in locales plus programmatic
+parameters/JSON are sufficient). ES2015 modules
 (`import`/`export`) and top-level await are implemented; the backlog for large
 stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
 group (with comments and expected results) are in §12.
@@ -1144,11 +1149,19 @@ end;
 ## 7.5. Intl (practical subset)
 
 Supported: `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-`Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`. C4b implemented
-embedded Pascal CLDR 44/Unicode 15.1 (ICU 74.2) data for en-US/ru-RU/
-de-DE/fr-FR (≤ 4 MiB, fallback exact→language→en-US); non-English Collator uses
-root/en fallback. `format`/`compare` are traced bound functions, so they can be
-stored in a JS variable.
+`Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`. Built-in data
+is the CLDR 44/Unicode 15.1 (ICU 74.2) subset for `en-US`, `ru-RU`, `de-DE`,
+`fr-FR`, `tr-TR`, and `be-BY` (≤ 4 MiB, read-only Pascal tables in
+`jsintldata.pas`).
+`format`/`compare` are traced bound functions, so they can be stored in a JS
+variable.
+
+Full CLDR is not on the plan: the fixed set is sufficient, while parameters
+for a specific locale can be supplied programmatically
+(`RegisterIntlLocale`), loaded from JSON
+(`LoadIntlLocale`/`RegisterIntlLocaleJSON`), or selected as the per-engine
+default (`IntlDefaultLocale`). This state is per-engine, with no global
+registry and no background threads.
 
 ```pascal
 var
@@ -1200,19 +1213,204 @@ begin
 end;
 ```
 
-- `NumberFormat` supports decimal/percent/currency, grouping, min/max fraction
-  and integer digits, `formatToParts`/`resolvedOptions`.
-- `DateTimeFormat` supports year/month/day/hour/minute/second,
-  `timeZone:"UTC"`/local, and `hour12`.
-- `Collator` supports base/variant sensitivity; `PluralRules` supports
-  cardinal one/other.
-- Full CLDR, extra locales, the full option set, and `RelativeTimeFormat`
-  remain a separate extension.
+### 7.5.1. Built-in locales and fallback
 
-### 7.5.1. Loading additional Intl locales (C4b)
+| Locale | Numbers | Date | Percent | Currency |
+|---|---|---|---|---|
+| `en-US` | `1,234.5` | `M/D/YYYY` | `42%` | `$1,234.50` |
+| `ru-RU` | `1 234,5` (NBSP) | `DD.MM.YYYY` | `42 %` | `1 234,50 ₽` |
+| `de-DE` | `1.234,5` | `DD.MM.YYYY` | `42 %` | `1.234,50 €` |
+| `fr-FR` | `1 234,5` (NARROW NBSP) | `DD/MM/YYYY` | `42 %` | `1 234,50 €` |
+| `tr-TR` | `1.234,5` | `DD.MM.YYYY` | `%42` | `₺1.234,50` |
+| `be-BY` | `1 234,5` (NBSP) | `DD.MM.YYYY` | `42 %` | `1 234,50 Br` |
 
-The built-in set is en-US/ru-RU/de-DE/fr-FR. The host may add a locale from a
-UTF-8 JSON file to one engine:
+Locale resolution order: exact match → language (`tr-CY` → `tr-TR`,
+`be` → `be-BY`) →
+`IntlDefaultLocale` → `en-US`. `IntlDefaultLocale` defaults to `en-US`;
+changing it affects only the current `TJSEngine`. Setting an unknown default
+locale raises `EInvalidOp`. `supportedLocalesOf` still checks exact locale
+availability in the engine's set.
+
+### 7.5.2. Programmatic locale parameters
+
+`TJSEngine.RegisterIntlLocale` takes a `TJSIntlLocaleParams` record and
+adds/replaces a locale in one engine without a JSON file. Start from
+`DefaultIntlLocaleParams` (en-US values): empty string fields keep en-US
+defaults; boolean fields are applied as given, so an uninitialized
+`Default(TJSIntlLocaleParams)` would set `Hour12=False` and empty separators.
+
+| Field | Meaning |
+|---|---|
+| `DecimalSeparator`, `GroupSeparator`, `PercentSign` | separators and percent sign |
+| `PercentSpace`, `PercentBefore` | space before percent and `%` position |
+| `CurrencyAfter`, `CurrencySpace` | currency position and space before it |
+| `DateOrder` | `'MDY'` or `'DMY'` |
+| `DateSeparator`, `DateTimeSeparator` | date and date/time separators |
+| `Hour12`, `HourCycle` | 12/24-hour mode; `HourCycle` is `h11`/`h12`/`h23`/`h24`, empty derives from `Hour12` |
+| `AM`, `PM` | day-period markers |
+| `NumberingSystem` | `latn`/`arab`/`arabext`/`deva`/`beng`/`thai`/`fullwide`; otherwise `latn` |
+| `Calendar` | `gregory`/`iso8601`; formatting is always Gregorian |
+| `CurrencyUSD/EUR/RUB/GBP/JPY/TRY/BYN` | symbols for the seven supported currencies |
+
+```pascal
+function DefaultIntlLocaleParams: TJSIntlLocaleParams;
+procedure TJSEngine.RegisterIntlLocale(const ALocale: UnicodeString;
+  const AParams: TJSIntlLocaleParams);
+// Per-engine default locale getter/setter.
+property TJSEngine.IntlDefaultLocale: UnicodeString;
+```
+
+```pascal
+var
+  E: TJSEngine;
+  P: TJSIntlLocaleParams;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // 1. Start from en-US defaults so only differences need to be set.
+    P := DefaultIntlLocaleParams;
+
+    // 2. Italian separators and percent/currency placement.
+    P.DecimalSeparator := ',';
+    P.GroupSeparator := '.';
+    P.PercentSign := '%';
+    P.PercentBefore := True;       // 42% → %42
+    P.PercentSpace := False;
+    P.CurrencyAfter := True;       // 1.234,50 EUR
+    P.CurrencySpace := True;
+    P.CurrencyEUR := 'EUR';
+
+    // 3. DD.MM.YYYY dates and 24-hour time.
+    P.DateOrder := 'DMY';
+    P.DateSeparator := '.';
+    P.DateTimeSeparator := ' ';
+    P.Hour12 := False;
+    P.HourCycle := 'h23';
+
+    // 4. Register the locale only in this engine instance.
+    E.RegisterIntlLocale('it-IT', P);
+
+    // 5. Make it the default locale: calls without a locale use it.
+    E.IntlDefaultLocale := 'it-IT';
+    V := E.Evaluate('new Intl.NumberFormat().format(1234.5);',
+      'intl-programmatic-number.js');
+    // V.ToString = '1.234,5'
+
+    V := E.Evaluate(
+      'new Intl.NumberFormat(undefined, {style:"percent"}).format(0.42);',
+      'intl-programmatic-percent.js');
+    // V.ToString = '%42'
+
+    V := E.Evaluate(
+      'new Intl.DateTimeFormat({timeZone:"UTC", year:"numeric",' +
+      ' month:"numeric", day:"numeric"}).' +
+      'format(new Date(Date.UTC(2020,0,2)));',
+      'intl-programmatic-date.js');
+    // V.ToString = '02.01.2020'
+
+    // 6. The built-in tr-TR and be-BY need no registration.
+    E.IntlDefaultLocale := 'tr';
+    // E.IntlDefaultLocale is now 'tr-TR'
+    E.IntlDefaultLocale := 'be';
+    // E.IntlDefaultLocale is now 'be-BY'
+
+    // 7. An unknown locale cannot be set as the default.
+    try
+      E.IntlDefaultLocale := 'xx-YY';
+    except
+      on EInvalidOp do
+        ; // expected: the locale is not registered
+    end;
+  finally
+    E.Free;
+  end;
+end;
+```
+
+### 7.5.3. JS Intl options
+
+Options are passed as the second constructor argument (or as the only object
+when the locale is omitted) and are reflected in `resolvedOptions()`.
+Unsupported values fall back to a safe default.
+
+```js
+// NumberFormat: numbering system (digits), style and currency placement,
+// sign and grouping. numberingSystem changes only digits; separators stay
+// locale-specific.
+var nf = new Intl.NumberFormat('en-US', {numberingSystem: 'arab'});
+print(nf.format(1234.5)); // ١,٢٣٤.٥
+print(JSON.stringify(nf.formatToParts(12.5)));
+// [{"type":"integer","value":"١٢"},{"type":"decimal","value":"."},
+//  {"type":"integer","value":"٥"}]
+
+// currencyDisplay: symbol (default), code, narrowSymbol.
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'code'
+}).format(1234.5)); // USD 1,234.50
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol'
+}).format(1234.5)); // $1,234.50
+
+// signDisplay: auto, always, never, exceptZero.
+print(new Intl.NumberFormat('en-US', {signDisplay: 'always'}).format(12.5));
+// +12.5
+print(new Intl.NumberFormat('en-US', {signDisplay: 'never'}).format(-12.5));
+// 12.5
+print(new Intl.NumberFormat('en-US', {signDisplay: 'exceptZero'}).format(0));
+// 0
+
+// DateTimeFormat: timeZone (case-insensitive UTC or local),
+// calendar (gregory/iso8601), hour12 and hourCycle (h11/h12/h23/h24).
+var d0 = new Date(Date.UTC(2020, 0, 2, 0, 4, 5));
+var d3 = new Date(Date.UTC(2020, 0, 2, 3, 4, 5));
+function dt(d, hc) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC', hour: 'numeric', minute: 'numeric', hourCycle: hc
+  }).format(d);
+}
+print(dt(d0, 'h11'), dt(d3, 'h11')); // 0:04 AM 3:04 AM
+print(dt(d0, 'h12'), dt(d3, 'h12')); // 12:04 AM 3:04 AM
+print(dt(d0, 'h23'), dt(d3, 'h23')); // 00:04 03:04
+print(dt(d0, 'h24'), dt(d3, 'h24')); // 24:04 03:04
+print(new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC', hour: 'numeric', minute: 'numeric',
+  hourCycle: 'h23', hour12: true
+}).format(d3)); // 3:04 AM — hour12 takes precedence
+
+// Collator: numeric enables natural number order;
+// sensitivity is base/accent/variant; caseFirst is false/upper/lower.
+var col = new Intl.Collator('en-US', {numeric: true});
+print(col.compare('a2', 'a10') < 0); // true
+print(new Intl.Collator('en-US', {caseFirst: 'lower'}).compare('a', 'A') < 0);
+// true
+print(JSON.stringify(new Intl.Collator('en-US', {
+  usage: 'search', numeric: true, caseFirst: 'upper', collation: 'default'
+}).resolvedOptions()));
+
+// PluralRules: type cardinal/ordinal and min/max digits are stored in
+// resolvedOptions(); category rules exist for built-in locales, while a
+// loaded locale without rules uses en-US cardinal.
+print(JSON.stringify(new Intl.PluralRules('en-US', {
+  type: 'ordinal', minimumIntegerDigits: 2,
+  minimumFractionDigits: 1, maximumFractionDigits: 2
+}).resolvedOptions()));
+```
+
+Option limits: `numberingSystem` supports only the listed digit systems;
+`currencyDisplay:"name"` is not implemented (use `symbol`/`code`);
+`calendar` affects `resolvedOptions` while date formatting is always
+Gregorian; `timeZone` supports `UTC` and local time (there is no IANA
+timezone database); `collation` is stored in `resolvedOptions`, while sorting
+uses the built-in comparator; `RelativeTimeFormat` and the full locale option
+set are outside the subset.
+
+### 7.5.4. Loading additional Intl locales from JSON
+
+The built-in set is `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`. To load an
+external locale from a UTF-8 JSON file into one engine (useful for
+resource/config-driven localization; the programmatic equivalent is
+`RegisterIntlLocale`):
 
 ```pascal
 E.LoadIntlLocale('locales/it-IT.json');
@@ -1222,26 +1420,34 @@ E.RegisterIntlLocaleJSON(JsonText);
 
 The loaded locale is immediately visible to `Intl.*`,
 `supportedLocalesOf`, and `resolvedOptions().locale` of that engine and does
-not affect other instances.
+not affect other instances. The default locale is set separately:
+`E.IntlDefaultLocale := 'it-IT'`.
 
 ```json
 {
   "locale": "it-IT",
+  "numberingSystem": "latn",
+  "calendar": "gregory",
   "number": {
     "decimal": ",", "group": ".", "percent": "%",
-    "percentSpace": true, "currencyAfter": true, "currencySpace": true
+    "percentSpace": false, "percentBefore": true,
+    "currencyAfter": true, "currencySpace": true
   },
   "date": {
     "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
-    "hour12": false, "am": "AM", "pm": "PM"
+    "hour12": false, "hourCycle": "h23", "am": "AM", "pm": "PM"
   },
   "currencies": { "EUR": "€", "USD": "$" }
 }
 ```
 
 - `number`/`date`/`currencies` are optional; missing fields come from en-US.
-- Supported JSON `currencies` keys: USD/EUR/RUB/GBP/JPY; other codes use the
+  For booleans, absence means the en-US default; set `percentBefore` or
+  `hour12:false` explicitly.
+- Supported JSON `currencies` keys: USD/EUR/RUB/GBP/JPY/TRY/BYN; other codes use the
   code itself.
+- `numberingSystem` and `calendar` are optional top-level fields with the
+  same accepted values as JS options and `TJSIntlLocaleParams`.
 - PluralRules for a loaded locale without built-in rules uses en-US cardinal;
   Collator uses root/en fallback.
 - The host reads files by explicit path; there is no directory scan, network
@@ -1467,7 +1673,9 @@ procedure ResetCancel;
   and the executing thread will receive an exception at the nearest safe point.
   After cancellation, call `ResetCancel` before the next run.
 - The budget is not a substitute for an event loop: a long script still occupies
-  the thread until the limit triggers. For UI, a worker thread or a small TimeLimitMs is recommended.
+  the thread until the limit triggers. For UI, a separate thread or a small
+  TimeLimitMs is recommended; `TJSEngineRunner` (§8.5) encapsulates running
+  on a separate thread together with `Cancel`/`Pause`.
 - `ProcessDeferred` checks the budget for each callback and does not leave
   the queue in an incorrect state upon cancellation.
 
@@ -2807,6 +3015,115 @@ Limitations: there is no browser `Worker` global/`importScripts`, no nested
 workers, and no separate network/fetch API; file I/O inside a worker is
 synchronous; the worker event loop does not replace the host loop.
 
+## 8.5. Running the engine on a separate thread: `TJSEngineRunner`
+
+`TJSEngine` remains a synchronous class with no threads of its own: simple
+execution on the caller's main thread is unchanged. For GUI hosts,
+`TJSEngineRunner` (`src/jsenginerunner.pas`, ARCH §15.83) owns a private
+`TJSEngine` on a separate `TThread` and serializes all access through
+inbox/outbox following the `TJSWorker` pattern. `TJSValue` **never crosses
+the thread boundary**.
+
+```pascal
+type
+  TJSRunnerResultKind = (rrText, rrClone, rrBoth);
+  TJSRunnerStatus = (jrsCreated, jrsStarting, jrsRunning, jrsStopped, jrsFailed);
+  TJSRunnerEventKind = (jrekReady, jrekResult, jrekError, jrekPause,
+    jrekDebugResult, jrekOutput, jrekBreakpoint);
+  TJSRunnerDebugCommandKind = (jrdcContinue, jrdcStepInto, jrdcStepOver,
+    jrdcStepOut, jrdcRunToLine, jrdcSetBreakpoint, jrdcSetBreakpointEx,
+    jrdcSetFunctionBreakpoint, jrdcClearBreakpoint,
+    jrdcSetBreakpointEnabled, jrdcClearAllBreakpoints, jrdcDebugEvaluate,
+    jrdcSetVariable);
+
+  TJSEngineRunner = class
+    constructor Create;
+    destructor Destroy; override;
+    procedure Start(AOwnerThread: TThread = nil);
+    procedure Shutdown;
+    function PostEvaluate(const ASource, ASourceName: UnicodeString;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostExecuteFile(const AFileName: UTF8String;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostEvaluateModule(const ASource, ASpecifier: UnicodeString;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    function PostDebugEvaluate(const AExpr: UnicodeString; AFrame: Integer;
+      AResultKind: TJSRunnerResultKind = rrText; ATag: Int64 = 0): Int64;
+    procedure PostDebugCommand(ACommand: TJSRunnerDebugCommand);
+    procedure Cancel;
+    procedure Pause;
+    function Poll(AMaxEvents: Integer = 0): Integer;
+    property Status: TJSRunnerStatus read ...;
+    property LastError: UnicodeString read ...;
+    property OnEvent: TJSRunnerEventEvent read ... write ...;
+    property OnOutput: TJSRunnerOutputEvent read ... write ...;
+    property OnModuleResolve/OnModuleLoad/OnModuleImportMeta ...;
+    property DebugEnabled: Boolean read ... write ...; // before Start only
+    property StepLimit/TimeLimitMs/MemoryLimit/RegExpStackLimit/
+      RegExpStepLimit/GCThreshold/AutoGC ...;         // before Start
+  end;
+```
+
+- **Start and shutdown.** `Start` may be called once; `Shutdown` cancels
+  execution safely, unblocks pause/debug commands, and waits for the thread.
+  `PostEvaluate`, `PostExecuteFile`, `PostEvaluateModule`, `PostDebugEvaluate`,
+  and `PostDebugCommand` are accepted only in `jrsStarting`/`jrsRunning`.
+  `Start(AOwnerThread)` selects the thread for `TThread.Queue`; `nil` uses
+  the main thread (FPC 3.2.2).
+- **Notifications.** `Poll` drains ready events on the owner thread and
+  synchronously invokes `OnEvent`/`OnOutput`; when `OnEvent` is assigned,
+  events are also delivered through `TThread.Queue`. There is one outbox, so
+  each event is delivered exactly once via `Poll` or the queue. `OnOutput`
+  receives `print` text; without it, output goes through `OnEvent`. Module
+  callbacks `OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta` run on the
+  engine thread.
+- **Events.** `TJSRunnerEvent` contains `Kind`, `CommandId`, `Tag`,
+  `ResultKind`, `Text`, `Json`, `Clone`, `ErrorKind`, `ErrorLine`,
+  `ErrorColumn`, `PauseReason`, `SourceName/Line/Column`, `Frames`,
+  `BreakpointId`, `OutputText`. `Frames` is a snapshot with `ThisText` and
+  `Locals` (`Name`, `State`, `Text`) without `TJSValue`. For `rrText`, `Text`
+  (`ToString`) and `Json` (`StringifyJSON`) are filled; for `rrClone`/`rrBoth`,
+  `Clone` (`TJSStructuredClone`) is owned by the event and taken with
+  `TakeClone` or materialized in the host engine via `Instantiate(AHeap)` at
+  most once. `ErrorKind`: `Throw`, `SyntaxError`, `CompileError`,
+  `BudgetExceeded`, `Cancelled`, `MemoryLimit`, `CloneError`, `DeferredError`,
+  `ThreadError`, `Exception`.
+- **Stop and pause.** `Cancel` sets an atomic flag from any thread; the VM
+  raises `EJSBudgetExceeded` at the nearest safe point and the wrapper calls
+  `ResetCancel` after the command. `Pause` requires `DebugEnabled=True` (set
+  before `Start`); it publishes `jrekPause` with a snapshot and waits for
+  `PostDebugCommand` (`Continue`, steps, `RunToLine`, breakpoints,
+  `DebugEvaluate`, `SetVariable`) without blocking the UI.
+- **Modules.** `PostEvaluateModule` runs `EvaluateModule`, attaches `then`
+  callbacks to the module Promise, and pumps `ProcessDeferred` until it
+  settles, including top-level await; the namespace result arrives as a normal
+  `jrekResult`.
+- **Threads and `TJSValue`.** All calls to `Evaluate`, `ProcessDeferred`,
+  `Debug*`, `Protect`, and `CollectGarbage` happen only on the wrapper's
+  thread; `ProcessDeferred` and timers are pumped there, and the host does not
+  have to pump them. `StepLimit`/`TimeLimitMs`/`MemoryLimit`/
+  `RegExpStackLimit`/`RegExpStepLimit`/`GCThreshold`/`AutoGC` are applied when
+  the engine is created.
+- **Limits.** No synchronous `Evaluate` on the wrapper, no DAP, no source
+  maps, and no merging with `TJSWorker`; interruption happens only at VM safe
+  points, not inside long native calls. Verification:
+  `tests/threaded_runner_test.lpr`.
+
+Example:
+
+```pascal
+Runner := TJSEngineRunner.Create;
+try
+  Runner.DebugEnabled := True;
+  Runner.OnEvent := @HandleRunnerEvent;
+  Runner.Start;
+  Runner.PostEvaluate('1 + 2', 'sample.js', rrBoth, 42);
+  // In a GUI: CheckSynchronize on the main thread or Runner.Poll in a host loop.
+finally
+  Runner.Free;
+end;
+```
+
 ## 9. Debugger (M14/M57)
 
 The debugger is built into `TJSEngine`; the mode is disabled by default. Enable it:
@@ -3126,7 +3443,8 @@ the symlink check is not implemented. There are no global `require`, `process` o
   `Object.getOwnPropertyNames` may expose them. This is a diagnostic detail,
   not an API and not a security mechanism.
 - The debugger is not a remote server: `OnDebugPause` is synchronous and
-  single-threaded. For a UI/network protocol you need your own layer.
+  single-threaded. `TJSEngineRunner` (§8.5) moves the engine to a separate
+  thread; network protocols need a separate host adapter (DAP is not implemented).
 - FS async forms do not create background threads: callbacks are executed only
   via `ProcessDeferred` in the host's event loop.
 - Local bindings are optimized (`NameId` + sorted-index, a single lookup,
@@ -3144,8 +3462,9 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
   to be declared before the reference (forward references are not resolved);
   `u` and `v` are mutually exclusive; emoji string properties are out of scope.
-- Browser `Worker` global/`importScripts`, and
-  full CLDR/Intl remain outside the current subset.
+- Browser `Worker` global/`importScripts` remains outside the subset.
+  Full CLDR/Intl is not on the plan (use the built-in locales,
+  `RegisterIntlLocale`/JSON, and `IntlDefaultLocale`).
 - RegExp: simple quantifiers (`a*`, `.*`, `[^z]*`, ...) are iterative and
   match 10^5+ code units. Complex grouped/alternation/lookbehind patterns are
   protected by per-match depth/step limits and throw a catchable

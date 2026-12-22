@@ -1,0 +1,4 @@
+sliceNeg []
+splitEmpty [[],[],[""]]
+splitEmptyCapture ["h",null,"e",null,"l",null,"l",null,"o"]
+stringAt b c undefined undefined
