@@ -35,6 +35,16 @@ else
   echo "ok: debug_cli"
 fi
 rm -f "$OUT"
+if command -v python3 >/dev/null 2>&1; then
+  if command -v node >/dev/null 2>&1; then
+    if ! python3 "$ROOT/scripts/fuzz_compare.py" --cases 40 \
+        --seed 20261222; then
+      FAILED=1
+    fi
+  else
+    echo "skip: fuzz_compare (node not found)"
+  fi
+fi
 if command -v fpc >/dev/null 2>&1; then
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/thread_test" "$ROOT/tests/thread_test.lpr" >/dev/null 2>&1; then
@@ -109,6 +119,15 @@ if command -v fpc >/dev/null 2>&1; then
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/threaded_runner_test" "$ROOT/tests/threaded_runner_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/threaded_runner_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: threaded_runner_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/budget_test" "$ROOT/tests/budget_test.lpr" >/dev/null 2>&1; then
     if ! "$ROOT/tests/budget_test"; then
       FAILED=1
@@ -151,6 +170,15 @@ if command -v fpc >/dev/null 2>&1; then
     fi
   else
     echo "FAIL: intl_file_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/intl_programmatic_test" "$ROOT/tests/intl_programmatic_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/intl_programmatic_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: intl_programmatic_test build"
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \

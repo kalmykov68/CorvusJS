@@ -15,8 +15,9 @@ ES2019–ES2026 syntax/library features (`?.`, `??`, logical assignment,
 numeric separators, optional catch binding, hashbang, `globalThis`,
 Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
 `String.matchAll`), module top-level await (ASY-4), `BigInt` (BIN-4),
-ArrayBuffer/DataView/typed arrays (BIN-1), and Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`) with
-bytecode, a stack VM and mark & sweep GC; build and
+ArrayBuffer/DataView/typed arrays (BIN-1), `Proxy`/`Proxy.revocable` (full
+traps and invariant matrix), and Unicode RegExp (`s`, named groups, lookbehind,
+`d`, `u`, `v`, `\p{...}`) with bytecode, a stack VM and mark & sweep GC; build and
 tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
 supported-subset — 6707/6707 (13237/13237). W3-0, HOST-4, F12, BIN-3, HOST-1,
 and HOST-3 are closed; R-1 protection implemented. The engine public API is `TJSEngine`
@@ -35,10 +36,11 @@ ASY-4 (top-level await), ASY-2 (`async`/`await`), ASY-1 (generators),
 ./tests/run_tests.sh
 ```
 `run_tests.sh` builds the CLI, runs `tests/cases/*.js` against `.expected`,
-REPL/debug_cli pipe sessions, and launches `thread_test`, `workers_test`,
-`gc_test`, `host_test`, `deferred_test`, `debug_test`, `budget_test`,
-`events_test`, `protect_test`,
-`fs_test`, `memory_test`, `modules_test`. Test262 is run separately:
+REPL/debug_cli pipe sessions, differential fuzzing against Node, and launches
+`thread_test`, `workers_test`, `gc_test`, `host_test`, `deferred_test`,
+`unhandled_test`, `debug_test`, `threaded_runner_test`, `budget_test`,
+`events_test`, `protect_test`, `fs_test`, `intl_file_test`,
+`intl_programmatic_test`, `memory_test`, `modules_test`. Test262 is run separately:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` and
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
 (curated ES2015–ES2026 supported subset; reports `tests/test262/report-es5.json`,
@@ -62,19 +64,14 @@ exact absolute microbenchmark numbers are not a goal of the project.
    (`python3 scripts/gen_unicode_regex.py`); `ui/` — Lazarus/LCL editor and
    debugger example (`ui/README.md`).
 
-**Immediate task:** Stage D and supporting extensions (all Stage C work is
-closed; C4b implemented embedded Intl data for en-US/ru-RU/de-DE/fr-FR).
-C1/C2 are closed: fixed-length and growable
-SharedArrayBuffer, species, `grow`/`maxByteLength`, length-tracking views,
-and Atomics on growable SAB. R-1a/R-1b (ALG-3) are closed: the tagged Pike VM
-serves backref-free/lookaround-free/non-Unicode patterns whose quantifier
-bodies are non-nullable; R-1a serves the rest. `C0` closed (2026-12-22): iterative RegExp path
-extended to simple branchless groups (§24.10.1a). Stage C
-order — `docs/FUTURE_ES_FEATURES.md` §11.1 / ARCH §24.10.1. Parallel docs/design
-only: `C3a` async host contract and `C4a` Intl data policy; code after them —
-`C3b` and `C4b`. Stage D (Temporal/decorators/source phase imports/
-Array.fromAsync/browser Worker/importScripts/full realm harness) is externally
-blocked.
+Stage C is closed (C3a/C3b host async, C4a/C4b Intl, C0/R-1a/R-1b/C1/C2
+RegExp and SAB); C4b implemented embedded Intl data for
+en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY. Full CLDR is not on the plan. Stage D
+(Temporal/decorators/source phase imports/Array.fromAsync/browser
+Worker/importScripts/full realm harness) is externally blocked. Host tooling
+(outside ES conformance): `TJSEngineRunner` runs a private `TJSEngine` on a
+separate thread (§15.83, USER §8.5, implemented); DAP was assessed as a
+separate adapter and is not scheduled now.
 
 **Order of work on a task:** update the decision/plan in this document → implement
 in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
@@ -85,8 +82,8 @@ in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
 Implement a JavaScript engine in Free Pascal compatible with **ECMA-262 5.1**
 (in early drafts — ES3.1), suitable for:
 
-- running scripts from the command line (`JScript file.js`, `JScript -e`);
-  REPL — planned;
+- running scripts from the command line (`JScript file.js`, `JScript -e`),
+  pipe REPL and CLI debugger;
 - embedding into Lazarus/FPC applications via the public API `jsengine.pas`.
 
 The engine does not depend on LCL. External dependencies — only RTL/FCL from the FPC distribution.
@@ -2383,12 +2380,16 @@ core refactor.
 - Array: `at`, `findLast`, `findLastIndex`, `flat`, `flatMap`, `toSorted`,
   `toReversed`, `toSpliced`, `with`. New methods use ToLength and the generic
   array-like path; `flat`/`flatMap` follow iterator/hole semantics, while
-  non-mutating copies preserve holes.
+  non-mutating copies preserve holes. `slice` clamps the result length to 0
+  when negative bounds cross (no `RangeError`).
 - Object: `fromEntries`, `hasOwn`, `groupBy` (null-prototype result).
   `Map.groupBy` returns a real `Map` of grouped arrays.
-- String: `trimStart`, `trimEnd`, `replaceAll` (a RegExp requires `g`),
+- String: `at` (UTF-16 code unit, `undefined` out of range), `trimStart`,
+  `trimEnd`, `replaceAll` (a RegExp requires `g`),
   `matchAll` (RegExp String Iterator, a regexp clone with copied `lastIndex`),
-  `isWellFormed`, `toWellFormed`.
+  `isWellFormed`, `toWellFormed`. `split` with RegExp follows empty-subject/
+  empty-match/capture rules (an empty subject with a match yields `[]`,
+  otherwise `[""]`).
 - Symbol: well-known `Symbol.matchAll`.
 - Iterator: global `Iterator`, `Iterator.from`, a shared
   `%IteratorPrototype%` for Array/String/Map/Set/RegExp String iterators, and
@@ -2981,18 +2982,39 @@ First slice of Wave 1 RegExp conformance.
 
 - `src/jsintl.pas` provides `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
   `Intl.DateTimeFormat`, `Intl.Collator`, and `Intl.PluralRules`.
-- Supported locales are `en-US`/`root` (canonicalization maps `en`, `en-us`,
-  `en_US` to `en-US`); CLDR data is not included.
+- Supported locales are `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; `root` and
+  canonicalization of `en`/`ru`/`de`/`fr`/`tr`/`be` map to the selected forms.
+  Data is embedded in `src/jsintldata.pas` (CLDR 44/Unicode 15.1, generator
+  `scripts/gen_intl_data.py`).
 - NumberFormat: decimal/percent/currency, grouping, minimum integer/fraction
-  digits, `format`/`formatToParts`/`resolvedOptions`.
+  digits, `currencyDisplay` (symbol/code/narrowSymbol), `signDisplay`
+  (auto/always/never/exceptZero), `numberingSystem` (latn/arab/arabext/deva/
+  beng/thai/fullwide), `format`/`formatToParts`/`resolvedOptions`.
 - DateTimeFormat: year/month/day/hour/minute/second, `timeZone: "UTC"` or
-  local, `hour12`, `format`/`formatToParts`/`resolvedOptions`.
-- Collator: base/variant sensitivity and compare; PluralRules: cardinal
-  one/other with select/selectRange/resolvedOptions.
+  local (no IANA database), `calendar` (gregory/iso8601; Gregorian format),
+  `hour12`, `hourCycle` (h11/h12/h23/h24),
+  `format`/`formatToParts`/`resolvedOptions`.
+- Collator: sensitivity base/accent/variant, `numeric` (natural number order),
+  `usage` sort/search, `caseFirst` false/upper/lower, `collation` (stored in
+  resolvedOptions; root/en fallback comparison); PluralRules: cardinal
+  categories en/de/fr/ru/tr, ordinal en-US, min/max digits stored in
+  resolvedOptions; select/selectRange/resolvedOptions.
+- Programmatic locale parameters: `TJSEngine.RegisterIntlLocale` +
+  `TJSIntlLocaleParams`/`DefaultIntlLocaleParams` (separators, percent/currency
+  placement, date/time, `HourCycle`, `NumberingSystem`, `Calendar`, symbols
+  for seven currencies); `TJSEngine.IntlDefaultLocale` selects the per-engine
+  default/fallback exact→language→default→en-US.
+  `LoadIntlLocale`/`RegisterIntlLocaleJSON` load UTF-8 JSON (fields
+  `percentBefore`, `numberingSystem`, `calendar`, `hourCycle`).
+- Full CLDR, the IANA timezone database, and locale-sensitive collation are
+  **not on the plan**: the data set is fixed; extensions use programmatic
+  parameters/JSON (decision 2026-12-22).
 - Bound `format`/`compare` functions are traced TJSFunction descendants, so
   the owner never dangles after GC.
-- Test `tests/cases/intl_es6.js`; full CLDR/Intl and extra locales are a
-  separate extension.
+- Tests: `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
+  `intl_options.js`, `tests/intl_file_test.lpr`,
+  `tests/intl_programmatic_test.lpr`. C4a policy and C4b implementation are
+  closed (§24.10.1d).
 
 
 ### 15.82. UI example: editor and debugger (`ui/`)
@@ -3021,6 +3043,75 @@ First slice of Wave 1 RegExp conformance.
 - Limitations: no gutter marks, persistent breakpoints, DAP/remote debugger,
   background execution, or full project model; `Debug` always starts paused
   at entry.
+
+### 15.83. Host thread wrapper `TJSEngineRunner`
+
+- Decision (2026-12-22, fixed before code): do not put a background thread
+  inside `TJSEngine`. The public engine stays a single synchronous class with
+  no threads of its own; GUI hosts use a separate host wrapper following the
+  `TJSWorker`/`TJSWorkerManager` pattern (`src/jsworker.pas`). The wrapper is
+  a thread-ownership adapter, not a second engine; simple execution in the
+  caller's main thread remains unchanged.
+- Implementation (`src/jsenginerunner.pas`, 2026-12-22): a private `TJSEngine`
+  runs on a `TJSRunnerThread`; command inbox (`TJSRunnerCommand`,
+  `TJSRunnerDebugCommand`), event outbox (`TJSRunnerEvent`),
+  `TCriticalSection` + `TEvent`. The idle loop pumps `ProcessDeferred` on the
+  engine thread and wakes for the nearest deferred deadline; `Shutdown`
+  requests cancel, wakes pause/debug commands, and waits for the thread.
+- Value boundary: **`TJSValue` never crosses the thread boundary**. Result
+  `TJSRunnerResultKind = (rrText, rrClone, rrBoth)`: `rrText` fills `Text`
+  (`ToString`) and `Json` (`StringifyJSON`); `rrClone` is a neutral
+  `TJSStructuredClone` graph (`src/jsworker.pas`), owned by the event, and the
+  receiver calls `TakeClone`/`Instantiate(AHeap)` at most once; `rrBoth`
+  provides both forms. The same applies to `PostDebugEvaluate` and the
+  `EJSThrow` value. For namespace objects whose `ToString` fails, `Text` falls
+  back to JSON/`<unprintable>` and a successful result is not turned into an
+  error.
+- Notifications: `Poll(AMaxEvents)` drains the outbox on the owner thread and
+  invokes `OnEvent`/`OnOutput` synchronously; when `OnEvent` is assigned, new
+  events are also delivered through `TThread.Queue` (to the main thread or to
+  `AOwnerThread` passed to `Start(AOwnerThread)`). There is one outbox, so
+  each event is delivered exactly once via `Poll` or the queue. `OnOutput`
+  receives `print` text; when it is not assigned, output goes through
+  `OnEvent`. `OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta` run on the
+  engine thread.
+- Commands: `Start(AOwnerThread = nil)`, `Shutdown`, `PostEvaluate`,
+  `PostExecuteFile`, `PostEvaluateModule`, `PostDebugEvaluate`,
+  `PostDebugCommand`, `Cancel`, `Pause`, `Poll`. `Post*` calls are accepted
+  only in `jrsStarting`/`jrsRunning`; `DebugEnabled` must be set before
+  `Start`. `StepLimit`/`TimeLimitMs`/`MemoryLimit`/`RegExpStackLimit`/
+  `RegExpStepLimit`/`GCThreshold`/`AutoGC` are applied when the engine is
+  created (before `Start`). `Cancel` sets an atomic flag; the VM raises
+  `EJSBudgetExceeded` and the wrapper resets the flag after the command.
+- Pause flow: `Pause` requires `DebugEnabled=True` and sets the atomic
+  `jsdebug` flag → the VM calls `OnDebugPause` at a safe point → the wrapper
+  publishes `jrekPause` with a position/frame/locals snapshot
+  (`TJSRunnerFrame`/`TJSRunnerVariable`, without `TJSValue`) and waits for
+  `PostDebugCommand` on a `TEvent` → `Continue`/steps/`RunToLine`/breakpoints/
+  `DebugEvaluate`/`SetVariable` unblock the engine thread. `PostDebugEvaluate`
+  produces `jrekDebugResult`.
+- Errors: `jrekError` carries `ErrorKind` (`Throw`, `SyntaxError`,
+  `CompileError`, `BudgetExceeded`, `Cancelled`, `MemoryLimit`, `CloneError`,
+  `DeferredError`, `ThreadError`, `Exception`), `Text`, `ErrorLine`,
+  `ErrorColumn`; with `rrClone`/`rrBoth` an `EJSThrow` value also fills
+  `Clone`. Deferred-loop errors are published as `jrekError` and do not kill
+  the runner thread.
+- Modules: `PostEvaluateModule(ASource, ASpecifier, ...)` calls
+  `EvaluateModule`, attaches `then` callbacks to the module Promise, and
+  pumps `ProcessDeferred` until it settles (including top-level await); the
+  namespace result is delivered as `rrText`/`rrClone`/`rrBoth`.
+- Limits: no synchronous `Evaluate` on the wrapper (it would block the
+  caller), no raw `TJSValue` exported, no DAP/source maps, no merging with
+  `TJSWorker`; interruption only at VM safe points, never inside long native
+  calls without VM re-entry.
+- Tests: `tests/threaded_runner_test.lpr` — `Poll` and `OnEvent`, all three
+  `TJSRunnerResultKind` (including clone with cycles/ArrayBuffer and
+  materialization in a second engine), `OnOutput`, cancelling `while(true)`,
+  pause+step+breakpoint, timers/`ProcessDeferred`, `EJSThrow`/
+  `EJSBudgetExceeded`, modules/top-level await, `PostExecuteFile`, `Shutdown`,
+  isolation of two runners, and no duplicates with simultaneous
+  `Poll`+`OnEvent`. Public API description and example:
+  `docs/USER_API_MANUAL.en.md` §8.5.
 
 ## 16. CLI
 
@@ -3329,8 +3420,9 @@ JScript -h | --help
 - [x] W3-B/HOST-3. `String.prototype.normalize` NFC/NFD/NFKC/NFKD on
   generated Unicode 15.0.0 tables — §15.80; test `normalize_es6`.
 - [x] W3-B/HOST-1. Practical `Intl` (NumberFormat/DateTimeFormat/Collator/
-  PluralRules, en-US/ru-RU/de-DE/fr-FR) — §15.81; tests `intl_es6`,
-  `intl_c4b`.
+  PluralRules, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; programmatic params, JSON,
+  default locale and JS options) — §15.81; tests `intl_es6`, `intl_c4b`,
+  `intl_tr`, `intl_be`, `intl_options`, `intl_file_test`, `intl_programmatic_test`.
 - [x] W3-B (large tracks). Stage B is closed; next are R-1/optimizations.
 - [x] W3-C (dependencies). `BigInt64Array`/`BigUint64Array` are complete in
   `BIN-1`; fixed-length and growable SAB/Atomics are complete (C1/C2);
@@ -3856,6 +3948,36 @@ Completion criterion for each milestone: `./compile.sh` without errors and `./te
   verified; guide in `ui/README.md`.
 - 2026-12-22 — Windows x86_64 cross-build verified for the CLI and UI:
   `JScript_win64.exe` (PE32+ console) and `CorvusJSui.exe` (PE32+ GUI).
+- 2026-12-22 — adopted the `TJSEngineRunner` host thread wrapper plan
+  (ARCH §15.83, USER §8.5): a dedicated thread owns a private `TJSEngine`,
+  `TJSEngine` gets no internal thread; `Poll` + `OnEvent` via
+  `TThread.Queue`, results `rrText`/`rrClone`/`rrBoth` with no `TJSValue`
+  crossing threads; minimal core change is atomic cancel/pause flags. DAP
+  was assessed as a separate host adapter and is not scheduled now.
+- 2026-12-22 — `TJSEngineRunner` implemented (`src/jsenginerunner.pas`):
+  separate thread, inbox/outbox, `rrText`/`rrClone`/`rrBoth`, `Cancel`/
+  `Pause`/debug commands, modules/top-level await, deferred/timers,
+  `OnOutput`; atomic cancel/pause flags in `jsvm.pas`/`jsdebug.pas`; test
+  `tests/threaded_runner_test.lpr`. Closed §22.2 [ ] 4: added
+  `scripts/fuzz_compare.py` (differential against Node), regressions in
+  `tests/cases/differential_regressions.js`, `MemoryLimit` checks with
+  deferred/worker in `tests/memory_test.lpr`; also fixed
+  `String.prototype.at`, negative `Array.prototype.slice` bounds, and
+  `split` with an empty RegExp/subject.
+- 2026-12-22 — Intl decision: full CLDR is not on the plan. Added built-in
+  `tr-TR` (numbers/dates/percent `%42`/TRY `₺`/cardinal plural),
+  `TJSEngine.RegisterIntlLocale` + `TJSIntlLocaleParams`/
+  `DefaultIntlLocaleParams`, `TJSEngine.IntlDefaultLocale` (per-engine
+  fallback exact→language→default→en-US), and practical JS options
+  (`numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
+  `hourCycle`, `timeZone`, `usage`, `caseFirst`, `collation`, `numeric`).
+  Tests `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`; docs —
+  USER_API_MANUAL §7.5.1–7.5.4.
+- 2026-12-22 — added built-in `be-BY`: NBSP grouping, decimal comma,
+  space before `%`, `BYN`=`Br`, `DD.MM.YYYY` dates, 24-hour time, cardinal
+  one/few/many/other and ordinal few/other; updated
+  `scripts/gen_intl_data.py`, test `intl_be.js`.
+
 
 ## 22. Current implementation state (updated 2026-12-22)
 
@@ -3887,7 +4009,7 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   §15.80–15.81.
 - ES2019–ES2026 library batch: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
-  Map.groupBy, String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/
+  Map.groupBy, String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/
   toWellFormed, `Symbol.matchAll`, Iterator helpers, `RegExp.escape`,
   Error.cause/isError/AggregateError, Math.f16round/
   sumPrecise, Promise finally/allSettled/any/withResolvers/try, Set methods,
@@ -3932,7 +4054,17 @@ Implemented and covered by tests (`tests/run_tests.sh`):
   `DebugEvaluate`; verified by `budget_test`.
 - Memory limit: `MemoryLimit`/`MemoryUsed`/`PeakMemory`,
   `EJSMemoryLimitExceeded`, per-engine approximate accounting of values/strings/env/
-  bindings/properties/dense; verified by `memory_test`.
+  bindings/properties/dense; verified by `memory_test`, including a deferred
+  callback and a worker with its own limit.
+- Differential fuzzing: `scripts/fuzz_compare.py` compares output with Node
+  for the supported subset (arithmetic, strings, arrays, objects, Map/Set,
+  BigInt, typed arrays/DataView, RegExp, JSON, classes/loops); regressions for
+  discovered mismatches are in `tests/cases/differential_regressions.js`.
+- Host thread wrapper `TJSEngineRunner`: `src/jsenginerunner.pas`, separate
+  `TThread` with a private `TJSEngine`, inbox/outbox,
+  `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`/breakpoints/`DebugEvaluate`,
+  modules/top-level await, deferred/timers, `OnOutput`; verified by
+  `threaded_runner_test`.
 - ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
   current report `tests/test262/report-es5.json`. Curated ES2015–ES2026
   slice: 6707/6707 files, 13237/13237 runs,
@@ -4112,12 +4244,14 @@ Immediate tasks (in priority order):
    (see §24.3/§24.5).
 3. Maintain ES5.1 and the curated ES2015–ES2026 Test262 in a green state; do
    not tune the timeout.
-4. Debugger/CLI remote/DAP and profiler — as needed.
-6. Further ES features (`Intl`, `normalize`) — only after a real need;
+4. The `TJSEngineRunner` thread wrapper (§15.83, USER §8.5) is implemented;
+   DAP/CLI remote and profiler remain separate tasks without a current date.
+6. Further ES features (`normalize` refinements) — only after a real need;
    BigInt, typed arrays, Proxy (including invariants),
    `WeakRef`/`FinalizationRegistry`, fixed/growable SAB/Atomics, the host
-   worker runtime, `normalize`, and practical `Intl` are implemented.
-   The current order and blockers are in §24.10.
+   worker runtime, `normalize`, and practical `Intl` (six locales +
+   programmatic params/JSON/default locale; full CLDR is not on the plan)
+   are implemented. The current order and blockers are in §24.10.
 
 - `ui/` — Lazarus/LCL editor/debugger example: Run/Debug, breakpoints,
   Step Into/Over/Out, Continue/Stop, Call Stack/Locals/Watch/Output, and
@@ -4225,10 +4359,16 @@ embedding, not by code volume.
   `array` 11.55×, `regexp` 1.65×. Application benchmark 18.8→26.1 ticks/s.
   Final perf: IPC 1.57→1.77, cache-misses 127.1M→27.69M (44.52%→11.50%).
   Test262 8087/8087 files, 15269/15269 runs.
-- **[ ] 4. Untrusted code security.** The JS-heap memory limit is
-  implemented (§15.54), but interruption of catastrophic RegExp by
-  budget, fuzzing and differential tests against Node for the supported
-  subset remain; verify combinations of MemoryLimit with deferred/worker.
+- **[x] 4. Untrusted code security.** The JS-heap memory limit is
+  implemented (§15.54), catastrophic RegExp is protected by
+  `RegExpStepLimit`/`RegExpStackLimit` and a catchable `RangeError` (R-1a/R-1b,
+  §24.10.1b); differential fuzzing `scripts/fuzz_compare.py` against Node was
+  added for the supported subset (arithmetic, strings, arrays, objects,
+  Map/Set, BigInt, typed arrays/DataView, RegExp, JSON, classes/loops), and
+  `tests/memory_test.lpr` now checks combinations of `MemoryLimit` with the
+  deferred queue and a worker; `tests/cases/differential_regressions.js` pins
+  discovered mismatches (`String.prototype.at`, negative-boundary
+  `Array.prototype.slice`, and `split` with an empty RegExp/subject).
 - **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
   supported subset: **6707/6707 files, 13237/13237 runs** (sloppy/strict,
   harness, `report-es2015.json`; includes `BigInt`, BigInt literals, and
@@ -4240,9 +4380,13 @@ embedding, not by code volume.
   subset. M59–M61 regressions are covered by `es6_builtins_1/2`,
   `collections_es6`, `promise_es6`, `es6_coverage`, `es6_robustness`,
   `gc_test`.
-- **[ ] 6. Tooling.** DAP/remote debugging, source maps, profiler,
-  heap snapshot, `console`; without this the engine is inconvenient for application
-  developers.
+- **[x] 6a. Host thread wrapper.** `TJSEngineRunner` is implemented (§15.83,
+  USER §8.5): separate thread, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
+  `Cancel`/`Pause`/debug commands, modules/top-level await, deferred/timers,
+  test `tests/threaded_runner_test.lpr`.
+- **[ ] 6b. Tooling.** DAP/remote debugging, source maps, profiler,
+  heap snapshot, `console`; without this the engine is inconvenient for
+  application developers.
 - **[x] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet` and
   `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55), generators in
   ASY-1 (§15.60), `async/await` in ASY-2 (§15.61) and async iteration in
@@ -4642,7 +4786,7 @@ external blockers) and stage D (external blockers). Every item requires green
 - Stage A closed: `MOD-4/5`, `OBJ-4/5`, `ASY-5/6`, `LIB-19`, `HOST-5/6`.
 - Stage B closed: `BIN-4/1/6/5/2/3` (fixed-length), `OBJ-1/2` core, `HOST-4`,
   F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
-  (en-US/ru-RU/de-DE/fr-FR).
+  (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + programmatic params/JSON/default locale).
 - Baseline: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py` 6707/6707
   (13237/13237), local tests green.
 
@@ -4661,8 +4805,8 @@ host async work.
 | C2 | Growable SharedArrayBuffer: `grow()`/`maxByteLength`, growable view length tracking, Atomics/wait/waitAsync on growable SAB, growable Test262 cases | C1 | **closed** (2026-12-22): `sab_c2`, growable SAB/Atomics/TypedArray Test262 6707/6707 (13237/13237), compile/run_tests |
 | C3a | Host async contract: JS-visible non-blocking callbacks, sandbox/MemoryLimit/errors/lifecycle, ProcessDeferred/workers; no browser `Worker`/`importScripts` | F12, FS sandbox | **closed** (2026-12-22): §24.10.1c + USER_API_MANUAL §10.1 |
 | C3b | Host async implementation per C3a: `fs.*` callback forms, deferred/worker delivery, sandbox invariants | C3a | **closed** (2026-12-22): `jsfs.pas`, `fs_test`, `workers_test`; true parallel I/O remains a host backend |
-| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **closed** (2026-12-22): §24.10.1d |
-| C4b | Intl expansion as one data package: `jsintldata.pas`, four locales and coordinated `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` options | C4a | **closed** (2026-12-22): `intl_c4b`, local run 111 ok; Collator fallback; intl402 outside the curated slice |
+| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **closed** (2026-12-22): §24.10.1d |
+| C4b | Intl expansion as one data package: `jsintldata.pas`, six locales (tr-TR/be-BY added 2026-12-22) and coordinated `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` options | C4a | **closed** (2026-12-22): `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`, `intl_file_test`; Collator fallback; intl402 outside the curated slice |
 
 Ordering and anti-blocking rules:
 - All Stage C work (`C0`…`C4b`) is closed; the next is Stage D (external
@@ -4758,58 +4902,81 @@ Ordering and anti-blocking rules:
 
 **Decision.**
 
-- Initial C4b locale set: **en-US, ru-RU, de-DE, fr-FR**; `root` and `en-US`
-  remain the fallback chain. Other locales are not claimed as supported:
-  `supportedLocalesOf` returns only implemented ones.
+- Initial C4b locale set: **en-US, ru-RU, de-DE, fr-FR**, with **tr-TR** and
+  **be-BY** added on 2026-12-22; `root` and `en-US` remain the fallback chain. Other locales
+  are not claimed as supported: `supportedLocalesOf` returns only implemented
+  ones.
 - Base data is **embedded**: `scripts/gen_intl_data.py` generates
   `src/jsintldata.pas` (immutable Pascal tables/constants). The host may
   explicitly load additional locales from a UTF-8 JSON file
-  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`); this is per-engine,
-  with no directory scan, network loading, or global registry.
+  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`) or supply them
+  programmatically via `TJSEngine.RegisterIntlLocale` +
+  `TJSIntlLocaleParams`; this is per-engine, with no directory scan, network
+  loading, or global registry.
+- **Decision 2026-12-22:** full CLDR is not on the plan. The built-in set is
+  sufficient; instead, programmatic locale parameters, per-engine
+  `IntlDefaultLocale` (default/fallback), and practical JS options
+  (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`,
+  `signDisplay`, `numeric`, `caseFirst`, `usage`) were added.
 - Source/version are pinned in the generator and docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** (compatible with the current Regex/normalize Unicode tables). The
   version is part of the contract; upgrading is a separate change with
   regeneration and tests.
-- Size target for generated data of the four locales: **≤ 4 MiB**. If
+- Size target for generated data of the six locales: **≤ 4 MiB**. If
   Collator data exceeds it, non-English `Collator` uses root/en-US fallback,
   while Number/DateTime/PluralRules get full data for the selected locales.
-- Fallback: exact locale → language → `en-US`; an unsupported locale is never
-  silently presented as fully supported.
+- Fallback: exact locale → language → `IntlDefaultLocale` → `en-US`; an
+  unsupported locale is never silently presented as fully supported.
 - Generated data is read-only; multiple engine instances share the same
   constants with no shared mutable state.
-- C4b must add tests: `intl_es6.js` for all four locales,
+- C4b added tests: `intl_es6.js`, `intl_c4b.js`, `intl_tr.js`,
+  `intl_be.js`, `intl_options.js`, `intl_file_test.lpr`,
+  `intl_programmatic_test.lpr` —
   `supportedLocalesOf`/fallback, NumberFormat/DateTimeFormat/PluralRules,
-  Collator fallback, and deterministic regeneration.
+  Collator fallback, programmatic/JSON/default locale.
 
 **Boundaries.** Full CLDR, all locales, the timezone database, and
-locale-sensitive collation outside the selected set remain out of scope and
-are not C4b regressions.
+locale-sensitive collation outside the selected set are **not on the plan**
+(decision 2026-12-22); they are neither blockers nor C4b regressions. Needed
+locale parameters are set programmatically/via JSON; the default locale is
+`IntlDefaultLocale`.
 
 
 **C4b result (2026-12-22).**
 
 - Added `src/jsintldata.pas` (generated by `scripts/gen_intl_data.py`):
-  read-only NumberFormat/DateTimeFormat tables for en-US/ru-RU/de-DE/fr-FR,
-  CLDR 44/Unicode 15.1.
+  read-only NumberFormat/DateTimeFormat tables for
+  en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (tr-TR adds
+  `PercentBefore`, `TRY`=`₺`, `ÖÖ`/`ÖS`, and cardinal one/other; be-BY adds
+  NBSP grouping, space before `%`, `BYN`=`Br`, `DD.MM.YYYY`,
+  cardinal one/few/many/other, and ordinal few/other).
 - `jsintl.pas` now uses locale separators/currency patterns, date order,
   12/24-hour time and AM/PM; `PluralRules` implements cardinal categories for
-  en/de/fr/ru (ordinal is en-US; others return `other`).
+  en/de/fr/ru/tr (ordinal is en-US; others return `other`).
 - `getCanonicalLocales`, `resolvedOptions.locale`, and
-  `supportedLocalesOf` respect the supported set; unknown locales fall back to
-  `en-US`.
+  `supportedLocalesOf` respect the supported set; fallback is
+  exact→language→`IntlDefaultLocale`→`en-US`.
 - Non-English `Collator` uses root/en-US behavior (locale-sensitive collation
-  is outside the C4b data budget).
+  is outside the C4b data budget), while supporting `numeric`, `usage`,
+  `caseFirst`, and `sensitivity`.
 - Added loading of additional locales from JSON files:
   `TJSEngine.LoadIntlLocale`, `TJSEngine.RegisterIntlLocaleJSON`; entries go
   into a per-engine registry, and `supportedLocalesOf`/`resolvedOptions` see
   them only in that engine. Test `tests/intl_file_test.lpr`.
-- Tests: `tests/cases/intl_es6.js`, `tests/cases/intl_c4b.js`,
-  `tests/intl_file_test.lpr` (JSON loader, per-engine isolation); local run
-  111 ok + host test.
+- Added programmatic parameters: `TJSEngine.RegisterIntlLocale`,
+  `TJSIntlLocaleParams`, `DefaultIntlLocaleParams`; per-engine default locale
+  `TJSEngine.IntlDefaultLocale` (unknown locale raises `EInvalidOp`). JS
+  options: `numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
+  `hourCycle`, `timeZone` (UTC/local), `usage`, `caseFirst`, `collation`,
+  `numeric`, min/max digits.
+- Tests: `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
+  `intl_options.js`, `tests/intl_file_test.lpr`,
+  `tests/intl_programmatic_test.lpr` (JSON/programmatic/default/isolation).
   The Test262 slice remains 6707/6707 (13237/13237) because intl402 is not in
   the curated subset.
-- Limitations: full CLDR, the timezone database, long/flexible date-time
-  formats, and locale-sensitive collation are not implemented; these are
-  Stage D/extensions. All Stage C work is closed; the next is Stage D.
+- Limitations: full CLDR, the IANA timezone database, long/flexible date-time
+  formats, and locale-sensitive collation are **not on the plan** (decision
+  2026-12-22); locale parameters are set programmatically/via JSON. All Stage
+  C work is closed; the next is Stage D.
 
 #### 24.10.1a. C0 — detailed plan (R-1 RegExp explicit-stack spike)
 
@@ -5251,10 +5418,14 @@ now implemented for the practical subset.
    are implemented in §15.79; `Atomics.wait`/`notify`/`waitAsync`, worker
    sharing, `grow`/`maxByteLength`, and length-tracking views are ready.
 8. `HOST-1` — Intl (XL, practical subset implemented in §15.81).
-   - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; starter
-     subset `root`/`en-US`, no CLDR.
-   - Full CLDR/Intl and extra locales remain a separate extension.
-   - Test: `intl_es6.js`.
+   - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; six
+     built-in locales (`en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`),
+     `root`/`en-US` fallback.
+   - Full CLDR is not on the plan (decision 2026-12-22): locale parameters
+     are set programmatically (`RegisterIntlLocale`), from JSON, or via
+     `IntlDefaultLocale`; practical JS options are supported.
+   - Tests: `intl_es6`, `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`,
+     `intl_file_test`, `intl_programmatic_test`.
 
 `HOST-3` is implemented in §15.80 on generated Unicode 15.0.0 tables.
 - NFC/NFD/NFKC/NFKD, algorithmic Hangul, invalid form RangeError.
@@ -5274,9 +5445,10 @@ now implemented for the practical subset.
 - F12 and BIN-3 are closed: the host worker runtime, structured clone,
   SharedArrayBuffer, and Atomics with `waitAsync` are ready. Growable SAB is a
   separate extension.
-- `HOST-1`/C4b are implemented for en-US/ru-RU/de-DE/fr-FR (Collator root/en
-  fallback); full CLDR/timezone/collation are separate
-  extension. `HOST-3` is implemented on Unicode 15.0.0 tables.
+- `HOST-1`/C4b are implemented for en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY (Collator
+  root/en fallback) plus programmatic params/JSON/default locale; full
+  CLDR/timezone/collation are outside the plan (decision 2026-12-22).
+  `HOST-3` is implemented on Unicode 15.0.0 tables.
 - `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` — after
   specification finalization/Stage 4.
 - R-1 RegExp stack overflow — a separate spike, not in this order, but must not

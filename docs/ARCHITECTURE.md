@@ -16,7 +16,8 @@ Array/String/Object/Promise/Set/Error/Math/JSON-дополнения, Iterator h
 `ArrayBuffer`/`DataView`/typed arrays (BIN-1, включая base64/hex,
 resizable/transferable buffers и integer-indexed descriptor internals),
 Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`),
-ядро `Proxy`, ES2025 Set methods, Promise.try/withResolvers и
+`Proxy`/`Proxy.revocable` (full traps and invariant matrix), ES2025 Set
+methods, Promise.try/withResolvers и
 explicit-resource-management с байткодом, стековой VM и mark & sweep GC;
 сборка и тесты зелёные. Test262: ES5.1 — 8087/8087 файлов (15269/15269
 запусков), полный курируемый ES2015–ES2026 supported-subset — 6707/6707
@@ -35,10 +36,11 @@ explicit-stack backtracking VM с undo-log/мемоизацией для backref
 ./tests/run_tests.sh
 ```
 `run_tests.sh` собирает CLI, прогоняет `tests/cases/*.js` против `.expected`,
-pipe-сессии REPL/debug_cli и запускает `thread_test`, `workers_test`,
-`gc_test`, `host_test`, `deferred_test`, `debug_test`, `budget_test`,
-`events_test`, `protect_test`,
-`fs_test`, `memory_test`, `modules_test`. Test262 запускается отдельно:
+pipe-сессии REPL/debug_cli, differential-фаззинг против Node и запускает
+`thread_test`, `workers_test`, `gc_test`, `host_test`, `deferred_test`,
+`unhandled_test`, `debug_test`, `threaded_runner_test`, `budget_test`,
+`events_test`, `protect_test`, `fs_test`, `intl_file_test`,
+`intl_programmatic_test`, `memory_test`, `modules_test`. Test262 запускается отдельно:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` и
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
 (курируемый ES2015–ES2026 supported-subset; отчёты — `tests/test262/report-es5.json`,
@@ -62,20 +64,14 @@ pipe-сессии REPL/debug_cli и запускает `thread_test`, `workers_t
    (`python3 scripts/gen_unicode_regex.py`); `ui/` — Lazarus/LCL пример
    редактора/отладчика (`ui/README.md`).
 
-**Ближайшая задача:** Stage D и поддерживающие расширения (все этапы C
-закрыты; C4b реализовал embedded Intl-данные для en-US/ru-RU/de-DE/fr-FR).
-C1/C2 закрыты: fixed-length и growable
-SharedArrayBuffer, species, `grow`/`maxByteLength`, length-tracking views,
-Atomics на growable SAB. R-1a/R-1b (ALG-3) закрыты: Pike VM обслуживает
-backref-free/lookaround-free/non-Unicode паттерны с непустым телом
-квантификаторов, остальное — R-1a.
-`C0` закрыт (2026-12-22): итеративный RegExp-путь расширен на простые
-branchless-группы (§24.10.1a). Порядок этапов C —
-`docs/FUTURE_ES_FEATURES.md` §11.1 / ARCH §24.10.1.
-Параллельно только как документы/решения: `C3a` async host contract и `C4a`
-Intl data policy; код после них — `C3b` и `C4b`. Этап D (Temporal/decorators/
-source phase imports/Array.fromAsync/browser Worker/importScripts/full realm
-harness) — внешний блокер.
+Этапы C закрыты (C3a/C3b — host async, C4a/C4b — Intl, C0/R-1a/R-1b/C1/C2 —
+RegExp и SAB); C4b реализовал embedded Intl-данные для
+en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY. Полный CLDR в план не входит.
+Этап D (Temporal/decorators/source phase imports/Array.fromAsync/browser
+Worker/importScripts/full realm harness) — внешний блокер. Инструменты хоста
+(вне ES-конформанса): `TJSEngineRunner` — запуск приватного `TJSEngine` в
+отдельном потоке (§15.83, USER §8.5, реализован); DAP оценён как отдельный
+адаптер и в ближайшем плане не реализуется.
 
 **Порядок работы над задачей:** обновить решение/план в этом документе → реализовать
 в `src/` → добавить/обновить тест в `tests/cases/` → `./compile.sh` и
@@ -86,8 +82,8 @@ harness) — внешний блокер.
 Реализовать на Free Pascal движок JavaScript, совместимый с **ECMA-262 5.1**
 (в ранних черновиках — ES3.1), пригодный для:
 
-- запуска сценариев из командной строки (`JScript file.js`, `JScript -e`);
-  REPL — в планах;
+- запуска сценариев из командной строки (`JScript file.js`, `JScript -e`),
+  pipe-REPL и CLI-отладчика;
 - встраивания в приложения на Lazarus/FPC через публичный API `jsengine.pas`.
 
 Движок не зависит от LCL. Внешние зависимости — только RTL/FCL из поставки FPC.
@@ -2389,12 +2385,16 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - Array: `at`, `findLast`, `findLastIndex`, `flat`, `flatMap`, `toSorted`,
   `toReversed`, `toSpliced`, `with`. Новые методы используют ToLength и
   generic array-like путь; `flat`/`flatMap` работают по iterator/hole-семантике,
-  non-mutating копии сохраняют holes.
+  non-mutating копии сохраняют holes. `slice` при отрицательных границах
+  клампит итоговую длину до 0 (без `RangeError`).
 - Object: `fromEntries`, `hasOwn`, `groupBy` (null-prototype результат).
   `Map.groupBy` возвращает настоящий `Map` с массивами групп.
-- String: `trimStart`, `trimEnd`, `replaceAll` (regexp требует `g`),
+- String: `at` (кодовая единица UTF-16, вне диапазона — `undefined`),
+  `trimStart`, `trimEnd`, `replaceAll` (regexp требует `g`),
   `matchAll` (RegExp String Iterator, клон regexp с копией `lastIndex`),
-  `isWellFormed`, `toWellFormed`.
+  `isWellFormed`, `toWellFormed`. `split` с RegExp соблюдает правила пустого
+  subject/пустого совпадения и захватов (пустой subject с совпадением — `[]`,
+  иначе `[""]`).
 - Symbol: well-known `Symbol.matchAll`.
 - Iterator: глобальный `Iterator`, `Iterator.from`, общий
   `%IteratorPrototype%` для Array/String/Map/Set/RegExp String итераторов и
@@ -2994,22 +2994,39 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 
 - `src/jsintl.pas` даёт `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
   `Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`.
-- Поддерживаемые локали — `en-US`/`ru-RU`/`de-DE`/`fr-FR`; `root` и
-  canonicalization `en`/`ru`/`de`/`fr` приводят к выбранным формам.
+- Поддерживаемые локали — `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; `root` и
+  canonicalization `en`/`ru`/`de`/`fr`/`tr`/`be` приводят к выбранным формам.
   Данные встроены в `src/jsintldata.pas` (CLDR 44/Unicode 15.1, генератор
   `scripts/gen_intl_data.py`).
 - NumberFormat: decimal/percent/currency, grouping, min integer/fraction
-  digits, `format`/`formatToParts`/`resolvedOptions`.
+  digits, `currencyDisplay` (symbol/code/narrowSymbol), `signDisplay`
+  (auto/always/never/exceptZero), `numberingSystem` (latn/arab/arabext/deva/
+  beng/thai/fullwide), `format`/`formatToParts`/`resolvedOptions`.
 - DateTimeFormat: year/month/day/hour/minute/second, `timeZone: "UTC"` или
-  local, `hour12`, `format`/`formatToParts`/`resolvedOptions`.
-- Collator: sensitivity base/variant, compare (root/en fallback для
-  не-английских локалей); PluralRules: cardinal categories en/de/fr/ru,
-  ordinal — en-US; select/selectRange/resolvedOptions.
+  local (без IANA database), `calendar` (gregory/iso8601; формат
+  григорианский), `hour12`, `hourCycle` (h11/h12/h23/h24),
+  `format`/`formatToParts`/`resolvedOptions`.
+- Collator: sensitivity base/accent/variant, `numeric` (естественный порядок
+  чисел), `usage` sort/search, `caseFirst` false/upper/lower, `collation`
+  (сохраняется в resolvedOptions; сравнение root/en fallback); PluralRules:
+  cardinal categories en/de/fr/ru/tr, ordinal — en-US; min/max digits
+  сохраняются в resolvedOptions; select/selectRange/resolvedOptions.
+- Программные параметры локали: `TJSEngine.RegisterIntlLocale` +
+  `TJSIntlLocaleParams`/`DefaultIntlLocaleParams` (разделители, позиция
+  процента/валюты, дата/время, `HourCycle`, `NumberingSystem`, `Calendar`,
+  символы семи валют); `TJSEngine.IntlDefaultLocale` задаёт локаль по
+  умолчанию per-engine, fallback exact→language→default→en-US.
+  `LoadIntlLocale`/`RegisterIntlLocaleJSON` остаются загрузкой из UTF-8 JSON
+  (поля `percentBefore`, `numberingSystem`, `calendar`, `hourCycle`).
+- Полный CLDR, IANA timezone database и locale-sensitive collation **не
+  входят в план**: набор данных фиксирован, расширение — программная
+  настройка параметров/JSON; решение зафиксировано 2026-12-22.
 - Bound `format`/`compare` — traced TJSFunction-наследник, owner не
   становится dangling после GC.
-- Тесты `tests/cases/intl_es6.js` и `tests/cases/intl_c4b.js`; полный
-  CLDR, timezone database и locale-sensitive collation — отдельное
-  расширение/Stage D. C4a policy и C4b implementation закрыты (§24.10.1d).
+- Тесты `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
+  `intl_options.js`, `tests/intl_file_test.lpr`,
+  `tests/intl_programmatic_test.lpr`. C4a policy и C4b implementation
+  закрыты (§24.10.1d).
 
 
 ### 15.82. UI-пример: редактор и отладчик (`ui/`)
@@ -3037,6 +3054,75 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - Ограничения: нет gutter-марок, сохранения breakpoint-ов, DAP/remote
   debugger, фонового выполнения и полноценного проекта; `Debug` всегда
   стартует с паузой на входе.
+
+### 15.83. Host-обёртка потока `TJSEngineRunner`
+
+- Решение (2026-12-22, зафиксировано до кода): не добавлять фоновый поток
+  внутрь `TJSEngine`. Публичный движок остаётся одним синхронным классом без
+  собственных потоков; для GUI-хостов введена отдельная host-обёртка по
+  образцу `TJSWorker`/`TJSWorkerManager` (`src/jsworker.pas`). Обёртка не
+  второй движок, а адаптер владения потоком; простой запуск в основном потоке
+  сохраняется без изменений.
+- Реализация (`src/jsenginerunner.pas`, 2026-12-22): приватный `TJSEngine`
+  живёт на `TJSWorker`-подобном `TJSRunnerThread`; inbox команд
+  (`TJSRunnerCommand`, `TJSRunnerDebugCommand`), outbox событий
+  (`TJSRunnerEvent`), `TCriticalSection` + `TEvent`. Idle-цикл вызывает
+  `ProcessDeferred` в потоке движка и будит deferred-очередь по ближайшему
+  сроку; `Shutdown` выставляет `Cancel`, будит паузу/debug-команды и ждёт
+  завершения потока.
+- Граница значений: **`TJSValue` не пересекает границу потока**. Результат
+  `TJSRunnerResultKind = (rrText, rrClone, rrBoth)`: `rrText` заполняет
+  `Text` (`ToString`) и `Json` (`StringifyJSON`); `rrClone` — нейтральный
+  граф `TJSStructuredClone` (`src/jsworker.pas`), владение передаётся
+  событию, получатель вызывает `TakeClone`/`Instantiate(AHeap)` не более
+  одного раза; `rrBoth` выдаёт обе формы. То же для `PostDebugEvaluate` и
+  значения `EJSThrow`. `Text` для namespace-объекта при сбое `ToString`
+  заменяется на JSON/`<unprintable>`; успешный результат не становится
+  ошибкой из-за текстовой формы.
+- Уведомления: `Poll(AMaxEvents)` забирает события из outbox на потоке
+  владельца и синхронно вызывает `OnEvent`/`OnOutput`; при назначенном
+  `OnEvent` новые события дополнительно ставятся в `TThread.Queue` (в
+  главный поток или в `AOwnerThread` из `Start(AOwnerThread)`). Outbox один:
+  каждое событие доставляется ровно один раз либо через `Poll`, либо через
+  очередь. `OnOutput` получает текст `print`; если он не назначен, output
+  приходит в `OnEvent`. `OnModuleResolve`/`OnModuleLoad`/
+  `OnModuleImportMeta` вызываются в потоке движка.
+- Команды: `Start(AOwnerThread = nil)`, `Shutdown`, `PostEvaluate`,
+  `PostExecuteFile`, `PostEvaluateModule`, `PostDebugEvaluate`,
+  `PostDebugCommand`, `Cancel`, `Pause`, `Poll`. `Post*` допустимы только в
+  состояниях `jrsStarting`/`jrsRunning`; `DebugEnabled` задаётся до `Start`.
+  Лимиты `StepLimit`/`TimeLimitMs`/`MemoryLimit`/`RegExpStackLimit`/
+  `RegExpStepLimit`/`GCThreshold`/`AutoGC` применяются при создании движка
+  (до `Start`). `Cancel` потокобезопасно выставляет atomic-флаг; VM бросает
+  `EJSBudgetExceeded`, после команды обёртка сбрасывает флаг.
+- Схема паузы: `Pause` требует `DebugEnabled=True`, выставляет atomic-флаг
+  `jsdebug` → VM на safe point вызывает `OnDebugPause` → обёртка публикует
+  `jrekPause` со snapshot позиции/кадров/локальных (`TJSRunnerFrame`/
+  `TJSRunnerVariable`, без `TJSValue`) и ждёт `PostDebugCommand` на
+  `TEvent` → `Continue`/шаги/`RunToLine`/breakpoint-ы/`DebugEvaluate`/
+  `SetVariable` разблокируют поток движка. `PostDebugEvaluate` возвращает
+  `jrekDebugResult`.
+- Ошибки: `jrekError` содержит `ErrorKind` (`Throw`, `SyntaxError`,
+  `CompileError`, `BudgetExceeded`, `Cancelled`, `MemoryLimit`, `CloneError`,
+  `DeferredError`, `ThreadError`, `Exception`), `Text`, `ErrorLine`,
+  `ErrorColumn`; при `rrClone`/`rrBoth` у `EJSThrow` также заполняется
+  `Clone`. Ошибки deferred-цикла публикуются событием `jrekError` и не
+  роняют поток.
+- Модули: `PostEvaluateModule(ASource, ASpecifier, ...)` вызывает
+  `EvaluateModule`, навешивает `then`-callbacks на Promise модуля и крутит
+  `ProcessDeferred` до settle (включая top-level await); namespace-результат
+  передаётся в `rrText`/`rrClone`/`rrBoth`.
+- Ограничения: без синхронного `Evaluate` на обёртке (блокирует вызывающий
+  поток), без передачи `TJSValue` наружу, без DAP/source maps, без
+  совмещения с `TJSWorker`; остановка только на safe points VM, не внутри
+  долгих нативных вызовов без реентера в VM.
+- Тесты: `tests/threaded_runner_test.lpr` — `Poll` и `OnEvent`, все три
+  `TJSRunnerResultKind` (включая clone с циклами/ArrayBuffer и материализацию
+  во втором engine), `OnOutput`, отмена `while(true)`, пауза+step+breakpoint,
+  таймеры/`ProcessDeferred`, `EJSThrow`/`EJSBudgetExceeded`, модули/top-level
+  await, `PostExecuteFile`, `Shutdown`, изоляция двух runner-ов и отсутствие
+  дублей при одновременных `Poll`+`OnEvent`. Публичное описание API и пример —
+  `docs/USER_API_MANUAL.md` §8.5.
 
 ## 16. CLI
 
@@ -3342,8 +3428,10 @@ JScript -h | --help
 - [x] W3-B/HOST-3. `String.prototype.normalize` NFC/NFD/NFKC/NFKD на
   generated-таблицах Unicode 15.0.0 — §15.80; тест `normalize_es6`.
 - [x] W3-B/HOST-1. Практическое `Intl` (NumberFormat/DateTimeFormat/
-  Collator/PluralRules, en-US/ru-RU/de-DE/fr-FR) — §15.81; тесты
-  `intl_es6`, `intl_c4b`.
+  Collator/PluralRules, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; программные
+  параметры, JSON, default locale и JS-опции) — §15.81; тесты
+  `intl_es6`, `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`,
+  `intl_file_test`, `intl_programmatic_test`.
 - [x] W3-B (крупные дорожки). Этап B закрыт; далее R-1/оптимизации.
 - [x] W3-C (зависимости). `BigInt64Array`/`BigUint64Array` готовы в `BIN-1`;
   fixed-length и growable SharedArrayBuffer/Atomics готовы (C1/C2);
@@ -3892,6 +3980,37 @@ JScript -h | --help
   cross-build проверены, инструкция `ui/README.md`.
 - 2026-12-22 — проверена кросс-сборка под Windows x86_64: CLI
   `JScript_win64.exe` (PE32+ console) и UI `CorvusJSui.exe` (PE32+ GUI).
+- 2026-12-22 — принят план host-обёртки `TJSEngineRunner` (ARC §15.83,
+  USER_API_MANUAL §8.5): отдельный поток владеет приватным `TJSEngine`,
+  `TJSEngine` не получает поток внутри себя; `Poll` + `OnEvent` через
+  `TThread.Queue`, результаты `rrText`/`rrClone`/`rrBoth` без передачи
+  `TJSValue` между потоками; минимальные правки ядра — atomic-флаги отмены
+  и паузы. DAP оценён как отдельный host-адаптер и в ближайшем плане не
+  планируется.
+- 2026-12-22 — `TJSEngineRunner` реализован (`src/jsenginerunner.pas`):
+  отдельный поток, inbox/outbox, `rrText`/`rrClone`/`rrBoth`, `Cancel`/
+  `Pause`/debug-команды, модули/top-level await, deferred/таймеры, `OnOutput`;
+  atomic-флаги отмены/паузы в `jsvm.pas`/`jsdebug.pas`; тест
+  `tests/threaded_runner_test.lpr`. Закрыт §22.2 [ ] 4: добавлены
+  `scripts/fuzz_compare.py` (differential против Node), регрессии
+  `tests/cases/differential_regressions.js`, проверки `MemoryLimit` с
+  deferred/worker в `tests/memory_test.lpr`; попутно исправлены
+  `String.prototype.at`, отрицательные границы `Array.prototype.slice` и
+  `split` с пустым RegExp/пустым subject.
+- 2026-12-22 — решение по Intl: полный CLDR в план не входит. Добавлена
+  встроенная `tr-TR` (числа/даты/процент `%42`/TRY `₺`/cardinal plural),
+  `TJSEngine.RegisterIntlLocale` + `TJSIntlLocaleParams`/
+  `DefaultIntlLocaleParams`, `TJSEngine.IntlDefaultLocale` (per-engine
+  fallback exact→language→default→en-US), практические JS-опции
+  (`numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
+  `hourCycle`, `timeZone`, `usage`, `caseFirst`, `collation`, `numeric`).
+  Тесты `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`;
+  документация —
+  USER_API_MANUAL §7.5.1–7.5.4.
+- 2026-12-22 — добавлена встроенная локаль `be-BY`: NBSP-группировка,
+  десятичная запятая, `%` с пробелом, `BYN`=`Br`, дата `DD.MM.YYYY`,
+  24-часовое время, cardinal one/few/many/other и ordinal few/other;
+  генератор `scripts/gen_intl_data.py` обновлён, тест `intl_be.js`.
 
 
 ## 22. Текущее состояние реализации (обновлено 2026-12-22)
@@ -3915,7 +4034,7 @@ JScript -h | --help
   замыкание и разрыв скобками; проверено `optional_chaining.js`; см. §15.56.
 - ES2019–ES2026 library batch: `globalThis`, Array at/flat/flatMap/
   findLast/toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/
-  groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/matchAll/
+  groupBy, Map.groupBy, String at/trimStart/trimEnd/replaceAll/matchAll/
   isWellFormed/toWellFormed, `Symbol.matchAll`, Iterator helpers,
   `RegExp.escape`, Error.cause/isError/AggregateError,
   Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
@@ -3964,7 +4083,16 @@ JScript -h | --help
   `DebugEvaluate`; проверено `budget_test`.
 - Лимит памяти: `MemoryLimit`/`MemoryUsed`/`PeakMemory`,
   `EJSMemoryLimitExceeded`, per-engine приблизительный учёт values/strings/env/
-  bindings/свойств/dense; проверено `memory_test`.
+  bindings/свойств/dense; проверено `memory_test`, включая deferred-callback и
+  worker с собственным лимитом.
+- Differential-фаззинг: `scripts/fuzz_compare.py` сравнивает вывод с Node для
+  поддерживаемого подмножества (арифметика, строки, массивы, объекты,
+  Map/Set, BigInt, typed arrays/DataView, RegExp, JSON, классы/циклы);
+  регрессии найденных расхождений — `tests/cases/differential_regressions.js`.
+- Host-обёртка потока `TJSEngineRunner`: `src/jsenginerunner.pas`, отдельный
+  `TThread` с приватным `TJSEngine`, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
+  `Cancel`/`Pause`/breakpoint-ы/`DebugEvaluate`, модули/top-level await,
+  deferred/таймеры, `OnOutput`; проверено `threaded_runner_test`.
 - ES5.1 Test262: 8087/8087 файлов и 15269/15269 запусков;
   актуальный отчёт `tests/test262/report-es5.json`. Курируемый
   supported-subset: 6707/6707 файлов, 13237/13237 запусков,
@@ -4132,13 +4260,16 @@ JScript -h | --help
    call overhead (см. §24.3/§24.5/§24.10.1b).
 3. Поддержание ES5.1 и курируемого ES2015–ES2026 Test262 в зелёном
    состоянии; timeout не подгонять.
-4. Отладчик/CLI remote/DAP и профилировщик — по необходимости.
+4. Host-обёртка потока `TJSEngineRunner` (§15.83, USER §8.5) реализована;
+   DAP/CLI remote и профилировщик остаются отдельными задачами без
+   текущего срока.
 6. ES2015–ES2017 без крупного рефакторинга (M59–M61) завершён: методы/Symbol/
    Reflect/`**`/RegExp `y`, `Map`/`Set`/weak-коллекции, `Promise`/
-   `queueMicrotask`; генераторы, async/await и модули закрыты. Оставшаяся
-   крупная подсистема — полный CLDR/Intl; Proxy, BigInt, typed arrays,
-   `WeakRef`/`FinalizationRegistry`, host workers, fixed-length/growable
-   SAB/Atomics, `normalize` и практическое `Intl` закрыты —
+   `queueMicrotask`; генераторы, async/await и модули закрыты. Практическое
+   `Intl` закрыто (шесть локалей + программные параметры/JSON/default
+   locale; полный CLDR вне плана — решение 2026-12-22); Proxy, BigInt,
+   typed arrays, `WeakRef`/`FinalizationRegistry`, host workers,
+   fixed-length/growable SAB/Atomics и `normalize` закрыты —
    §15.73/§15.74/§15.76/§15.77;
    практический Unicode RegExp — §15.59.
 
@@ -4248,10 +4379,16 @@ JScript -h | --help
   `array` 11.55×, `regexp` 1.65×. Application benchmark 18.8→26.1 ticks/s.
   Финальный perf: IPC 1.57→1.77, cache-misses 127.1M→27.69M (44.52%→11.50%).
   Test262 8087/8087 файлов, 15269/15269 запусков.
-- **[ ] 4. Безопасность недоверенного кода.** Лимит памяти JS-heap
-  реализован (§15.54), но остаются прерывание катастрофического RegExp по
-  бюджету, fuzzing и differential-тесты против Node для поддерживаемого
-  подмножества; проверить комбинации MemoryLimit с deferred/worker.
+- **[x] 4. Безопасность недоверенного кода.** Лимит памяти JS-heap
+  реализован (§15.54), катастрофический RegExp защищён `RegExpStepLimit`/
+  `RegExpStackLimit` и перехватываемым `RangeError` (R-1a/R-1b, §24.10.1b);
+  добавлены differential-фаззинг `scripts/fuzz_compare.py` против Node для
+  поддерживаемого подмножества (арифметика, строки, массивы, объекты,
+  Map/Set, BigInt, typed arrays/DataView, RegExp, JSON, классы/циклы) и
+  проверки комбинаций `MemoryLimit` с deferred-очередью и worker-ом в
+  `tests/memory_test.lpr`; `tests/cases/differential_regressions.js` фиксирует
+  найденные расхождения (`String.prototype.at`, `Array.prototype.slice` с
+  отрицательными границами, `split` с пустым RegExp).
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
   supported-subset: **6707/6707 файлов, 13237/13237 запусков** (sloppy/strict,
   harness, отчёт `report-es2015.json`; добавлены `BigInt`, BigInt-литералы,
@@ -4264,7 +4401,11 @@ JScript -h | --help
   реализованного подмножества. Собственные регрессии M59–M61 —
   `es6_builtins_1/2`, `collections_es6`, `promise_es6`, `es6_coverage`,
   `es6_robustness`, `gc_test`.
-- **[ ] 6. Tooling.** DAP/remote-отладка, source maps, профилировщик,
+- **[x] 6a. Host thread wrapper.** `TJSEngineRunner` реализован (§15.83,
+  USER §8.5): отдельный поток, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
+  `Cancel`/`Pause`/debug-команды, модули/top-level await, deferred/таймеры,
+  тест `tests/threaded_runner_test.lpr`.
+- **[ ] 6b. Tooling.** DAP/remote-отладка, source maps, профилировщик,
   heap snapshot, `console`; без этого движок неудобен для прикладных
   разработчиков.
 - **[x] 7. Runtime-минимум.** `Map`/`Set`/`WeakMap`/`WeakSet` и
@@ -4273,8 +4414,10 @@ JScript -h | --help
   (§15.62), async generators — ASY-3b (§15.63), модули — MOD-1/MOD-2/MOD-3
   (§15.64), top-level await — ASY-4 (§24.9), BigInt — BIN-4 (§15.73),
   `WeakRef`/`FinalizationRegistry` — HOST-4 (§15.77), host worker runtime —
-  F12 (§15.78). Ядро `Proxy` готово (инварианты — отдельный аудит); `Intl`
-  остаётся отдельным этапом; не пытаться догонять весь ES2020.
+  F12 (§15.78). `Proxy`/`Proxy.revocable` реализованы полностью (ловушки и
+  invariant-матрица); практическое `Intl` закрыто (шесть локалей +
+  программные параметры/JSON/default locale; полный CLDR вне плана);
+  не пытаться догонять весь ES2020.
 
 Правило для этого раздела: пункт переводится в `[x]` только после
 проверки в чистом окружении и обновления README/руководства.
@@ -4684,7 +4827,7 @@ Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MAN
 - Этап A закрыт: `MOD-4/5`, `OBJ-4/5`, `ASY-5/6`, `LIB-19`, `HOST-5/6`.
 - Этап B закрыт: `BIN-4/1/6/5/2/3` (fixed-length), `OBJ-1/2` ядро, `HOST-4`,
   F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
-  (en-US/ru-RU/de-DE/fr-FR).
+  (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + программные параметры/JSON/default locale).
 - Базовая линия: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py`
   6707/6707 (13237/13237), локальные тесты зелёные.
 
@@ -4702,8 +4845,8 @@ Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MAN
 | C2 | Growable SharedArrayBuffer: `grow()`/`maxByteLength`, growable views length tracking, Atomics/wait/waitAsync на growable SAB, growable Test262 cases | C1 | **закрыт** (2026-12-22): `sab_c2`, growable SAB/Atomics/TypedArray Test262 6707/6707 (13237/13237), compile/run_tests |
 | C3a | Host async contract: non-blocking JS-visible callbacks, sandbox/MemoryLimit/ошибки/lifecycle, ProcessDeferred/workers; без browser `Worker`/`importScripts` | F12, FS sandbox | **закрыт** (2026-12-22): §24.10.1c + USER_API_MANUAL §10.1 |
 | C3b | Host async implementation по C3a: callback-формы `fs.*`, deferred/worker delivery, sandbox invariants | C3a | **закрыт** (2026-12-22): `jsfs.pas`, `fs_test`, `workers_test`; true parallel I/O остаётся host backend |
-| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **закрыт** (2026-12-22): §24.10.1d |
-| C4b | Intl expansion одним data-пакетом: `jsintldata.pas`, четыре локали и согласованные опции `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` | C4a | **закрыт** (2026-12-22): `intl_c4b`, локальный прогон 111 ok; Collator fallback, intl402 вне курируемого среза |
+| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **закрыт** (2026-12-22): §24.10.1d |
+| C4b | Intl expansion одним data-пакетом: `jsintldata.pas`, шесть локалей (tr-TR/be-BY добавлены 2026-12-22) и согласованные опции `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` | C4a | **закрыт** (2026-12-22): `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`, `intl_file_test`; Collator fallback, intl402 вне курируемого среза |
 
 Порядок и anti-blocking правила:
 - Все этапы C (`C0`…`C4b`) закрыты; следующий — Stage D (внешние блокеры).
@@ -4796,58 +4939,78 @@ Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MAN
 
 **Решение.**
 
-- Стартовый набор C4b: **en-US, ru-RU, de-DE, fr-FR**; `root` и `en-US`
-  остаются fallback-цепочкой. Локали вне набора не заявляются как
-  поддержанные: `supportedLocalesOf` возвращает только реально
-  реализованные.
+- Стартовый набор C4b: **en-US, ru-RU, de-DE, fr-FR**, 2026-12-22 добавлены
+  **tr-TR** и **be-BY**; `root` и `en-US` остаются fallback-цепочкой. Локали вне набора
+  не заявляются как поддержанные: `supportedLocalesOf` возвращает только
+  реально реализованные.
 - Базовые данные **встроенные**: генератор `scripts/gen_intl_data.py`
   создаёт `src/jsintldata.pas` (immutable Pascal-таблицы/константы).
   Дополнительные локали хост может явно загрузить из UTF-8 JSON-файла
-  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`); это per-engine,
-  без сканирования каталогов, сети и глобального реестра.
+  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`) или задать
+  программно через `TJSEngine.RegisterIntlLocale` + `TJSIntlLocaleParams`;
+  это per-engine, без сканирования каталогов, сети и глобального реестра.
+- **Решение 2026-12-22:** полный CLDR в план не входит. Встроенного набора
+  достаточно; вместо расширения всех локалей добавлены программные параметры
+  локали, `IntlDefaultLocale` (per-engine default/fallback) и практические
+  JS-опции (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`,
+  `currencyDisplay`, `signDisplay`, `numeric`, `caseFirst`, `usage`).
 - Источник и версия фиксируются в генераторе и docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** (совместимо с текущими Unicode-таблицами Regex/normalize). Версия
   является частью контракта; обновление — отдельное изменение с
   перегенерацией и тестами.
-- Объём: целевой предел сгенерированных данных для четырёх локалей —
+- Объём: целевой предел сгенерированных данных для шести локалей —
   **≤ 4 MiB**; если Collator-данные выходят за предел, `Collator` для
   не-английских локалей использует root/en-US fallback, а
   Number/DateTime/PluralRules получают полные данные выбранных локалей.
-- Политика fallback: exact locale → language → `en-US`; неподдерживаемая
-  локаль не silently превращается в «полную» поддержку.
+- Политика fallback: exact locale → language → `IntlDefaultLocale` → `en-US`;
+  неподдерживаемая локаль не silently превращается в «полную» поддержку.
 - Генерируемые данные read-only; несколько engine instances используют одни
   и те же константы без общего mutable-состояния.
-- C4b обязан добавить тесты: `intl_es6.js` для четырёх локалей, проверку
+- C4b добавил тесты: `intl_es6.js`, `intl_c4b.js`, `intl_tr.js`,
+  `intl_options.js`, `intl_file_test.lpr`, `intl_programmatic_test.lpr` —
   `supportedLocalesOf`/fallback, NumberFormat/DateTimeFormat/PluralRules,
-  Collator-fallback и детерминированную перегенерацию данных.
+  Collator-fallback, программные параметры/JSON/default locale.
 
 **Границы.** Полный CLDR, все локали, timezone database и locale-sensitive
-collation вне выбранного набора остаются вне подмножества; это не считается
-регрессией C4b.
+collation вне выбранного набора **не входят в план** (решение 2026-12-22);
+это не блокер и не регрессия C4b. Нужные параметры локали задаются
+программно/JSON, локаль по умолчанию — `IntlDefaultLocale`.
 
 
 **Результат C4b (2026-12-22).**
 
 - Добавлен `src/jsintldata.pas` (генерируется `scripts/gen_intl_data.py`):
-  read-only таблицы NumberFormat/DateTimeFormat для en-US/ru-RU/de-DE/fr-FR,
-  CLDR 44/Unicode 15.1.
+  read-only таблицы NumberFormat/DateTimeFormat для
+  en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (для tr-TR добавлены
+  `PercentBefore`, `TRY`=`₺`, `ÖÖ`/`ÖS` и cardinal one/other; для be-BY —
+  NBSP-группировка, `%` с пробелом после, `BYN`=`Br`, `DD.MM.YYYY`,
+  cardinal one/few/many/other и ordinal few/other).
 - `jsintl.pas` использует локальные разделители/валютные шаблоны, порядок
   даты, 12/24-часовой формат и AM/PM; `PluralRules` реализует cardinal
-  категории en/de/fr/ru (ordinal — en-US, остальные `other`).
+  категории en/de/fr/ru/tr (ordinal — en-US, остальные `other`).
 - `getCanonicalLocales`, `resolvedOptions.locale` и
-  `supportedLocalesOf` учитывают поддерживаемый набор; неизвестная локаль
-  fallback-ится на `en-US`.
+  `supportedLocalesOf` учитывают поддерживаемый набор; fallback —
+  exact→language→`IntlDefaultLocale`→`en-US`.
 - `Collator` для не-английских локалей использует root/en-US-поведение
-  (locale-sensitive collation не входит в лимит данных C4b).
+  (locale-sensitive collation не входит в лимит данных C4b), но поддерживает
+  `numeric`, `usage`, `caseFirst`, `sensitivity`.
 - Добавлена загрузка дополнительных локалей из JSON-файла:
   `TJSEngine.LoadIntlLocale`, `TJSEngine.RegisterIntlLocaleJSON`; данные
   добавляются в per-engine реестр, `supportedLocalesOf`/`resolvedOptions`
   видят их только в этом engine. Тест `tests/intl_file_test.lpr`.
-- Тесты: `tests/cases/intl_es6.js`, `tests/cases/intl_c4b.js`,
-  `tests/intl_file_test.lpr` (JSON loader, per-engine isolation); локальный
-  прогон 111 ok + host test. Test262-срез остаётся 6707/6707 (13237/13237), потому что
-  intl402 в курируемый subset не входит.
-- Ограничения: полный CLDR, timezone database, длинные/гибкие date-time
-  форматы и locale-sensitive collation не реализованы; это Stage D/расширение.
+- Добавлены программные параметры: `TJSEngine.RegisterIntlLocale`,
+  `TJSIntlLocaleParams`, `DefaultIntlLocaleParams`; локаль по умолчанию —
+  `TJSEngine.IntlDefaultLocale` (per-engine, неизвестная локаль —
+  `EInvalidOp`). JS-опции: `numberingSystem`, `currencyDisplay`,
+  `signDisplay`, `calendar`, `hourCycle`, `timeZone` (UTC/local),
+  `usage`, `caseFirst`, `collation`, `numeric`, min/max digits.
+- Тесты: `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
+  `intl_options.js`, `tests/intl_file_test.lpr`,
+  `tests/intl_programmatic_test.lpr` (JSON/programmatic/default/isolation);
+  Test262-срез остаётся 6707/6707 (13237/13237), потому что intl402 в
+  курируемый subset не входит.
+- Ограничения: полный CLDR, IANA timezone database, длинные/гибкие
+  date-time форматы и locale-sensitive collation **не входят в план**
+  (решение 2026-12-22); параметры локали задаются программно/JSON.
   Все этапы C закрыты; следующий — Stage D по внешним блокерам.
 
 #### 24.10.1a. C0 — детальный план (R-1 RegExp explicit-stack spike)
@@ -5259,8 +5422,9 @@ W3-0 (§24.10.0) закрыт. Аудит зависимостей показа�
 нельзя запускать полностью
 параллельно: несколько из них меняют одну и ту же объектную модель, GC или
 контракт маршалинга. Порядок ниже минимизирует повторные аудиты. Параллельно
-можно только готовить данные: генератор таблиц `HOST-3` и решение по CLDR/локальным
-данным для `HOST-1`; в текущем подмножестве оба реализованы.
+можно только готовить данные: генератор таблиц `HOST-3` и локальный набор
+данных для `HOST-1` (шесть локалей + программные параметры/JSON); в текущем
+подмножестве оба реализованы. Полный CLDR в план не входит.
 
 0. Подготовительные контракты до начала кода: владение binary backing store и
    его учёт в `MemoryLimit`, единая диспетчеризация internal methods, post-GC
@@ -5318,10 +5482,14 @@ W3-0 (§24.10.0) закрыт. Аудит зависимостей показа�
    реализованы в §15.79; `Atomics.wait`/`notify`/`waitAsync`, worker sharing,
    `grow`/`maxByteLength` и length-tracking views готовы.
 8. `HOST-1` — Intl (XL, практическое подмножество реализовано в §15.81).
-   - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; стартовый
-     набор `root`/`en-US`, без CLDR.
-   - Полный CLDR/Intl и дополнительные локали остаются отдельным расширением.
-   - Тест: `intl_es6.js`.
+   - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; шесть
+     встроенных локалей (`en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`),
+     `root`/`en-US` fallback.
+   - Полный CLDR в план не входит (решение 2026-12-22): параметры локали
+     задаются программно (`RegisterIntlLocale`), из JSON и через
+     `IntlDefaultLocale`; поддержаны практические JS-опции.
+   - Тесты: `intl_es6`, `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`,
+     `intl_file_test`, `intl_programmatic_test`.
 
 `HOST-3` реализован в §15.80 на generated-таблицах Unicode 15.0.0.
 - Поддержаны NFC/NFD/NFKC/NFKD, алгоритмический Hangul, reject invalid form.
@@ -5340,8 +5508,9 @@ W3-0 (§24.10.0) закрыт. Аудит зависимостей показа�
   выполняются внутри `CollectGarbage`.
 - `F12`/`BIN-3`/C1/C2 закрыты: host worker runtime, structured clone,
   fixed-length и growable SharedArrayBuffer, Atomics с `waitAsync` готовы.
-- `HOST-1`/C4b реализованы для en-US/ru-RU/de-DE/fr-FR (Collator root/en
-  fallback); полный CLDR/timezone/collation — отдельное расширение.
+- `HOST-1`/C4b реализованы для en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY (Collator root/en
+  fallback) плюс программные параметры/JSON/default locale; полный
+  CLDR/timezone/collation вне плана (решение 2026-12-22).
   `HOST-3` реализован на Unicode 15.0.0-таблицах.
 - `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
   после финализации спецификации/Stage 4.

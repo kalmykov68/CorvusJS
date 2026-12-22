@@ -83,7 +83,10 @@ type
     FNextBreakpointId: Integer;
     FEnabled: Boolean;
     FPaused: Boolean;
-    FPauseRequested: Boolean;
+    // Атомарный флаг паузы: host-поток выставляет его через Pause,
+    // VM-поток проверяет на safe point. LongInt, а не Boolean, для
+    // InterlockedExchange. EN: Atomic pause flag (LongInt for InterlockedExchange).
+    FPauseRequested: LongInt;
     FBreakOnException: Boolean;
     FBreakOnUncaughtException: Boolean;
     FBreakOnCall: Boolean;
@@ -103,6 +106,8 @@ type
     FStepWaitLeave: Boolean;
     FLastConditionError: UnicodeString;
     function NewBreakpoint(ABreakpoint: TJSDebugBreakpoint): Integer;
+    function GetPauseRequested: Boolean;
+    procedure SetPauseRequested(AValue: Boolean);
   public
     OnPause: TJSDebugNotify;
     constructor Create;
@@ -136,7 +141,8 @@ type
       write FCurrentException;
     property ReturnValue: TJSValue read FReturnValue write FReturnValue;
     property Paused: Boolean read FPaused write FPaused;
-    property PauseRequested: Boolean read FPauseRequested write FPauseRequested;
+    property PauseRequested: Boolean read GetPauseRequested
+      write SetPauseRequested;
     property BreakOnException: Boolean read FBreakOnException
       write FBreakOnException;
     property CurrentSource: UnicodeString read FCurrentSource
@@ -264,7 +270,7 @@ begin
   FNextBreakpointId := 0;
   FEnabled := False;
   FPaused := False;
-  FPauseRequested := False;
+  InterlockedExchange(FPauseRequested, 0);
   FBreakOnException := False;
   FBreakOnUncaughtException := False;
   FBreakOnCall := False;
@@ -425,15 +431,33 @@ begin
   FStepWaitLeave := (AMode = dsmToLine);
 end;
 
+function TJSDebugger.GetPauseRequested: Boolean;
+begin
+  Result := FPauseRequested <> 0;
+end;
+
+// Атомарная установка флага паузы: может вызываться из host-потока,
+// пока VM-поток исполняет байт-код. EN: Atomic pause flag setter.
+procedure TJSDebugger.SetPauseRequested(AValue: Boolean);
+var
+  NewValue: LongInt;
+begin
+  if AValue then
+    NewValue := 1
+  else
+    NewValue := 0;
+  InterlockedExchange(FPauseRequested, NewValue);
+end;
+
 procedure TJSDebugger.ContinueRun;
 begin
   FStepMode := dsmRun;
-  FPauseRequested := False;
+  SetPauseRequested(False);
 end;
 
 procedure TJSDebugger.RequestPause;
 begin
-  FPauseRequested := True;
+  SetPauseRequested(True);
 end;
 
 end.

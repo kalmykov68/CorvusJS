@@ -1,0 +1,18 @@
+arab ١,٢٣٤.٥
+arabParts ["integer:١٢","decimal:.","integer:٥"]
+code USD 1,234.50
+narrow $1,234.50
+signAlways +12.5 -12.5
+signNever 12.5
+signExceptZero 0|+2|-2
+h11 0:04 AM 3:04 AM
+h12 12:04 AM 3:04 AM
+h23 00:04 03:04
+h24 24:04 03:04
+hour12 3:04 AM
+calendar iso8601
+tz UTC
+numeric true true
+caseFirst true
+collatorOpts {"locale":"en-US","sensitivity":"variant","numeric":true,"usage":"search","caseFirst":"upper","collation":"default"}
+pluralOpts {"locale":"en-US","type":"ordinal","minimumIntegerDigits":2,"minimumFractionDigits":1,"maximumFractionDigits":2}

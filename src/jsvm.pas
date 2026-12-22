@@ -335,7 +335,10 @@ type
     FTimeLimitMs: Int64;
     FStepCount: Int64;
     FDeadlineTick: QWord;
-    FCancelRequested: Boolean;
+    // Атомарный флаг отмены: host-поток выставляет его через RequestCancel,
+    // VM-поток проверяет на safe point. LongInt для InterlockedExchange.
+    // EN: Atomic cancel flag (LongInt for InterlockedExchange).
+    FCancelRequested: LongInt;
     FBudgetActive: Boolean;
     {$IFDEF JS_OP_PROFILE}
     FOpProfile: array[0..255] of Int64;
@@ -348,6 +351,7 @@ type
     procedure DumpOpProfile;
     {$ENDIF}
     procedure CheckExecutionBudget(ALine, AColumn: Integer);
+    function GetExecutionCancelled: Boolean;
     function Pop: TJSValue; inline;
     procedure Push(AValue: TJSValue); inline;
     function Peek(AIndex: Integer): TJSValue; inline;
@@ -604,7 +608,7 @@ type
     property CanCollect: Boolean read GetCanCollect;
     property StepLimit: Int64 read FStepLimit write FStepLimit;
     property TimeLimitMs: Int64 read FTimeLimitMs write FTimeLimitMs;
-    property ExecutionCancelled: Boolean read FCancelRequested;
+    property ExecutionCancelled: Boolean read GetExecutionCancelled;
     procedure BeginExecutionBudget;
     procedure EndExecutionBudget;
     procedure RequestCancel;
@@ -1573,7 +1577,7 @@ begin
   FTimeLimitMs := 0;
   FStepCount := 0;
   FDeadlineTick := 0;
-  FCancelRequested := False;
+  InterlockedExchange(FCancelRequested, 0);
   FBudgetActive := False;
   {$IFDEF JS_OP_PROFILE}
   FillChar(FOpProfile, SizeOf(FOpProfile), 0);
@@ -1647,14 +1651,23 @@ begin
     FBudgetActive := False;
 end;
 
+function TJSVM.GetExecutionCancelled: Boolean;
+begin
+  Result := FCancelRequested <> 0;
+end;
+
+// Атомарная установка/сброс флага отмены: host-поток может вызвать
+// RequestCancel, пока VM-поток исполняет байт-код.
+// EN: Atomic cancel flag set/reset; host thread may call RequestCancel while
+// the VM thread executes bytecode.
 procedure TJSVM.RequestCancel;
 begin
-  FCancelRequested := True;
+  InterlockedExchange(FCancelRequested, 1);
 end;
 
 procedure TJSVM.ResetCancel;
 begin
-  FCancelRequested := False;
+  InterlockedExchange(FCancelRequested, 0);
 end;
 
 // Safe point: инструкции VM, вызовы и обратные переходы.
@@ -1662,7 +1675,7 @@ end;
 procedure TJSVM.CheckExecutionBudget(ALine, AColumn: Integer);
 begin
   Inc(FStepCount);
-  if FCancelRequested then
+  if FCancelRequested <> 0 then
     raise EJSBudgetExceeded.Create('execution cancelled');
   if (FStepLimit > 0) and (FStepCount > FStepLimit) then
     raise EJSBudgetExceeded.Create('execution budget exceeded');
@@ -3978,7 +3991,7 @@ begin
         if (FDebugger <> nil) and FDebugger.Enabled and
           (FDebugSuppress = 0) and (not FDebugger.Paused) then
           DebugCheckInstruction(AProto, Frame, PC, Line, Col);
-        if FBudgetActive or FCancelRequested then
+        if FBudgetActive or (FCancelRequested <> 0) then
           CheckExecutionBudget(Line, Col);
         InOpcode := True;
         if PendingThrowActive then

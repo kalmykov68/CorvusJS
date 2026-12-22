@@ -89,6 +89,7 @@ type
   EJSMemoryLimitExceeded = jscore.EJSMemoryLimitExceeded;
   TJSDebugVariableState = jsvm.TJSDebugVariableState;
   TJSFileSystemOptions = jsfs.TJSFileSystemOptions;
+  TJSIntlLocaleParams = jsintl.TJSIntlLocaleParams;
 
 const
   dprBreakpoint = jsdebug.dprBreakpoint;
@@ -108,6 +109,8 @@ const
   fsoDelete = jsfs.fsoDelete;
   fsoList = jsfs.fsoList;
   fsoMeta = jsfs.fsoMeta;
+
+function DefaultIntlLocaleParams: TJSIntlLocaleParams;
 
 type
   TJSEngine = class
@@ -238,6 +241,10 @@ type
     // engine. Parse/read errors propagate. Format: USER_API_MANUAL §7.5.
     procedure LoadIntlLocale(const AFileName: UnicodeString);
     procedure RegisterIntlLocaleJSON(const AJson: UnicodeString);
+    procedure RegisterIntlLocale(const ALocale: UnicodeString;
+      const AParams: TJSIntlLocaleParams);
+    function GetIntlDefaultLocale: UnicodeString;
+    procedure SetIntlDefaultLocale(const AValue: UnicodeString);
     function StringifyJSON(const AValue: TJSValue;
       ASpaces: Integer = 0): UnicodeString;
     function StringifyJSONValue(const AValue: TJSValue;
@@ -385,6 +392,8 @@ type
     property EvalBudget: Int64 read GetEvalBudget write SetEvalBudget;
     property TimeLimitMs: Int64 read GetTimeLimitMs write SetTimeLimitMs;
     property ExecutionCancelled: Boolean read GetExecutionCancelled;
+    property IntlDefaultLocale: UnicodeString read GetIntlDefaultLocale
+      write SetIntlDefaultLocale;
     procedure RequestCancel;
     procedure ResetCancel;
 
@@ -1883,6 +1892,29 @@ begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('RegisterIntlLocaleJSON: engine is paused in debugger');
   FIntl.RegisterLocaleJSON(AJson);
+end;
+
+procedure TJSEngine.RegisterIntlLocale(const ALocale: UnicodeString;
+  const AParams: TJSIntlLocaleParams);
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('RegisterIntlLocale: engine is paused in debugger');
+  FIntl.RegisterLocale(ALocale, AParams);
+end;
+
+function DefaultIntlLocaleParams: TJSIntlLocaleParams;
+begin
+  Result := jsintl.DefaultIntlLocaleParams;
+end;
+
+function TJSEngine.GetIntlDefaultLocale: UnicodeString;
+begin
+  Result := FIntl.GetDefaultLocale;
+end;
+
+procedure TJSEngine.SetIntlDefaultLocale(const AValue: UnicodeString);
+begin
+  FIntl.SetDefaultLocale(AValue);
 end;
 
 procedure TJSEngine.LoadIntlLocale(const AFileName: UnicodeString);
