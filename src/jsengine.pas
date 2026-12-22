@@ -209,6 +209,10 @@ type
     function GetGCLastCollectedCount: Int64;
     function GetMemoryLimit: Int64;
     procedure SetMemoryLimit(AValue: Int64);
+    function GetRegExpStackLimit: Int64;
+    procedure SetRegExpStackLimit(AValue: Int64);
+    function GetRegExpStepLimit: Int64;
+    procedure SetRegExpStepLimit(AValue: Int64);
     function GetMemoryUsed: Int64;
     function GetPeakMemory: Int64;
     function GetStepLimit: Int64;
@@ -228,6 +232,12 @@ type
     function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
     function ExecuteFile(const AFileName: UTF8String): TJSValue;
     function ParseJSON(const AJson: UnicodeString): TJSValue;
+    // Загружает дополнительную Intl-локаль из JSON-файла (UTF-8) в текущий
+    // engine. Ошибка разбора/чтения пробрасывается. Формат — USER_API_MANUAL §7.5.
+    // EN: Loads an additional Intl locale from a UTF-8 JSON file into this
+    // engine. Parse/read errors propagate. Format: USER_API_MANUAL §7.5.
+    procedure LoadIntlLocale(const AFileName: UnicodeString);
+    procedure RegisterIntlLocaleJSON(const AJson: UnicodeString);
     function StringifyJSON(const AValue: TJSValue;
       ASpaces: Integer = 0): UnicodeString;
     function StringifyJSONValue(const AValue: TJSValue;
@@ -365,6 +375,8 @@ type
     property GCProtectedCount: Integer read GetGCProtectedCount;
     property GCLastCollectedCount: Int64 read GetGCLastCollectedCount;
     property MemoryLimit: Int64 read GetMemoryLimit write SetMemoryLimit;
+    property RegExpStackLimit: Int64 read GetRegExpStackLimit write SetRegExpStackLimit;
+    property RegExpStepLimit: Int64 read GetRegExpStepLimit write SetRegExpStepLimit;
     property MemoryUsed: Int64 read GetMemoryUsed;
     property PeakMemory: Int64 read GetPeakMemory;
     property DeferredCount: Integer read GetDeferredCount;
@@ -459,6 +471,26 @@ end;
 procedure TJSEngine.SetMemoryLimit(AValue: Int64);
 begin
   FHeap.MemoryLimit := AValue;
+end;
+
+function TJSEngine.GetRegExpStackLimit: Int64;
+begin
+  Result := FHeap.RegExpStackLimit;
+end;
+
+procedure TJSEngine.SetRegExpStackLimit(AValue: Int64);
+begin
+  FHeap.RegExpStackLimit := AValue;
+end;
+
+function TJSEngine.GetRegExpStepLimit: Int64;
+begin
+  Result := FHeap.RegExpStepLimit;
+end;
+
+procedure TJSEngine.SetRegExpStepLimit(AValue: Int64);
+begin
+  FHeap.RegExpStepLimit := AValue;
 end;
 
 function TJSEngine.GetMemoryUsed: Int64;
@@ -1846,6 +1878,29 @@ end;
 
 // Host JSON.parse: ошибки парсера приходят как EJSThrow и попадают в LastError.
 // EN: Host JSON.parse: parser errors arrive as EJSThrow and are stored in LastError.
+procedure TJSEngine.RegisterIntlLocaleJSON(const AJson: UnicodeString);
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('RegisterIntlLocaleJSON: engine is paused in debugger');
+  FIntl.RegisterLocaleJSON(AJson);
+end;
+
+procedure TJSEngine.LoadIntlLocale(const AFileName: UnicodeString);
+var
+  FS: TFileStream;
+  Raw: AnsiString;
+begin
+  FS := TFileStream.Create(UTF8Encode(AFileName), fmOpenRead or fmShareDenyWrite);
+  try
+    SetLength(Raw, FS.Size);
+    if Length(Raw) > 0 then
+      FS.ReadBuffer(Raw[1], Length(Raw));
+  finally
+    FS.Free;
+  end;
+  RegisterIntlLocaleJSON(UTF8Decode(Raw));
+end;
+
 function TJSEngine.ParseJSON(const AJson: UnicodeString): TJSValue;
 begin
   if FDebugger.Paused then

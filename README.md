@@ -11,12 +11,12 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 ## Status
 
 - ES5.1 Test262 slice: **8087/8087 files, 15269/15269 runs**.
-- Curated ES2015–ES2026 supported-subset Test262: **6604/6604 files,
-  13031/13031 runs** (typed arrays/base64/resizable, Proxy,
+- Curated ES2015–ES2026 supported-subset Test262: **6707/6707 files,
+  13237/13237 runs** (typed arrays/base64/resizable, Proxy,
   `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource
-  management, fixed-length `SharedArrayBuffer`/`Atomics`,
-  `String.prototype.normalize`, practical `Intl` (en-US/root); unsupported
-  full CLDR/Intl, growable SAB and immutable buffers are excluded and listed in
+  management, fixed-length and growable `SharedArrayBuffer`/`Atomics`,
+  `String.prototype.normalize`, practical `Intl` (en-US/ru-RU/de-DE/fr-FR);
+  unsupported full CLDR/Intl and immutable buffers are excluded and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build and `tests/run_tests.sh` are green.
 - ES2015–ES2026 subset: `let/const`, classes (`extends/super`, fields, private
@@ -41,7 +41,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 - Also ES2019–ES2021 syntax: optional chaining `?.`, `??`, logical
   assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}` and hashbang.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and a practical `Intl`
-  subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`, en-US/root).
+  subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
+  en-US/ru-RU/de-DE/fr-FR; Collator root/en fallback). Additional locales can
+  be loaded per engine from UTF-8 JSON (`TJSEngine.LoadIntlLocale`).
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -60,31 +62,54 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `asIntN`/`asUintN`.
 - `ArrayBuffer`, `DataView` and typed arrays, including BigInt/Float16 views,
   base64/hex `Uint8Array` methods, resizable/transferable buffers, plus
-  fixed-length `SharedArrayBuffer` and `Atomics` (including `Atomics.waitAsync`).
+  fixed-length and growable `SharedArrayBuffer` and `Atomics` (including
+  `Atomics.waitAsync`).
 - `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
   `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]`, and a
   host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
   and ArrayBuffer transfer).
 - Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
-- Not yet available: browser `Worker` global/`importScripts`, growable
-  `SharedArrayBuffer`, full CLDR/Intl locales and immutable ArrayBuffer.
+- Not yet available: browser `Worker` global/`importScripts`, full CLDR/Intl
+  locales and immutable ArrayBuffer.
   Unicode RegExp is
   implemented in the
-  practical scope (UCD 15.1, no emoji string properties); R-1 handles simple
-  quantifiers iteratively on long subjects and protects complex grouped
-  patterns with a catchable `RangeError` instead of stack overflow. Full R-1
-  explicit-stack rework remains a separate spike; see
-  `docs/ARCHITECTURE.md` §24.5. Large-stage backlog:
+  practical scope (UCD 15.1, no emoji string properties); R-1a uses an
+  iterative explicit-stack matcher with an undo log and memoization, so long
+  subjects and typical backref-free branching quantifiers (`(a)*`, `(?:ab)*`,
+  `(abc)+`, `(a|aa)*`, `b*b+`) avoid native-stack overflow and complete
+  without a spurious `RangeError`; the tagged Pike VM (R-1b) covers
+  backref-free/lookaround-free/non-Unicode patterns linearly, while NP-hard
+  backreference fragments remain protected by a catchable `RangeError`.
+  See `docs/ARCHITECTURE.md` §24.5/§24.10.1b. Large-stage backlog:
   `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.
 
+## UI example
+
+A Lazarus/LCL editor and debugger example lives in `ui/`:
+
+```sh
+lazbuild --build-mode=Linux ui/CorvusJSui.lpi
+./ui/CorvusJSui
+```
+
+It requires Lazarus with LCL and SynEdit. The window provides a JavaScript
+editor, Output/Call Stack/Locals/Watch tabs, and toolbar/menu actions for
+Run, Debug, Continue, Step Into/Over/Out, Stop and breakpoint toggling.
+`F5` runs, `F9` starts debugging, `F8`/`F7`/`Shift+F8` step, and
+`Ctrl+F8` toggles a breakpoint at the caret. Watch is shown only while the
+debugger is paused; see [`ui/README.md`](ui/README.md) for the detailed guide.
+
 ## Requirements
 
 - Free Pascal 3.2.2+ in ObjFPC mode.
-- Linux for the current build configuration; the engine uses RTL/FCL without LCL. But no real limitation to compile to other platform and OS
+- Linux x86_64 is the primary build configuration; the engine uses RTL/FCL
+  without LCL.
+- Windows x86_64 is supported by cross-compilation: the CLI and the UI example
+  both build successfully (see **Build**).
 - No external libraries required.
 
 ## Build
@@ -94,6 +119,22 @@ Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 ```
 
 The result is the executable file `./JScript`.
+
+Windows x86_64 cross-build (verified):
+
+```sh
+lazbuild --build-mode=Windows_x64 JScript.lpi
+```
+
+Result: `JScript_win64.exe` (PE32+ console executable).
+
+The UI example also has a Windows build mode:
+
+```sh
+lazbuild --build-mode=Win32 ui/CorvusJSui.lpi
+```
+
+Result: `ui/CorvusJSui.exe` (PE32+ GUI executable).
 
 ## CLI
 

@@ -2,7 +2,7 @@
 <CONFIG>
   <ProjectSession>
     <Version Value="12"/>
-    <BuildModes Active="Default"/>
+    <BuildModes Active="Windows_x64"/>
     <Units>
       <Unit>
         <Filename Value="JScript.lpr"/>

@@ -145,6 +145,15 @@ if command -v fpc >/dev/null 2>&1; then
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/intl_file_test" "$ROOT/tests/intl_file_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/intl_file_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: intl_file_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/memory_test" "$ROOT/tests/memory_test.lpr" >/dev/null 2>&1; then
     if ! "$ROOT/tests/memory_test"; then
       FAILED=1

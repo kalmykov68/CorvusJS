@@ -11,13 +11,14 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 ## Состояние
 
 - ES5.1-срез Test262: **8087/8087 файлов, 15269/15269 запусков**.
-- Курируемый ES2015–ES2026 supported-subset Test262: **6604/6604 файлов,
-  13031/13031 запусков** (включая typed arrays/base64/resizable, Proxy,
+- Курируемый ES2015–ES2026 supported-subset Test262: **6707/6707 файлов,
+  13237/13237 запусков** (включая typed arrays/base64/resizable, Proxy,
   `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management;
-  fixed-length `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
-  практическое `Intl` (en-US/root); неподдерживаемые полный CLDR/Intl,
-  growable SAB/immutable buffers исключены и перечислены в
-  `docs/ARCHITECTURE.md` §22.2).
+  fixed-length и growable `SharedArrayBuffer`/`Atomics`,
+  `String.prototype.normalize`, практическое `Intl`
+  (en-US/ru-RU/de-DE/fr-FR);
+  неподдерживаемые полный CLDR/Intl и immutable buffers исключены и
+  перечислены в `docs/ARCHITECTURE.md` §22.2).
 - Сборка и `tests/run_tests.sh` зелёные.
 - ES2015–ES2026-подмножество: `let/const`, классы (`extends/super`, поля,
   private `#names`, static blocks), стрелочные функции, spread, destructuring,
@@ -40,7 +41,9 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   логические присваивания `||=`/`&&=`/`??=`, numeric separators,
   `catch {}` и hashbang.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) и практическое подмножество
-  `Intl` (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`, en-US/root).
+  `Intl` (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
+  en-US/ru-RU/de-DE/fr-FR; Collator root/en fallback). Дополнительные локали
+  можно загрузить per-engine из UTF-8 JSON (`TJSEngine.LoadIntlLocale`).
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -59,28 +62,51 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `asIntN`/`asUintN`.
 - `ArrayBuffer`, `DataView` и typed arrays, включая BigInt/Float16-виды,
   base64/hex-методы `Uint8Array`, resizable/transferable buffers, а также
-  fixed-length `SharedArrayBuffer` и `Atomics` (включая `Atomics.waitAsync`).
+  fixed-length и growable `SharedArrayBuffer` и `Atomics` (включая
+  `Atomics.waitAsync`).
 - `Proxy`/`Proxy.revocable`, ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
   `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]` и
   host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
   и transfer ArrayBuffer).
 - Host API объектов: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` и `HasLiveWrapperForObject` (безопасный O(N)-запрос живого wrapper-а).
-- Пока нет браузерного `Worker` global/`importScripts`, growable
-  `SharedArrayBuffer`, полного CLDR/Intl и immutable ArrayBuffer. Unicode RegExp
+- Пока нет браузерного `Worker` global/`importScripts`, полного CLDR/Intl и
+  immutable ArrayBuffer. Unicode RegExp
   реализован в практическом объёме (UCD 15.1, без emoji string properties).
-  R-1: простые кванторы на длинных subject обрабатываются итеративно;
-  сложные grouped-паттерны защищены catchable `RangeError` вместо
-  stack overflow. Полная explicit-stack переработка — отдельный spike,
-  см. `docs/ARCHITECTURE.md` §24.5. Backlog — `docs/FUTURE_ES_FEATURES.md`.
+  R-1a: итеративный explicit-stack-матчер с undo-log и мемоизацией, поэтому
+  длинные subject и типовые backref-free ветвления (`(a)*`, `(?:ab)*`,
+  `(abc)+`, `(a|aa)*`, `b*b+`) не переполняют нативный стек и завершаются без
+  ложного `RangeError`; tagged Pike VM (R-1b) линейно обрабатывает
+  backref-free/lookaround-free/non-Unicode паттерны, а NP-трудные
+  backref-фрагменты по-прежнему защищены перехватываемым `RangeError`.
+  См. `docs/ARCHITECTURE.md` §24.5/§24.10.1b. Backlog — `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
 `docs/USER_API_MANUAL.md`.
 
+## Пример UI
+
+В `ui/` находится Lazarus/LCL-пример редактора и отладчика:
+
+```sh
+lazbuild --build-mode=Linux ui/CorvusJSui.lpi
+./ui/CorvusJSui
+```
+
+Нужен Lazarus с LCL и SynEdit. Окно содержит редактор JavaScript, вкладки
+Output/Call Stack/Locals/Watch и кнопки/меню Run, Debug, Continue,
+Step Into/Over/Out, Stop и переключения breakpoint-а. `F5` — запуск,
+`F9` — отладка, `F8`/`F7`/`Shift+F8` — шаги, `Ctrl+F8` — breakpoint
+в текущей строке. Watch виден только на паузе отладчика. Подробная
+инструкция: [`ui/README.md`](ui/README.md).
+
 ## Требования
 
 - Free Pascal 3.2.2+ в режиме ObjFPC.
-- Linux для текущей конфигурации сборки; движок использует RTL/FCL без LCL. Хотя должно компилироваться и для других ОС.
+- Linux x86_64 — основная конфигурация сборки; движок использует RTL/FCL без
+  LCL.
+- Windows x86_64 поддерживается кросс-компиляцией: CLI и UI-пример успешно
+  собираются (см. **Сборка**).
 - Внешние библиотеки не требуются.
 
 ## Сборка
@@ -90,6 +116,22 @@ ES2015–ES2026-подмножество. Используется как CLI-и
 ```
 
 Результат — исполняемый файл `./JScript`.
+
+Кросс-сборка под Windows x86_64 (проверена):
+
+```sh
+lazbuild --build-mode=Windows_x64 JScript.lpi
+```
+
+Результат: `JScript_win64.exe` (PE32+ console executable).
+
+UI-пример также имеет Windows build mode:
+
+```sh
+lazbuild --build-mode=Win32 ui/CorvusJSui.lpi
+```
+
+Результат: `ui/CorvusJSui.exe` (PE32+ GUI executable).
 
 ## CLI
 

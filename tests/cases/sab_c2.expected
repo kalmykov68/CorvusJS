@@ -1,0 +1,10 @@
+true 16 4
+4 1 4 7
+16 16 4 16 7
+42 42
+16
+shrink rejected true
+too big rejected true
+false 4
+fixed rejected true
+8 8
