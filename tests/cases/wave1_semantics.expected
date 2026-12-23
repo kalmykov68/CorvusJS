@@ -1,0 +1,22 @@
+scope outside inside outside
+peval inside inside inside outside
+tdz ReferenceError
+pveval SyntaxError
+lexeval SyntaxError
+namedSloppy true
+namedStrict TypeError
+namedEvalSloppy true
+namedEvalStrict TypeError
+names f1 f2 f3 "" f5 "" arrow cls gen inner
+objnames prop [tag] get g set s
+patnames a c d1 p rp
+classnames K meth get acc
+supererr SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+superok 11 12 2 3
+nullproto true true true
+nullsuper TypeError
+nullreturn 1
+nullthis ReferenceError
+thisbefore ReferenceError
+thisafter 1
+superagain ReferenceError

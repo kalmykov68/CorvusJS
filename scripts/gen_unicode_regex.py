@@ -2,15 +2,149 @@
 """Generate jsunicode.pas from the system Unicode Character Database.
 
 The generated unit contains compact range tables for General_Category,
-Script, Script_Extensions and code-point binary properties, plus exact alias
-maps used by RegExp property escapes. Emoji string properties (RGI_Emoji,
-Basic_Emoji, ...) are intentionally not included.
+Script, Script_Extensions and code-point binary properties, exact alias maps
+used by RegExp property escapes, and simple case folding pairs (CaseFolding.txt
+statuses C/S) used by u/v ignoreCase matching. Emoji string properties
+(RGI_Emoji, Basic_Emoji, ...) still need the separate UCD sequence package
+(emoji-sequences.txt / emoji-zwj-sequences.txt) and are intentionally not
+included.
+
+Simple case folding is read from CaseFolding.txt when the UCD directory is
+available.  If that file is absent, the generator derives the same C/S pairs
+from Python's unicodedata simple upper/lower mappings (with the Unicode
+SpecialCasing-identity exceptions U+0130/U+0131) and keeps the full BMP +
+non-BMP table.  ``--folds-only`` regenerates just the folding arrays in an
+existing jsunicode.pas, which is useful when only the folding source changes.
 """
 from pathlib import Path
 import re
+import sys
+import unicodedata
 
 UCD = Path('/usr/share/unicode')
 OUT = Path('src/jsunicode.pas')
+
+# Simple folding ranges must cover supplementary planes as well as the BMP;
+# these two Turkish dotted/dotless I characters have no simple C/S mapping.
+FOLD_IDENTITY_SPECIALS = {0x0130, 0x0131}
+
+
+def emit_qword_folds(name, pairs):
+    out = []
+    out.append(f'  {name}: array[0..{len(pairs)-1}] of QWord = (')
+    vals = ['$%016X' % ((t << 32) | src) for src, t in pairs]
+    for i in range(0, len(vals), 6):
+        chunk = vals[i:i+6]
+        out.append('    ' + ', '.join(chunk) +
+                   (',' if i + 6 < len(vals) else ''))
+    out.append('  );')
+    return out
+
+
+def derive_simple_fold_pairs():
+    """Derive CaseFolding C/S simple pairs from Python unicodedata.
+
+    Used only when the system UCD CaseFolding.txt is unavailable.  Single-code
+    point lower/upper mappings reproduce the Unicode C/S closure; U+0130 and
+    U+0131 are excluded because their SpecialCasing mappings are not simple
+    case folding (the same exception as the official table).
+    """
+    def base_map(cp):
+        if cp in FOLD_IDENTITY_SPECIALS:
+            return cp
+        c = chr(cp)
+        lo = c.lower()
+        if len(lo) == 1 and ord(lo) != cp:
+            return ord(lo)
+        up = c.upper()
+        if len(up) == 1 and ord(up) != cp:
+            lo2 = chr(ord(up)).lower()
+            if len(lo2) == 1 and ord(lo2) != cp:
+                return ord(lo2)
+        return cp
+
+    def canon(cp):
+        seen = set()
+        while cp not in seen:
+            seen.add(cp)
+            nxt = base_map(cp)
+            if nxt == cp:
+                break
+            cp = nxt
+        return cp
+
+    pairs = []
+    for cp in range(0x110000):
+        target = canon(cp)
+        if target != cp:
+            pairs.append((cp, target))
+    return sorted(set(pairs))
+
+
+def load_simple_fold_pairs():
+    cf_path = UCD / 'CaseFolding.txt'
+    if not cf_path.exists():
+        pairs = derive_simple_fold_pairs()
+        print('CaseFolding.txt unavailable; derived %d simple fold pairs '
+              'from Python unicodedata %s' %
+              (len(pairs), unicodedata.unidata_version))
+        return pairs
+    fold_map = {}
+    for line in cf_path.read_text(encoding='utf-8').splitlines():
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        f = [x.strip() for x in line.split(';')]
+        if len(f) < 3 or f[1] not in ('C', 'S'):
+            continue
+        mapping = f[2].split()
+        if len(mapping) != 1:
+            continue
+        src = int(f[0], 16)
+        dst = int(mapping[0], 16)
+        if src != dst:
+            fold_map[src] = dst
+
+    def canon_fold(cp):
+        seen = set()
+        while cp in fold_map and cp not in seen:
+            seen.add(cp)
+            cp = fold_map[cp]
+        return cp
+
+    pairs = []
+    for src, dst in fold_map.items():
+        target = canon_fold(dst)
+        if target != src:
+            pairs.append((src, target))
+    return sorted(set(pairs))
+
+
+def update_folds_only(path, fold_pairs):
+    by_source = sorted(fold_pairs, key=lambda x: (x[0], x[1]))
+    by_target = sorted(fold_pairs, key=lambda x: (x[1], x[0]))
+    text = path.read_text(encoding='utf-8')
+    text, n1 = re.subn(r'  JSUnicodeFoldCount = \d+;',
+                       '  JSUnicodeFoldCount = %d;' % len(fold_pairs), text)
+    src_block = '\n'.join(emit_qword_folds('JSUnicodeFoldsBySource', by_source))
+    tgt_block = '\n'.join(emit_qword_folds('JSUnicodeFoldsByTarget', by_target))
+    text, n2 = re.subn(
+        r'  JSUnicodeFoldsBySource: array\[0\.\.\d+\] of QWord = \(.*?\n  \);',
+        lambda m: src_block, text, flags=re.S)
+    text, n3 = re.subn(
+        r'  JSUnicodeFoldsByTarget: array\[0\.\.\d+\] of QWord = \(.*?\n  \);',
+        lambda m: tgt_block, text, flags=re.S)
+    if (n1, n2, n3) != (1, 1, 1):
+        raise SystemExit('could not find folding blocks in %s' % path)
+    path.write_text(text, encoding='utf-8')
+
+
+if '--folds-only' in sys.argv:
+    fold_pairs = load_simple_fold_pairs()
+    update_folds_only(OUT, fold_pairs)
+    print('sets unchanged; folding pairs', len(fold_pairs))
+    print('updated', OUT)
+    raise SystemExit(0)
 
 def parse_ucd(path):
     rows = []
@@ -169,6 +303,11 @@ for short, long, extra in parse_aliases(UCD / 'PropertyAliases.txt'):
 for n in ('Any', 'Assigned', 'ASCII'):
     binary_alias.setdefault(n, n)
 
+# --- Simple case folding (CaseFolding.txt statuses C/S, full planes) --------
+fold_pairs = load_simple_fold_pairs()
+fold_by_source = sorted(fold_pairs, key=lambda x: (x[0], x[1]))
+fold_by_target = sorted(fold_pairs, key=lambda x: (x[1], x[0]))
+
 # --- Build sets and aliases -------------------------------------------------
 sets = []          # list of (canonical_name, ranges)
 set_id = {}
@@ -233,14 +372,20 @@ lines.append('unit jsunicode;')
 lines.append('{$mode objfpc}{$H+}')
 lines.append('')
 lines.append('{ jsunicode — сгенерированные таблицы Unicode для RegExp property escapes.')
-lines.append('  Назначение: General_Category, Script, Script_Extensions и code-point')
-lines.append('  binary properties (Unicode 15.1 UCD), без emoji string properties.')
-lines.append('  Устройство: плоский массив ranges + стартовые индексы по set id.')
-lines.append('  Связи: используется jsregex для \\p{...}/\\P{...}.')
+lines.append('  Назначение: General_Category, Script, Script_Extensions, code-point')
+lines.append('  binary properties (Unicode 15.1 UCD) и простое сворачивание регистра')
+lines.append('  (C/S simple case folding, BMP + non-BMP). Emoji string properties')
+lines.append('  (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence) не входят: для них нужен')
+lines.append('  отдельный UCD-пакет emoji-sequences/zwj.')
+lines.append('  Устройство: плоский массив ranges + стартовые индексы по set id; пары')
+lines.append('  folding Source→Target, отсортированные по Source и по Target.')
+lines.append('  Связи: используется jsregex для \\p{...}/\\P{...} и ignoreCase (u/v).')
 lines.append('  EN: Generated Unicode tables for RegExp property escapes.')
-lines.append('  EN: General_Category, Script, Script_Extensions and code-point binary')
-lines.append('  EN: properties (Unicode 15.1 UCD), excluding emoji string properties.')
-lines.append('  EN: Flat range array plus per-set start indices. Used by jsregex. }')
+lines.append('  EN: General_Category, Script, Script_Extensions, code-point binary')
+lines.append('  EN: properties (Unicode 15.1 UCD) and simple case folding (C/S,')
+lines.append('  EN: BMP + non-BMP). Emoji string properties are excluded (separate')
+lines.append('  EN: UCD sequence package is absent). Flat range array + fold pairs')
+lines.append('  EN: sorted by Source and Target. Used by jsregex. }')
 lines.append('')
 lines.append('interface')
 lines.append('')
@@ -257,6 +402,7 @@ lines.append(f'  JSUnicodeDataVersion = \'15.1.0\';')
 lines.append(f'  JSUnicodeSetCount = {len(sets)};')
 lines.append(f'  JSUnicodeRangeCount = {len(flat)};')
 lines.append(f'  JSUnicodeAliasCount = {len(alias_rows)};')
+lines.append(f'  JSUnicodeFoldCount = {len(fold_pairs)};')
 lines.append('')
 lines.append('function JSUnicodeSetHas(ASetId: Integer; ACodePoint: LongWord): Boolean;')
 lines.append('function JSUnicodeSetRangeCount(ASetId: Integer): Integer;')
@@ -264,6 +410,14 @@ lines.append('function JSUnicodeSetRangeLo(ASetId, AIndex: Integer): LongWord;')
 lines.append('function JSUnicodeSetRangeHi(ASetId, AIndex: Integer): LongWord;')
 lines.append('function JSUnicodeResolveProperty(const AProperty, AValue: UnicodeString;')
 lines.append('  out ASetId: Integer): Boolean;')
+lines.append('function JSUnicodeSimpleFold(ACodePoint: LongWord): LongWord;')
+lines.append('function JSUnicodeFoldEntrySource(AIndex: Integer): LongWord;')
+lines.append('function JSUnicodeFoldEntryTarget(AIndex: Integer): LongWord;')
+lines.append('function JSUnicodeFoldMemberCount(ATarget: LongWord): Integer;')
+lines.append('function JSUnicodeFoldMember(ATarget: LongWord; AIndex: Integer): LongWord;')
+lines.append('function JSUnicodeSetHasFolded(ASetId: Integer; ACodePoint: LongWord): Boolean;')
+lines.append('function JSUnicodeSetHasFoldedComplement(ASetId: Integer;')
+lines.append('  ACodePoint: LongWord): Boolean;')
 lines.append('')
 lines.append('implementation')
 lines.append('')
@@ -292,6 +446,10 @@ for i in range(0, len(alias_rows), 12):
     chunk = [alias_rows[j][1] for j in range(i, min(i+12, len(alias_rows)))]
     lines.append('    ' + ', '.join(str(x) for x in chunk) + (',' if i + 12 < len(alias_rows) else ''))
 lines.append('  );')
+lines.append('')
+lines.extend(emit_qword_folds('JSUnicodeFoldsBySource', fold_by_source))
+lines.append('')
+lines.extend(emit_qword_folds('JSUnicodeFoldsByTarget', fold_by_target))
 lines.append('')
 lines.append('function FindAlias(const AName: AnsiString): Integer;')
 lines.append('var')
@@ -362,10 +520,140 @@ lines.append('begin')
 lines.append('  Result := JSUnicodeRanges[JSUnicodeSetStart[ASetId] + AIndex].Hi;')
 lines.append('end;')
 lines.append('')
-lines.append('function JSUnicodeResolveProperty(const AProperty, AValue: UnicodeString;')
-lines.append('  out ASetId: Integer): Boolean;')
-lines.append('var')
-lines.append('  P, V: AnsiString;')
+lines.append("""function JSUnicodeSimpleFold(ACodePoint: LongWord): LongWord;
+var
+  L, R, M: Integer;
+  V: QWord;
+  S: LongWord;
+begin
+  if ACodePoint < 128 then
+  begin
+    if (ACodePoint >= Ord('A')) and (ACodePoint <= Ord('Z')) then
+      Exit(ACodePoint + 32);
+    Exit(ACodePoint);
+  end;
+  L := 0;
+  R := JSUnicodeFoldCount - 1;
+  while L <= R do
+  begin
+    M := (L + R) div 2;
+    V := JSUnicodeFoldsBySource[M];
+    S := LongWord(V and $FFFFFFFF);
+    if ACodePoint < S then
+      R := M - 1
+    else if ACodePoint > S then
+      L := M + 1
+    else
+      Exit(LongWord(V shr 32));
+  end;
+  Result := ACodePoint;
+end;
+
+function JSUnicodeFoldEntrySource(AIndex: Integer): LongWord;
+begin
+  Result := LongWord(JSUnicodeFoldsByTarget[AIndex] and $FFFFFFFF);
+end;
+
+function JSUnicodeFoldEntryTarget(AIndex: Integer): LongWord;
+begin
+  Result := LongWord(JSUnicodeFoldsByTarget[AIndex] shr 32);
+end;
+
+function FoldGroupStart(ATarget: LongWord): Integer;
+var
+  L, R, M: Integer;
+  T: LongWord;
+begin
+  L := 0;
+  R := JSUnicodeFoldCount - 1;
+  while L <= R do
+  begin
+    M := (L + R) div 2;
+    T := LongWord(JSUnicodeFoldsByTarget[M] shr 32);
+    if ATarget < T then
+      R := M - 1
+    else if ATarget > T then
+      L := M + 1
+    else
+    begin
+      while (M > 0) and
+        (LongWord(JSUnicodeFoldsByTarget[M - 1] shr 32) = ATarget) do
+        Dec(M);
+      Exit(M);
+    end;
+  end;
+  Result := -1;
+end;
+
+function JSUnicodeFoldMemberCount(ATarget: LongWord): Integer;
+var
+  I: Integer;
+begin
+  I := FoldGroupStart(ATarget);
+  Result := 1;
+  if I < 0 then
+    Exit;
+  while (I < JSUnicodeFoldCount) and
+    (LongWord(JSUnicodeFoldsByTarget[I] shr 32) = ATarget) do
+  begin
+    Inc(Result);
+    Inc(I);
+  end;
+end;
+
+function JSUnicodeFoldMember(ATarget: LongWord; AIndex: Integer): LongWord;
+var
+  I: Integer;
+begin
+  if AIndex <= 0 then
+    Exit(ATarget);
+  I := FoldGroupStart(ATarget);
+  if I < 0 then
+    Exit(ATarget);
+  Inc(I, AIndex - 1);
+  if (I < JSUnicodeFoldCount) and
+    (LongWord(JSUnicodeFoldsByTarget[I] shr 32) = ATarget) then
+    Result := LongWord(JSUnicodeFoldsByTarget[I] and $FFFFFFFF)
+  else
+    Result := ATarget;
+end;
+
+function JSUnicodeSetHasFolded(ASetId: Integer;
+  ACodePoint: LongWord): Boolean;
+var
+  T: LongWord;
+  I, N: Integer;
+begin
+  T := JSUnicodeSimpleFold(ACodePoint);
+  if JSUnicodeSetHas(ASetId, T) then
+    Exit(True);
+  N := JSUnicodeFoldMemberCount(T);
+  for I := 1 to N - 1 do
+    if JSUnicodeSetHas(ASetId, JSUnicodeFoldMember(T, I)) then
+      Exit(True);
+  Result := False;
+end;
+
+function JSUnicodeSetHasFoldedComplement(ASetId: Integer;
+  ACodePoint: LongWord): Boolean;
+var
+  T: LongWord;
+  I, N: Integer;
+begin
+  T := JSUnicodeSimpleFold(ACodePoint);
+  if not JSUnicodeSetHas(ASetId, T) then
+    Exit(True);
+  N := JSUnicodeFoldMemberCount(T);
+  for I := 1 to N - 1 do
+    if not JSUnicodeSetHas(ASetId, JSUnicodeFoldMember(T, I)) then
+      Exit(True);
+  Result := False;
+end;
+
+function JSUnicodeResolveProperty(const AProperty, AValue: UnicodeString;
+  out ASetId: Integer): Boolean;
+var
+  P, V: AnsiString;""")
 lines.append('  Id: Integer;')
 lines.append('begin')
 lines.append('  ASetId := -1;')

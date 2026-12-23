@@ -20,7 +20,14 @@ unit jsregex;
   RegExpStepLimit и перехватываемый RangeError. Для паттернов без backrefs/
   lookaround/Unicode с непустым телом квантификаторов выбирается tagged Pike
   VM (R-1b): O(m·n) времени, O(m) памяти, без бюджета; остальные паттерны
-  обслуживает R-1a.
+  обслуживает R-1a. Именованные группы поддерживают forward-ссылки \k<name>
+  и статическую проверку дубликатов (одно имя допустимо только в
+  непересекающихся альтернативах); v-режим представляет классы как множества
+  строк с union/intersection/subtraction и negated-классами без multi-char
+  строк. Свойства строк (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence) требуют
+  отсутствующего UCD sequence-пакета (emoji-sequences/emoji-zwj-sequences)
+  и остаются принятым долгом. ignoreCase для u/v использует таблицу simple
+  case folding из jsunicode для всех плоскостей (BMP и non-BMP).
   Связи: литералы создаёт jsvm через CreateRegExp; строковые match/search/
   replace/split использует jsstdlib; лимиты задаются через TJSEngine/TJSHeap.
 
@@ -37,7 +44,14 @@ unit jsregex;
   EN: per-engine RegExpStackLimit/RegExpStepLimit and a catchable RangeError.
   EN: Patterns without backrefs/lookaround/Unicode and without quantifiers
   EN: over nullable bodies use the tagged Pike VM (R-1b): O(m·n) time, O(m)
-  EN: memory, no budget; R-1a serves the rest.
+  EN: memory, no budget; R-1a serves the rest. Named groups support forward
+  EN: \k<name> references and static duplicate validation (a name is allowed
+  EN: only in disjoint alternatives); v-mode classes are string sets with
+  EN: union/intersection/subtraction and negated classes without multi-char
+  EN: strings. Properties of strings (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence)
+  EN: need the absent UCD sequence package (emoji-sequences/emoji-zwj-
+  EN: sequences) and remain accepted debt. u/v ignoreCase uses the simple
+  EN: case folding table from jsunicode across BMP and supplementary planes.
   EN: Links: literals created by jsvm; string match/search/replace/split used
   EN: by jsstdlib; limits exposed by TJSEngine/TJSHeap. }
 
@@ -69,6 +83,24 @@ type
   TRegSequence = class;
   TRegAlternation = class;
 
+  // Список индексов capturing-групп для именованной backreference при
+  // дублирующихся именах (?<x>a)|(?<x>b). TList хранит объекты, поэтому
+  // индекс оборачивается в TRegIndex.
+  // EN: Capture-group index list for a named backreference with duplicate
+  // EN: names (?<x>a)|(?<x>b). TList stores objects, so each index is wrapped.
+  TRegIndex = class
+  public
+    Index: Integer;
+    constructor Create(AIndex: Integer);
+  end;
+
+  TRegIndexList = class(TList)
+  public
+    function IndexAt(AIndex: Integer): Integer;
+    procedure AddIndex(AIndex: Integer);
+    destructor Destroy; override;
+  end;
+
   TRegNode = class
   public
     Kind: TRegNodeKind;
@@ -78,6 +110,8 @@ type
     Ranges: TRegRangeList;
     Strings: TJSStringList;
     GroupIndex: Integer;
+    GroupIndices: TRegIndexList;
+    Name: UnicodeString;
     Child: TRegAlternation;
     LookNegative: Boolean;
     ModAdd, ModRemove: Byte;
@@ -369,6 +403,10 @@ type
       out AEndPos: Integer): Boolean;
     function ExecLookaround(ANode: TRegNode; APos: Integer;
       AUndo: TRegUndoList; out AOK: Boolean): Boolean;
+    function LookbehindSeqPossible(ASeq: TRegSequence;
+      APos: Integer): Boolean;
+    function LookbehindAltPossible(AAlt: TRegAlternation;
+      APos: Integer): Boolean;
     function HasBackrefNode(ANode: TRegNode): Boolean;
     function HasBackrefSeq(ASeq: TRegSequence): Boolean;
     function HasBackrefAlt(AAlt: TRegAlternation): Boolean;
@@ -434,6 +472,7 @@ type
     property UnicodeSets: Boolean read FUnicodeSets;
     property LastIndex: Integer read FLastIndex write FLastIndex;
     function GroupName(AGroup: Integer): UnicodeString;
+    function GroupNameRaw(AGroup: Integer): UnicodeString;
     function HasNamedGroups: Boolean;
   end;
 
@@ -502,6 +541,10 @@ function CreateRegExpStringIterator(AHeap: TJSHeap; ARegExp: TJSRegExp;
 
 implementation
 
+procedure FreeRangeObjects(AList: TRegRangeList); forward;
+function ComplementRanges(A: TRegRangeList): TRegRangeList; forward;
+function CaseCloseRanges(AList: TRegRangeList): TRegRangeList; forward;
+
 constructor TRegRange.Create(ALo, AHi: LongWord);
 begin
   inherited Create;
@@ -519,6 +562,31 @@ begin
   inherited Add(Pointer(TRegRange.Create(ALo, AHi)));
 end;
 
+constructor TRegIndex.Create(AIndex: Integer);
+begin
+  inherited Create;
+  Index := AIndex;
+end;
+
+function TRegIndexList.IndexAt(AIndex: Integer): Integer;
+begin
+  Result := TRegIndex(Items[AIndex]).Index;
+end;
+
+procedure TRegIndexList.AddIndex(AIndex: Integer);
+begin
+  inherited Add(Pointer(TRegIndex.Create(AIndex)));
+end;
+
+destructor TRegIndexList.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TObject(Items[I]).Free;
+  inherited Destroy;
+end;
+
 constructor TRegNode.Create(AKind: TRegNodeKind);
 begin
   inherited Create;
@@ -529,6 +597,8 @@ begin
   Ranges := nil;
   Strings := nil;
   GroupIndex := 0;
+  GroupIndices := nil;
+  Name := '';
   Child := nil;
   LookNegative := False;
   ModAdd := 0;
@@ -547,6 +617,8 @@ begin
   end;
   if Strings <> nil then
     Strings.Free;
+  if GroupIndices <> nil then
+    GroupIndices.Free;
   if Child <> nil then
     Child.Free;
   inherited Destroy;
@@ -607,6 +679,27 @@ begin
 end;
 
 type
+  // Множество строк/символов для v-режима: Ranges хранит однокодовые
+  // элементы, Strings — строки из 2+ кодовых точек (после Normalize).
+  // EN: Character/string set for v mode: Ranges holds one-code-point members,
+  // EN: Strings holds strings of 2+ code points (after Normalize).
+  TRegClassSet = class
+  public
+    Ranges: TRegRangeList;
+    Strings: TJSStringList;
+    // Синтаксический MayContainStrings: учитывается для запрета negated
+    // классов даже если set-операция затем удалила все строки.
+    // EN: Syntactic MayContainStrings: used to reject negated classes even
+    // EN: when later set operations remove all strings.
+    MayContainStrings: Boolean;
+    constructor Create;
+    destructor Destroy; override;
+    procedure AddRange(ALo, AHi: LongWord);
+    procedure AddString(const AStr: UnicodeString);
+    procedure MergeFrom(AOther: TRegClassSet);
+    procedure Normalize(AIgnoreCase: Boolean);
+  end;
+
   TRegParser = class
   private
     FPattern: UnicodeString;
@@ -614,8 +707,12 @@ type
     FGroupCount: Integer;
     FTotalGroups: Integer;
     FGroupNames: TStringList;
+    FAllNames: TStringList;
     FUnicode: Boolean;
     FUnicodeSets: Boolean;
+    FIgnoreCase: Boolean;
+    FIDStart: Integer;
+    FIDContinue: Integer;
     function Peek: WideChar;
     function PeekAt(AOffset: Integer): WideChar;
     procedure Advance;
@@ -626,31 +723,51 @@ type
     function ParseAtom: TRegNode;
     function ParseClass: TRegNode;
     function ParseClassV: TRegNode;
+    function ParseClassVSet: TRegClassSet;
     function ParseEscape(AInClass: Boolean): TRegNode;
     procedure ParseQ(ATerm: TRegTerm);
     function ReadHex(ACount: Integer): WideChar;
     function ReadHexValue(ACount: Integer): LongWord;
+    procedure CollectAltNames(AAlt: TRegAlternation; AOut: TStringList);
+    procedure CollectSeqNames(ASeq: TRegSequence; AOut: TStringList);
+    procedure CollectNodeNames(ANode: TRegNode; AOut: TStringList);
+    procedure ResolveAltBackrefs(AAlt: TRegAlternation);
+    procedure ResolveSeqBackrefs(ASeq: TRegSequence);
+    procedure ResolveNodeBackrefs(ANode: TRegNode);
+    procedure ValidateAndResolve(AAlt: TRegAlternation);
   public
-    constructor Create(const APattern: UnicodeString; AUnicode, AUnicodeSets: Boolean);
+    constructor Create(const APattern: UnicodeString; AUnicode, AUnicodeSets,
+      AIgnoreCase: Boolean);
     destructor Destroy; override;
     property GroupCount: Integer read FGroupCount;
     property GroupNames: TStringList read FGroupNames;
   end;
+
+function IsHexChar(C: WideChar): Boolean; forward;
+function AppendCodePoint(const S: UnicodeString; C: LongWord): UnicodeString; forward;
+function DecodeRegExpGroupName(const APattern: UnicodeString; var AIndex: Integer;
+  out AName: UnicodeString): Boolean; forward;
+procedure CollectNamedGroupNames(const APattern: UnicodeString;
+  AUnicodeSets: Boolean; AList: TStringList); forward;
+function IsValidRegExpIdentifierName(const AName: UnicodeString;
+  AIdStart, AIdContinue: Integer): Boolean; forward;
 
 // Предварительный подсчёт capturing groups: нужен, чтобы отличить
 // multi-digit backreference от legacy-octal fallback. Игнорирует `(?:`,
 // lookahead, escaped-скобки и содержимое character class.
 // EN: Pre-count capturing groups: needed to distinguish multi-digit backreference from legacy-octal
 // EN: fallback. Ignores `(?:`, lookahead, escaped brackets, and character-class contents.
-function CountCapturingGroups(const APattern: UnicodeString): Integer;
+function CountCapturingGroups(const APattern: UnicodeString;
+  AUnicodeSets: Boolean): Integer;
 var
-  I: Integer;
+  I, ClassDepth: Integer;
   C: WideChar;
   InClass: Boolean;
 begin
   Result := 0;
   I := 1;
   InClass := False;
+  ClassDepth := 0;
   while I <= Length(APattern) do
   begin
     C := APattern[I];
@@ -661,7 +778,18 @@ begin
     end;
     if InClass then
     begin
-      if C = ']' then
+      if AUnicodeSets then
+      begin
+        if C = '[' then
+          Inc(ClassDepth)
+        else if C = ']' then
+        begin
+          Dec(ClassDepth);
+          if ClassDepth <= 0 then
+            InClass := False;
+        end;
+      end
+      else if C = ']' then
         InClass := False;
       Inc(I);
       Continue;
@@ -669,6 +797,7 @@ begin
     if C = '[' then
     begin
       InClass := True;
+      ClassDepth := 1;
       Inc(I);
       Continue;
     end;
@@ -692,20 +821,28 @@ begin
 end;
 
 constructor TRegParser.Create(const APattern: UnicodeString; AUnicode,
-  AUnicodeSets: Boolean);
+  AUnicodeSets, AIgnoreCase: Boolean);
 begin
   inherited Create;
   FPattern := APattern;
   FIndex := 1;
   FUnicode := AUnicode;
   FUnicodeSets := AUnicodeSets;
+  FIgnoreCase := AIgnoreCase;
   FGroupCount := 0;
-  FTotalGroups := CountCapturingGroups(APattern);
+  FTotalGroups := CountCapturingGroups(APattern, AUnicodeSets);
   FGroupNames := TStringList.Create;
+  FAllNames := TStringList.Create;
+  if not JSUnicodeResolveProperty('', 'ID_Start', FIDStart) then
+    FIDStart := -1;
+  if not JSUnicodeResolveProperty('', 'ID_Continue', FIDContinue) then
+    FIDContinue := -1;
+  CollectNamedGroupNames(APattern, AUnicodeSets, FAllNames);
 end;
 
 destructor TRegParser.Destroy;
 begin
+  FAllNames.Free;
   FGroupNames.Free;
   inherited Destroy;
 end;
@@ -764,6 +901,306 @@ begin
   begin
     AUnits := 1;
     Result := Ord(C);
+  end;
+end;
+
+function AppendCodePoint(const S: UnicodeString; C: LongWord): UnicodeString;
+begin
+  if C <= $FFFF then
+    Result := S + WideChar(C)
+  else
+  begin
+    Result := S + WideChar($D800 + ((C - $10000) shr 10));
+    Result := Result + WideChar($DC00 + ((C - $10000) and $3FF));
+  end;
+end;
+
+// Простая свёртка регистра для Unicode `u`/`v` + `i`: таблица jsunicode
+// (полные простые пары CaseFolding C/S для BMP и supplementary planes).
+// EN: Simple case fold for Unicode `u`/`v` + `i`: jsunicode table (full
+// EN: CaseFolding C/S simple pairs across BMP and supplementary planes).
+function SimpleFoldCodePoint(C: LongWord): LongWord;
+begin
+  Result := JSUnicodeSimpleFold(C);
+end;
+
+// Сравнивает свёрнутую строку AFolded с префиксом ASubject, начиная с
+// нулевой позиции AStart, по кодовым точкам. AUnits — число UTF-16 единиц
+// subject, поглощённых совпадением. Нужно для v-режимных строковых классов,
+// где строки могут содержать astral-символы.
+// EN: Compares folded string AFolded with the subject prefix at zero-based
+// EN: AStart code point by code point. AUnits is the subject UTF-16 units
+// EN: consumed. Used for v-mode string classes that may hold astral text.
+function MatchFoldedStringAt(const ASubject, AFolded: UnicodeString;
+  AStart: Integer; out AUnits: Integer): Boolean;
+var
+  SI, TI, SUnits, TUnits: Integer;
+  SC, TC, SNext, TNext: WideChar;
+  SCp, TCp: LongWord;
+begin
+  AUnits := 0;
+  SI := AStart;
+  TI := 1;
+  while TI <= Length(AFolded) do
+  begin
+    if SI >= Length(ASubject) then
+      Exit(False);
+    SC := ASubject[SI + 1];
+    if SI + 1 < Length(ASubject) then
+      SNext := ASubject[SI + 2]
+    else
+      SNext := #0;
+    SCp := UnicodeCodePoint(SC, SNext, SUnits);
+    TC := AFolded[TI];
+    if TI < Length(AFolded) then
+      TNext := AFolded[TI + 1]
+    else
+      TNext := #0;
+    TCp := UnicodeCodePoint(TC, TNext, TUnits);
+    if SimpleFoldCodePoint(SCp) <> TCp then
+      Exit(False);
+    Inc(SI, SUnits);
+    Inc(TI, TUnits);
+    Inc(AUnits, SUnits);
+  end;
+  Result := True;
+end;
+
+function FoldString(const S: UnicodeString): UnicodeString;
+var
+  I, Units: Integer;
+  C, Next: WideChar;
+  Cp: LongWord;
+begin
+  Result := '';
+  I := 1;
+  while I <= Length(S) do
+  begin
+    C := S[I];
+    if I < Length(S) then
+      Next := S[I + 1]
+    else
+      Next := #0;
+    Cp := UnicodeCodePoint(C, Next, Units);
+    Result := AppendCodePoint(Result, SimpleFoldCodePoint(Cp));
+    Inc(I, Units);
+  end;
+end;
+
+function StringCodePointCount(const S: UnicodeString): Integer;
+var
+  I, Units: Integer;
+  C, Next: WideChar;
+begin
+  Result := 0;
+  I := 1;
+  while I <= Length(S) do
+  begin
+    C := S[I];
+    if I < Length(S) then
+      Next := S[I + 1]
+    else
+      Next := #0;
+    UnicodeCodePoint(C, Next, Units);
+    Inc(I, Units);
+    Inc(Result);
+  end;
+end;
+
+function IsValidRegExpIdentifierName(const AName: UnicodeString;
+  AIdStart, AIdContinue: Integer): Boolean;
+var
+  I, Units: Integer;
+  C, Next: WideChar;
+  CP: LongWord;
+  First: Boolean;
+begin
+  Result := False;
+  if AName = '' then
+    Exit;
+  I := 1;
+  First := True;
+  while I <= Length(AName) do
+  begin
+    C := AName[I];
+    if I < Length(AName) then
+      Next := AName[I + 1]
+    else
+      Next := #0;
+    CP := UnicodeCodePoint(C, Next, Units);
+    if First then
+    begin
+      if not ((CP = $24) or (CP = $5F) or
+        ((AIdStart >= 0) and JSUnicodeSetHas(AIdStart, CP))) then
+        Exit(False);
+      First := False;
+    end
+    else if not ((CP = $24) or (CP = $5F) or (CP = $200C) or
+      (CP = $200D) or
+      ((AIdContinue >= 0) and JSUnicodeSetHas(AIdContinue, CP))) then
+      Exit(False);
+    Inc(I, Units);
+  end;
+  Result := True;
+end;
+
+// Чтение RegExpIdentifierName внутри `(?<...>` или `\k<...>`: декодирует
+// \uXXXX и \u{...} в UTF-16; AIndex указывает на первый символ имени и
+// после успеха сдвигается за '>'.
+// EN: Reads RegExpIdentifierName inside `(?<...>` or `\k<...>`: decodes
+// EN: \uXXXX and \u{...} to UTF-16; AIndex points at the first name char
+// EN: and is advanced past '>' on success.
+function DecodeRegExpGroupName(const APattern: UnicodeString; var AIndex: Integer;
+  out AName: UnicodeString): Boolean;
+var
+  N: Int64;
+  Count, K, D: Integer;
+  Ch: WideChar;
+begin
+  Result := False;
+  AName := '';
+  while (AIndex <= Length(APattern)) and (APattern[AIndex] <> '>') do
+  begin
+    Ch := APattern[AIndex];
+    if Ch = '\' then
+    begin
+      Inc(AIndex);
+      if (AIndex > Length(APattern)) or (APattern[AIndex] <> 'u') then
+        Exit(False);
+      Inc(AIndex);
+      if (AIndex <= Length(APattern)) and (APattern[AIndex] = '{') then
+      begin
+        Inc(AIndex);
+        N := 0;
+        Count := 0;
+        while (AIndex <= Length(APattern)) and (APattern[AIndex] <> '}') do
+        begin
+          Ch := APattern[AIndex];
+          if not IsHexChar(Ch) then
+            Exit(False);
+          if Ch <= '9' then D := Ord(Ch) - Ord('0')
+          else if Ch <= 'F' then D := Ord(Ch) - Ord('A') + 10
+          else D := Ord(Ch) - Ord('a') + 10;
+          N := N * 16 + D;
+          if N > $10FFFF then
+            Exit(False);
+          Inc(Count);
+          Inc(AIndex);
+        end;
+        if (AIndex > Length(APattern)) or (APattern[AIndex] <> '}') or
+          (Count = 0) then
+          Exit(False);
+        Inc(AIndex);
+        AName := AppendCodePoint(AName, LongWord(N));
+      end
+      else
+      begin
+        if AIndex + 3 > Length(APattern) then
+          Exit(False);
+        N := 0;
+        for K := 1 to 4 do
+        begin
+          Ch := APattern[AIndex];
+          if not IsHexChar(Ch) then
+            Exit(False);
+          if Ch <= '9' then D := Ord(Ch) - Ord('0')
+          else if Ch <= 'F' then D := Ord(Ch) - Ord('A') + 10
+          else D := Ord(Ch) - Ord('a') + 10;
+          N := N * 16 + D;
+          Inc(AIndex);
+        end;
+        AName := AName + WideChar(LongWord(N));
+      end;
+    end
+    else
+    begin
+      AName := AName + Ch;
+      Inc(AIndex);
+    end;
+  end;
+  if (AIndex > Length(APattern)) or (APattern[AIndex] <> '>') then
+    Exit(False);
+  Inc(AIndex);
+  Result := True;
+end;
+
+// Предварительный проход по шаблону: собирает все объявленные имена групп,
+// чтобы forward-ссылки \k<name> разрешались до встречи с объявлением.
+// EN: Preliminary pattern scan collecting all declared group names so forward
+// EN: \k<name> references resolve before the declaration is parsed.
+procedure CollectNamedGroupNames(const APattern: UnicodeString;
+  AUnicodeSets: Boolean; AList: TStringList);
+var
+  I, J, ClassDepth: Integer;
+  C: WideChar;
+  InClass: Boolean;
+  Name: UnicodeString;
+begin
+  I := 1;
+  InClass := False;
+  ClassDepth := 0;
+  while I <= Length(APattern) do
+  begin
+    C := APattern[I];
+    if C = '\' then
+    begin
+      Inc(I, 2);
+      Continue;
+    end;
+    if InClass then
+    begin
+      if AUnicodeSets then
+      begin
+        if C = '[' then
+          Inc(ClassDepth)
+        else if C = ']' then
+        begin
+          Dec(ClassDepth);
+          if ClassDepth <= 0 then
+            InClass := False;
+        end;
+      end
+      else if C = ']' then
+        InClass := False;
+      Inc(I);
+      Continue;
+    end;
+    if C = '[' then
+    begin
+      InClass := True;
+      ClassDepth := 1;
+      Inc(I);
+      Continue;
+    end;
+    if C = '(' then
+    begin
+      if (I < Length(APattern)) and (APattern[I + 1] = '?') then
+      begin
+        if (I + 2 <= Length(APattern)) and (APattern[I + 2] = '<') then
+        begin
+          if (I + 3 <= Length(APattern)) and
+            ((APattern[I + 3] = '=') or (APattern[I + 3] = '!')) then
+          begin
+            Inc(I, 4);
+            Continue;
+          end;
+          J := I + 3;
+          if DecodeRegExpGroupName(APattern, J, Name) then
+          begin
+            AList.Add(Name);
+            I := J;
+            Continue;
+          end;
+          Inc(I, 3);
+          Continue;
+        end;
+        Inc(I, 2);
+        Continue;
+      end;
+      Inc(I);
+      Continue;
+    end;
+    Inc(I);
   end;
 end;
 
@@ -971,15 +1408,10 @@ begin
         end
         else
         begin
-        GroupName := '';
-        while (Peek <> #0) and (Peek <> '>') do
-        begin
-          GroupName := GroupName + Peek;
-          Advance;
-        end;
-        if (GroupName = '') or (Peek <> '>') then
+        if not DecodeRegExpGroupName(FPattern, FIndex, GroupName) then
           Error('invalid named group');
-        Advance;
+        if not IsValidRegExpIdentifierName(GroupName, FIDStart, FIDContinue) then
+          Error('invalid named group');
         Inc(FGroupCount);
         GroupIndex := FGroupCount;
         if GroupIndex > 200 then
@@ -987,6 +1419,7 @@ begin
         while FGroupNames.Count < GroupIndex do
           FGroupNames.Add('');
         FGroupNames[GroupIndex - 1] := GroupName;
+        Result.Name := GroupName;
         end;
       end
       else
@@ -1061,9 +1494,10 @@ end;
 function TRegParser.ParseEscape(AInClass: Boolean): TRegNode;
 var
   C: WideChar;
-  N, N2, Count, Digits, SaveIndex, Id, D, GroupIndex: Integer;
+  N, N2, Count, Digits, SaveIndex, Id, D: Integer;
   Prop, Val, Name: UnicodeString;
-  InValue, HasNamed: Boolean;
+  InValue, FoundName: Boolean;
+  TmpRanges: TRegRangeList;
 begin
   Advance;
   if FIndex > Length(FPattern) then
@@ -1075,7 +1509,7 @@ begin
       begin
         Result := TRegNode.Create(rnClass);
         Result.Ranges := TRegRangeList.Create;
-        if AInClass and (C = 'D') then
+        if AInClass and (C = 'D') and (not FUnicodeSets) then
         begin
           Result.Ranges.AddRange(0, Ord('0') - 1);
           Result.Ranges.AddRange(Ord('9') + 1, $10FFFF);
@@ -1089,29 +1523,50 @@ begin
     'w', 'W':
       begin
         Result := TRegNode.Create(rnClass);
-        Result.Ranges := TRegRangeList.Create;
-        if AInClass and (C = 'W') then
+        if AInClass and (C = 'W') and (not FUnicodeSets) then
         begin
-          Result.Ranges.AddRange(0, Ord('0') - 1);
-          Result.Ranges.AddRange(Ord('9') + 1, Ord('A') - 1);
-          Result.Ranges.AddRange(Ord('Z') + 1, Ord('_') - 1);
-          Result.Ranges.AddRange(Ord('_') + 1, Ord('a') - 1);
-          Result.Ranges.AddRange(Ord('z') + 1, $10FFFF);
+          if FUnicode and FIgnoreCase then
+          begin
+            // \w при iu замыкается по simple case folding до отрицания:
+            // \W исключает long s/Kelvin и т.п. (как \W-класс в v).
+            // EN: \w is case-closed before inversion under iu, so \W
+            // EN: excludes long s/Kelvin like the v-mode \W class.
+            TmpRanges := TRegRangeList.Create;
+            TmpRanges.AddRange(Ord('a'), Ord('z'));
+            TmpRanges.AddRange(Ord('A'), Ord('Z'));
+            TmpRanges.AddRange(Ord('0'), Ord('9'));
+            TmpRanges.AddRange(Ord('_'), Ord('_'));
+            TmpRanges := CaseCloseRanges(TmpRanges);
+            Result.Ranges := ComplementRanges(TmpRanges);
+            FreeRangeObjects(TmpRanges);
+          end
+          else
+          begin
+            Result.Ranges := TRegRangeList.Create;
+            Result.Ranges.AddRange(0, Ord('0') - 1);
+            Result.Ranges.AddRange(Ord('9') + 1, Ord('A') - 1);
+            Result.Ranges.AddRange(Ord('Z') + 1, Ord('_') - 1);
+            Result.Ranges.AddRange(Ord('_') + 1, Ord('a') - 1);
+            Result.Ranges.AddRange(Ord('z') + 1, $10FFFF);
+          end;
         end
         else
         begin
-          Result.Ranges.AddRange(Ord('a'), Ord('z'));
-          Result.Ranges.AddRange(Ord('A'), Ord('Z'));
+          Result.Ranges := TRegRangeList.Create;
           Result.Ranges.AddRange(Ord('0'), Ord('9'));
+          Result.Ranges.AddRange(Ord('A'), Ord('Z'));
           Result.Ranges.AddRange(Ord('_'), Ord('_'));
+          Result.Ranges.AddRange(Ord('a'), Ord('z'));
           Result.Negated := C = 'W';
+          if FUnicode and FIgnoreCase then
+            Result.Ranges := CaseCloseRanges(Result.Ranges);
         end;
       end;
     's', 'S':
       begin
         Result := TRegNode.Create(rnClass);
         Result.Ranges := TRegRangeList.Create;
-        if AInClass and (C = 'S') then
+        if AInClass and (C = 'S') and (not FUnicodeSets) then
         begin
           Result.Ranges.AddRange(0, 8);
           Result.Ranges.AddRange(14, 31);
@@ -1173,39 +1628,24 @@ begin
           if Peek = '<' then
           begin
             Advance;
-            Name := '';
-            while (Peek <> #0) and (Peek <> '>') do
+            if DecodeRegExpGroupName(FPattern, FIndex, Name) and
+              IsValidRegExpIdentifierName(Name, FIDStart, FIDContinue) then
             begin
-              Name := Name + Peek;
-              Advance;
-            end;
-            if (Name = '') or (Peek <> '>') then
-            begin
-              if FUnicode then
-                Error('invalid named backreference');
-              FIndex := SaveIndex;
-              Result := TRegNode.Create(rnChar);
-              Result.Code := Ord('k');
-              Exit;
-            end;
-            Advance;
-            GroupIndex := 0;
-            for Id := 0 to FGroupNames.Count - 1 do
-              if FGroupNames[Id] = Name then
+              FoundName := False;
+              for Id := 0 to FAllNames.Count - 1 do
+                if FAllNames[Id] = Name then
+                begin
+                  FoundName := True;
+                  Break;
+                end;
+              if FoundName then
               begin
-                GroupIndex := Id + 1;
-                Break;
+                Result := TRegNode.Create(rnBackref);
+                Result.Name := Name;
+                Result.GroupIndex := 0;
+                Exit;
               end;
-            HasNamed := False;
-            for Id := 0 to FGroupNames.Count - 1 do
-              if FGroupNames[Id] <> '' then
-              begin
-                HasNamed := True;
-                Break;
-              end;
-            if GroupIndex = 0 then
-            begin
-              if FUnicode or HasNamed then
+              if FUnicode or (FAllNames.Count > 0) then
                 Error('invalid named backreference');
               FIndex := SaveIndex;
               Result := TRegNode.Create(rnChar);
@@ -1213,8 +1653,11 @@ begin
             end
             else
             begin
-              Result := TRegNode.Create(rnBackref);
-              Result.GroupIndex := GroupIndex;
+              if FUnicode or (FAllNames.Count > 0) then
+                Error('invalid named backreference');
+              FIndex := SaveIndex;
+              Result := TRegNode.Create(rnChar);
+              Result.Code := Ord('k');
             end;
           end
           else if FUnicode then
@@ -1364,6 +1807,15 @@ begin
         if (Peek <> '}') or (Prop = '') then
           Error('invalid property escape');
         Advance;
+        // Свойства строк (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence) требуют
+        // отдельного UCD-пакета данных, которого нет в jsunicode (UCD 15.1
+        // содержит только двоичные/категорийные/скриптовые множества).
+        // Они осознанно остаются принятым долгом и дают SyntaxError, а не
+        // подделываются через приближённые диапазоны.
+        // EN: Properties of strings (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence)
+        // EN: need a separate UCD data package absent from jsunicode (15.1 has
+        // EN: only binary/category/script sets). They are accepted debt and
+        // EN: raise SyntaxError rather than being faked with approximations.
         if InValue then
         begin
           if not JSUnicodeResolveProperty(Prop, Val, Id) then
@@ -1442,6 +1894,168 @@ begin
     Result := TRegNode.Create(rnChar);
     Result.Code := Ord(C);
   end;
+end;
+
+function NameListHas(AList: TStringList; const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to AList.Count - 1 do
+    if AList[I] = AName then
+      Exit(True);
+  Result := False;
+end;
+
+procedure NameListAdd(AList: TStringList; const AName: UnicodeString);
+begin
+  if not NameListHas(AList, AName) then
+    AList.Add(AName);
+end;
+
+procedure TRegParser.CollectAltNames(AAlt: TRegAlternation;
+  AOut: TStringList);
+var
+  I, K: Integer;
+  SeqNames: TStringList;
+begin
+  if AAlt = nil then
+    Exit;
+  for I := 0 to AAlt.Count - 1 do
+  begin
+    SeqNames := TStringList.Create;
+    try
+      CollectSeqNames(AAlt.SeqAt(I), SeqNames);
+      for K := 0 to SeqNames.Count - 1 do
+        NameListAdd(AOut, SeqNames[K]);
+    finally
+      SeqNames.Free;
+    end;
+  end;
+end;
+
+procedure TRegParser.CollectSeqNames(ASeq: TRegSequence; AOut: TStringList);
+var
+  I, K: Integer;
+  TermNames: TStringList;
+begin
+  if ASeq = nil then
+    Exit;
+  for I := 0 to ASeq.Count - 1 do
+  begin
+    TermNames := TStringList.Create;
+    try
+      CollectNodeNames(ASeq.TermAt(I).Atom, TermNames);
+      for K := 0 to TermNames.Count - 1 do
+      begin
+        if NameListHas(AOut, TermNames[K]) then
+          Error('duplicate capture group name');
+        NameListAdd(AOut, TermNames[K]);
+      end;
+    finally
+      TermNames.Free;
+    end;
+  end;
+end;
+
+procedure TRegParser.CollectNodeNames(ANode: TRegNode; AOut: TStringList);
+var
+  I: Integer;
+  ChildNames: TStringList;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    rnGroup:
+      begin
+        ChildNames := TStringList.Create;
+        try
+          CollectAltNames(ANode.Child, ChildNames);
+          if ANode.Name <> '' then
+          begin
+            if NameListHas(ChildNames, ANode.Name) then
+              Error('duplicate capture group name');
+            NameListAdd(ChildNames, ANode.Name);
+          end;
+          for I := 0 to ChildNames.Count - 1 do
+            NameListAdd(AOut, ChildNames[I]);
+        finally
+          ChildNames.Free;
+        end;
+      end;
+    rnLookahead, rnLookbehind:
+      CollectAltNames(ANode.Child, AOut);
+  end;
+end;
+
+procedure TRegParser.ResolveNodeBackrefs(ANode: TRegNode);
+var
+  Indices: TRegIndexList;
+  I: Integer;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    rnBackref:
+      if ANode.Name <> '' then
+      begin
+        Indices := TRegIndexList.Create;
+        for I := 0 to FGroupNames.Count - 1 do
+          if FGroupNames[I] = ANode.Name then
+            Indices.AddIndex(I + 1);
+        if Indices.Count = 0 then
+        begin
+          Indices.Free;
+          Error('invalid named backreference');
+        end;
+        ANode.GroupIndex := Indices.IndexAt(0);
+        if Indices.Count > 1 then
+          ANode.GroupIndices := Indices
+        else
+          Indices.Free;
+      end;
+    rnGroup, rnLookahead, rnLookbehind:
+      ResolveAltBackrefs(ANode.Child);
+  end;
+end;
+
+procedure TRegParser.ResolveSeqBackrefs(ASeq: TRegSequence);
+var
+  I: Integer;
+begin
+  if ASeq = nil then
+    Exit;
+  for I := 0 to ASeq.Count - 1 do
+    ResolveNodeBackrefs(ASeq.TermAt(I).Atom);
+end;
+
+procedure TRegParser.ResolveAltBackrefs(AAlt: TRegAlternation);
+var
+  I: Integer;
+begin
+  if AAlt = nil then
+    Exit;
+  for I := 0 to AAlt.Count - 1 do
+    ResolveSeqBackrefs(AAlt.SeqAt(I));
+end;
+
+// Проверка дублирующихся имён capturing-групп: одно имя допустимо только в
+// разных альтернативах одной дизъюнкции, т.е. группы не могут быть достигнуты
+// по одному пути выполнения. Затем именованные backreference разрешаются в
+// список индексов (для дубликатов — все группы с этим именем).
+// EN: Duplicate named capture validation: a name is allowed only in disjoint
+// EN: alternatives of one disjunction (not reachable on the same path). Then
+// EN: named backreferences resolve to their index list (all duplicates).
+procedure TRegParser.ValidateAndResolve(AAlt: TRegAlternation);
+var
+  RootNames: TStringList;
+begin
+  RootNames := TStringList.Create;
+  try
+    CollectAltNames(AAlt, RootNames);
+  finally
+    RootNames.Free;
+  end;
+  ResolveAltBackrefs(AAlt);
 end;
 
 function CompareUnicodeRange(Item1, Item2: Pointer): Integer;
@@ -1605,27 +2219,253 @@ begin
     ARanges.AddRange(Prev, $10FFFF);
 end;
 
-function TRegParser.ParseClassV: TRegNode;
+function RangeListHas(AList: TRegRangeList; C: LongWord): Boolean;
 var
-  Ranges, R, R2: TRegRangeList;
-  LStrings: TJSStringList;
-  Negated: Boolean;
-  N: TRegNode;
-  I: Integer;
-
-  procedure AddStrings(const AFrom: TJSStringList);
-  var
-    K: Integer;
+  L, R, M: Integer;
+  RR: TRegRange;
+begin
+  L := 0;
+  R := AList.Count - 1;
+  while L <= R do
   begin
-    if AFrom <> nil then
-      for K := 0 to AFrom.Count - 1 do
-        LStrings.AddName(AFrom.NameAt(K));
+    M := (L + R) div 2;
+    RR := AList.RangeAt(M);
+    if C < RR.Lo then
+      R := M - 1
+    else if C > RR.Hi then
+      L := M + 1
+    else
+      Exit(True);
   end;
+  Result := False;
+end;
 
-  procedure ParseQString;
+// Замыкание множества кодовых точек по простой свёртке регистра: если в
+// множестве есть любой представитель класса эквивалентности, добавляются все.
+// Нужно до union/intersection/subtraction/complement в `v` + `i`. Проходим по
+// сгруппированным парам Source→Target из jsunicode (BMP и non-BMP), поэтому
+// нет полного перебора всех кодовых точек.
+// EN: Closes a code-point set under simple case folding: if any member of an
+// EN: equivalence class is present, all members are added. Applied before
+// EN: union/intersection/subtraction/complement in `v` + `i`. Iterates the
+// EN: grouped Source→Target pairs from jsunicode (BMP and non-BMP), avoiding
+// EN: a full code-point scan.
+function CaseCloseRanges(AList: TRegRangeList): TRegRangeList;
+var
+  Src, Res: TRegRangeList;
+  I, J, K, Cnt: Integer;
+  Target, Source: LongWord;
+  Any: Boolean;
+begin
+  Src := NormalizeRanges(AList);
+  Res := TRegRangeList.Create;
+  for I := 0 to Src.Count - 1 do
+    Res.AddRange(Src.RangeAt(I).Lo, Src.RangeAt(I).Hi);
+  Cnt := JSUnicodeFoldCount;
+  I := 0;
+  while I < Cnt do
+  begin
+    Target := JSUnicodeFoldEntryTarget(I);
+    J := I;
+    Any := RangeListHas(Src, Target);
+    while (J < Cnt) and (JSUnicodeFoldEntryTarget(J) = Target) do
+    begin
+      if not Any then
+      begin
+        Source := JSUnicodeFoldEntrySource(J);
+        if RangeListHas(Src, Source) then
+          Any := True;
+      end;
+      Inc(J);
+    end;
+    if Any then
+    begin
+      Res.AddRange(Target, Target);
+      for K := I to J - 1 do
+      begin
+        Source := JSUnicodeFoldEntrySource(K);
+        Res.AddRange(Source, Source);
+      end;
+    end;
+    I := J;
+  end;
+  FreeRangeObjects(Src);
+  Result := NormalizeRanges(Res);
+end;
+
+// Проверка принадлежности C множеству диапазонов с учётом simple case
+// folding: ищем любой представитель класса эквивалентности C в AList.
+// AList должен быть нормализован (отсортирован и слит).
+// EN: Tests whether C is in a range list under simple case folding: any
+// EN: member of C's equivalence class in AList counts. AList must be
+// EN: normalized (sorted and merged).
+function FoldClassRangeHas(AList: TRegRangeList; C: LongWord): Boolean;
+var
+  T: LongWord;
+  I, N: Integer;
+begin
+  T := JSUnicodeSimpleFold(C);
+  if RangeListHas(AList, T) then
+    Exit(True);
+  N := JSUnicodeFoldMemberCount(T);
+  for I := 1 to N - 1 do
+    if RangeListHas(AList, JSUnicodeFoldMember(T, I)) then
+      Exit(True);
+  Result := False;
+end;
+
+constructor TRegClassSet.Create;
+begin
+  inherited Create;
+  Ranges := TRegRangeList.Create;
+  Strings := TJSStringList.Create;
+  MayContainStrings := False;
+end;
+
+destructor TRegClassSet.Destroy;
+begin
+  FreeRangeObjects(Ranges);
+  Strings.Free;
+  inherited Destroy;
+end;
+
+procedure TRegClassSet.AddRange(ALo, AHi: LongWord);
+begin
+  Ranges.AddRange(ALo, AHi);
+end;
+
+procedure TRegClassSet.AddString(const AStr: UnicodeString);
+begin
+  if StringCodePointCount(AStr) <> 1 then
+    MayContainStrings := True;
+  Strings.AddName(AStr);
+end;
+
+procedure TRegClassSet.MergeFrom(AOther: TRegClassSet);
+var
+  I: Integer;
+begin
+  if AOther = nil then
+    Exit;
+  if AOther.MayContainStrings then
+    MayContainStrings := True;
+  for I := 0 to AOther.Ranges.Count - 1 do
+    Ranges.AddRange(AOther.Ranges.RangeAt(I).Lo, AOther.Ranges.RangeAt(I).Hi);
+  for I := 0 to AOther.Strings.Count - 1 do
+    if not Strings.HasName(AOther.Strings.NameAt(I)) then
+      Strings.AddName(AOther.Strings.NameAt(I));
+end;
+
+// Канонизация множества: одиночные кодовые точки переносятся из Strings в
+// Ranges, строки при `i` сворачиваются по регистру, диапазоны сортируются и
+// замыкаются по свёртке. После Normalize множество пригодно для set-операций.
+// EN: Set canonicalization: single code points move from Strings to Ranges,
+// EN: strings fold under `i`, ranges sort/merge and case-close. The result is
+// EN: ready for v-mode set operations.
+procedure TRegClassSet.Normalize(AIgnoreCase: Boolean);
+var
+  NewStrings: TJSStringList;
+  I, Units: Integer;
+  S: UnicodeString;
+  C, Next: WideChar;
+  Cp: LongWord;
+begin
+  Ranges := NormalizeRanges(Ranges);
+  NewStrings := TJSStringList.Create;
+  try
+    for I := 0 to Strings.Count - 1 do
+    begin
+      S := Strings.NameAt(I);
+      if AIgnoreCase then
+        S := FoldString(S);
+      if StringCodePointCount(S) = 1 then
+      begin
+        C := S[1];
+        if Length(S) >= 2 then
+          Next := S[2]
+        else
+          Next := #0;
+        Cp := UnicodeCodePoint(C, Next, Units);
+        Ranges.AddRange(Cp, Cp);
+      end
+      else if not NewStrings.HasName(S) then
+        NewStrings.AddName(S);
+    end;
+  finally
+    Strings.Free;
+  end;
+  Strings := NewStrings;
+  Ranges := NormalizeRanges(Ranges);
+  if AIgnoreCase then
+    Ranges := CaseCloseRanges(Ranges);
+end;
+
+procedure NegateClassSet(ASet: TRegClassSet);
+var
+  Old: TRegRangeList;
+begin
+  Old := ASet.Ranges;
+  ASet.Ranges := ComplementRanges(Old);
+  FreeRangeObjects(Old);
+end;
+
+function IntersectClassSets(A, B: TRegClassSet): TRegClassSet;
+var
+  I: Integer;
+  S: UnicodeString;
+begin
+  Result := TRegClassSet.Create;
+  Result.MayContainStrings := A.MayContainStrings or B.MayContainStrings;
+  FreeRangeObjects(Result.Ranges);
+  Result.Ranges := IntersectRanges(A.Ranges, B.Ranges);
+  for I := 0 to A.Strings.Count - 1 do
+  begin
+    S := A.Strings.NameAt(I);
+    if B.Strings.HasName(S) and not Result.Strings.HasName(S) then
+      Result.Strings.AddName(S);
+  end;
+  for I := 0 to B.Strings.Count - 1 do
+  begin
+    S := B.Strings.NameAt(I);
+    if A.Strings.HasName(S) and not Result.Strings.HasName(S) then
+      Result.Strings.AddName(S);
+  end;
+end;
+
+function SubtractClassSets(A, B: TRegClassSet): TRegClassSet;
+var
+  I: Integer;
+  S: UnicodeString;
+begin
+  Result := TRegClassSet.Create;
+  Result.MayContainStrings := A.MayContainStrings or B.MayContainStrings;
+  FreeRangeObjects(Result.Ranges);
+  Result.Ranges := SubtractRanges(A.Ranges, B.Ranges);
+  for I := 0 to A.Strings.Count - 1 do
+  begin
+    S := A.Strings.NameAt(I);
+    if not B.Strings.HasName(S) then
+      Result.Strings.AddName(S);
+  end;
+end;
+
+// v-режим: ClassSetExpression как множество строк. Ranges — однокодовые
+// элементы, Strings — строки из 2+ кодовых точек; union/intersection/
+// subtraction работают с обоими компонентами, negated класс допустим только
+// без многосимвольных строк (MayContainStrings early error).
+// EN: v mode: ClassSetExpression as a set of strings. Ranges holds one-code-
+// EN: point members, Strings holds multi-code-point strings; set operations
+// EN: cover both, and a negated class is valid only without multi-char strings
+// EN: (MayContainStrings early error).
+function TRegParser.ParseClassVSet: TRegClassSet;
+var
+  Negated: Boolean;
+  B, NewSet: TRegClassSet;
+
+  procedure ParseQString(ASet: TRegClassSet);
   var
     Cur: UnicodeString;
-    Ch: WideChar;
+    Esc: TRegNode;
   begin
     if Peek <> '{' then
       Error('invalid \q');
@@ -1633,121 +2473,184 @@ var
     Cur := '';
     while (FIndex <= Length(FPattern)) and (Peek <> '}') do
     begin
-      Ch := Peek;
-      if Ch = '|' then
+      if Peek = '|' then
       begin
-        LStrings.AddName(Cur);
+        ASet.AddString(Cur);
         Cur := '';
         Advance;
       end
-      else if Ch = '\' then
+      else if Peek = '\' then
       begin
-        Advance;
-        if FIndex > Length(FPattern) then
+        Esc := ParseEscape(True);
+        if Esc.Kind <> rnChar then
+        begin
+          Esc.Free;
           Error('invalid \q');
-        Cur := Cur + Peek;
-        Advance;
+        end;
+        Cur := AppendCodePoint(Cur, Esc.Code);
+        Esc.Free;
       end
       else
       begin
-        Cur := Cur + Ch;
+        Cur := Cur + Peek;
         Advance;
       end;
     end;
     if Peek <> '}' then
       Error('unterminated \q');
     Advance;
-    LStrings.AddName(Cur);
+    ASet.AddString(Cur);
   end;
 
-  procedure ParseAtomInto(ARanges: TRegRangeList);
+  function ReadClassChar(out ACode: LongWord): Boolean;
   var
     Esc: TRegNode;
-    Lo, Hi: LongWord;
-    J: Integer;
   begin
     if Peek = '\' then
     begin
-      if (PeekAt(1) = 'q') and (PeekAt(2) = '{') then
+      Esc := ParseEscape(True);
+      if Esc.Kind <> rnChar then
       begin
-        Advance;
-        Advance;
-        ParseQString;
+        Esc.Free;
+        ACode := 0;
+        Result := False;
         Exit;
       end;
-      Esc := ParseEscape(True);
-      if Esc.Kind = rnClass then
-        for J := 0 to Esc.Ranges.Count - 1 do
-          ARanges.AddRange(Esc.Ranges.RangeAt(J).Lo, Esc.Ranges.RangeAt(J).Hi)
-      else if Esc.Kind = rnProperty then
-        AddUnicodeSetRanges(ARanges, Esc.SetId, Esc.Negated)
-      else
-        ARanges.AddRange(Esc.Code, Esc.Code);
+      ACode := Esc.Code;
       Esc.Free;
-      Exit;
-    end;
-    if Peek = '[' then
-    begin
-      N := Self.ParseClassV;
-      for J := 0 to N.Ranges.Count - 1 do
-        ARanges.AddRange(N.Ranges.RangeAt(J).Lo, N.Ranges.RangeAt(J).Hi);
-      AddStrings(N.Strings);
-      N.Free;
+      Result := True;
       Exit;
     end;
     if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
     begin
-      Lo := $10000 + ((Ord(Peek) - $D800) shl 10) +
+      ACode := $10000 + ((Ord(Peek) - $D800) shl 10) +
         (Ord(PeekAt(1)) - $DC00);
       Advance;
       Advance;
     end
     else
     begin
-      Lo := Ord(Peek);
+      ACode := Ord(Peek);
       Advance;
     end;
+    Result := True;
+  end;
+
+  procedure AddEscapeToSet(ASet: TRegClassSet; AEsc: TRegNode);
+  var
+    TmpSet: TRegClassSet;
+    J: Integer;
+  begin
+    if AEsc.Kind = rnClass then
+    begin
+      if AEsc.Negated then
+      begin
+        TmpSet := TRegClassSet.Create;
+        try
+          for J := 0 to AEsc.Ranges.Count - 1 do
+            TmpSet.Ranges.AddRange(AEsc.Ranges.RangeAt(J).Lo,
+              AEsc.Ranges.RangeAt(J).Hi);
+          TmpSet.Normalize(FIgnoreCase);
+          NegateClassSet(TmpSet);
+          ASet.MergeFrom(TmpSet);
+        finally
+          TmpSet.Free;
+        end;
+      end
+      else
+        for J := 0 to AEsc.Ranges.Count - 1 do
+          ASet.Ranges.AddRange(AEsc.Ranges.RangeAt(J).Lo,
+            AEsc.Ranges.RangeAt(J).Hi);
+    end
+    else if AEsc.Kind = rnProperty then
+    begin
+      if AEsc.Negated then
+      begin
+        TmpSet := TRegClassSet.Create;
+        try
+          AddUnicodeSetRanges(TmpSet.Ranges, AEsc.SetId, False);
+          TmpSet.Normalize(FIgnoreCase);
+          NegateClassSet(TmpSet);
+          ASet.MergeFrom(TmpSet);
+        finally
+          TmpSet.Free;
+        end;
+      end
+      else
+        AddUnicodeSetRanges(ASet.Ranges, AEsc.SetId, False);
+    end
+    else
+      ASet.AddRange(AEsc.Code, AEsc.Code);
+  end;
+
+  procedure ParseOperandInto(ASet: TRegClassSet);
+  var
+    Esc: TRegNode;
+    Lo, Hi: LongWord;
+    Nested: TRegClassSet;
+  begin
+    if (Peek = '\') and (PeekAt(1) = 'q') and (PeekAt(2) = '{') then
+    begin
+      Advance;
+      Advance;
+      ParseQString(ASet);
+      Exit;
+    end;
+    if Peek = '[' then
+    begin
+      Nested := Self.ParseClassVSet;
+      try
+        ASet.MergeFrom(Nested);
+      finally
+        Nested.Free;
+      end;
+      Exit;
+    end;
+    if Peek = '\' then
+    begin
+      Esc := ParseEscape(True);
+      try
+        if (Esc.Kind = rnChar) and (Peek = '-') and (PeekAt(1) <> ']') and
+          (PeekAt(1) <> '-') then
+        begin
+          Lo := Esc.Code;
+          Advance;
+          if not ReadClassChar(Hi) then
+            Error('invalid character class range');
+          if Lo > Hi then
+            Error('invalid character class range');
+          ASet.AddRange(Lo, Hi);
+        end
+        else
+          AddEscapeToSet(ASet, Esc);
+      finally
+        Esc.Free;
+      end;
+      Exit;
+    end;
+    if not ReadClassChar(Lo) then
+      Error('invalid character class');
     if (Peek = '-') and (PeekAt(1) <> ']') and (PeekAt(1) <> '-') then
     begin
       Advance;
-      if Peek = '\' then
-      begin
-        Esc := ParseEscape(True);
-        if Esc.Kind <> rnChar then
-        begin
-          Esc.Free;
-          Error('invalid character class range');
-        end;
-        Hi := Esc.Code;
-        Esc.Free;
-      end
-      else if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
-      begin
-        Hi := $10000 + ((Ord(Peek) - $D800) shl 10) +
-          (Ord(PeekAt(1)) - $DC00);
-        Advance;
-        Advance;
-      end
-      else
-      begin
-        Hi := Ord(Peek);
-        Advance;
-      end;
+      if not ReadClassChar(Hi) then
+        Error('invalid character class range');
       if Lo > Hi then
         Error('invalid character class range');
-      ARanges.AddRange(Lo, Hi);
+      ASet.AddRange(Lo, Hi);
     end
     else
-      ARanges.AddRange(Lo, Lo);
+      ASet.AddRange(Lo, Lo);
   end;
 
-  function ParseUnion: TRegRangeList;
+  function ParseUnionSet: TRegClassSet;
   begin
-    Result := TRegRangeList.Create;
+    Result := TRegClassSet.Create;
     while (FIndex <= Length(FPattern)) and (Peek <> ']') and
       (not ((Peek = '&') and (PeekAt(1) = '&'))) and
       (not ((Peek = '-') and (PeekAt(1) = '-'))) do
-      ParseAtomInto(Result);
+      ParseOperandInto(Result);
+    Result.Normalize(FIgnoreCase);
   end;
 
 begin
@@ -1758,64 +2661,120 @@ begin
     Negated := True;
     Advance;
   end;
-  LStrings := TJSStringList.Create;
-  Ranges := ParseUnion;
+  Result := ParseUnionSet;
   while (FIndex <= Length(FPattern)) and
     (((Peek = '&') and (PeekAt(1) = '&')) or
      ((Peek = '-') and (PeekAt(1) = '-'))) do
   begin
-    if LStrings.Count > 0 then
-      Error('set operations with \q are not supported');
-    if (Peek = '&') then
+    if Peek = '&' then
     begin
       Advance;
       Advance;
-      R2 := ParseUnion;
-      Ranges := NormalizeRanges(Ranges);
-      R := IntersectRanges(Ranges, R2);
-      FreeRangeObjects(Ranges);
-      FreeRangeObjects(R2);
-      Ranges := R;
+      B := ParseUnionSet;
+      NewSet := IntersectClassSets(Result, B);
+      Result.Free;
+      B.Free;
+      Result := NewSet;
     end
     else
     begin
       Advance;
       Advance;
-      R2 := ParseUnion;
-      Ranges := NormalizeRanges(Ranges);
-      R2 := NormalizeRanges(R2);
-      R := SubtractRanges(Ranges, R2);
-      FreeRangeObjects(Ranges);
-      FreeRangeObjects(R2);
-      Ranges := R;
+      B := ParseUnionSet;
+      NewSet := SubtractClassSets(Result, B);
+      Result.Free;
+      B.Free;
+      Result := NewSet;
     end;
   end;
   if Peek <> ']' then
     Error('unterminated character class');
   Advance;
-  Ranges := NormalizeRanges(Ranges);
+  Result.Normalize(FIgnoreCase);
   if Negated then
   begin
-    if LStrings.Count > 0 then
-      Error('negated class with \q is not supported');
-    R := ComplementRanges(Ranges);
-    FreeRangeObjects(Ranges);
-    Ranges := R;
+    if Result.MayContainStrings then
+      Error('negated character class cannot contain strings');
+    NegateClassSet(Result);
   end;
+end;
+
+function TRegParser.ParseClassV: TRegNode;
+var
+  SetObj: TRegClassSet;
+begin
+  SetObj := ParseClassVSet;
   Result := TRegNode.Create(rnClass);
-  Result.Ranges := Ranges;
-  Result.Strings := LStrings;
-  Result.Negated := Negated and (LStrings.Count = 0);
+  Result.Ranges := SetObj.Ranges;
+  SetObj.Ranges := nil;
+  if SetObj.Strings.Count > 0 then
+  begin
+    Result.Strings := SetObj.Strings;
+    SetObj.Strings := nil;
+  end;
+  Result.Negated := False;
+  SetObj.Free;
 end;
 
 function TRegParser.ParseClass: TRegNode;
 var
-  C: WideChar;
   Lo, Hi: LongWord;
   Esc: TRegNode;
   Ranges: TRegRangeList;
   Negated: Boolean;
   I: Integer;
+
+  // Чтение литерального code point в классе (с объединением surrogate-пары
+  // в u/v-режиме).
+  // EN: Reads a literal code point in a class (combines a surrogate pair in
+  // EN: u/v mode).
+  function ReadClassLiteral: LongWord;
+  var
+    Ch: WideChar;
+  begin
+    Ch := Peek;
+    if FUnicode and IsHighSurrogate(Ch) and IsLowSurrogate(PeekAt(1)) then
+    begin
+      Result := $10000 + ((Ord(Ch) - $D800) shl 10) +
+        (Ord(PeekAt(1)) - $DC00);
+      Advance;
+      Advance;
+    end
+    else
+    begin
+      Result := Ord(Ch);
+      Advance;
+    end;
+  end;
+
+  // Правый конец диапазона: литерал или одиночный escape-символ; классовые
+  // и property-escape в роли границы запрещены.
+  // EN: Range right endpoint: literal or single-character escape; class and
+  // EN: property escapes are forbidden as range bounds.
+  function ReadRangeChar(out ACode: LongWord): Boolean;
+  var
+    E: TRegNode;
+  begin
+    if Peek = '\' then
+    begin
+      E := ParseEscape(True);
+      if E.Kind <> rnChar then
+      begin
+        E.Free;
+        Result := False;
+        Exit;
+      end;
+      ACode := E.Code;
+      E.Free;
+      Result := True;
+    end
+    else
+    begin
+      ACode := ReadClassLiteral;
+      Result := True;
+    end;
+  end;
+
 begin
   Advance;
   Negated := False;
@@ -1832,60 +2791,38 @@ begin
       Esc := ParseEscape(True);
       if Esc.Kind = rnClass then
       begin
-        for I := 0 to Esc.Ranges.Count - 1 do
-          Ranges.AddRange(Esc.Ranges.RangeAt(I).Lo, Esc.Ranges.RangeAt(I).Hi);
-        Esc.Free;
-      end
-      else if Esc.Kind = rnProperty then
-      begin
-        AddUnicodeSetRanges(Ranges, Esc.SetId, Esc.Negated);
-        Esc.Free;
-      end
-      else
-      begin
-        Ranges.AddRange(Esc.Code, Esc.Code);
-        Esc.Free;
-      end;
-      Continue;
-    end;
-    if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
-    begin
-      Lo := $10000 + ((Ord(Peek) - $D800) shl 10) +
-        (Ord(PeekAt(1)) - $DC00);
-      Advance;
-      Advance;
-    end
-    else
-    begin
-      Lo := Ord(Peek);
-      Advance;
-    end;
-    if (Peek = '-') and (PeekAt(1) <> ']') then
-    begin
-      Advance;
-      if Peek = '\' then
-      begin
-        Esc := ParseEscape(True);
-        if Esc.Kind <> rnChar then
+        if FUnicode and (Peek = '-') and (PeekAt(1) <> ']') and
+          (PeekAt(1) <> #0) then
         begin
           Esc.Free;
           Error('invalid character class range');
         end;
-        Hi := Esc.Code;
+        for I := 0 to Esc.Ranges.Count - 1 do
+          Ranges.AddRange(Esc.Ranges.RangeAt(I).Lo, Esc.Ranges.RangeAt(I).Hi);
         Esc.Free;
-      end
-      else if FUnicode and IsHighSurrogate(Peek) and IsLowSurrogate(PeekAt(1)) then
-      begin
-        Hi := $10000 + ((Ord(Peek) - $D800) shl 10) +
-          (Ord(PeekAt(1)) - $DC00);
-        Advance;
-        Advance;
-      end
-      else
-      begin
-        Hi := Ord(Peek);
-        Advance;
+        Continue;
       end;
+      if Esc.Kind = rnProperty then
+      begin
+        if (Peek = '-') and (PeekAt(1) <> ']') and (PeekAt(1) <> #0) then
+        begin
+          Esc.Free;
+          Error('invalid character class range');
+        end;
+        AddUnicodeSetRanges(Ranges, Esc.SetId, Esc.Negated);
+        Esc.Free;
+        Continue;
+      end;
+      Lo := Esc.Code;
+      Esc.Free;
+    end
+    else
+      Lo := ReadClassLiteral;
+    if (Peek = '-') and (PeekAt(1) <> ']') and (PeekAt(1) <> #0) then
+    begin
+      Advance;
+      if not ReadRangeChar(Hi) then
+        Error('invalid character class range');
       if Lo > Hi then
         Error('invalid character class range');
       Ranges.AddRange(Lo, Hi);
@@ -1896,11 +2833,11 @@ begin
   if Peek <> ']' then
     Error('unterminated character class');
   Advance;
+  Ranges := NormalizeRanges(Ranges);
   Result := TRegNode.Create(rnClass);
   Result.Ranges := Ranges;
   Result.Negated := Negated;
 end;
-
 
 constructor TJSRegExp.Create(AHeap: TJSHeap; APrototype: TJSObject;
   const APattern, AFlags: UnicodeString);
@@ -1986,11 +2923,12 @@ begin
   FPike := nil;
   FStackLimit := AHeap.RegExpStackLimit;
   FStepLimit := AHeap.RegExpStepLimit;
-  Parser := TRegParser.Create(APattern, FUnicode, FUnicodeSets);
+  Parser := TRegParser.Create(APattern, FUnicode, FUnicodeSets, FIgnoreCase);
   try
     FAlt := Parser.ParseAlternation;
     if Parser.FIndex <= Length(APattern) then
       raise EJSThrow.Create('SyntaxError: invalid regular expression', nil, 0, 0);
+    Parser.ValidateAndResolve(FAlt);
     FGroupCount := Parser.GroupCount;
     FGroupNames := TStringList.Create;
     for I := 0 to Parser.GroupNames.Count - 1 do
@@ -2037,7 +2975,37 @@ begin
   inherited Destroy;
 end;
 
+// Имя группы с учётом дубликатов: для несматчившейся группы, чьё имя
+// сматчилось в другой группе-дубликате, возвращается '', чтобы потребители
+// (например, $<name> в replace) выбирали реально сматчившуюся группу.
+// EN: Group name aware of duplicates: for an unmatched group whose duplicate
+// EN: name matched elsewhere returns '', so consumers (e.g. $<name> in
+// EN: replace) select the group that actually matched.
 function TJSRegExp.GroupName(AGroup: Integer): UnicodeString;
+var
+  I: Integer;
+  Name: UnicodeString;
+  HasValid: Boolean;
+begin
+  if (FGroupNames = nil) or (AGroup < 1) or
+    (AGroup > FGroupNames.Count) then
+    Exit('');
+  Name := FGroupNames[AGroup - 1];
+  Result := Name;
+  if (Name = '') or FCaps[AGroup].Valid then
+    Exit;
+  HasValid := False;
+  for I := 1 to FGroupNames.Count do
+    if (I <> AGroup) and (FGroupNames[I - 1] = Name) and FCaps[I].Valid then
+    begin
+      HasValid := True;
+      Break;
+    end;
+  if HasValid then
+    Result := '';
+end;
+
+function TJSRegExp.GroupNameRaw(AGroup: Integer): UnicodeString;
 begin
   if (FGroupNames <> nil) and (AGroup >= 1) and
     (AGroup <= FGroupNames.Count) then
@@ -2099,10 +3067,12 @@ function TJSRegExp.CharEq(A, B: WideChar): Boolean;
 begin
   if A = B then
     Exit(True);
-  if FIgnoreCase then
-    Result := UnicodeLowerCase(A) = UnicodeLowerCase(B)
+  if not FIgnoreCase then
+    Exit(False);
+  if FUnicode then
+    Result := JSUnicodeSimpleFold(Ord(A)) = JSUnicodeSimpleFold(Ord(B))
   else
-    Result := False;
+    Result := UnicodeLowerCase(A) = UnicodeLowerCase(B);
 end;
 
 function TJSRegExp.CodeCharEq(A, B: LongWord): Boolean;
@@ -2111,6 +3081,8 @@ begin
     Exit(True);
   if not FIgnoreCase then
     Exit(False);
+  if FUnicode then
+    Exit(JSUnicodeSimpleFold(A) = JSUnicodeSimpleFold(B));
   if (A <= $FFFF) and (B <= $FFFF) then
     Exit(CharEq(WideChar(A), WideChar(B)));
   Result := False;
@@ -2158,24 +3130,43 @@ end;
 function TJSRegExp.MatchClass(ANode: TRegNode; APos: Integer;
   out AEndPos: Integer): Boolean;
 var
-  I, Units: Integer;
+  I, Units, BestLen, BestUnits: Integer;
   Code: LongWord;
   S: UnicodeString;
+  MatchOK: Boolean;
 begin
   AEndPos := APos;
   if ANode.Strings <> nil then
   begin
+    // v-режим: из нескольких подходящих строк класса выбирается самая длинная.
+    // EN: v mode: among several matching class strings the longest wins.
+    BestLen := -1;
+    BestUnits := 0;
     for I := 0 to ANode.Strings.Count - 1 do
     begin
       S := ANode.Strings.NameAt(I);
-      if (APos + Length(S) <= Length(FSubject)) and
-        (Copy(FSubject, APos + 1, Length(S)) = S) then
+      if FIgnoreCase and FUnicodeSets then
+        MatchOK := MatchFoldedStringAt(FSubject, S, APos, Units)
+      else
       begin
-        AEndPos := APos + Length(S);
-        if ANode.Negated then
-          Exit(False);
-        Exit(True);
+        if APos + Length(S) > Length(FSubject) then
+          Continue;
+        Units := Length(S);
+        MatchOK := Copy(FSubject, APos + 1, Length(S)) = S;
       end;
+      if MatchOK and ((Length(S) > BestLen) or
+        ((Length(S) = BestLen) and (Units > BestUnits))) then
+      begin
+        BestLen := Length(S);
+        BestUnits := Units;
+      end;
+    end;
+    if BestLen >= 0 then
+    begin
+      AEndPos := APos + BestUnits;
+      if ANode.Negated then
+        Exit(False);
+      Exit(True);
     end;
     if ANode.Negated then
       Exit(True);
@@ -2190,33 +3181,42 @@ begin
   Result := False;
 end;
 
+// Проверка \p{...}/\P{...} с учётом inline ignoreCase. Для i+u матчинг
+// идёт по классу простой свёртки: \p принимает символ, если ЛЮБОЙ
+// представитель его класса есть в property-множестве; \P — если любой
+// представитель НЕ входит в него (это замыкание дополнения, не инверсия
+// замыкания исходного множества). Таблица folding покрывает BMP и non-BMP.
+// EN: Matches \p{...}/\P{...} honoring inline ignoreCase. Under i+u,
+// EN: matching uses the simple-fold class: \p accepts when ANY class member
+// EN: is in the property set; \P when any member is NOT in it (closure of
+// EN: the complement, not inversion of the original closure). The fold table
+// EN: covers BMP and non-BMP.
 function TJSRegExp.PropertyMatch(ANode: TRegNode; C: LongWord): Boolean;
 var
-  L, U: LongWord;
-  S: UnicodeString;
+  InSet: Boolean;
 begin
-  if ANode.Negated then
-    Exit(not JSUnicodeSetHas(ANode.SetId, C));
-  Result := JSUnicodeSetHas(ANode.SetId, C);
-  if FIgnoreCase and (not Result) and (C <= $FFFF) then
+  if FIgnoreCase and FUnicode then
   begin
-    S := UnicodeLowerCase(WideChar(C));
-    if Length(S) > 0 then
-    begin
-      L := Ord(S[1]);
-      if JSUnicodeSetHas(ANode.SetId, L) then
-        Exit(True);
-    end;
-    S := UnicodeUpperCase(WideChar(C));
-    if Length(S) > 0 then
-    begin
-      U := Ord(S[1]);
-      if JSUnicodeSetHas(ANode.SetId, U) then
-        Exit(True);
-    end;
+    if ANode.Negated then
+      Exit(JSUnicodeSetHasFoldedComplement(ANode.SetId, C))
+    else
+      Exit(JSUnicodeSetHasFolded(ANode.SetId, C));
   end;
+  InSet := JSUnicodeSetHas(ANode.SetId, C);
+  if ANode.Negated then
+    Result := not InSet
+  else
+    Result := InSet;
 end;
 
+// Проверка символа в классе [...] с negated и ignoreCase. Диапазоны классов
+// нормализованы; в Unicode-режиме используется бинарный поиск, а при
+// ignoreCase — весь класс simple case folding символа. В не-Unicode режиме
+// сохранён прежний lower/upper-путь ES5.
+// EN: Character check in [...] with negated and ignoreCase. Class ranges are
+// EN: normalized; Unicode mode uses binary search and, under ignoreCase, the
+// EN: whole simple-fold class. Non-Unicode mode keeps the legacy lower/upper
+// EN: ES5 path.
 function TJSRegExp.CharInClass(ANode: TRegNode; C: LongWord): Boolean;
 var
   I: Integer;
@@ -2225,25 +3225,35 @@ var
   LC, UC: LongWord;
   LTxt, UTxt: UnicodeString;
 begin
-  InSet := False;
-  LC := C;
-  UC := C;
-  if FIgnoreCase and (C <= $FFFF) then
+  if FUnicode then
   begin
-    LTxt := UnicodeLowerCase(WideChar(C));
-    UTxt := UnicodeUpperCase(WideChar(C));
-    if Length(LTxt) > 0 then LC := Ord(LTxt[1]);
-    if Length(UTxt) > 0 then UC := Ord(UTxt[1]);
-  end;
-  for I := 0 to ANode.Ranges.Count - 1 do
+    if FIgnoreCase then
+      InSet := FoldClassRangeHas(ANode.Ranges, C)
+    else
+      InSet := RangeListHas(ANode.Ranges, C);
+  end
+  else
   begin
-    R := ANode.Ranges.RangeAt(I);
-    if ((C >= R.Lo) and (C <= R.Hi)) or
-      (FIgnoreCase and (((LC >= R.Lo) and (LC <= R.Hi)) or
-        ((UC >= R.Lo) and (UC <= R.Hi)))) then
+    InSet := False;
+    LC := C;
+    UC := C;
+    if FIgnoreCase and (C <= $FFFF) then
     begin
-      InSet := True;
-      Break;
+      LTxt := UnicodeLowerCase(WideChar(C));
+      UTxt := UnicodeUpperCase(WideChar(C));
+      if Length(LTxt) > 0 then LC := Ord(LTxt[1]);
+      if Length(UTxt) > 0 then UC := Ord(UTxt[1]);
+    end;
+    for I := 0 to ANode.Ranges.Count - 1 do
+    begin
+      R := ANode.Ranges.RangeAt(I);
+      if ((C >= R.Lo) and (C <= R.Hi)) or
+        (FIgnoreCase and (((LC >= R.Lo) and (LC <= R.Hi)) or
+          ((UC >= R.Lo) and (UC <= R.Hi)))) then
+      begin
+        InSet := True;
+        Break;
+      end;
     end;
   end;
   if ANode.Negated then
@@ -3529,8 +4539,8 @@ end;
 function TJSRegExp.TryMatchSimpleAtom(ANode: TRegNode; APos: Integer;
   out AEndPos: Integer): Boolean;
 var
-  I, J, P, Units: Integer;
-  Code: LongWord;
+  I, J, P, Units, Units2, K, GS: Integer;
+  Code, Code2: LongWord;
   OK: Boolean;
 begin
   AEndPos := APos;
@@ -3585,15 +4595,49 @@ begin
       end;
     rnBackref:
       begin
-        if (ANode.GroupIndex < 0) or (ANode.GroupIndex > 200) or
-          (not FCaps[ANode.GroupIndex].Valid) then
+        GS := ANode.GroupIndex;
+        if ANode.GroupIndices <> nil then
+        begin
+          GS := -1;
+          for K := 0 to ANode.GroupIndices.Count - 1 do
+          begin
+            J := ANode.GroupIndices.IndexAt(K);
+            if (J >= 0) and (J <= 200) and FCaps[J].Valid then
+            begin
+              GS := J;
+              Break;
+            end;
+          end;
+        end;
+        if (GS < 0) or (GS > 200) or (not FCaps[GS].Valid) then
           Exit(True);
-        I := FCaps[ANode.GroupIndex].StartPos;
-        J := FCaps[ANode.GroupIndex].EndPos - I;
+        I := FCaps[GS].StartPos;
+        J := FCaps[GS].EndPos - I;
         if APos + J > Length(FSubject) then
           Exit(False);
         P := APos;
-        while I < FCaps[ANode.GroupIndex].EndPos do
+        if FUnicode then
+        begin
+          // В u/v backreference сравнивает кодовые точки, чтобы astral-символы
+          // сворачивались регистром как единый символ, а не как суррогаты.
+          // EN: In u/v a backreference compares code points so astral chars
+          // EN: case-fold as whole symbols rather than surrogate units.
+          while I < FCaps[GS].EndPos do
+          begin
+            if (not SubjectAt(I, Code, Units)) or
+              (I + Units > FCaps[GS].EndPos) then
+              Exit(False);
+            if not SubjectAt(P, Code2, Units2) then
+              Exit(False);
+            if not CodeCharEq(Code, Code2) then
+              Exit(False);
+            Inc(I, Units);
+            Inc(P, Units2);
+          end;
+          AEndPos := P;
+          Exit(True);
+        end;
+        while I < FCaps[GS].EndPos do
         begin
           if not CharEq(FSubject[I + 1], FSubject[P + 1]) then
             Exit(False);
@@ -3608,12 +4652,56 @@ begin
   end;
 end;
 
+// Быстрый консервативный фильтр для стартовой позиции lookbehind: если
+// первая обязательная атомарная часть альтернативы не может совпасть в APos,
+// запускать дорогой ExecProgram с аллокациями бессмысленно. Для групп,
+// nullable-квантификаторов и прочих сложных форм возвращает True.
+// EN: Fast conservative lookbehind start filter: if the first required atomic
+// EN: part of an alternative cannot match at APos, skip the expensive
+// EN: allocating ExecProgram. Returns True for groups, nullable quantifiers
+// EN: and other complex forms.
+function TJSRegExp.LookbehindSeqPossible(ASeq: TRegSequence;
+  APos: Integer): Boolean;
+var
+  Term: TRegTerm;
+  DummyEnd: Integer;
+begin
+  if (ASeq = nil) or (ASeq.Count = 0) then
+    Exit(True);
+  Term := ASeq.TermAt(0);
+  if Term.HasQuant and ((Term.Min = 0) or (Term.Max = 0)) then
+    Exit(True);
+  if Term.Atom = nil then
+    Exit(True);
+  case Term.Atom.Kind of
+    rnChar, rnClass, rnProperty, rnAny:
+      Result := TryMatchSimpleAtom(Term.Atom, APos, DummyEnd);
+  else
+    Result := True;
+  end;
+end;
+
+function TJSRegExp.LookbehindAltPossible(AAlt: TRegAlternation;
+  APos: Integer): Boolean;
+var
+  I: Integer;
+begin
+  if (AAlt = nil) or (AAlt.Count = 0) then
+    Exit(True);
+  for I := 0 to AAlt.Count - 1 do
+    if LookbehindSeqPossible(AAlt.SeqAt(I), APos) then
+      Exit(True);
+  Result := False;
+end;
+
 // Вложенный запуск для lookaround: собственные ContStack/ChoiceStack, общий
 // UndoLog. Positive lookahead атомарен; lookbehind перебирает стартовые
-// позиции и требует окончания ровно на APos.
+// позиции и требует окончания ровно на APos; невозможные старты отсекаются
+// префильтром LookbehindAltPossible до аллокаций ExecProgram.
 // EN: Nested run for lookaround: private ContStack/ChoiceStack, shared UndoLog.
 // EN: Positive lookahead is atomic; lookbehind tries candidate starts and
-// EN: requires the match to end exactly at APos.
+// EN: requires the match to end exactly at APos; impossible starts are rejected
+// EN: by LookbehindAltPossible before ExecProgram allocations.
 function TJSRegExp.ExecLookaround(ANode: TRegNode; APos: Integer;
   AUndo: TRegUndoList; out AOK: Boolean): Boolean;
 var
@@ -3632,6 +4720,8 @@ begin
       AOK := False;
       for I := 0 to APos do
       begin
+        if not LookbehindAltPossible(ANode.Child, I) then
+          Continue;
         if ExecProgram(ANode.Child, I, APos, True, AUndo,
           TObject(1), DummyEnd) then
         begin
@@ -4079,14 +5169,42 @@ begin
   end;
 end;
 
+// Проверяет, что каждая верхнеуровневая альтернатива начинается с обычного
+// `^` (без квантификатора): тогда при не-multiline совпадение возможно только
+// в позиции 0, и не нужно запускать ExecProgram на каждой стартовой позиции.
+// EN: Checks that every top-level alternative begins with a plain `^` (no
+// EN: quantifier): in non-multiline mode only position 0 can match, so
+// EN: ExecProgram need not run at every start position.
+function AltStartsAtStart(AAlt: TRegAlternation): Boolean;
+var
+  I: Integer;
+  Seq: TRegSequence;
+  Term: TRegTerm;
+begin
+  if (AAlt = nil) or (AAlt.Count = 0) then
+    Exit(False);
+  for I := 0 to AAlt.Count - 1 do
+  begin
+    Seq := AAlt.SeqAt(I);
+    if Seq.Count = 0 then
+      Exit(False);
+    Term := Seq.TermAt(0);
+    if Term.HasQuant or (Term.Atom = nil) or (Term.Atom.Kind <> rnStart) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
 // Поиск совпадения с AStart: для неглобального regexp перебирает стартовые
-// позиции, сбрасывая захваты перед каждой попыткой.
-// EN: Search for match from AStart: for non-global regexp iterates start positions, resetting
-// EN: captures before each attempt.
+// позиции, сбрасывая захваты перед каждой попыткой. Для anchored `^` без
+// multiline достаточно одной попытки в AStart.
+// EN: Search for match from AStart: for non-global regexp iterates start
+// EN: positions, resetting captures before each attempt. For non-multiline
+// EN: anchored `^` a single attempt at AStart suffices.
 function TJSRegExp.ExecAt(const S: UnicodeString; AStart: Integer;
   out AMatchStart, AMatchEnd: Integer): Boolean;
 var
-  StartPos, EndPos: Integer;
+  StartPos, EndPos, LastPos: Integer;
   Undo: TRegUndoList;
 begin
   if FPike <> nil then
@@ -4121,7 +5239,11 @@ begin
       AMatchEnd := -1;
       Exit(False);
     end;
-    for StartPos := AStart to Length(S) do
+    if (not FMultiline) and AltStartsAtStart(FAlt) then
+      LastPos := AStart
+    else
+      LastPos := Length(S);
+    for StartPos := AStart to LastPos do
     begin
       ResetCaps;
       Undo.TruncateTo(0);
@@ -4157,7 +5279,7 @@ end;
 function RegExpExecArray(AHeap: TJSHeap; ARegExp: TJSRegExp;
   const S: UnicodeString; out AMatchStart, AMatchEnd: Integer): TJSArray;
 var
-  I, GS, GE: Integer;
+  I, J, GS, GE, MatchedIdx: Integer;
   LI: Double;
   Arr: TJSArray;
   GroupsObj, IndicesGroups: TJSObject;
@@ -4190,18 +5312,17 @@ begin
     ARegExp.Put('lastIndex', AHeap.NewNumber(AMatchEnd), False);
     ARegExp.LastIndex := AMatchEnd;
   end;
-  Arr := AHeap.NewArray(AHeap.ArrayPrototype);
+  Arr := TJSRegExpResult.Create(AHeap, AHeap.ArrayPrototype, AMatchStart, S,
+    nil);
   for I := 0 to ARegExp.GroupCount do
   begin
     GS := ARegExp.GroupStart(I);
     GE := ARegExp.GroupEnd(I);
     if GS < 0 then
-      Arr.Put(IntToStr(I), AHeap.Undefined, False)
+      Arr.PutIndex(I, AHeap.Undefined, False)
     else
-      Arr.Put(IntToStr(I), AHeap.NewString(Copy(S, GS + 1, GE - GS)), False);
+      Arr.PutIndex(I, AHeap.NewString(Copy(S, GS + 1, GE - GS)), False);
   end;
-  Arr.Put('index', AHeap.NewNumber(AMatchStart), False);
-  Arr.Put('input', AHeap.NewString(S), False);
   // ES2018 named groups: groups — null-prototype объект; без именованных
   // групп значение undefined, но свойство присутствует.
   // EN: ES2018 named groups: groups is a null-prototype object; without named
@@ -4209,25 +5330,41 @@ begin
   if ARegExp.HasNamedGroups then
   begin
     GroupsObj := AHeap.NewObject(nil);
+    // Имена перечисляются в порядке первого появления в шаблоне; при
+    // дублирующихся именах значение берётся у сматчившейся группы.
+    // EN: Names are enumerated in source first-occurrence order; with
+    // duplicate names the value comes from the matched group.
     for I := 1 to ARegExp.GroupCount do
     begin
-      Key := ARegExp.GroupName(I);
+      Key := ARegExp.GroupNameRaw(I);
       if Key = '' then
         Continue;
-      GS := ARegExp.GroupStart(I);
-      GE := ARegExp.GroupEnd(I);
-      if (GroupsObj.GetOwnProperty(Key) = nil) and (GS >= 0) then
+      if GroupsObj.GetOwnProperty(Key) <> nil then
+        Continue;
+      MatchedIdx := 0;
+      for J := 1 to ARegExp.GroupCount do
+        if (ARegExp.GroupNameRaw(J) = Key) and (ARegExp.GroupStart(J) >= 0) then
+        begin
+          MatchedIdx := J;
+          Break;
+        end;
+      if MatchedIdx = 0 then
+        GroupsObj.DefineDataProperty(Key, AHeap.Undefined, True, True, True)
+      else
+      begin
+        GS := ARegExp.GroupStart(MatchedIdx);
+        GE := ARegExp.GroupEnd(MatchedIdx);
         GroupsObj.DefineDataProperty(Key, AHeap.NewString(Copy(S, GS + 1,
           GE - GS)), True, True, True);
+      end;
     end;
-    Arr.DefineDataProperty('groups', GroupsObj, True, True, True);
-  end
-  else
-    Arr.DefineDataProperty('groups', AHeap.Undefined, True, True, True);
+    TJSRegExpResult(Arr).FMatchGroups := GroupsObj;
+  end;
   // ES2022 d flag: indices с [start,end] для каждого capture и groups.
   // EN: ES2022 d flag: indices with [start,end] per capture and groups.
   if ARegExp.HasIndices then
   begin
+    TJSRegExpResult(Arr).MaterializeMeta;
     IndicesArr := AHeap.NewArray(AHeap.ArrayPrototype);
     IndicesGroups := AHeap.NewObject(nil);
     for I := 0 to ARegExp.GroupCount do
@@ -4243,17 +5380,40 @@ begin
         Pair.Put('1', AHeap.NewNumber(GE), False);
         Pair.SetLengthValue(AHeap.NewNumber(2));
         IndicesArr.Put(IntToStr(I), Pair, False);
-        Key := ARegExp.GroupName(I);
-        if (Key <> '') and (IndicesGroups.GetOwnProperty(Key) = nil) then
-          IndicesGroups.DefineDataProperty(Key, Pair, True, True, True);
       end;
     end;
     IndicesArr.SetLengthValue(AHeap.NewNumber(ARegExp.GroupCount + 1));
     if ARegExp.HasNamedGroups then
-      IndicesArr.DefineDataProperty('groups', IndicesGroups, True, True, True)
+    begin
+      for I := 1 to ARegExp.GroupCount do
+      begin
+        Key := ARegExp.GroupNameRaw(I);
+        if Key = '' then
+          Continue;
+        if IndicesGroups.GetOwnProperty(Key) <> nil then
+          Continue;
+        MatchedIdx := 0;
+        for J := 1 to ARegExp.GroupCount do
+          if (ARegExp.GroupNameRaw(J) = Key) and
+            (ARegExp.GroupStart(J) >= 0) then
+          begin
+            MatchedIdx := J;
+            Break;
+          end;
+        if MatchedIdx = 0 then
+          IndicesGroups.DefineDataProperty(Key, AHeap.Undefined, True, True, True)
+        else
+        begin
+          Pair := TJSArray(IndicesArr.Get(IntToStr(MatchedIdx)).AsObject);
+          IndicesGroups.DefineDataProperty(Key, Pair, True, True, True);
+        end;
+      end;
+      IndicesArr.DefineDataProperty('groups', IndicesGroups, True, True, True);
+    end
     else
       IndicesArr.DefineDataProperty('groups', AHeap.Undefined, True, True, True);
-    Arr.DefineDataProperty('indices', IndicesArr, True, True, True);
+    TJSArray(Arr).DefineDataPropertyNoMaterialize('indices', IndicesArr,
+      True, True, True);
   end;
   Result := Arr;
 end;

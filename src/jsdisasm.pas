@@ -79,7 +79,7 @@ begin
     Operand := AChunk.ReadOperand(PC);
     Write(PC:6, ' ', JSOpName(Op));
     case Op of
-      opLoadConst, opGetProp, opPutProp, opDeleteProp,
+      opLoadConst, opGetProp, opGetThisProp, opPutProp, opDeleteProp,
       opLoadName, opStoreName, opDeclareVar, opDeleteName:
         Write(' ', Operand, ' ', ConstText(AChunk, Operand));
     else

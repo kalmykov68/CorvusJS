@@ -120,6 +120,34 @@ Initial data:
 Artifacts: `tmp/profile/opprof_<cat>.txt`, the analyzer
 `bench/op_profile_report.py`.
 
+### S/M batch profile (2026-12-23)
+
+`JScript-opprof` on `bench/bench_sm.js` (95,355,598 instructions):
+`load_slot` 13.47%, `lt` 7.80%, `get_prop` 7.40%, `bit_or_const` 6.97%,
+`jump` 6.74%, `add` 6.58%, `pop` 5.68%, `post_inc_slot` 5.67%.
+Top fallthrough pairs: `load_slot2 + lt` 7.01%, `pop + jump` 7.00%,
+`post_inc_slot + pop` 7.00%, `load_slot + load_const` 6.28%,
+`get_prop + add` 6.26%. Conclusion: slots, compare/jumps, and property lookup
+remain the main hot path; inherited IC/shape epoch and compare+jump fusion
+removed part of the pairs, while GC/allocator, shape transitions, and remaining
+string/dynamic paths are the next targets.
+
+### OrderBook ES5 profile (2026-12-23, after P1–P4)
+
+`JScript-opprof` on `bench/orderbook_bench_es5.js` (47,492,184 instructions;
+52,955,762 before the optimizations): `load_slot` 16.06%, `get_this_prop`
+8.18%, `load_const` 6.58%, `lt` 5.37%, `jump` 5.09%, `get_prop` 5.05%,
+`pop` 4.49%, `get_prop_dyn` 4.07%, `store_slot_pop` 3.71%,
+`reset_completion` 3.58%, `post_inc_slot` 3.47%, `get_slot_prop` 2.17%.
+Top fallthrough pairs: `get_this_prop + load_slot` 4.75%,
+`load_slot + get_prop_dyn` 4.72%, `pop + jump` 3.94%,
+`post_inc_slot + pop` 3.94%, `load_slot + get_this_prop` 3.26%,
+`get_prop + lt` 3.26%, `get_this_prop + get_prop` 3.26%,
+`get_prop_dyn + load_slot` 3.22%. Conclusion: the superinstructions removed
+`load_this + get_prop` from the top and cut total instructions by about 10%;
+remaining targets are slots, dynamic property lookup, compare/jumps, and
+GC/allocator.
+
 ## Baseline Benchmark
 
 `perf stat` on the full `bench/bench.js`, one run:
@@ -738,11 +766,11 @@ memory leaks by a script.
   EJSMemoryLimitExceeded; accounting for values/strings/env/bindings/properties/dense.
   The allocation-heavy benchmark slowed by 4…6%, but a script can no longer
   grow the JS-heap indefinitely. memory_test, run_tests, and Test262 green.
-- 2026-12-18: the major optimization stage is frozen until the roadmap is
+- 2026-12-18 (historical entry; R-1 was deferred at the time): the major optimization stage is frozen until the roadmap is
   complete (Waves 0/1, ASY-1…ASY-4, and MOD-1/MOD-2/MOD-3 are done; the next small
   stage is BIN-1 (typed arrays), followed by the large
   `Proxy`/typed arrays/BigInt/`Intl` tracks; blockers — `ARCHITECTURE.md`
-  §24.10). Known RegExp robustness debt: the continuation
+  §24.10). Known RegExp robustness debt at that time: the continuation
   matcher is recursive and can overflow the stack on a subject with millions
   of code units (`+`/`*`); heavy generated Test262 property tests
   (`Any`/`Assigned`/`Script_*`) are therefore not part of the curated run.
@@ -750,9 +778,13 @@ memory leaks by a script.
   recursion limiting/segmentation, bytecode VM, etc.) and a choice of a fast
   fix without errors/regressions, plus per-engine limits
   (`ARCHITECTURE.md` §24.5). Current benchmark numbers are unchanged.
+  **Current status:** R-1a/R-1b are closed under ALG-3 (2026-12-22,
+  `ARCHITECTURE.md` §24.10.1b); this entry is kept as history.
 
-- 2026-12-21: W3-0 is closed. Functional runs: ES5.1 8087/8087
+- 2026-12-21 (historical entry): W3-0 is closed. Functional runs: ES5.1 8087/8087
   (15269/15269), supported subset 6604/6604 (13031/13031), local tests green.
   R-1: simple quantifiers are iterative and complex grouped patterns are
-  protected by a per-match RangeError; full explicit-stack rework remains a
-  separate spike. Benchmark numbers were not recomputed.
+  protected by a per-match RangeError; at that time the full explicit-stack
+  rework remained a separate spike. Benchmark numbers were not recomputed.
+  **Current status:** R-1a/R-1b are closed on 2026-12-22 under ALG-3
+  (`ARCHITECTURE.md` §24.10.1b).

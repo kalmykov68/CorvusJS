@@ -9,7 +9,7 @@ unit jslexer;
   (нет глобального изменяемого состояния); regexp-литерал распознаётся по
   контексту FRegexAllowed, парсер может пересканировать токен через RescanRegExp;
   флаг NewlineBefore используется для ASI. Поддерживаются ES2015-литералы
-  0b/0o, code point escapes \u{...}, пунктуатор ** и BigInt-суффикс `n`;
+  0b/0o, code point escapes \u{...} (в строках и идентификаторах), пунктуатор ** и BigInt-суффикс `n`;
   ES2019–ES2021: numeric separators `_`, `??`/`??=`/`?.`, `||=`/`&&=` и
   hashbang в позиции 0.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
@@ -536,11 +536,16 @@ end;
 // Идентификатор или ключевое слово; Unicode-часть пока принимается широко.
 // EN: Identifier or keyword; Unicode part is currently accepted broadly.
 // EN: Identifier or keyword; Unicode part is currently accepted broadly.
+// Идентификатор поддерживает \uXXXX и ES6 code point escape \u{...};
+// astral code points кодируются surrogate pair-ом.
+// EN: Identifier supports \uXXXX and ES6 code point escape \u{...};
+// astral code points are encoded as a surrogate pair.
 procedure TJSLexer.ScanIdentifier(AToken: TToken);
 var
   C: WideChar;
   Value: UnicodeString;
   Code, Digit, I: Integer;
+  FirstChar: Boolean;
 begin
   Value := '';
   AToken.HasEscape := False;
@@ -552,21 +557,56 @@ begin
       AdvanceChar;
       AdvanceChar;
       Code := 0;
-      for I := 1 to 4 do
+      if PeekChar(0) = '{' then
       begin
-        if not HexDigit(PeekChar(0), Digit) then
-          Error('invalid unicode escape in identifier');
-        Code := Code * 16 + Digit;
         AdvanceChar;
-      end;
-      if Value = '' then
-      begin
-        if not JSIsIdentifierStart(WideChar(Code)) then
+        I := 0;
+        while (FIndex <= FLength) and (PeekChar(0) <> '}') do
+        begin
+          if not HexDigit(PeekChar(0), Digit) then
+            Error('invalid unicode escape in identifier');
+          Code := Code * 16 + Digit;
+          if Code > $10FFFF then
+            Error('invalid unicode code point');
+          Inc(I);
+          AdvanceChar;
+        end;
+        if (I = 0) or (PeekChar(0) <> '}') then
           Error('invalid unicode escape in identifier');
+        AdvanceChar;
       end
-      else if not JSIsIdentifierPart(WideChar(Code)) then
-        Error('invalid unicode escape in identifier');
-      Value := Value + WideChar(Code);
+      else
+      begin
+        for I := 1 to 4 do
+        begin
+          if not HexDigit(PeekChar(0), Digit) then
+            Error('invalid unicode escape in identifier');
+          Code := Code * 16 + Digit;
+          AdvanceChar;
+        end;
+      end;
+      FirstChar := Value = '';
+      if Code <= $FFFF then
+      begin
+        if FirstChar then
+        begin
+          if not JSIsIdentifierStart(WideChar(Code)) then
+            Error('invalid unicode escape in identifier');
+        end
+        else if not JSIsIdentifierPart(WideChar(Code)) then
+          Error('invalid unicode escape in identifier');
+        Value := Value + WideChar(Code);
+      end
+      else
+      begin
+        // Все astral code points принимаются широкой Unicode-проверкой;
+        // кодируем их surrogate pair-ом.
+        // EN: All astral code points pass the broad Unicode check; encode
+        // them as a surrogate pair.
+        Dec(Code, $10000);
+        Value := Value + WideChar($D800 + (Code shr 10));
+        Value := Value + WideChar($DC00 + (Code and $3FF));
+      end;
       AToken.HasEscape := True;
       Continue;
     end;

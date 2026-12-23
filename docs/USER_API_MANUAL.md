@@ -41,7 +41,9 @@
   `constructor.resolve`/`then`);
 - proper tail calls в strict mode для прямого `return call(...)`;
 - `using`/`await using` с `Symbol.dispose`/`Symbol.asyncDispose`, reverse-order
-  disposal и `SuppressedError`;
+  disposal, `SuppressedError`, `for (using ...)`/`for (using ... of ...)`,
+  запретом destructuring в `using`, а также `DisposableStack`/
+  `AsyncDisposableStack`;
 - `AsyncIterator` и async iterator helpers (`map/filter/take/drop/flatMap`,
   `toArray/forEach/some/every/find/reduce`, `AsyncIterator.from`);
 - unhandled-rejection диагностика: `OnUnhandledRejection` и
@@ -59,7 +61,7 @@
 - ES2019–ES2021 синтаксис: optional catch binding `catch {}`, numeric
   separators (`1_000`), `??`, логические присваивания `||=`/`&&=`/`??=`,
   hashbang `#!` в первой строке, optional chaining `?.`/`?.[]`/`?.()`;
-- ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
+- ES2019–ES2026 library: `globalThis`, `Array.fromAsync`, `Array.at/findLast/findLastIndex/
   flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
   hasOwn/groupBy`, `Map.groupBy`, `String.at/trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
@@ -90,11 +92,17 @@
   `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`, модули/top-level await);
 - `String.prototype.normalize` и практическое `Intl`
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; программные параметры локали, JSON,
-  `IntlDefaultLocale` и практические JS-опции).
+  `IntlDefaultLocale`, практические JS-опции, plural/collation metadata для
+  JSON/программных локалей и `currencyDisplay:"name"`);
+- host tooling: per-engine `console` (`log/info/warn/error/debug` через
+  `print`), runtime profiler (`StartProfiler`/sampling callback), реестр
+  Source Map v3 (`RegisterSourceMap`/`MapSourceLocation*`/`MapStackString`) и
+  `HeapSnapshotJSON`; подробности — §8.6.
 
 Пока **не реализованы**: браузерный `Worker` global/`importScripts` и
 immutable ArrayBuffer. Полный CLDR/Intl в план не входит (решение
-2026-12-22: достаточно встроенных локалей + программных параметров/JSON).
+2026-12-22: достаточно встроенных локалей + программных параметров/JSON);
+остаточный accepted debt перечислен в §11 и `ARCHITECTURE.md` §24.10.
 ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
@@ -951,8 +959,8 @@ end;
 - `deref()` возвращает target или `undefined`; target, полученный из
   `deref()`, дополнительно удерживается до конца текущей idle-границы
   (KeepDuringJob).
-- Symbols текущим GC не собираются, поэтому WeakRef на symbol остаётся
-  валидным.
+- Symbol-значения собираются GC (identity сохраняется через символьные ключи
+  property map); WeakRef на symbol очищается после потери сильных ссылок.
 - Не пытайтесь удержать `TJSValue`-target в Pascal-поле без `Protect`: это
   обычная сильная ссылка хоста, а не WeakRef.
 
@@ -1153,7 +1161,11 @@ end;
 данных — CLDR 44/Unicode 15.1 (ICU 74.2) для `en-US`, `ru-RU`, `de-DE`,
 `fr-FR`, `tr-TR`, `be-BY` (≤ 4 MiB, read-only Pascal-таблицы `jsintldata.pas`).
 `format`/`compare` — traced bound-функции, поэтому их можно сохранять в
-JS-переменной.
+JS-переменной. W6 дополнительно поддерживает для JSON/программных локалей
+plural-правила (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/
+`not within`) и collation-метаданные (алфавит, дефолты `caseFirst`/`numeric`),
+а для `NumberFormat` — `currencyDisplay:"name"` (one/few/many/other с учётом
+видимых дробных разрядов и plural-метаданных локали).
 
 Полный CLDR в план не входит: фиксированного набора достаточно, а параметры
 конкретной локали можно задать программно (`RegisterIntlLocale`), загрузить
@@ -1251,6 +1263,8 @@ end;
 | `NumberingSystem` | `latn`/`arab`/`arabext`/`deva`/`beng`/`thai`/`fullwide`; иначе `latn` |
 | `Calendar` | `gregory`/`iso8601`; форматирование всегда григорианское |
 | `CurrencyUSD/EUR/RUB/GBP/JPY/TRY/BYN` | символы семи поддерживаемых валют |
+| `PluralCardinal`, `PluralOrdinal` | условия CLDR-подобных plural-правил для категорий `zero`/`one`/`two`/`few`/`many`/`other` (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/`not within`); пустое условие — встроенный fallback/en-US. Некорректный синтаксис даёт `RangeError`, локаль не регистрируется |
+| `CollationOrder`, `CollationCaseFirst`, `CollationNumeric` | алфавит сортировки (строка символов), дефолт `caseFirst` (`false`/`upper`/`lower`) и дефолт `numeric` для `Collator`; пустой `CollationOrder` — root/en fallback |
 
 ```pascal
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
@@ -1344,13 +1358,20 @@ print(JSON.stringify(nf.formatToParts(12.5)));
 // [{"type":"integer","value":"١٢"},{"type":"decimal","value":"."},
 //  {"type":"integer","value":"٥"}]
 
-// currencyDisplay: symbol (по умолчанию), code, narrowSymbol.
+// currencyDisplay: symbol (по умолчанию), code, narrowSymbol, name.
 print(new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', currencyDisplay: 'code'
 }).format(1234.5)); // USD 1,234.50
 print(new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol'
 }).format(1234.5)); // $1,234.50
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'name'
+}).format(1)); // 1.00 US dollars
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'name',
+  minimumFractionDigits: 0, maximumFractionDigits: 0
+}).format(1)); // 1 US dollar
 
 // signDisplay: auto, always, never, exceptZero.
 print(new Intl.NumberFormat('en-US', {signDisplay: 'always'}).format(12.5));
@@ -1380,6 +1401,9 @@ print(new Intl.DateTimeFormat('en-US', {
 
 // Collator: numeric включает естественный порядок чисел,
 // sensitivity — base/accent/variant, caseFirst — false/upper/lower.
+// Для JSON/программных локалей с metadata алфавит/дефолты caseFirst и
+// numeric берутся из метаданных; встроенные локали без metadata используют
+// root/en fallback, а явные опции его переопределяют.
 var col = new Intl.Collator('en-US', {numeric: true});
 print(col.compare('a2', 'a10') < 0); // true
 print(new Intl.Collator('en-US', {caseFirst: 'lower'}).compare('a', 'A') < 0);
@@ -1389,8 +1413,10 @@ print(JSON.stringify(new Intl.Collator('en-US', {
 }).resolvedOptions()));
 
 // PluralRules: type cardinal/ordinal и min/max digits сохраняются
-// в resolvedOptions(); правила категорий — для встроенных локалей,
-// для загруженных без правил используется en-US cardinal.
+// в resolvedOptions(); правила категорий — для встроенных локалей и
+// JSON/программных локалей с metadata; видимые дробные разряды влияют на
+// категорию (например, minFractionDigits:2 делает 1 → other); без правил
+// используется en-US cardinal.
 print(JSON.stringify(new Intl.PluralRules('en-US', {
   type: 'ordinal', minimumIntegerDigits: 2,
   minimumFractionDigits: 1, maximumFractionDigits: 2
@@ -1398,12 +1424,15 @@ print(JSON.stringify(new Intl.PluralRules('en-US', {
 ```
 
 Ограничения опций: `numberingSystem` поддерживает только перечисленные
-системы цифр; `currencyDisplay:"name"` не реализован (используйте
-`symbol`/`code`); `calendar` влияет на `resolvedOptions`, но форматирование
-даты всегда григорианское; `timeZone` поддерживает `UTC` и локальное время
-(базы IANA timezone нет); `collation` сохраняется в `resolvedOptions`, но
-сортировка использует встроенное сравнение; `RelativeTimeFormat` и полный
-набор locale-опций не входят в подмножество.
+системы цифр; `currencyDisplay:"name"` реализован для семи валют и
+встроенных локалей (для неизвестных имён — en-US-строка того же кода валюты);
+`calendar` влияет на `resolvedOptions`, но форматирование даты всегда
+григорианское; `timeZone` поддерживает `UTC` и локальное время (базы IANA
+timezone нет); `collation` сохраняется в `resolvedOptions`; для встроенных
+локалей сортировка использует root/en fallback (или metadata-алфавит из
+программных/JSON-параметров); plural-правила поддерживают практическое
+CLDR-подмножество условий; `RelativeTimeFormat` и полный набор locale-опций
+не входят в подмножество.
 
 ### 7.5.4. Загрузка дополнительных Intl-локалей из JSON
 
@@ -1435,19 +1464,41 @@ E.RegisterIntlLocaleJSON(JsonText);
     "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
     "hour12": false, "hourCycle": "h23", "am": "AM", "pm": "PM"
   },
-  "currencies": { "EUR": "€", "USD": "$" }
+  "currencies": { "EUR": "€", "USD": "$" },
+  "plural": {
+    "cardinal": {
+      "one": "n = 1",
+      "few": "n % 10 in 2..4 and n % 100 not in 12..14"
+    },
+    "ordinal": { "one": "n % 10 = 1 and n % 100 != 11" }
+  },
+  "collation": {
+    "order": "zyxwvutsrqponmlkjihgfedcba",
+    "caseFirst": "lower",
+    "numeric": true
+  }
 }
 ```
 
-- `number`/`date`/`currencies` необязательны; отсутствующие поля берутся из
-  en-US. Для булевых полей отсутствие означает en-US default; чтобы получить
-  `percentBefore`/`hour12:false`, задайте поле явно.
+- `number`/`date`/`currencies`/`plural`/`collation` необязательны;
+  отсутствующие поля берутся из en-US. Для булевых полей отсутствие означает
+  en-US default; чтобы получить `percentBefore`/`hour12:false`, задайте поле
+  явно.
 - Поддерживаемые `currencies` в JSON: USD/EUR/RUB/GBP/JPY/TRY/BYN; для остальных
   используется код.
 - `numberingSystem` и `calendar` — необязательные поля верхнего уровня;
   допустимые значения те же, что у JS-опций и `TJSIntlLocaleParams`.
-- PluralRules для загруженной локали без встроенных правил использует
-  en-US cardinal; Collator — root/en fallback.
+- `plural` принимает `cardinal`/`ordinal` с категориями
+  `zero`/`one`/`two`/`few`/`many`/`other`; условия используют операнды
+  `n/i/v/w/f/t/c/e` и операторы `=`, `!=`, `%`, `in`, `not in`, `within`,
+  `not within`, `and`/`or`. Некорректное условие даёт JS `RangeError`, локаль
+  не регистрируется. Локаль без правил использует встроенный/en-US fallback.
+- `collation` можно задать строкой алфавита (`"collation": "zyx..."`) или
+  объектом `order`/`caseFirst`/`numeric` (также поддерживается алиас
+  `collationOrder` верхнего уровня). Пустой `order` означает root/en
+  fallback; metadata служит дефолтом для `Collator`, если JS-опция не задана.
+- PluralRules для загруженной локали без правил использует en-US cardinal;
+  Collator без `collation.order` — root/en fallback.
 - Файлы читает host по явному пути; автоматического сканирования каталогов,
   загрузки из сети и глобального реестра нет. Ошибки чтения/JSON
   пробрасываются вызывающему.
@@ -1750,11 +1801,11 @@ property RegExpStepLimit: Int64;  // шаги матчера на один ExecA
 - R-1a использует explicit-stack VM с undo-log и мемоизацией: нативный стек
   не растёт с длиной subject, а типовые ветвящиеся backref-free кванторы
   (`(a|aa)*`, `b*b+`) считаются полиномиально и завершаются без ошибки.
-- Превышение лимита (в первую очередь на NP-трудном фрагменте с
-  backreferences, а до R-1b — и на очень больших backref-free ветвлениях)
-  выбрасывает `EJSThrow` с `RangeError: regular expression too complex` — это
-  перехватываемое исключение JavaScript, а не падение процесса/SIGSEGV
-  (поведение V8/JSC/PCRE2).
+- Превышение лимита (на NP-трудном фрагменте с backreferences и в
+  fallback-случаях R-1a, включая очень большие backref-free ветвления вне
+  Pike VM) выбрасывает `EJSThrow` с `RangeError: regular expression too
+  complex` — это перехватываемое исключение JavaScript, а не падение
+  процесса/SIGSEGV (поведение V8/JSC/PCRE2).
 - R-1b выбирает tagged Pike VM для backref-free/lookaround-free/non-Unicode
   паттернов без квантификаторов над nullable-телом: время O(m·n), память
   O(m), без бюджета. Для Unicode, lookaround, backrefs и nullable-quant
@@ -3128,6 +3179,45 @@ finally
 end;
 ```
 
+## 8.6. Profiler, source maps и heap snapshot
+
+- `console`: per-engine глобальный объект с методами `log`/`info`/`warn`/
+  `error`/`debug`. Каждый метод пересылает аргументы в глобальный `print`
+  этого экземпляра (включая host-override `print`), поэтому вывод идёт через
+  штатный канал CLI/UI/runner; возвращается всегда `undefined`. Если `print`
+  отсутствует или не функция, используется тот же UTF-8 формат (аргументы
+  через пробел + перевод строки). Общего состояния `console` между
+  экземплярами нет.
+- Runtime-профилировщик: `TJSEngine.StartProfiler`/`StopProfiler`/`ResetProfiler`
+  включают per-engine счётчики опкодов и sampling callback. Доступны
+  `ProfilerEnabled`, `ProfilerSampleInterval` (интервал в инструкциях; `0` —
+  только счётчики), `ProfilerSamples`, `OnProfileSample` (`TJSProfileEvent`:
+  `ASourceName`, `ALine`, `AColumn`, `AFunctionName`, `AOpcode`, `ADepth`),
+  `ProfilerInstructionCount`, `ProfilerOpcodeCount`/`ProfilerOpcodeName` и
+  `ProfilerSnapshotJSON` (`enabled`, `instructions`, `samples`,
+  `sampleInterval`, `opcodes`). Глобального состояния нет; callback-значения
+  валидны только во время вызова. Compile-time `-dJS_OP_PROFILE` продолжает
+  работать отдельно.
+- Source maps (Source Map v3): `RegisterSourceMap(GeneratedSource, JSON)`
+  регистрирует обычную или indexed-карту (`sections`, `names`,
+  `sourcesContent`, `sourceRoot`); `ClearSourceMaps` очищает реестр
+  per-engine. `MapSourceLocation`/`MapSourceLocationEx` принимают 1-based
+  generated line/column и возвращают 1-based original координаты (и
+  оригинальные имя/содержимое исходника в `Ex`); при отсутствии карты
+  возвращается `False`. Внешние `url`-секции не загружаются (исключение
+  `EArgumentException`). Mapped-координаты доступны через
+  `DebugMappedCurrentSource/Line/Column`,
+  `DebugMappedFrameSource/Line/Column` и
+  `LastErrorMappedSource/Line/Column`; без карты они совпадают с исходными.
+  `MapStackString` переписывает ссылки `source:line:col` в готовой строке
+  стека; движок сам `Error.stack` не синтезирует.
+- `HeapSnapshotJSON` возвращает агрегатный JSON формата
+  `corvusjs-heap-snapshot-v1` (`memoryUsed`, `peakMemory`, `memoryLimit`,
+  `liveValues`, `liveEnvs`, `protectedValues`, `collections`,
+  `lastCollected`, `gcAutoEnabled`, `gcThreshold`, `deferredCount`,
+  `deferredErrors`, `unhandledRejections`, `breakpoints`) без внутренних
+  указателей; GC не запускает.
+
 ## 9. Отладчик (M14/M57)
 
 Готовый пример встраивания с редактором, breakpoint-ами, шагами, Call Stack,
@@ -3363,9 +3453,10 @@ CLI-отладчик (`JScript --debug file.js`) поддерживает `b/d/c
 `watch/unwatch/watches`, `q`; call/return/throw печатают имя функции,
 return/exception value.
 
-Текущие ограничения: отладчик однопоточный, remote/DAP-протокол и
-профилировщик не реализованы; пауза по нативным исключениям вне VM не
-реализована.
+Текущие ограничения: отладчик однопоточный, remote/DAP-протокол не
+реализован; host profiler API (`StartProfiler`/`StopProfiler`/sampling
+callback/`ProfilerSnapshotJSON`) встроен в `TJSEngine`; пауза по нативным
+исключениям вне VM не реализована.
 
 ## 10. Файловое расширение (M16/M23)
 
@@ -3388,16 +3479,22 @@ E.DisableFileSystem;
 
 - `fs.readFile(path[, encoding])` / `fs.writeFile(path, data[, encoding])` /
   `fs.appendFile(path, data[, encoding])` — текст UTF-8; другие encoding
-  отклоняются.
+  отклоняются. `writeFile`/`appendFile` также принимают бинарные значения
+  (`ArrayBuffer`, typed array, `DataView`) и записывают сырые байты.
+- `fs.readFileBinary(path)` — возвращает `ArrayBuffer` с сырыми байтами;
+  `fs.writeFileBinary(path, data)` / `fs.appendFileBinary(path, data)`
+  принимают `ArrayBuffer`/typed array/`DataView` без UTF-8-декодирования.
 - `fs.exists(path)`, `fs.stat(path)` — `stat` отдаёт `size`, `mtime` (мс Unix
   epoch), `isFile`, `isDirectory`.
 - `fs.remove(path)`, `fs.rename(old, new)`.
 - `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
 
-Пути относительны `FileSystemRoot`; absolute, `..`-выход и Unix-symlink-выходы
-отклоняются. `writeFile`/`appendFile` требуют `fsoWrite`, создание нового файла
-— ещё и `fsoCreate`; удаление — `fsoDelete`; список каталога — `fsoList`;
-`exists/stat` — `fsoMeta`. Ошибки приходят как JS-исключения (`EJSThrow`).
+Пути относительны `FileSystemRoot`; absolute, `..`-выход и symlink/junction-
+компоненты отклоняются (Unix `fpReadLink`; на Windows проверка
+`FILE_ATTRIBUTE_REPARSE_POINT`). `writeFile`/`appendFile` (и их Binary-формы)
+требуют `fsoWrite`, создание нового файла — ещё и `fsoCreate`; удаление —
+`fsoDelete`; список каталога — `fsoList`; `exists/stat` — `fsoMeta`. Ошибки
+приходят как JS-исключения (`EJSThrow`).
 
 `EnableFileSystem` можно вызвать повторно: старый `fs` отцепляется, root и
 права заменяются. После `DisableFileSystem` глобальный `fs` удаляется, а уже
@@ -3410,6 +3507,8 @@ Async-формы принимают callback последним аргумент
 fs.readFile('a.txt', function (err, data) { /* err === null при успехе */ });
 fs.writeFile('b.txt', 'x', function (err) {});
 fs.stat('b.txt', function (err, st) {});
+fs.readFileBinary('a.bin', function (err, buf) { /* buf — ArrayBuffer */ });
+fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 ```
 
 ### 10.1. Контракт async-форм (C3a/C3b)
@@ -3430,11 +3529,19 @@ fs.stat('b.txt', function (err, st) {});
 и вызывается только из `ProcessDeferred`. Это async API по контракту, но не
 параллельный I/O: F12 worker runtime не делает `fs` асинхронным.
 
-Ограничения текущей версии: текст UTF-8 без бинарного API; на Windows
-symlink-проверка не реализована. Глобальных `require`, `process` или
+Ограничения текущей версии: текст по умолчанию UTF-8, бинарный API работает с
+сырыми байтами без декодирования; на Windows symlink/junction-компоненты
+отклоняются через `FILE_ATTRIBUTE_REPARSE_POINT` (ветка собрана под win64,
+runtime на Windows не проверялся). Async-формы — JS-видимая асинхронность
+через deferred-очередь, а не OS-level параллельный I/O; истинный параллельный
+backend остаётся ответственностью host-а. Глобальных `require`, `process` или
 `readFile/writeFile` вне `fs` нет.
 
 ## 11. Ограничения и рекомендации
+
+Каноническая статусная матрица (`Closed` / `Accepted debt` / `Out of scope`) —
+`ARCHITECTURE.md` §24.10; пункты ниже относятся к принятым ограничениям и
+внешним/внеплановым возможностям.
 
 - Не создавайте `TJSValue` через `TJSValue.Create` напрямую: используйте
   `NewNumber/NewString/...`, `UndefinedValue` или значения движка.
@@ -3454,8 +3561,9 @@ symlink-проверка не реализована. Глобальных `requ
 - FS async-формы не создают фоновых потоков: callback-и выполняются только
   через `ProcessDeferred` в event loop хоста.
 - Локальные bindings оптимизированы (`NameId` + sorted-index, единый lookup,
-  Reference-кэш); публичный API при этом не менялся. Property lookup,
-  global/with и host-объекты по-прежнему используют строковые ключи; для
+  Reference-кэш); публичный API при этом не менялся. Property lookup hot-path
+  использует monomorphic/inherited IC и shape epoch; динамические/строковые
+  ключи, global/with и host-объекты по-прежнему идут строковым путём; для
   чувствительных к скорости мест проверяйте профиль.
   Ориентир внутреннего benchmark (`-O1`, машина разработки): lookup
   `TJSBindingList` на `N=256` — ~68 нс, `env_get` — ~128 нс, построение env —
@@ -3465,31 +3573,37 @@ symlink-проверка не реализована. Глобальных `requ
   ограничения; дробный `Number.toString` для radix ≠ 10 является
   implementation-defined и ограничен 32 разрядами; `Date.parse` не принимает
   расширенные/сокращённые non-ES5 ISO-формы.
-- `WeakMap`/`WeakSet` используют упрощённую ephemeron-семантику: значения
-  `WeakMap` удерживаются, пока жива сама коллекция, а не только ключ.
-  Незарегистрированные symbol-ключи разрешены и сохраняют identity; в текущей
-  модели heap symbol-ы не собираются, поэтому их записи живут до `delete`/
-  уничтожения коллекции.
-- Symbol-значения не собираются GC: property map хранит внутренний строковый
-  ключ, поэтому иначе терялась бы identity в `getOwnPropertySymbols`/
-  `Reflect.ownKeys`. `Symbol.for`-реестр также является GC-корнем.
+- `WeakMap`/`WeakSet` используют ephemeron-fixpoint: значения `WeakMap`
+  удерживаются только при живом ключе; object- и незарегистрированные
+  symbol-ключи чистятся после mark. Symbol-значения собираются GC с
+  сохранением identity через символьные ключи property map; `Symbol.for` —
+  per-heap GC-корень.
 - `Symbol.match/replace/search/split/matchAll` вызываются соответствующими
   String-методами; `species` маршрутизирует Array/Promise/RegExp,
   `isConcatSpreadable`/`unscopables` учитываются встроенными путями.
 - `Promise` репортит unhandled rejection через `OnUnhandledRejection`/счётчик
   после drain микрозадач; `LastError` остаётся каналом синхронной границы.
 - Unicode RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`,
-  `Basic_Emoji`) не входят; `\q` с set-операциями/negated-классами
-  отклоняется; duplicate named groups принимаются без полной статической
-  проверки; именованные backrefs/`$<name>` требуют группы, объявленной
-  раньше; forward-reference не разрешается; `u` и `v` взаимоисключающие;
-  `i` для property escapes — BMP simple case folding.
-- Continuation-матчер RegExp: простые кванторы (`a*`, `.*`, `[^z]*` и т.п.)
-  обрабатываются итеративно и матчат 10^5+ code units; сложные
-  grouped/alternation/lookbehind-паттерны защищены per-match лимитами и дают
+  `Basic_Emoji`) требуют отсутствующего UCD-пакета и не входят; `u` и `v`
+  взаимоисключающие; simple case folding для `i` реализован, включая non-BMP
+  (литералы, классы, property escapes, lookaround/backrefs и v-mode string
+  classes). Forward named references, статическая проверка duplicate named
+  groups и `\q` с set-операциями/negated-классами реализованы.
+- RegExp: R-1a/R-1b закрыты по ALG-3 (§8.1.1, `ARCHITECTURE.md` §24.10.1b).
+  Pike VM обслуживает backref-free/lookaround-free/non-Unicode паттерны без
+  nullable-quant; остальные случаи идут через R-1a с per-match лимитами и
   catchable `RangeError: regular expression too complex` вместо stack
-  overflow. Полная explicit-stack переработка для 10^6 code units и тяжёлых
-  generated property-тестов Test262 — отдельный spike (§24.5).
+  overflow. `RangeError` остаётся на NP-трудных backref-фрагментах и
+  fallback-случаях. Отдельная «полная explicit-stack переработка» не
+  запланирована; тяжёлые generated property-тесты Test262 остаются вне
+  курируемого среза и требуют отдельного аудита.
+- Остаточные ограничения post-C: RegExp emoji string properties требуют
+  отсутствующего UCD-пакета; lazy quantifiers внутри lookbehind ограничены;
+  Windows symlink runtime не проверялся (сборка win64 ok); true parallel FS
+  I/O остаётся host backend; DAP/remote и UI run history/open tabs не
+  реализованы; source maps не загружают внешние `url`-секции и не синтезируют
+  Error.stack; Intl practical plural/collation/CLDR limits; GC
+  generations/incremental и shape transitions — accepted debt.
 - Браузерный `Worker` global/`importScripts` остаётся вне подмножества;
   полный CLDR/Intl в план не входит (используйте встроенные локали,
   `RegisterIntlLocale`/JSON и `IntlDefaultLocale`).
@@ -4043,8 +4157,8 @@ set.add(-0);
 print(set.size, set.has(NaN), set.has(0)); // 3 true true
 
 // Weak-коллекции требуют object или незарегистрированный symbol; `Symbol.for`
-// нельзя использовать как weak-ключ. Значение WeakMap живёт, пока жива сама
-// коллекция (упрощённая ephemeron-семантика).
+// нельзя использовать как weak-ключ. WeakMap использует ephemeron-семантику:
+// значение живёт только пока жив ключ.
 var key = {};
 var weakMap = new WeakMap([[key, 5]]);
 var weakSet = new WeakSet([key]);

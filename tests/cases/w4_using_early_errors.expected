@@ -1,0 +1,17 @@
+place SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+valid ok ok
+dupe SyntaxError
+lex SyntaxError SyntaxError SyntaxError SyntaxError
+var SyntaxError SyntaxError SyntaxError SyntaxError
+param SyntaxError ok
+forin SyntaxError
+catch SyntaxError SyntaxError ok
+switch SyntaxError SyntaxError
+class SyntaxError ok SyntaxError ok
+goal SyntaxError SyntaxError SyntaxError SyntaxError
+awaitdstr SyntaxError SyntaxError SyntaxError
+assign TypeError
+nullok
+element null 0
+forusingof 1 7
+forforms ok

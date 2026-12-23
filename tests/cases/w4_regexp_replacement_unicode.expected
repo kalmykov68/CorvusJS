@@ -1,0 +1,12 @@
+repl-none "a$<x>c"
+repl-none2 "a$<x>c"
+repl-unclosed "a$<xc"
+repl-named "abc"
+repl-named-unclosed "a$<yc"
+repl-named-missing "a[]c"
+repl-dollar "a$$<x>c"
+repl-string "a$<x>c"
+u1 5
+u2 7
+u3 9
+u4 3

@@ -303,6 +303,244 @@ begin
     V := E.Evaluate('finHit;', 'finalization-unregister-check');
     Check(V.NumberValue = 1, 'unregistered target is not finalized');
 
+    // W5: истинная ephemeron-семантика WeakMap. Значение не должно жить
+    // только потому, что жива коллекция; при живом ключе оно удерживается.
+    // EN: W5: true WeakMap ephemeron semantics. A value must not survive just
+    // because the collection is alive; it survives while its key is alive.
+    E.Evaluate(
+      'var w5WmDead = new WeakMap(); var w5WrDeadVal; ' +
+      '(function(){ var k={}, v={}; w5WrDeadVal = new WeakRef(v); ' +
+      'w5WmDead.set(k, v); })(); 1;', 'w5-ephemeron-dead');
+    E.CollectGarbage;
+    V := E.Evaluate('w5WrDeadVal.deref() === undefined;',
+      'w5-ephemeron-dead-check');
+    Check(V.ToBoolean, 'WeakMap value not retained without key');
+
+    E.Evaluate(
+      'var w5WmKeepKey={}, w5WmKeepVal={}; ' +
+      'var w5WmKeep=new WeakMap([[w5WmKeepKey, w5WmKeepVal]]); ' +
+      'var w5WrKeepVal=new WeakRef(w5WmKeepVal); w5WmKeepVal=null; 1;',
+      'w5-ephemeron-live');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'w5WmKeep.get(w5WmKeepKey) !== undefined && ' +
+      'w5WrKeepVal.deref() === w5WmKeep.get(w5WmKeepKey);',
+      'w5-ephemeron-live-check');
+    Check(V.ToBoolean, 'WeakMap value retained while key alive');
+
+    // Ephemeron chain: wm1(k1)->v1, v1.k2=k2, wm2(k2)->v2; k1 strongly held.
+    E.Evaluate(
+      'var w5ChK1={}, w5ChV1={}, w5ChK2={}, w5ChV2={}; ' +
+      'var w5ChWm1=new WeakMap(), w5ChWm2=new WeakMap(); ' +
+      'w5ChWm1.set(w5ChK1, w5ChV1); w5ChWm2.set(w5ChK2, w5ChV2); ' +
+      'w5ChV1.k2=w5ChK2; var w5ChWr2=new WeakRef(w5ChV2); ' +
+      'w5ChK2=null; w5ChV1=null; w5ChV2=null; 1;',
+      'w5-ephemeron-chain');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'var w5ChLeft=w5ChWm1.get(w5ChK1); ' +
+      'w5ChLeft !== undefined && w5ChWm2.get(w5ChLeft.k2) !== undefined && ' +
+      'w5ChWr2.deref() === w5ChWm2.get(w5ChLeft.k2);',
+      'w5-ephemeron-chain-check');
+    Check(V.ToBoolean, 'WeakMap ephemeron chain reaches fixpoint');
+
+    // Key/value cycles without an external root must be collected together.
+    E.Evaluate(
+      'var w5CycWm=new WeakMap(); var w5CycWrV; ' +
+      '(function(){ var k={}, v={}; k.v=v; v.k=k; ' +
+      'w5CycWm.set(k, v); w5CycWrV=new WeakRef(v); })(); 1;',
+      'w5-ephemeron-cycle-dead');
+    E.CollectGarbage;
+    V := E.Evaluate('w5CycWrV.deref() === undefined;',
+      'w5-ephemeron-cycle-dead-check');
+    Check(V.ToBoolean, 'WeakMap key/value cycle collected without root');
+
+    // Mutual weak-map cycle through values: neither key is rooted.
+    E.Evaluate(
+      'var w5MutWmA=new WeakMap(), w5MutWmB=new WeakMap(); ' +
+      'var w5MutWrA, w5MutWrB; ' +
+      '(function(){ var ka={}, kb={}, va={b:kb}, vb={a:ka}; ' +
+      'w5MutWmA.set(ka, va); w5MutWmB.set(kb, vb); ' +
+      'w5MutWrA=new WeakRef(va); w5MutWrB=new WeakRef(vb); })(); 1;',
+      'w5-ephemeron-mutual-dead');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'w5MutWrA.deref() === undefined && w5MutWrB.deref() === undefined;',
+      'w5-ephemeron-mutual-dead-check');
+    Check(V.ToBoolean, 'mutual WeakMap value cycle collected without root');
+
+    // Value->key cycle with a live key: the value is reachable only through
+    // the live ephemeron.
+    E.Evaluate(
+      'var w5ValKey={}; var w5ValWm=new WeakMap(); var w5ValWr; ' +
+      '(function(){ var v={k:w5ValKey}; w5ValWm.set(w5ValKey, v); ' +
+      'w5ValWr=new WeakRef(v); })(); 1;', 'w5-ephemeron-value-key');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'w5ValWr.deref() === w5ValWm.get(w5ValKey);',
+      'w5-ephemeron-value-key-check');
+    Check(V.ToBoolean, 'WeakMap value referencing live key survives');
+
+    // WeakSet: membership does not retain an otherwise dead key.
+    E.Evaluate(
+      'var w5WsDead=new WeakSet(); var w5WsWr; ' +
+      '(function(){ var k={}; w5WsDead.add(k); ' +
+      'w5WsWr=new WeakRef(k); })(); 1;', 'w5-weakset-dead');
+    E.CollectGarbage;
+    V := E.Evaluate('w5WsWr.deref() === undefined;', 'w5-weakset-dead-check');
+    Check(V.ToBoolean, 'WeakSet does not retain key');
+
+    E.Evaluate(
+      'var w5WsKey={}; var w5WsLive=new WeakSet([w5WsKey]); 1;',
+      'w5-weakset-live');
+    E.CollectGarbage;
+    V := E.Evaluate('w5WsLive.has(w5WsKey);', 'w5-weakset-live-check');
+    Check(V.ToBoolean, 'WeakSet retains live key membership');
+
+    E.Evaluate(
+      'var w5WsSym=new WeakSet(); var w5WsSymWr; ' +
+      '(function(){ var s=Symbol("ws-weak"); w5WsSym.add(s); ' +
+      'w5WsSymWr=new WeakRef(s); })(); 1;', 'w5-weakset-symbol-dead');
+    E.CollectGarbage;
+    V := E.Evaluate('w5WsSymWr.deref() === undefined;',
+      'w5-weakset-symbol-dead-check');
+    Check(V.ToBoolean, 'WeakSet symbol key collected when not otherwise live');
+
+    // W5: незарегистрированные Symbol собираются, но символьный ключ свойства
+    // живого объекта удерживает Symbol; WeakMap-значение следует за ключом.
+    // EN: W5: unregistered Symbols are collected, but a symbol property key
+    // of a live object retains the Symbol; a WeakMap value follows its key.
+    E.Evaluate(
+      'var w5WmSymDead=new WeakMap(); var w5WmSymWrKey, w5WmSymWrVal; ' +
+      '(function(){ var s=Symbol("wm-weak"), v={tag:1}; ' +
+      'w5WmSymDead.set(s, v); w5WmSymWrKey=new WeakRef(s); ' +
+      'w5WmSymWrVal=new WeakRef(v); })(); 1;', 'w5-weakmap-symbol-dead');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'w5WmSymWrKey.deref() === undefined && ' +
+      'w5WmSymWrVal.deref() === undefined;',
+      'w5-weakmap-symbol-dead-check');
+    Check(V.ToBoolean, 'WeakMap symbol key/value collected without other refs');
+
+    E.Evaluate(
+      'var w5SymHolder={}; var w5SymWm=new WeakMap(); ' +
+      '(function(){ var s=Symbol("held"); w5SymHolder[s]=7; ' +
+      'w5SymWm.set(s, {tag:9}); })(); 1;', 'w5-weakmap-symbol-held');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'var w5HeldSyms=Object.getOwnPropertySymbols(w5SymHolder); ' +
+      'w5HeldSyms.length === 1 && w5SymHolder[w5HeldSyms[0]] === 7 && ' +
+      'w5SymWm.get(w5HeldSyms[0]) !== undefined && ' +
+      'w5SymWm.get(w5HeldSyms[0]).tag === 9;',
+      'w5-weakmap-symbol-held-check');
+    Check(V.ToBoolean, 'symbol property key keeps symbol and WeakMap value');
+
+    E.Evaluate(
+      'var w5SymObj={}; ' +
+      '(function(){ var a=Symbol("dup"), b=Symbol("dup"); ' +
+      'w5SymObj[a]=1; w5SymObj[b]=2; })(); 1;', 'w5-symbol-property-identity');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'var w5Syms=Object.getOwnPropertySymbols(w5SymObj); ' +
+      'var w5OwnKeys=Reflect.ownKeys(w5SymObj); ' +
+      'w5Syms.length === 2 && w5Syms[0] !== w5Syms[1] && ' +
+      'w5SymObj[w5Syms[0]] === 1 && w5SymObj[w5Syms[1]] === 2 && ' +
+      'w5Syms[0].description === "dup" && w5Syms[1].description === "dup" && ' +
+      'w5OwnKeys.length === 2 && w5OwnKeys[0] === w5Syms[0] && ' +
+      'w5OwnKeys[1] === w5Syms[1];', 'w5-symbol-property-identity-check');
+    Check(V.ToBoolean, 'symbol property keys preserve identity after GC');
+
+    E.Evaluate(
+      'var w5RegSym=Symbol.for("w5-reg"); var w5RegObj={}; ' +
+      'w5RegObj[w5RegSym]=6; w5RegSym=null; 1;', 'w5-symbol-registry');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'var w5RegBack=Symbol.for("w5-reg"); ' +
+      'w5RegBack !== undefined && Symbol.keyFor(w5RegBack) === "w5-reg" && ' +
+      'w5RegObj[w5RegBack] === 6 && ' +
+      'Object.getOwnPropertySymbols(w5RegObj)[0] === w5RegBack;',
+      'w5-symbol-registry-check');
+    Check(V.ToBoolean, 'Symbol.for registry identity survives GC');
+
+    E.Evaluate('var w5SymBox=Object(Symbol("boxed")); 1;',
+      'w5-symbol-wrapper');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'typeof w5SymBox.valueOf() === "symbol" && ' +
+      'w5SymBox.valueOf().description === "boxed" && ' +
+      'w5SymBox.description === "boxed";', 'w5-symbol-wrapper-check');
+    Check(V.ToBoolean, 'Symbol wrapper retains its symbol value');
+
+    // W5: WeakRef/FinalizationRegistry on symbols follow the symbol GC model.
+    E.Evaluate(
+      'var w5SymStrong=Symbol("strong-sym"); ' +
+      'var w5WrSymStrong=new WeakRef(w5SymStrong); ' +
+      'var w5WrSymWellKnown=new WeakRef(Symbol.hasInstance); ' +
+      'var w5WrSymDead; ' +
+      '(function(){ var s=Symbol("wr-dead-sym"); ' +
+      'w5WrSymDead=new WeakRef(s); })(); 1;', 'w5-weakref-symbol');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'w5WrSymDead.deref() === undefined && ' +
+      'w5WrSymStrong.deref() === w5SymStrong && ' +
+      'w5WrSymWellKnown.deref() === Symbol.hasInstance;',
+      'w5-weakref-symbol-check');
+    Check(V.ToBoolean, 'WeakRef symbol targets follow symbol GC');
+
+    E.Evaluate(
+      'var w5FinSymHit=0, w5FinSymArg=0; ' +
+      'var w5FinRegSym=new FinalizationRegistry(function(v){ ' +
+      'w5FinSymHit++; w5FinSymArg=v; }); ' +
+      '(function(){ var s=Symbol("fin-sym"); ' +
+      'w5FinRegSym.register(s, 321); })(); 1;', 'w5-finalize-symbol');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinSymHit + ":" + w5FinSymArg;',
+      'w5-finalize-symbol-check');
+    Check(V.ToString = '1:321', 'FinalizationRegistry collects symbol target');
+
+    E.Evaluate(
+      'var w5FinLiveSym=Symbol("live-sym"); var w5FinLiveHit=0; ' +
+      'var w5FinRegLive=new FinalizationRegistry(function(v){ ' +
+      'w5FinLiveHit=v; }); w5FinRegLive.register(w5FinLiveSym, 77); 1;',
+      'w5-finalize-live-symbol');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinLiveHit;', 'w5-finalize-live-symbol-check');
+    Check(V.NumberValue = 0, 'live symbol target is not finalized');
+    E.Evaluate('w5FinLiveSym=null; 1;', 'w5-finalize-drop-symbol');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinLiveHit;', 'w5-finalize-drop-symbol-check');
+    Check(V.NumberValue = 77, 'symbol target finalized after drop');
+
+    E.Evaluate(
+      'var w5FinTokSym=Symbol("tok-sym"); var w5FinTokTarget={}; ' +
+      'var w5FinTokHit=0; var w5FinTokReg=new FinalizationRegistry(' +
+      'function(v){ w5FinTokHit=v; }); ' +
+      'w5FinTokReg.register(w5FinTokTarget, 55, w5FinTokSym); 1;',
+      'w5-finalize-symbol-token');
+    V := E.Evaluate('w5FinTokReg.unregister(w5FinTokSym);',
+      'w5-finalize-symbol-token-unregister');
+    Check(V.ToBoolean, 'FinalizationRegistry symbol unregister token');
+    E.Evaluate('w5FinTokTarget=null; w5FinTokSym=null; 1;',
+      'w5-finalize-symbol-token-drop');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinTokHit;', 'w5-finalize-symbol-token-check');
+    Check(V.NumberValue = 0, 'unregistered symbol-token target not finalized');
+
+    E.Evaluate(
+      'var w5FinTokTarget2={}; var w5FinTokHit2=0; ' +
+      'var w5FinTokReg2=new FinalizationRegistry(function(v){ ' +
+      'w5FinTokHit2=v; }); ' +
+      '(function(){ var tok=Symbol("tok2"); ' +
+      'w5FinTokReg2.register(w5FinTokTarget2, 66, tok); })(); 1;',
+      'w5-finalize-dead-token');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinTokHit2;', 'w5-finalize-dead-token-live-target');
+    Check(V.NumberValue = 0, 'live target not finalized when token dies');
+    E.Evaluate('w5FinTokTarget2=null; 1;', 'w5-finalize-dead-token-drop');
+    E.CollectGarbage;
+    V := E.Evaluate('w5FinTokHit2;', 'w5-finalize-dead-token-check');
+    Check(V.NumberValue = 66, 'target finalized after dead token cleanup');
+
     Before := E.GCLiveValueCount;
     for I := 1 to 20 do
       E.Evaluate('(function(){return 1;})', 'many-evaluate');

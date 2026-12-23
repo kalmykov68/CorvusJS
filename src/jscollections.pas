@@ -4,7 +4,9 @@ unit jscollections;
 { jscollections — ES2015 Map/Set/WeakMap/WeakSet.
   Назначение: нативные коллекции поверх TList; Map/Set поддерживают
   SameValueZero, size, forEach и iterator protocol, WeakMap/WeakSet допускают
-  object/symbol-ключи; object-ключи не трассируются и чистятся GC.
+  object/symbol-ключи; weak-ключи не трассируются, значения WeakMap
+  помечаются через ephemeron-fixpoint GC только при живом ключе, а мёртвые
+  записи чистятся после mark-фазы.
   Устройство: TJSCollectionObject хранит TJSMapEntryList; TJSCollectionIterator
   ссылается на коллекцию и индекс. Конструкторы вызывают adder с прототипа
   (`set`/`add`) и закрывают итератор при его ошибке; forEach учитывает
@@ -68,6 +70,7 @@ type
       AKind: TJSCollectionKind; const AClassName: UnicodeString);
     destructor Destroy; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
+    function MarkWeakEphemerons(AHeap: TJSHeap): Boolean; override;
     procedure PruneWeakEntries; override;
     function FindIndex(const AKey: TJSValue): Integer;
     function IndexOfSerial(ASerial: Int64): Integer;
@@ -226,24 +229,58 @@ var
   E: TJSMapEntry;
 begin
   inherited TraceChildren(AHeap);
+  // Weak-контейнер участвует в ephemeron-fixpoint текущей mark-фазы.
+  // EN: A weak container participates in this mark phase's ephemeron fixpoint.
+  if (FKind = ckWeakMap) or (FKind = ckWeakSet) then
+    AHeap.RegisterWeakContainer(Self);
   for I := 0 to FEntries.Count - 1 do
   begin
     E := FEntries.EntryAt(I);
-    // Weak-коллекции не удерживают object-ключи; symbol-ключи всегда живы в
-    // текущей модели heap. Значения WeakMap удерживаются,
-    // пока жива сама коллекция (упрощение ephemeron-семантики).
-    // EN: Weak collections do not retain object keys; symbol keys are always
-    // EN: alive in the current heap model. WeakMap values are retained
-    // EN: while the collection itself is alive (simplified ephemeron semantics).
+    // Map/Set сильно удерживают ключи. WeakMap/WeakSet ключи (object или
+    // незарегистрированный Symbol) не трассируют. Map сильно удерживает
+    // значения, а WeakMap-значение пометит MarkWeakEphemerons только после
+    // того, как ключ уже помечен в fixpoint-цикле.
+    // EN: Map/Set strongly retain keys. WeakMap/WeakSet keys (object or
+    // unregistered Symbol) are not traced. Map strongly retains values, while
+    // MarkWeakEphemerons marks a WeakMap value only once its key is marked in
+    // the fixpoint loop.
     if (FKind = ckMap) or (FKind = ckSet) then
       AHeap.MarkValue(E.Key);
-    if (FKind = ckMap) or (FKind = ckWeakMap) then
+    if FKind = ckMap then
       AHeap.MarkValue(E.Value);
   end;
 end;
 
-// Удаляет записи с непомеченными ключами; вызывается GC до sweep.
-// EN: Removes entries with unmarked keys; called by GC before sweep.
+// Помечает значения WeakMap для записей с уже помеченным ключом. Вызывается
+// GC повторно до достижения неподвижной точки: новые значения могут через
+// свои ссылки пометить ключи других WeakMap/WeakSet.
+// EN: Marks WeakMap values whose key is already marked. Called repeatedly by
+// GC until a fixpoint: newly marked values may reference keys of other
+// WeakMap/WeakSet collections through their trace children.
+function TJSCollectionObject.MarkWeakEphemerons(AHeap: TJSHeap): Boolean;
+var
+  I: Integer;
+  E: TJSMapEntry;
+begin
+  Result := False;
+  if FKind <> ckWeakMap then
+    Exit;
+  for I := 0 to FEntries.Count - 1 do
+  begin
+    E := FEntries.EntryAt(I);
+    if (E.Key <> nil) and E.Key.IsMarked and
+      (E.Value <> nil) and (not E.Value.IsMarked) then
+    begin
+      AHeap.MarkValue(E.Value);
+      Result := True;
+    end;
+  end;
+end;
+
+// Удаляет записи с непомеченными ключами (object и незарегистрированный
+// Symbol); вызывается GC до sweep после ephemeron-fixpoint.
+// EN: Removes entries with unmarked keys (object and unregistered Symbol);
+// called by GC before sweep after the ephemeron fixpoint.
 procedure TJSCollectionObject.PruneWeakEntries;
 var
   I: Integer;
@@ -254,7 +291,7 @@ begin
   for I := FEntries.Count - 1 downto 0 do
   begin
     E := FEntries.EntryAt(I);
-    if (E.Key <> nil) and E.Key.IsObject and (not E.Key.IsMarked) then
+    if (E.Key <> nil) and (not E.Key.IsMarked) then
     begin
       FEntries.Delete(I);
       E.Free;

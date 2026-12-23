@@ -2,7 +2,12 @@ program JScript;
 {$mode objfpc}{$H+}
 
 { CorvusJS — CLI-обёртка над TJSEngine.
-  Назначение: запуск файла сценария, кода из -e, help и интерактивный REPL.
+  Назначение: запуск файла сценария, ES-модуля (--module или расширение .mjs),
+  кода из -e, help и интерактивный REPL. Module mode ставит локальный
+  file-loader, разрешает относительные/абсолютные specifier-ы, file:// URL и
+  bare-пакеты (node_modules/package.json main/module/index.js, scoped/subpath)
+  от referrer-а и крутит per-engine deferred/microtask очередь до settle
+  completion Promise (TLA).
   Устройство: создаёт отдельный TJSEngine на запуск; REPL держит один движок на
   сессию, печатает completion value, поддерживает многострочный ввод по
   пробному парсингу и команды .help/.exit/.quit/.clear. Ошибки REPL не
@@ -25,7 +30,7 @@ program JScript;
 
 uses
   {$IFDEF UNIX}TermIO,{$ENDIF}
-  SysUtils, jscore, jslexer, jsast, jsparser, jscompiler, jsengine;
+  SysUtils, Classes, jscore, jslexer, jsast, jsparser, jscompiler, jsengine;
 
 // Печатает типизированную ошибку в stderr в формате CLI/REPL.
 // EN: Prints a typed error to stderr in CLI/REPL format.
@@ -89,9 +94,830 @@ begin
   end;
 end;
 
+function IsAbsoluteModulePath(const APath: string): Boolean;
+begin
+  Result := (APath <> '') and (APath[1] = PathDelim);
+  {$IFDEF WINDOWS}
+  if (not Result) and (Length(APath) >= 2) and (APath[2] = ':') then
+    Result := True;
+  {$ENDIF}
+end;
+
+function IsRelativeModulePath(const APath: string): Boolean;
+begin
+  Result := (APath = '.') or (APath = '..') or
+    ((Length(APath) >= 2) and (APath[1] = '.') and (APath[2] = PathDelim)) or
+    ((Length(APath) >= 3) and (APath[1] = '.') and (APath[2] = '.') and
+      (APath[3] = PathDelim));
+end;
+
+// Читает UTF-8 исходник модуля; ошибки чтения превращаются в AFound=False.
+// EN: Reads a UTF-8 module source; read errors become AFound=False.
+function ReadModuleFile(const ASpecifier: UnicodeString;
+  out ASource: UnicodeString): Boolean;
+var
+  Stream: TFileStream;
+  Raw: AnsiString;
+  Size: Int64;
+  FileName: string;
+begin
+  Result := False;
+  ASource := '';
+  FileName := UTF8Encode(ASpecifier);
+  if (FileName = '') or (not FileExists(FileName)) then
+    Exit;
+  try
+    Stream := TFileStream.Create(FileName, fmOpenRead or fmShareDenyWrite);
+    try
+      Size := Stream.Size;
+      if Size > High(Integer) then
+        Exit;
+      if Size > 0 then
+      begin
+        SetLength(Raw, Size);
+        Stream.ReadBuffer(Raw[1], Size);
+      end
+      else
+        Raw := '';
+    finally
+      Stream.Free;
+    end;
+  except
+    Exit;
+  end;
+  ASource := UTF8Decode(Raw);
+  Result := True;
+end;
+
+procedure SkipJSONWhitespace(const S: UnicodeString; var I: Integer);
+begin
+  while (I <= Length(S)) and (S[I] in [' ', #9, #10, #13]) do
+    Inc(I);
+end;
+
+// Разбирает JSON-строку, начиная с кавычки; используется для package.json
+// (main/module без привлечения движка, чтобы resolver не был реентерабельным).
+// EN: Parses a JSON string starting at the quote; used for package.json
+// (main/module without invoking the engine, keeping resolution reentrant-safe).
+function ParseJSONStringAt(const S: UnicodeString; var I: Integer;
+  out AValue: UnicodeString): Boolean;
+var
+  C: WideChar;
+  Code: Integer;
+begin
+  Result := False;
+  AValue := '';
+  if (I > Length(S)) or (S[I] <> '"') then
+    Exit;
+  Inc(I);
+  while I <= Length(S) do
+  begin
+    C := S[I];
+    if C = '"' then
+    begin
+      Inc(I);
+      Exit(True);
+    end;
+    if C = '\' then
+    begin
+      Inc(I);
+      if I > Length(S) then
+        Exit;
+      C := S[I];
+      case C of
+        '"': AValue := AValue + '"';
+        '\': AValue := AValue + '\';
+        '/': AValue := AValue + '/';
+        'b': AValue := AValue + #8;
+        'f': AValue := AValue + #12;
+        'n': AValue := AValue + #10;
+        'r': AValue := AValue + #13;
+        't': AValue := AValue + #9;
+        'u':
+          begin
+            if I + 4 > Length(S) then
+              Exit;
+            Code := StrToIntDef('$' + Copy(S, I + 1, 4), -1);
+            if Code < 0 then
+              Exit;
+            AValue := AValue + WideChar(Code);
+            Inc(I, 4);
+          end;
+      else
+        AValue := AValue + C;
+      end;
+      Inc(I);
+    end
+    else
+    begin
+      AValue := AValue + C;
+      Inc(I);
+    end;
+  end;
+end;
+
+function SkipJSONValue(const S: UnicodeString; var I: Integer): Boolean;
+var
+  C: WideChar;
+  Depth, Start: Integer;
+  Dummy: UnicodeString;
+begin
+  Result := False;
+  if I > Length(S) then
+    Exit;
+  C := S[I];
+  if C = '"' then
+    Exit(ParseJSONStringAt(S, I, Dummy));
+  if (C = '{') or (C = '[') then
+  begin
+    Depth := 0;
+    while I <= Length(S) do
+    begin
+      C := S[I];
+      if C = '"' then
+      begin
+        if not ParseJSONStringAt(S, I, Dummy) then
+          Exit;
+        Continue;
+      end;
+      if (C = '{') or (C = '[') then
+        Inc(Depth)
+      else if (C = '}') or (C = ']') then
+      begin
+        Dec(Depth);
+        Inc(I);
+        if Depth = 0 then
+          Exit(True);
+        Continue;
+      end;
+      Inc(I);
+    end;
+    Exit;
+  end;
+  Start := I;
+  while (I <= Length(S)) and not (S[I] in [',', '}', ']']) do
+    Inc(I);
+  Result := I > Start;
+end;
+
+// Ищет строковое поле верхнего уровня JSON-объекта (package.json).
+// EN: Finds a top-level string field of a JSON object (package.json).
+function FindJSONStringField(const AJson, AField: UnicodeString;
+  out AValue: UnicodeString): Boolean;
+var
+  I: Integer;
+  Key: UnicodeString;
+begin
+  Result := False;
+  AValue := '';
+  I := 1;
+  SkipJSONWhitespace(AJson, I);
+  if (I > Length(AJson)) or (AJson[I] <> '{') then
+    Exit;
+  Inc(I);
+  while I <= Length(AJson) do
+  begin
+    SkipJSONWhitespace(AJson, I);
+    if I > Length(AJson) then
+      Exit;
+    if AJson[I] = '}' then
+      Exit;
+    if AJson[I] = ',' then
+    begin
+      Inc(I);
+      Continue;
+    end;
+    if not ParseJSONStringAt(AJson, I, Key) then
+      Exit;
+    SkipJSONWhitespace(AJson, I);
+    if (I > Length(AJson)) or (AJson[I] <> ':') then
+      Exit;
+    Inc(I);
+    SkipJSONWhitespace(AJson, I);
+    if I > Length(AJson) then
+      Exit;
+    if (Key = AField) and (AJson[I] = '"') then
+      Exit(ParseJSONStringAt(AJson, I, AValue));
+    if not SkipJSONValue(AJson, I) then
+      Exit;
+  end;
+end;
+
+// Пробует путь как файл: точное имя, затем расширения .js/.mjs/.json для
+// specifier-а без расширения (package main/subpath).
+// EN: Tries a path as a file: exact name, then .js/.mjs/.json for an
+// extensionless specifier (package main/subpath).
+function TryResolveModuleFile(const APath: string; out AResolved: string):
+  Boolean;
+var
+  P: string;
+begin
+  Result := False;
+  AResolved := '';
+  if APath = '' then
+    Exit;
+  if FileExists(APath) then
+  begin
+    AResolved := ExpandFileName(APath);
+    Exit(True);
+  end;
+  if ExtractFileExt(APath) = '' then
+  begin
+    P := APath + '.js';
+    if FileExists(P) then
+    begin
+      AResolved := ExpandFileName(P);
+      Exit(True);
+    end;
+    P := APath + '.mjs';
+    if FileExists(P) then
+    begin
+      AResolved := ExpandFileName(P);
+      Exit(True);
+    end;
+    P := APath + '.json';
+    if FileExists(P) then
+    begin
+      AResolved := ExpandFileName(P);
+      Exit(True);
+    end;
+  end;
+end;
+
+function JoinModulePath(const ABaseDir, ARelative: string): string;
+begin
+  if IsAbsoluteModulePath(ARelative) then
+    Result := ExpandFileName(ARelative)
+  else
+    Result := ExpandFileName(IncludeTrailingPathDelimiter(ABaseDir) + ARelative);
+end;
+
+// Разрешает entry-файл пакета/подпути: файл или каталог с index-файлом.
+// EN: Resolves a package/subpath entry: a file or directory with an index.
+function ResolveEntryTarget(const ABaseDir, ARelative: string;
+  out AResolved: string): Boolean;
+var
+  Target: string;
+begin
+  Result := False;
+  AResolved := '';
+  if ARelative = '' then
+    Exit;
+  Target := JoinModulePath(ABaseDir, ARelative);
+  if TryResolveModuleFile(Target, AResolved) then
+    Exit(True);
+  if DirectoryExists(Target) then
+  begin
+    if TryResolveModuleFile(IncludeTrailingPathDelimiter(Target) + 'index.js',
+      AResolved) then
+      Exit(True);
+    if TryResolveModuleFile(IncludeTrailingPathDelimiter(Target) + 'index.mjs',
+      AResolved) then
+      Exit(True);
+    if TryResolveModuleFile(IncludeTrailingPathDelimiter(Target) + 'index.json',
+      AResolved) then
+      Exit(True);
+  end;
+end;
+
+// package.json: для ESM предпочитается поле module, затем main; без них —
+// index.js/.mjs/.json. Ошибки/отсутствие файлов дают False для fallback-а.
+// EN: package.json: ESM prefers module then main; without them use
+// index.js/.mjs/.json. Missing/invalid files return False for fallback.
+function ResolvePackageDirectory(const APackageDir: string;
+  out AResolved: string): Boolean;
+var
+  Json, Field: UnicodeString;
+  JsonFile: string;
+begin
+  Result := False;
+  AResolved := '';
+  JsonFile := IncludeTrailingPathDelimiter(APackageDir) + 'package.json';
+  if ReadModuleFile(UTF8Decode(JsonFile), Json) then
+  begin
+    if FindJSONStringField(Json, 'module', Field) and (Field <> '') then
+      if ResolveEntryTarget(APackageDir, UTF8Encode(Field), AResolved) then
+        Exit(True);
+    if FindJSONStringField(Json, 'main', Field) and (Field <> '') then
+      if ResolveEntryTarget(APackageDir, UTF8Encode(Field), AResolved) then
+        Exit(True);
+  end;
+  if TryResolveModuleFile(IncludeTrailingPathDelimiter(APackageDir) + 'index.js',
+    AResolved) then
+    Exit(True);
+  if TryResolveModuleFile(IncludeTrailingPathDelimiter(APackageDir) + 'index.mjs',
+    AResolved) then
+    Exit(True);
+  if TryResolveModuleFile(IncludeTrailingPathDelimiter(APackageDir) + 'index.json',
+    AResolved) then
+    Exit(True);
+end;
+
+function ResolvePackageSubpath(const APackageDir, ASubPath: string;
+  out AResolved: string): Boolean;
+var
+  Candidate: string;
+begin
+  Result := False;
+  AResolved := '';
+  if ASubPath = '' then
+    Exit;
+  Candidate := IncludeTrailingPathDelimiter(APackageDir) + ASubPath;
+  if TryResolveModuleFile(Candidate, AResolved) then
+    Exit(True);
+  if DirectoryExists(Candidate) then
+  begin
+    if ResolvePackageDirectory(Candidate, AResolved) then
+      Exit(True);
+  end;
+end;
+
+// Ищет bare-пакет в node_modules вверх от каталога referrer-а (или cwd).
+// Поддерживает scoped `@scope/name` и subpath `pkg/sub`.
+// EN: Searches node_modules upwards from the referrer directory (or cwd).
+// Supports scoped `@scope/name` and `pkg/sub` subpaths.
+function ResolveBareModule(const ASpecifier, AReferrer: UnicodeString;
+  out AResolved: UnicodeString): Boolean;
+var
+  SpecPath, PkgName, SubPath, StartDir, Dir, Parent, PkgDir, Found: string;
+  P, Q: Integer;
+begin
+  Result := False;
+  AResolved := '';
+  SpecPath := UTF8Encode(ASpecifier);
+  {$IFDEF WINDOWS}
+  SpecPath := StringReplace(SpecPath, '/', '\', [rfReplaceAll]);
+  {$ENDIF}
+  if SpecPath = '' then
+    Exit;
+  if SpecPath[1] = '@' then
+  begin
+    P := Pos(PathDelim, SpecPath);
+    if P = 0 then
+      Exit;
+    Q := Pos(PathDelim, Copy(SpecPath, P + 1, Length(SpecPath) - P));
+    if Q = 0 then
+    begin
+      PkgName := SpecPath;
+      SubPath := '';
+    end
+    else
+    begin
+      PkgName := Copy(SpecPath, 1, P + Q - 1);
+      SubPath := Copy(SpecPath, P + Q + 1, Length(SpecPath));
+    end;
+  end
+  else
+  begin
+    P := Pos(PathDelim, SpecPath);
+    if P = 0 then
+    begin
+      PkgName := SpecPath;
+      SubPath := '';
+    end
+    else
+    begin
+      PkgName := Copy(SpecPath, 1, P - 1);
+      SubPath := Copy(SpecPath, P + 1, Length(SpecPath));
+    end;
+  end;
+  if PkgName = '' then
+    Exit;
+  if PkgName[1] = '@' then
+  begin
+    P := Pos(PathDelim, PkgName);
+    if (P <= 2) or (P >= Length(PkgName)) then
+      Exit;
+  end;
+  if SubPath <> '' then
+    SubPath := StringReplace(SubPath, '/', PathDelim, [rfReplaceAll]);
+
+  if AReferrer <> '' then
+    StartDir := ExtractFileDir(UTF8Encode(AReferrer))
+  else
+    StartDir := '';
+  if StartDir = '' then
+    StartDir := GetCurrentDir;
+  Dir := ExpandFileName(StartDir);
+  while True do
+  begin
+    PkgDir := IncludeTrailingPathDelimiter(Dir) + 'node_modules' +
+      PathDelim + PkgName;
+    if DirectoryExists(PkgDir) then
+    begin
+      if SubPath = '' then
+      begin
+        if ResolvePackageDirectory(PkgDir, Found) then
+        begin
+          AResolved := UTF8Decode(Found);
+          Exit(True);
+        end;
+      end
+      else
+      begin
+        if ResolvePackageSubpath(PkgDir, SubPath, Found) then
+        begin
+          AResolved := UTF8Decode(Found);
+          Exit(True);
+        end;
+      end;
+    end;
+    Parent := ExtractFileDir(Dir);
+    if (Parent = '') or (Parent = Dir) then
+      Break;
+    Dir := Parent;
+  end;
+end;
+
+function PercentDecodeFileURL(const AUrl: UnicodeString): UnicodeString;
+var
+  Encoded, Decoded: string;
+  I, B: Integer;
+begin
+  Encoded := UTF8Encode(AUrl);
+  Decoded := '';
+  I := 1;
+  while I <= Length(Encoded) do
+  begin
+    if (Encoded[I] = '%') and (I + 2 <= Length(Encoded)) then
+    begin
+      B := StrToIntDef('$' + Copy(Encoded, I + 1, 2), -1);
+      if B >= 0 then
+      begin
+        Decoded := Decoded + AnsiChar(Byte(B));
+        Inc(I, 3);
+        Continue;
+      end;
+    end;
+    Decoded := Decoded + Encoded[I];
+    Inc(I);
+  end;
+  Result := UTF8Decode(Decoded);
+end;
+
+// Преобразует file:// URL в локальный путь (percent-decoding, localhost,
+// Windows drive). Другие схемы не поддерживаются.
+// EN: Converts a file:// URL to a local path (percent decoding, localhost,
+// Windows drive). Other schemes are not supported.
+function FileURLToPath(const AUrl: UnicodeString; out APath: UnicodeString):
+  Boolean;
+var
+  Rest, Host: UnicodeString;
+  I, P: Integer;
+begin
+  Result := False;
+  APath := '';
+  if (Length(AUrl) < 7) or
+    (LowerCase(UTF8Encode(Copy(AUrl, 1, 7))) <> 'file://') then
+    Exit;
+  Rest := Copy(AUrl, 8, Length(AUrl));
+  I := 1;
+  while (I <= Length(Rest)) and (Rest[I] <> '?') and (Rest[I] <> '#') do
+    Inc(I);
+  if I <= Length(Rest) then
+    Rest := Copy(Rest, 1, I - 1);
+  // Windows drive в форме file://C:/... не является authority.
+  // EN: A Windows drive in file://C:/... form is not an authority.
+  if not ((Length(Rest) >= 2) and (Rest[2] = ':')) and
+    (Rest <> '') and (Rest[1] <> '/') then
+  begin
+    P := Pos('/', Rest);
+    if P = 0 then
+    begin
+      Host := Rest;
+      Rest := '/';
+    end
+    else
+    begin
+      Host := Copy(Rest, 1, P - 1);
+      Rest := Copy(Rest, P, Length(Rest));
+    end;
+    if (Host <> '') and (LowerCase(UTF8Encode(Host)) <> 'localhost') then
+      Exit;
+  end;
+  if Rest = '' then
+    Exit;
+  APath := PercentDecodeFileURL(Rest);
+  {$IFDEF WINDOWS}
+  APath := StringReplace(APath, '/', '\', [rfReplaceAll]);
+  if (Length(APath) >= 3) and (APath[1] = '\') and (APath[3] = ':') then
+    APath := Copy(APath, 2, Length(APath));
+  {$ENDIF}
+  Result := APath <> '';
+end;
+
+// Канонизирует локальный specifier: file:// URL, относительный путь от
+// referrer-а, абсолютный путь, либо bare-пакет (node_modules с package.json
+// main/module или index.js, scoped и subpath). Для совместимости bare-имя,
+// не найденное как пакет, трактуется как локальный путь (sibling/cwd).
+// EN: Canonicalizes a local specifier: file:// URL, path relative to the
+// referrer, absolute path, or a bare package (node_modules with package.json
+// main/module or index.js, scoped and subpath). For compatibility an unresolved
+// bare name falls back to a local sibling/cwd path.
+function ResolveModuleSpecifier(const ASpecifier, AReferrer: UnicodeString):
+  UnicodeString;
+var
+  SpecPath, BaseDir, Candidate: string;
+  UrlPath: UnicodeString;
+begin
+  Result := '';
+  if ASpecifier = '' then
+    Exit;
+  if FileURLToPath(ASpecifier, UrlPath) then
+  begin
+    Candidate := UTF8Encode(UrlPath);
+    {$IFDEF WINDOWS}
+    Candidate := StringReplace(Candidate, '/', '\', [rfReplaceAll]);
+    {$ENDIF}
+    Result := UTF8Decode(ExpandFileName(Candidate));
+    Exit;
+  end;
+  SpecPath := UTF8Encode(ASpecifier);
+  {$IFDEF WINDOWS}
+  SpecPath := StringReplace(SpecPath, '/', '\', [rfReplaceAll]);
+  {$ENDIF}
+  if Pos('://', SpecPath) > 0 then
+    Exit;
+  if IsAbsoluteModulePath(SpecPath) then
+    Candidate := SpecPath
+  else if IsRelativeModulePath(SpecPath) then
+  begin
+    if AReferrer <> '' then
+    begin
+      BaseDir := ExtractFileDir(UTF8Encode(AReferrer));
+      if BaseDir = '' then
+        BaseDir := GetCurrentDir;
+      Candidate := IncludeTrailingPathDelimiter(BaseDir) + SpecPath;
+    end
+    else
+      Candidate := SpecPath;
+  end
+  else
+  begin
+    if (AReferrer = '') and FileExists(SpecPath) then
+      Candidate := SpecPath
+    else
+    begin
+      if ResolveBareModule(ASpecifier, AReferrer, UrlPath) then
+      begin
+        Result := UrlPath;
+        Exit;
+      end;
+      if AReferrer <> '' then
+      begin
+        BaseDir := ExtractFileDir(UTF8Encode(AReferrer));
+        if BaseDir = '' then
+          BaseDir := GetCurrentDir;
+        Candidate := IncludeTrailingPathDelimiter(BaseDir) + SpecPath;
+      end
+      else
+        Candidate := SpecPath;
+    end;
+  end;
+  Result := UTF8Decode(ExpandFileName(Candidate));
+end;
+
+// Формирует file:// URL для import.meta.url (без разрешения symlink-ов):
+// нормализует разделители, добавляет ведущий '/' и percent-кодирует
+// небезопасные байты UTF-8.
+// EN: Builds a file:// URL for import.meta.url (without symlink resolution):
+// normalizes separators, adds a leading '/' and percent-encodes unsafe UTF-8
+// bytes.
+function ModuleFileURL(const APath: UnicodeString): UnicodeString;
+const
+  HexDigits: string[16] = '0123456789ABCDEF';
+var
+  S: UnicodeString;
+  Utf8: string;
+  I: Integer;
+  B: Byte;
+begin
+  S := APath;
+  for I := 1 to Length(S) do
+    if S[I] = '\' then
+      S[I] := '/';
+  if (S <> '') and (S[1] <> '/') then
+    S := '/' + S;
+  Utf8 := UTF8Encode(S);
+  Result := 'file://';
+  for I := 1 to Length(Utf8) do
+  begin
+    B := Byte(Ord(Utf8[I]));
+    if B in [Ord('A')..Ord('Z'), Ord('a')..Ord('z'), Ord('0')..Ord('9'),
+      Ord('-'), Ord('.'), Ord('_'), Ord('~'), Ord('/'), Ord(':')] then
+      Result := Result + UnicodeString(AnsiChar(B))
+    else
+      Result := Result + '%' + UnicodeString(HexDigits[(B shr 4) + 1]) +
+        UnicodeString(HexDigits[(B and 15) + 1]);
+  end;
+end;
+
+type
+  TCLIModuleLoader = class
+  public
+    Engine: TJSEngine;
+    Settled: Boolean;
+    Rejected: Boolean;
+    ErrorText: UnicodeString;
+    constructor Create(AEngine: TJSEngine);
+    procedure Resolve(AEngine: TJSEngine; const ASpecifier,
+      AReferrer: UnicodeString; var AResolved: UnicodeString);
+    procedure Load(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      var ASource: UnicodeString; var AFound: Boolean);
+    procedure ImportMeta(AEngine: TJSEngine; const ASpecifier: UnicodeString;
+      AMeta: TJSValue);
+    function OnFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function OnRejected(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+  end;
+
+constructor TCLIModuleLoader.Create(AEngine: TJSEngine);
+begin
+  inherited Create;
+  Engine := AEngine;
+  Settled := False;
+  Rejected := False;
+  ErrorText := '';
+end;
+
+procedure TCLIModuleLoader.Resolve(AEngine: TJSEngine;
+  const ASpecifier, AReferrer: UnicodeString; var AResolved: UnicodeString);
+begin
+  AResolved := ResolveModuleSpecifier(ASpecifier, AReferrer);
+end;
+
+procedure TCLIModuleLoader.Load(AEngine: TJSEngine;
+  const ASpecifier: UnicodeString; var ASource: UnicodeString;
+  var AFound: Boolean);
+begin
+  AFound := ReadModuleFile(ASpecifier, ASource);
+end;
+
+procedure TCLIModuleLoader.ImportMeta(AEngine: TJSEngine;
+  const ASpecifier: UnicodeString; AMeta: TJSValue);
+begin
+  if AMeta is TJSObject then
+    TJSObject(AMeta).DefineDataProperty('url',
+      AEngine.NewString(ModuleFileURL(ASpecifier)), True, True, True);
+end;
+
+function TCLIModuleLoader.OnFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Settled := True;
+  Rejected := False;
+  Result := Engine.UndefinedValue;
+end;
+
+// Значение rejection конвертируется в текст сразу, чтобы не хранить
+// незащищённый TJSValue между границами GC.
+// EN: The rejection value is converted to text immediately to avoid keeping
+// an unprotected TJSValue across GC boundaries.
+function TCLIModuleLoader.OnRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Settled := True;
+  Rejected := True;
+  try
+    if (AArgs <> nil) and (AArgs.Count > 0) then
+      ErrorText := AArgs.ValueAt(0).ToString
+    else
+      ErrorText := 'module evaluation rejected';
+  except
+    on E: Exception do
+      ErrorText := UnicodeString(E.Message);
+  end;
+  Result := Engine.UndefinedValue;
+end;
+
+// Запускает module goal с локальным file-loader-ом и крутит per-engine
+// deferred/microtask очередь до settle completion Promise (включая TLA и
+// setTimeout). Возвращает True при успехе; ошибки печатает в stderr.
+// EN: Runs the module goal with a local file loader and drives the per-engine
+// deferred/microtask queue until the completion Promise settles (including TLA
+// and setTimeout). Returns True on success; errors go to stderr.
+function RunModuleFileChecked(const AFileName: string): Boolean;
+var
+  Engine: TJSEngine;
+  Loader: TCLIModuleLoader;
+  RootSpec, Source: UnicodeString;
+  Promise, ThenValue, OkFn, FailFn: TJSValue;
+  Args: TJSValueList;
+  Token, Processed, Due, NowMs, WaitMs: Int64;
+begin
+  Result := False;
+  Engine := TJSEngine.Create;
+  Loader := TCLIModuleLoader.Create(Engine);
+  Token := 0;
+  try
+    Engine.OnModuleResolve := @Loader.Resolve;
+    Engine.OnModuleLoad := @Loader.Load;
+    Engine.OnModuleImportMeta := @Loader.ImportMeta;
+    RootSpec := ResolveModuleSpecifier(UTF8Decode(AFileName), '');
+    if not ReadModuleFile(RootSpec, Source) then
+    begin
+      WriteLn(StdErr, 'Error: cannot open module file: ', UTF8Encode(RootSpec));
+      ExitCode := 1;
+      Exit;
+    end;
+    try
+      Promise := Engine.EvaluateModule(Source, RootSpec);
+      if not (Promise is TJSObject) then
+      begin
+        WriteLn(StdErr, 'Error: module evaluation did not return a Promise');
+        ExitCode := 1;
+        Exit;
+      end;
+      Token := Engine.Protect(Promise);
+      Engine.RegisterFunction('__corvus_cli_module_ok__',
+        @Loader.OnFulfilled, Loader);
+      Engine.RegisterFunction('__corvus_cli_module_fail__',
+        @Loader.OnRejected, Loader);
+      OkFn := Engine.GetGlobal('__corvus_cli_module_ok__');
+      FailFn := Engine.GetGlobal('__corvus_cli_module_fail__');
+      ThenValue := TJSObject(Promise).Get('then');
+      if not (ThenValue is TJSFunction) then
+      begin
+        WriteLn(StdErr, 'Error: module completion value is not thenable');
+        ExitCode := 1;
+        Exit;
+      end;
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(OkFn);
+        Args.AddValue(FailFn);
+        TJSFunction(ThenValue).Call(Promise, Args);
+      finally
+        Args.Free;
+      end;
+      Engine.SetGlobal('__corvus_cli_module_ok__', Engine.UndefinedValue);
+      Engine.SetGlobal('__corvus_cli_module_fail__', Engine.UndefinedValue);
+    except
+      on E: Exception do
+      begin
+        PrintException(E);
+        ExitCode := 1;
+        Exit;
+      end;
+    end;
+
+    while not Loader.Settled do
+    begin
+      Processed := Engine.ProcessDeferred;
+      if Loader.Settled then
+        Break;
+      if Processed = 0 then
+      begin
+        Due := Engine.NextDeferredDueMs;
+        if Due < 0 then
+          Break;
+        NowMs := Int64(GetTickCount64);
+        if Due > NowMs then
+        begin
+          WaitMs := Due - NowMs;
+          if WaitMs > 1000 then
+            WaitMs := 1000;
+          Sleep(WaitMs);
+        end;
+      end;
+    end;
+
+    if not Loader.Settled then
+    begin
+      WriteLn(StdErr, 'Error: module evaluation did not settle');
+      ExitCode := 1;
+      Exit;
+    end;
+    if Loader.Rejected then
+    begin
+      WriteLn(StdErr, 'Uncaught: ', UTF8Encode(Loader.ErrorText));
+      ExitCode := 1;
+      Exit;
+    end;
+    Result := True;
+  finally
+    if Token <> 0 then
+      Engine.Unprotect(Token);
+    Engine.OnModuleResolve := nil;
+    Engine.OnModuleLoad := nil;
+    Engine.OnModuleImportMeta := nil;
+    Loader.Free;
+    Engine.Free;
+  end;
+end;
+
+procedure RunModuleFile(const AFileName: string);
+begin
+  if not RunModuleFileChecked(AFileName) then
+    if ExitCode = 0 then
+      ExitCode := 1;
+end;
+
 procedure PrintUsage;
 begin
   WriteLn('usage: JScript file.js');
+  WriteLn('       JScript --module file.mjs');
   WriteLn('       JScript -e "code"');
   WriteLn('       JScript --debug file.js');
   WriteLn('       JScript              (REPL)');
@@ -670,6 +1496,18 @@ begin
     end;
     RunSource(UTF8Decode(ParamStr(2)), '<command line>');
   end
+  else if (ParamStr(1) = '--module') or (ParamStr(1) = '-m') then
+  begin
+    if ParamCount < 2 then
+    begin
+      WriteLn(StdErr, 'usage: JScript --module file.mjs');
+      ExitCode := 2;
+      Halt(2);
+    end;
+    RunModuleFile(ParamStr(2));
+  end
+  else if SameText(ExtractFileExt(ParamStr(1)), '.mjs') then
+    RunModuleFile(ParamStr(1))
   else
     RunFile(ParamStr(1));
 end.

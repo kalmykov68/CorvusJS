@@ -9,7 +9,8 @@ unit jsast;
   `TJSFunctionNode.IsGenerator`), `await` (`TJSAwaitExpression`,
   `TJSFunctionNode.IsAsync`), dynamic `import()`/`import.meta`
   (`TJSImportExpression`/`TJSImportMetaExpression`, options/attributes) и module items
-  (`TJSImportDeclaration`/`TJSExportDeclaration`, `TJSProgram.IsModule`).
+  (`TJSImportDeclaration`/`TJSExportDeclaration`, `TJSProgram.IsModule`),
+  синтетический `TJSDestructCloseNode` и `TrailingComma` у array/object literal.
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -40,7 +41,7 @@ type
   TJSNodeKind = (nkProgram, nkBlock, nkVarStatement, nkVariableDeclarator,
     nkEmptyStatement, nkExpressionStatement, nkIf, nkDoWhile, nkWhile, nkFor,
     nkForIn, nkContinue, nkBreak, nkReturn, nkWith, nkSwitch, nkSwitchCase,
-    nkThrow, nkTry, nkDebugger, nkLabeled, nkUsingDispose, nkClass,
+    nkThrow, nkTry, nkDebugger, nkLabeled, nkUsingDispose, nkDestructClose, nkClass,
     nkClassElement,
     nkIdentifier, nkLiteral, nkThis, nkSuper, nkNewTarget,
     nkArrayLiteral, nkObjectLiteral, nkProperty, nkFunction, nkSequence,
@@ -133,6 +134,18 @@ type
     IsAwait: Boolean;
     constructor Create(ALine, AColumn: Integer; const AHiddenName: UnicodeString;
       AIsAwait: Boolean = False);
+  end;
+
+  // Синтетический узел для закрытия iterator-а деструктуризации на путях
+  // нелокального завершения (yield/return/break/continue), где VM не
+  // проходит через обычный hkFinally-обработчик.
+  // EN: Synthetic node closing a destructuring iterator on non-local
+  // completion paths (yield/return/break/continue) that bypass the ordinary
+  // hkFinally handler.
+  TJSDestructCloseNode = class(TJSNode)
+  public
+    HiddenName: UnicodeString;
+    constructor Create(const AHiddenName: UnicodeString);
   end;
 
   TJSEmptyStatement = class(TJSNode)
@@ -320,6 +333,7 @@ type
   TJSArrayLiteral = class(TJSNode)
   public
     Elements: TJSNodeList;
+    TrailingComma: Boolean;
     constructor Create(ALine, AColumn: Integer);
     destructor Destroy; override;
   end;
@@ -327,6 +341,7 @@ type
   TJSObjectLiteral = class(TJSNode)
   public
     Properties: TJSNodeList;
+    TrailingComma: Boolean;
     constructor Create(ALine, AColumn: Integer);
     destructor Destroy; override;
   end;
@@ -700,6 +715,12 @@ begin
   IsAwait := AIsAwait;
 end;
 
+constructor TJSDestructCloseNode.Create(const AHiddenName: UnicodeString);
+begin
+  inherited Create(nkDestructClose, 0, 0);
+  HiddenName := AHiddenName;
+end;
+
 constructor TJSEmptyStatement.Create(ALine, AColumn: Integer);
 begin
   inherited Create(nkEmptyStatement, ALine, AColumn);
@@ -899,6 +920,7 @@ constructor TJSArrayLiteral.Create(ALine, AColumn: Integer);
 begin
   inherited Create(nkArrayLiteral, ALine, AColumn);
   Elements := TJSNodeList.Create;
+  TrailingComma := False;
 end;
 
 destructor TJSArrayLiteral.Destroy;
@@ -911,6 +933,7 @@ constructor TJSObjectLiteral.Create(ALine, AColumn: Integer);
 begin
   inherited Create(nkObjectLiteral, ALine, AColumn);
   Properties := TJSNodeList.Create;
+  TrailingComma := False;
 end;
 
 destructor TJSObjectLiteral.Destroy;

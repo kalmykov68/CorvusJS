@@ -480,6 +480,14 @@ begin
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: Array.prototype.push on non-object', nil, 0, 0);
   Obj := TJSObject(AThis);
+  if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
+    TJSArray(Obj).CanUseDenseFastPath and
+    (TJSArray(Obj).LengthValue + AArgs.Count < JSDenseArrayMaxLength) then
+  begin
+    for I := 0 to AArgs.Count - 1 do
+      TJSArray(Obj).DensePush(AArgs.ValueAt(I));
+    Exit(FHeap.NewNumber(TJSArray(Obj).LengthValue));
+  end;
   Len := BuiltinArrayLength(Obj);
   for I := 0 to AArgs.Count - 1 do
   begin
@@ -496,10 +504,17 @@ var
   Obj: TJSObject;
   Len: Int64;
   Key: UnicodeString;
+  V: TJSValue;
 begin
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: Array.prototype.pop on non-object', nil, 0, 0);
   Obj := TJSObject(AThis);
+  if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
+    TJSArray(Obj).CanUseDenseFastPath then
+  begin
+    if TJSArray(Obj).DensePop(V) then
+      Exit(V);
+  end;
   Len := BuiltinArrayLength(Obj);
   if Len = 0 then
   begin

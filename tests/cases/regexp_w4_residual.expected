@@ -1,0 +1,19 @@
+foldClass true true true true true true true true true
+foldTurkish false false false false
+foldLiterals true true false false
+foldV true false true
+propFold true true true true true true false false
+propNeg true true true true true true false
+propClass true true true true false true true
+propV false true true
+escRange true false true true false true true true true
+escRangeBad SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+emojiStringDebt SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError true true
+stressPropI true true true false
+stressFoldS true true true false
+stressFoldLongS true true true false
+stressAstral true true true
+stressVStrings true true true
+vAstral true true false true true
+stressBackref true true false
+stressLook true true true

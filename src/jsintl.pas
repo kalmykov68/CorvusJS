@@ -6,12 +6,19 @@ unit jsintl;
   PluralRules, supportedLocalesOf, программные параметры локали
   (TJSIntlLocaleParams/RegisterLocale) и per-engine default locale. Форматирование
   берёт read-only данные из jsintldata (CLDR 44/Unicode 15.1), не использует
-  глобального состояния.
+  глобального состояния. W6: JSON/программные локали могут задавать
+  plural-правила (операнды n/i/v/w/f/t/c/e, in/within) и
+  collation-алфавит/дефолты; currencyDisplay:"name" использует
+  display-name таблицу jsintldata (one/few/many/other для семи валют и шести
+  локалей), видимые дробные разряды, plural-метаданные локали и en-US
+  fallback по коду валюты.
   EN: Intl for en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY (HOST-1/C4b):
   getCanonicalLocales, NumberFormat, DateTimeFormat, Collator, PluralRules,
   supportedLocalesOf, programmatic locale parameters and per-engine default
   locale. Formatting uses read-only jsintldata (CLDR 44/Unicode 15.1) and no
-  global state.
+  global state. W6 adds plural/collation metadata for JSON/programmatic locales
+  (n/i/v/w/f/t/c/e operands, in/within) and currencyDisplay:"name" with
+  one/few/many/other forms, visible fraction digits and locale plural metadata.
   Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate/
   jsintldata.
   EN: Used by jsengine after jsdate; depends on jscore/jsvm/jsdate/
@@ -33,9 +40,25 @@ type
     Calendar: UnicodeString;
     HourCycle: UnicodeString;
     Currencies: TStringList;
+    PluralCardinal: TIntlPluralRuleSet;
+    PluralOrdinal: TIntlPluralRuleSet;
+    CollationOrder: UnicodeString;
+    CollationCaseFirst: UnicodeString;
+    CollationNumeric: Boolean;
     constructor Create(const AName: UnicodeString; const AData: TIntlLocaleData);
     destructor Destroy; override;
     function CurrencySymbol(const ACode: UnicodeString): UnicodeString;
+  end;
+
+  // Условия CLDR-подобных plural-правил для JSON/программных локалей.
+  // EN: CLDR-like plural-rule conditions for JSON/programmatic locales.
+  TJSIntlPluralRuleParams = record
+    Zero: UnicodeString;
+    One: UnicodeString;
+    Two: UnicodeString;
+    Few: UnicodeString;
+    Many: UnicodeString;
+    Other: UnicodeString;
   end;
 
   // Программные параметры локали для TJSEngine.RegisterIntlLocale.
@@ -59,6 +82,11 @@ type
     Calendar: UnicodeString;        // gregory/iso8601
     CurrencyUSD, CurrencyEUR, CurrencyRUB, CurrencyGBP, CurrencyJPY,
     CurrencyTRY, CurrencyBYN: UnicodeString;
+    PluralCardinal: TJSIntlPluralRuleParams;
+    PluralOrdinal: TJSIntlPluralRuleParams;
+    CollationOrder: UnicodeString;
+    CollationCaseFirst: UnicodeString; // false/upper/lower
+    CollationNumeric: Boolean;
   end;
 
   TJSIntlBoundKind = (ibkNumberFormat, ibkDateFormat, ibkCollatorCompare);
@@ -105,6 +133,7 @@ type
     Usage: UnicodeString;
     CaseFirst: UnicodeString;
     Collation: UnicodeString;
+    CollationOrder: UnicodeString;
     Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function CompareValues(const ALeft, ARight: TJSValue): Integer;
@@ -205,6 +234,8 @@ implementation
 
 constructor TIntlLocaleInfo.Create(const AName: UnicodeString;
   const AData: TIntlLocaleData);
+var
+  I: Integer;
 begin
   inherited Create;
   Name := AName;
@@ -223,6 +254,16 @@ begin
   Currencies.Values['JPY'] := IntlCurrencySymbol('JPY');
   Currencies.Values['TRY'] := IntlCurrencySymbol('TRY');
   Currencies.Values['BYN'] := IntlCurrencySymbol('BYN');
+  for I := 0 to High(PluralCardinal) do
+  begin
+    PluralCardinal[I].Enabled := False;
+    PluralCardinal[I].Condition := '';
+    PluralOrdinal[I].Enabled := False;
+    PluralOrdinal[I].Condition := '';
+  end;
+  CollationOrder := '';
+  CollationCaseFirst := 'false';
+  CollationNumeric := False;
 end;
 
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
@@ -250,6 +291,21 @@ begin
   Result.CurrencyJPY := IntlCurrencySymbol('JPY');
   Result.CurrencyTRY := IntlCurrencySymbol('TRY');
   Result.CurrencyBYN := IntlCurrencySymbol('BYN');
+  Result.PluralCardinal.Zero := '';
+  Result.PluralCardinal.One := '';
+  Result.PluralCardinal.Two := '';
+  Result.PluralCardinal.Few := '';
+  Result.PluralCardinal.Many := '';
+  Result.PluralCardinal.Other := '';
+  Result.PluralOrdinal.Zero := '';
+  Result.PluralOrdinal.One := '';
+  Result.PluralOrdinal.Two := '';
+  Result.PluralOrdinal.Few := '';
+  Result.PluralOrdinal.Many := '';
+  Result.PluralOrdinal.Other := '';
+  Result.CollationOrder := '';
+  Result.CollationCaseFirst := 'false';
+  Result.CollationNumeric := False;
 end;
 
 destructor TIntlLocaleInfo.Destroy;
@@ -535,6 +591,52 @@ begin
   SignDisplay := 'auto';
 end;
 
+// Округляет число по min/max fraction digits через тот же форматный шаблон,
+// что и NumberFormat, и возвращает видимое число дробных разрядов для
+// plural-операндов (например, 1.00 даёт v=2).
+// EN: Rounds a number using the NumberFormat pattern and returns rounded value
+// plus visible fraction digits for plural operands (e.g. 1.00 -> v=2).
+procedure IntlRoundedPluralValue(AValue: Double; AMinFrac, AMaxFrac: Integer;
+  AUseGrouping: Boolean; out ARounded: Double; out AVisibleDigits: Integer);
+var
+  Pattern, S, Tmp: string;
+  FS: TFormatSettings;
+  I, P: Integer;
+begin
+  ARounded := AValue;
+  AVisibleDigits := 0;
+  if IsNaN(AValue) or IsInfinite(AValue) then
+    Exit;
+  if AUseGrouping then
+    Pattern := '#,##0'
+  else
+    Pattern := '0';
+  if AMaxFrac > 0 then
+  begin
+    Pattern := Pattern + '.';
+    for I := 1 to AMinFrac do
+      Pattern := Pattern + '0';
+    for I := 1 to AMaxFrac - AMinFrac do
+      Pattern := Pattern + '#';
+  end;
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := ',';
+  try
+    S := FormatFloat(Pattern, AValue, FS);
+  except
+    S := FloatToStr(AValue, FS);
+  end;
+  P := Pos('.', S);
+  if P = 0 then
+    AVisibleDigits := 0
+  else
+    AVisibleDigits := Length(S) - P;
+  Tmp := StringReplace(S, ',', '', [rfReplaceAll]);
+  if not TryStrToFloat(Tmp, ARounded, FS) then
+    ARounded := AValue;
+end;
+
 function FormatNumberValue(const AFormat: TJSIntlNumberFormat;
   const AValue: TJSValue): UnicodeString;
 var
@@ -545,8 +647,17 @@ var
   D: TIntlLocaleData;
   Info: TIntlLocaleInfo;
   R, US, Sym, DigitMap: UnicodeString;
-  P, I, DigitCount, AddZero: Integer;
+  P, I, DigitCount, AddZero, VisibleFrac: Integer;
+  RoundedN: Double;
+  TmpStr: string;
+  EmptyRules: TIntlPluralRuleSet;
+  FS2: TFormatSettings;
 begin
+  for I := 0 to High(EmptyRules) do
+  begin
+    EmptyRules[I].Enabled := False;
+    EmptyRules[I].Condition := '';
+  end;
   N := AValue.ToNumber;
   if IsNaN(N) then
   begin
@@ -570,14 +681,6 @@ begin
   end;
   if AFormat.Style = insPercent then
     N := N * 100;
-  if AFormat.Style = insCurrency then
-  begin
-    if AFormat.MaximumFractionDigits = 3 then
-    begin
-      AFormat.MinimumFractionDigits := 2;
-      AFormat.MaximumFractionDigits := 2;
-    end;
-  end;
   Sign := '';
   if N < 0 then
   begin
@@ -608,6 +711,16 @@ begin
   except
     S := FloatToStr(N, FS);
   end;
+  P := Pos('.', S);
+  if P = 0 then
+    VisibleFrac := 0
+  else
+    VisibleFrac := Length(S) - P;
+  TmpStr := StringReplace(S, ',', '', [rfReplaceAll]);
+  FS2 := DefaultFormatSettings;
+  FS2.DecimalSeparator := '.';
+  if not TryStrToFloat(TmpStr, RoundedN, FS2) then
+    RoundedN := N;
   // minimumIntegerDigits: дополняем целую часть нулями.
   // EN: minimumIntegerDigits: pad the integer part with zeros.
   P := Pos('.', S);
@@ -667,23 +780,39 @@ begin
   end
   else if AFormat.Style = insCurrency then
   begin
-    if (AFormat.CurrencyDisplay = 'code') then
-      Sym := UpperCase(AFormat.Currency)
-    else if Info <> nil then
-      Sym := Info.CurrencySymbol(AFormat.Currency)
-    else
-      Sym := IntlCurrencySymbol(AFormat.Currency);
-    if D.Number.CurrencyAfter then
+    if AFormat.CurrencyDisplay = 'name' then
     begin
-      if D.Number.CurrencySpace then
-        R := R + ' ' + Sym
+      if Info <> nil then
+        Sym := IntlCurrencyDisplayNameWithRules(AFormat.Locale,
+          AFormat.Currency, RoundedN, VisibleFrac, Info.PluralCardinal)
       else
-        R := R + Sym;
+        Sym := IntlCurrencyDisplayNameWithRules(AFormat.Locale,
+          AFormat.Currency, RoundedN, VisibleFrac, EmptyRules);
+      // Для display-name ECMA-402 использует unit pattern "{0} {1}",
+      // поэтому имя идёт после числа даже в локалях с символом-префиксом.
+      // EN: display-name uses "{0} {1}" even in prefix-symbol locales.
+      R := R + ' ' + Sym;
     end
-    else if AFormat.CurrencyDisplay = 'code' then
-      R := Sym + ' ' + R
     else
-      R := Sym + R;
+    begin
+      if (AFormat.CurrencyDisplay = 'code') then
+        Sym := UpperCase(AFormat.Currency)
+      else if Info <> nil then
+        Sym := Info.CurrencySymbol(AFormat.Currency)
+      else
+        Sym := IntlCurrencySymbol(AFormat.Currency);
+      if D.Number.CurrencyAfter then
+      begin
+        if D.Number.CurrencySpace then
+          R := R + ' ' + Sym
+        else
+          R := R + Sym;
+      end
+      else if AFormat.CurrencyDisplay = 'code' then
+        R := Sym + ' ' + R
+      else
+        R := Sym + R;
+    end;
   end;
   Result := UnicodeString(Sign) + R;
 end;
@@ -696,7 +825,9 @@ end;
 function TJSIntlNumberFormat.FormatParts(const AValue: TJSValue): TJSArray;
 var
   S: UnicodeString;
-  Start, I: Integer;
+  Start, I, VisibleFrac: Integer;
+  RoundedN: Double;
+  EmptyRules: TIntlPluralRuleSet;
   ResultArr: TJSArray;
   D: TIntlLocaleData;
   Info: TIntlLocaleInfo;
@@ -721,6 +852,22 @@ begin
     D := IntlLocaleDataFor(Locale);
   if CurrencyDisplay = 'code' then
     Sym := UpperCase(Currency)
+  else if CurrencyDisplay = 'name' then
+  begin
+    for I := 0 to High(EmptyRules) do
+    begin
+      EmptyRules[I].Enabled := False;
+      EmptyRules[I].Condition := '';
+    end;
+    IntlRoundedPluralValue(AValue.ToNumber, MinimumFractionDigits,
+      MaximumFractionDigits, UseGrouping, RoundedN, VisibleFrac);
+    if Info <> nil then
+      Sym := IntlCurrencyDisplayNameWithRules(Locale, Currency, RoundedN,
+        VisibleFrac, Info.PluralCardinal)
+    else
+      Sym := IntlCurrencyDisplayNameWithRules(Locale, Currency, RoundedN,
+        VisibleFrac, EmptyRules);
+  end
   else if Info <> nil then
     Sym := Info.CurrencySymbol(Currency)
   else
@@ -939,6 +1086,7 @@ begin
   Usage := 'sort';
   CaseFirst := 'false';
   Collation := 'default';
+  CollationOrder := '';
 end;
 
 function AsciiLowerChar(C: WideChar): WideChar;
@@ -949,14 +1097,55 @@ begin
     Result := C;
 end;
 
-// Сравнение строк Collator: numeric сравнивает цифровые серии как числа,
-// caseFirst влияет только при variant-sensitivity; locale-sensitive collation
-// вне встроенного root/en fallback не выполняется.
-// EN: Collator string comparison with natural numeric runs and caseFirst.
-function CompareIntlStrings(const A, B, Sensitivity, CaseFirst: UnicodeString;
-  Numeric: Boolean): Integer;
+// Ранг символа в заданном алфавите collation (метаданные JSON-локали).
+// Неизвестные символы сортируются после алфавита по code point.
+// EN: Character rank in a metadata-provided collation alphabet; unknown
+// characters sort after the alphabet by code point.
+function CollationOrderRank(C: WideChar; const AOrder: UnicodeString): Integer;
 var
-  I, J, IA, IB, ZA, ZB: Integer;
+  I: Integer;
+  Folded: UnicodeString;
+begin
+  for I := 1 to Length(AOrder) do
+    if AOrder[I] = C then
+      Exit(I - 1);
+  if (C >= 'A') and (C <= 'Z') then
+  begin
+    for I := 1 to Length(AOrder) do
+      if AOrder[I] = WideChar(Ord(C) + 32) then
+        Exit(I - 1);
+  end
+  else if (C >= 'a') and (C <= 'z') then
+  begin
+    for I := 1 to Length(AOrder) do
+      if AOrder[I] = WideChar(Ord(C) - 32) then
+        Exit(I - 1);
+  end
+  else
+  begin
+    Folded := LowerCase(UnicodeString(C));
+    if (Length(Folded) = 1) and (Folded[1] <> C) then
+      for I := 1 to Length(AOrder) do
+        if AOrder[I] = Folded[1] then
+          Exit(I - 1);
+    Folded := UpperCase(UnicodeString(C));
+    if (Length(Folded) = 1) and (Folded[1] <> C) then
+      for I := 1 to Length(AOrder) do
+        if AOrder[I] = Folded[1] then
+          Exit(I - 1);
+  end;
+  Result := -1;
+end;
+
+// Сравнение строк Collator: numeric сравнивает цифровые серии как числа,
+// caseFirst влияет только при variant-sensitivity; при заданном
+// CollationOrder используется ранг символа по алфавиту метаданных локали.
+// EN: Collator string comparison with natural numeric runs, caseFirst and an
+// optional metadata-provided collation alphabet.
+function CompareIntlStrings(const A, B, Sensitivity, CaseFirst: UnicodeString;
+  Numeric: Boolean; const CollationOrder: UnicodeString): Integer;
+var
+  I, J, IA, IB, ZA, ZB, RA, RB: Integer;
   CA, CB, LA, LB: WideChar;
 
   function DigitAt(const S: UnicodeString; P: Integer): Boolean;
@@ -1006,6 +1195,43 @@ begin
     CB := B[J];
     LA := AsciiLowerChar(CA);
     LB := AsciiLowerChar(CB);
+    if CollationOrder <> '' then
+    begin
+      RA := CollationOrderRank(CA, CollationOrder);
+      RB := CollationOrderRank(CB, CollationOrder);
+      if (RA >= 0) or (RB >= 0) then
+      begin
+        if RA < 0 then
+          RA := Length(CollationOrder) + Ord(CA);
+        if RB < 0 then
+          RB := Length(CollationOrder) + Ord(CB);
+        if RA <> RB then
+        begin
+          if RA < RB then Exit(-1) else Exit(1);
+        end;
+        if Sensitivity = 'variant' then
+        begin
+          if CA <> CB then
+          begin
+            if LA = LB then
+            begin
+              if CaseFirst = 'lower' then
+              begin
+                if CA = LA then Exit(-1) else Exit(1);
+              end
+              else if CaseFirst = 'upper' then
+              begin
+                if CA = LA then Exit(1) else Exit(-1);
+              end;
+            end;
+            if CA < CB then Exit(-1) else Exit(1);
+          end;
+        end;
+        Inc(I);
+        Inc(J);
+        Continue;
+      end;
+    end;
     if Sensitivity <> 'variant' then
     begin
       if LA <> LB then
@@ -1044,7 +1270,8 @@ var
 begin
   A := ALeft.ToString;
   B := ARight.ToString;
-  Result := CompareIntlStrings(A, B, Sensitivity, CaseFirst, Numeric);
+  Result := CompareIntlStrings(A, B, Sensitivity, CaseFirst, Numeric,
+    CollationOrder);
 end;
 
 constructor TJSIntlPluralRules.Create(AHeap: TJSHeap; APrototype: TJSObject);
@@ -1058,12 +1285,33 @@ begin
 end;
 
 function TJSIntlPluralRules.SelectValue(const AValue: TJSValue): UnicodeString;
+var
+  Resolved: UnicodeString;
+  Info: TIntlLocaleInfo;
+  N, Rounded: Double;
+  Visible: Integer;
 begin
   if Owner <> nil then
-    Result := IntlPluralCategory(Owner.ResolveLocale(Locale), AValue.ToNumber,
-      RuleType = 'ordinal')
+  begin
+    Resolved := Owner.ResolveLocale(Locale);
+    Info := Owner.LocaleInfo(Resolved);
+  end
   else
-    Result := IntlPluralCategory(Locale, AValue.ToNumber, RuleType = 'ordinal');
+  begin
+    Resolved := Locale;
+    Info := nil;
+  end;
+  N := AValue.ToNumber;
+  if IsNaN(N) or IsInfinite(N) then
+    Exit('other');
+  IntlRoundedPluralValue(N, MinimumFractionDigits, MaximumFractionDigits,
+    False, Rounded, Visible);
+  if Info <> nil then
+    Result := IntlPluralCategoryWithRulesEx(Resolved, Info.PluralCardinal,
+      Info.PluralOrdinal, Rounded, RuleType = 'ordinal', Visible)
+  else
+    Result := IntlPluralCategoryEx(Resolved, Rounded,
+      RuleType = 'ordinal', Visible);
 end;
 
 function TJSIntlSupport.NewConstructor(const AName: AnsiString;
@@ -1151,6 +1399,8 @@ begin
     Obj.CurrencyDisplay := 'code'
   else if Obj.CurrencyDisplay = 'narrowsymbol' then
     Obj.CurrencyDisplay := 'narrowSymbol'
+  else if Obj.CurrencyDisplay = 'name' then
+    Obj.CurrencyDisplay := 'name'
   else
     Obj.CurrencyDisplay := 'symbol';
   S := LowerCase(OptionString(Opt, 'signDisplay', 'auto'));
@@ -1235,6 +1485,7 @@ var
   Obj: TJSIntlCollator;
   LocaleArg, OptionsArg: TJSValue;
   Opt: TJSObject;
+  Info: TIntlLocaleInfo;
   S: UnicodeString;
 begin
   LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
@@ -1249,20 +1500,28 @@ begin
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  Info := LocaleInfo(Obj.Locale);
   S := LowerCase(OptionString(Opt, 'sensitivity', 'variant'));
   if (S = 'base') or (S = 'accent') then
     Obj.Sensitivity := S
   else
     Obj.Sensitivity := 'variant';
-  Obj.Numeric := OptionBool(Opt, 'numeric', False);
+  if (Opt = nil) or Opt.Get('numeric').IsUndefined then
+    Obj.Numeric := Info.CollationNumeric
+  else
+    Obj.Numeric := OptionBool(Opt, 'numeric', False);
   S := LowerCase(OptionString(Opt, 'usage', 'sort'));
   if S = 'search' then Obj.Usage := 'search' else Obj.Usage := 'sort';
-  S := LowerCase(OptionString(Opt, 'caseFirst', 'false'));
+  if (Opt = nil) or Opt.Get('caseFirst').IsUndefined then
+    S := LowerCase(Info.CollationCaseFirst)
+  else
+    S := LowerCase(OptionString(Opt, 'caseFirst', 'false'));
   if S = 'upper' then Obj.CaseFirst := 'upper'
   else if S = 'lower' then Obj.CaseFirst := 'lower'
   else Obj.CaseFirst := 'false';
   Obj.Collation := LowerCase(OptionString(Opt, 'collation', 'default'));
   if Obj.Collation = '' then Obj.Collation := 'default';
+  Obj.CollationOrder := Info.CollationOrder;
   Result := Obj;
 end;
 
@@ -1537,6 +1796,49 @@ begin
   Result := FDefaultLocale;
 end;
 
+// Заполняет набор plural-правил из параметров и валидирует синтаксис
+// условий (подмножество CLDR); ошибка — RangeError.
+// EN: Fills a plural rule set from params and validates condition syntax;
+// syntax errors raise a JS RangeError.
+procedure IntlFillPluralRuleSet(out ARules: TIntlPluralRuleSet;
+  const AParams: TJSIntlPluralRuleParams);
+  procedure Put(ACategory: TIntlPluralCategory; const ACondition: UnicodeString);
+  begin
+    if Trim(ACondition) = '' then
+      Exit;
+    if not IntlValidatePluralRule(ACondition) then
+      raise EJSThrow.Create('RangeError: invalid Intl plural rule for ' +
+        AnsiString(IntlPluralCategoryName(ACategory)), nil, 0, 0);
+    ARules[Ord(ACategory)].Enabled := True;
+    ARules[Ord(ACategory)].Condition := ACondition;
+  end;
+var
+  I: Integer;
+begin
+  for I := 0 to High(ARules) do
+  begin
+    ARules[I].Enabled := False;
+    ARules[I].Condition := '';
+  end;
+  Put(ipcZero, AParams.Zero);
+  Put(ipcOne, AParams.One);
+  Put(ipcTwo, AParams.Two);
+  Put(ipcFew, AParams.Few);
+  Put(ipcMany, AParams.Many);
+  Put(ipcOther, AParams.Other);
+end;
+
+function IntlNormalizeCaseFirst(const AValue: UnicodeString): UnicodeString;
+var
+  S: UnicodeString;
+begin
+  S := LowerCase(AValue);
+  if (S = 'upper') or (S = 'lower') then
+    Result := S
+  else
+    Result := 'false';
+end;
+
 // Программная регистрация/замена локали в per-engine реестре; пустые
 // строковые поля сохраняют en-US defaults, булевы применяются как заданы.
 // EN: Programmatically registers/replaces a locale in the per-engine registry.
@@ -1598,6 +1900,12 @@ begin
       Info.Currencies.Values['TRY'] := AParams.CurrencyTRY;
     if AParams.CurrencyBYN <> '' then
       Info.Currencies.Values['BYN'] := AParams.CurrencyBYN;
+    IntlFillPluralRuleSet(Info.PluralCardinal, AParams.PluralCardinal);
+    IntlFillPluralRuleSet(Info.PluralOrdinal, AParams.PluralOrdinal);
+    Info.CollationOrder := AParams.CollationOrder;
+    Info.CollationCaseFirst := IntlNormalizeCaseFirst(
+      AParams.CollationCaseFirst);
+    Info.CollationNumeric := AParams.CollationNumeric;
     Old := FindLocale(C);
     if Old <> nil then
     begin
@@ -1615,13 +1923,21 @@ procedure TJSIntlSupport.RegisterLocaleJSON(const AJson: UnicodeString);
 var
   Json: TJSJson;
   Root, NumberObj, DateObj, CurObj: TJSObject;
-  V, CV: TJSValue;
+  PluralObj, CardObj, OrdObj, CollObj: TJSObject;
+  V, CV, CollVal: TJSValue;
   Name: UnicodeString;
   Params: TJSIntlLocaleParams;
 
   function ObjField(const AName: UnicodeString): TJSObject;
   begin
     V := Root.Get(AName);
+    if V.IsObject then Result := TJSObject(V) else Result := nil;
+  end;
+
+  function ObjFrom(AObj: TJSObject; const AName: UnicodeString): TJSObject;
+  begin
+    if AObj = nil then Exit(nil);
+    V := AObj.Get(AName);
     if V.IsObject then Result := TJSObject(V) else Result := nil;
   end;
 
@@ -1701,6 +2017,48 @@ begin
       CV := CurObj.Get('BYN');
       if not CV.IsUndefined then Params.CurrencyBYN := CV.ToString;
     end;
+    // Практические metadata: plural-правила по категориям и алфавит
+    // collation. Отсутствующие поля сохраняют defaults/en-US fallback.
+    // EN: Practical metadata: plural category rules and collation alphabet.
+    PluralObj := ObjField('plural');
+    if PluralObj <> nil then
+    begin
+      CardObj := ObjFrom(PluralObj, 'cardinal');
+      if CardObj <> nil then
+      begin
+        Params.PluralCardinal.Zero := StrField(CardObj, 'zero', '');
+        Params.PluralCardinal.One := StrField(CardObj, 'one', '');
+        Params.PluralCardinal.Two := StrField(CardObj, 'two', '');
+        Params.PluralCardinal.Few := StrField(CardObj, 'few', '');
+        Params.PluralCardinal.Many := StrField(CardObj, 'many', '');
+        Params.PluralCardinal.Other := StrField(CardObj, 'other', '');
+      end;
+      OrdObj := ObjFrom(PluralObj, 'ordinal');
+      if OrdObj <> nil then
+      begin
+        Params.PluralOrdinal.Zero := StrField(OrdObj, 'zero', '');
+        Params.PluralOrdinal.One := StrField(OrdObj, 'one', '');
+        Params.PluralOrdinal.Two := StrField(OrdObj, 'two', '');
+        Params.PluralOrdinal.Few := StrField(OrdObj, 'few', '');
+        Params.PluralOrdinal.Many := StrField(OrdObj, 'many', '');
+        Params.PluralOrdinal.Other := StrField(OrdObj, 'other', '');
+      end;
+    end;
+    CollVal := Root.Get('collation');
+    if CollVal.IsString then
+      Params.CollationOrder := CollVal.ToString
+    else if CollVal.IsObject then
+    begin
+      CollObj := TJSObject(CollVal);
+      Params.CollationOrder := StrField(CollObj, 'order',
+        Params.CollationOrder);
+      Params.CollationCaseFirst := StrField(CollObj, 'caseFirst',
+        Params.CollationCaseFirst);
+      Params.CollationNumeric := BoolField(CollObj, 'numeric',
+        Params.CollationNumeric);
+    end;
+    Params.CollationOrder := StrField(Root, 'collationOrder',
+      Params.CollationOrder);
     RegisterLocale(Name, Params);
   finally
     Json.Free;

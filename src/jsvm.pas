@@ -4,6 +4,12 @@ unit jsvm;
 { jsvm — стековая виртуальная машина. / Stack-based virtual machine.
   Назначение: исполняет байт-код TJSFunctionProto в изолированном окружении;
   арифметика/сравнения/инкремент поддерживают BigInt через jsbigint.
+  Direct eval наследует лексический HomeObject/SuperFunc/ThisBox/NewTarget
+  вызывающего кадра (включая стрелки и derived constructor); super()
+  инициализирует общий this-box и поля лексического конструктора.
+  EN: Direct eval inherits the caller frame's lexical HomeObject/SuperFunc/
+  ThisBox/NewTarget (including arrows and derived constructors); super()
+  initializes the shared this-box and lexical constructor fields.
   EN: Executes TJSFunctionProto bytecode in an isolated environment; arithmetic,
   EN: comparison, and increment support BigInt through jsbigint.
   Устройство: операндный стек TJSValueStack (TList-буфер с явным FUsed и
@@ -30,11 +36,20 @@ unit jsvm;
   locals/params в TJSFrame.Slots без локального env; opPow реализует **,
   opInstanceOf учитывает Symbol.hasInstance, а публичные GetIteratorValue/
   IteratorStepValue/IteratorCloseValue переиспользуются Array.from/Map/Set/
-  Promise. Внутри нативных вызовов, при паузе отладчика и при
+  Promise. Hot-path оптимизации: Line/Col вычисляются лениво, списки аргументов
+  переиспользуются через FArgsPool, числовые операции/сравнения имеют
+  fast-path, TJSFrame-списки ленивые, а числовое сравнение перед opJumpIfFalse
+  сливается без создания boolean. opGetProp/opPutProp используют NameId и
+  monomorphic inline cache; обычные вызовы переиспользуют TJSFrame из
+  FFreeFrames, а синхронные slot-функции исполняются итеративным Frame
+  Trampoline без рекурсии Pascal. Внутри нативных вызовов, при паузе отладчика и при
   активном исключении сборка откладывается. Debug-hooks M14/M57 проверяют
   line/function breakpoint-ы, call/return, step-режим, ручную паузу и
   throw/uncaught-policy; условия и DebugEvaluate исполняются в окружении кадра
-  с подавлением hooks/GC и private mapping из прототипа.
+  с подавлением hooks/GC и private mapping из прототипа. Деструктуризация
+  использует TJSDestructIteratorRecord с кэшированным next и [[Done]],
+  DestructClose реализует IteratorClose (подавление ошибок на throw-пути);
+  object rest следует OwnPropertyKeys и поддерживает строки/символы.
   EN: Design: TJSValueStack operand stack + TJSFrame stack; dynamic name resolution via TJSEnv/NameId,
   EN: cached references; closures/lazy arguments/calls/constructors/with/for-in/lexical scopes/TDZ/
   EN: classes/arrows/generators/async/destructuring/private brands/try-catch-finally/script functions/eval/Function ctor.
@@ -43,6 +58,10 @@ unit jsvm;
   EN: GetIteratorValue/IteratorStepValue/IteratorCloseValue are reused by
   EN: Array.from/Map/Set/Promise.
   EN: Debug hooks handle breakpoints/stepping/pause/throw policy; debug eval runs in frame context.
+  FunctionDeclarationInstantiation разделяет callee/parameter/body
+  environments; eval var bindings адресуются VariableEnvironment;
+  TJSThisBox реализует неинициализированный `this` производного конструктора;
+  opSetFunctionName* реализуют SetFunctionName.
   Связи: использует jscore, jsopcode, jsregex, jsdebug; компиляцию для eval
   выполняет через jsparser/jscompiler; создаётся jsengine.
   EN: Links: uses jscore/jsopcode/jsregex/jsdebug; eval compilation via jsparser/jscompiler; created by jsengine. }
@@ -106,7 +125,9 @@ type
     Proto: TJSFunctionProto;
     FunctionValue: TJSFunction;
     Env: TJSEnv;
+    VarEnv: TJSEnv;
     ThisValue: TJSValue;
+    ThisBox: TJSThisBox;
     NewTarget: TJSValue;
     Arguments: TJSValueList;
     Slots: TJSValueList;
@@ -119,10 +140,6 @@ type
     TryDepths: TJSTryDepthList;
     Completion: TJSValue;
     CompletionCurrent: Boolean;
-    LineCacheStart: Integer;
-    LineCacheEnd: Integer;
-    LineCacheLine: Integer;
-    LineCacheCol: Integer;
     // Состояние приостановленного генератора. SuspendedStack хранит сегмент
     // FStack, снятый при suspend; YieldPC нужен для throw() в точку yield.
     // EN: Suspended generator state. SuspendedStack keeps the FStack segment
@@ -149,6 +166,9 @@ type
     // EN: Frame owner; keeps the generator object rooted while the frame is active.
     GeneratorObject: TJSValue;
     constructor Create(AProto: TJSFunctionProto; AFunction: TJSFunction;
+      AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
+      AArgs: TJSValueList);
+    procedure Reset(AProto: TJSFunctionProto; AFunction: TJSFunction;
       AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
       AArgs: TJSValueList);
     destructor Destroy; override;
@@ -197,6 +217,16 @@ type
     const AOptions: TJSValue): TJSValue of object;
   TJSImportMetaEvent = function(const AModuleSpecifier: UnicodeString):
     TJSValue of object;
+
+  // Низкоуровневый sampling-callback профилировщика: вызывается VM на каждом
+  // N-м байткоде, когда runtime-профилирование включено и интервал > 0.
+  // Состояние и счётчики per-VM; глобального состояния нет.
+  // EN: Low-level profiler sampling callback invoked by the VM every N-th
+  // bytecode while runtime profiling is enabled and the interval is > 0.
+  // Per-VM state; no global state.
+  TJSProfileSampleEvent = procedure(const ASourceName: UnicodeString;
+    ALine, AColumn: Integer; const AFunctionName: UnicodeString;
+    AOpcode: TJSOPCode; ADepth: Integer) of object;
 
   // Хук к Promise без зависимости jsvm от jspromise. Реализация —
   // TJSPromiseSupport; состояние остаётся per-engine.
@@ -309,6 +339,7 @@ type
     FGlobalEnv: TJSEnv;
     FStack: TJSValueStack;
     FCurrentEnv: TJSEnv;
+    FCurrentVarEnv: TJSEnv;
     FFrames: TJSFrameList;
     FGeneratorPrototype: TJSObject;
     FGeneratorFunctionPrototype: TJSObject;
@@ -325,6 +356,8 @@ type
     FOnImportMeta: TJSImportMetaEvent;
     FHelperCounter: Integer;
     FTailFrame: TJSFrame;
+    FArgsPool: TList;
+    FFreeFrames: TList;
     FExceptionActive: Boolean;
     FDebugger: TJSDebugger;
     FDebugSuppress: Integer;
@@ -348,6 +381,17 @@ type
     FProfileLastProto: TJSFunctionProto;
     FProfileExpectedPC: Integer;
     FProfileDepth: Integer;
+    {$ENDIF}
+    // Runtime-профилировщик (всегда доступен host-API, выключен по умолчанию).
+    // EN: Runtime profiler (always compiled host API, disabled by default).
+    FProfileEnabled: Boolean;
+    FProfileTotalCount: Int64;
+    FProfileOpCount: array[0..255] of Int64;
+    FProfileSampleInterval: Integer;
+    FProfileSampleCounter: Int64;
+    FProfileSamples: Int64;
+    FOnProfileSample: TJSProfileSampleEvent;
+    {$IFDEF JS_OP_PROFILE}
     procedure DumpOpProfile;
     {$ENDIF}
     procedure CheckExecutionBudget(ALine, AColumn: Integer);
@@ -355,12 +399,25 @@ type
     function Pop: TJSValue; inline;
     procedure Push(AValue: TJSValue); inline;
     function Peek(AIndex: Integer): TJSValue; inline;
+    function AcquireArgsList: TJSValueList; inline;
+    procedure ReleaseArgsList(AList: TJSValueList); inline;
+    function AcquireFrame(AProto: TJSFunctionProto; AFunction: TJSFunction;
+      AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
+      AArgs: TJSValueList): TJSFrame;
+    procedure ReleaseFrame(AFrame: TJSFrame); inline;
     procedure ThrowError(const AMessage: AnsiString; ALine, AColumn: Integer);
     function ErrorValueForMessage(const AMessage: AnsiString): TJSValue;
     function GetIterator(const AValue: TJSValue): TJSValue;
     function IteratorStep(const AIterator: TJSValue; out ADone: Boolean): TJSValue;
+    function DestructGetIterator(const AValue: TJSValue): TJSValue;
+    procedure DestructStep(ARecValue: TJSValue; ANeedValue: Boolean;
+      out ADone: Boolean; out AValue: TJSValue);
+    function DestructRestValue(ARecValue: TJSValue): TJSValue;
+    procedure DestructClose(ARecValue: TJSValue; ASuppress: Boolean);
     function GetPropertyValue(const AObject: TJSValue;
       const AName: UnicodeString): TJSValue;
+    function GetCachedProperty(AProto: TJSFunctionProto;
+      AConstIndex: Integer; const AObj: TJSValue): TJSValue;
     procedure SetPropertyValue(const AObject: TJSValue;
       const AName: UnicodeString; const AValue: TJSValue; AThrow: Boolean);
     function ToUint32(const N: Double): Cardinal;
@@ -382,6 +439,8 @@ type
     function TypeOfValue(AValue: TJSValue): UnicodeString;
     procedure RunFieldInitializer(AFunction: TJSFunction;
       const AThis: TJSValue);
+    procedure ApplyFunctionNameValue(const AValue: TJSValue;
+      const AKey: TJSValue; APrefix: Integer);
     procedure ExpandArgs(const AValue: TJSValue; AArgs: TJSValueList);
     function CreateScriptFrame(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList; ABase: Integer): TJSFrame;
@@ -401,7 +460,8 @@ type
     function RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
       const AThis: TJSValue; AFunction: TJSFunction = nil;
       const ANewTarget: TJSValue = nil;
-      AArgs: TJSValueList = nil): TJSValue;
+      AArgs: TJSValueList = nil; AVarEnv: TJSEnv = nil;
+      AThisBox: TJSThisBox = nil): TJSValue;
     function RunFrameCore(AFrame: TJSFrame;
       AStopAtGeneratorStart: Boolean): TJSValue;
     procedure SuspendFrame(AFrame: TJSFrame; AKind: TJSFrameSuspendKind;
@@ -501,7 +561,13 @@ type
     function EvalInEnvEx(const ASource: UnicodeString; AEnv: TJSEnv;
       const ASourceName: UnicodeString; const AThis: TJSValue;
       AStrict: Boolean = False;
-      APrivateProto: TJSFunctionProto = nil): TJSValue;
+      APrivateProto: TJSFunctionProto = nil;
+      AVarEnv: TJSEnv = nil;
+      ALexicalFunction: TJSFunction = nil;
+      ALexicalThisBox: TJSThisBox = nil;
+      const ALexicalNewTarget: TJSValue = nil;
+      AAllowSuperProperty: Boolean = False;
+      AAllowSuperCall: Boolean = False): TJSValue;
     function EvalInEnv(const ASource: UnicodeString; AEnv: TJSEnv;
       const ASourceName: UnicodeString): TJSValue;
     function CompileDebugSource(const ASource, ASourceName: UnicodeString):
@@ -594,6 +660,22 @@ type
     function DebugEvaluate(const ASource: UnicodeString;
       AFrame: Integer): TJSValue;
     property Debugger: TJSDebugger read FDebugger;
+    // Runtime-профилирование опкодов/сэмплов: per-VM, без глобального
+    // состояния. ProfileSampleInterval=0 отключает callback, но счётчики
+    // опкодов продолжают работать при ProfilingEnabled=True.
+    // EN: Per-VM runtime opcode/sampling profiler; no global state.
+    // ProfileSampleInterval=0 disables callbacks while counters still run.
+    procedure SetProfilingEnabled(AValue: Boolean);
+    procedure ResetProfile;
+    function GetProfileTotal: Int64;
+    function GetProfileOpcodeCount(AIndex: Integer): Int64;
+    property ProfilingEnabled: Boolean read FProfileEnabled
+      write SetProfilingEnabled;
+    property ProfileSampleInterval: Integer read FProfileSampleInterval
+      write FProfileSampleInterval;
+    property ProfileSampleCount: Int64 read FProfileSamples;
+    property OnProfileSample: TJSProfileSampleEvent read FOnProfileSample
+      write FOnProfileSample;
     property AsyncHost: TJSAsyncHost read FAsyncHost write FAsyncHost;
     property OnDynamicImport: TJSImportEvent read FOnDynamicImport
       write FOnDynamicImport;
@@ -645,6 +727,21 @@ type
     Index: Integer;
     constructor Create(AHeap: TJSHeap);
     destructor Destroy; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Iterator record для деструктуризации: кэширует next-метод (GetIterator
+  // читает его до вычисления целей) и хранит признак [[Done]], чтобы
+  // корректно пропускать IteratorClose после исчерпания.
+  // EN: Destructuring iterator record caching the next method (GetIterator
+  // reads it before target evaluation) and tracking [[Done]] so IteratorClose
+  // is skipped after exhaustion.
+  TJSDestructIteratorRecord = class(TJSObject)
+  public
+    Iter: TJSValue;
+    NextMethod: TJSValue;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; const AIter, ANext: TJSValue);
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -709,6 +806,7 @@ var
   Slot: TJSArgumentSlot;
 begin
   inherited Create(AHeap, APrototype, 'Arguments');
+  FObjFlags := (FObjFlags and not jofIsArray) or jofIsArguments;
   DisableDenseStorage;
   FEnv := AEnv;
   // length — обычное собственное data-свойство arguments (W:true, E:false, C:true).
@@ -1030,7 +1128,11 @@ begin
     raise EJSThrow.Create('ReferenceError: cannot access ' + AnsiString(RefName) +
       ' before initialization', nil, 0, 0);
   if not B.Mutable then
+  begin
+    if (not AStrict) and B.SloppySilent then
+      Exit;
     raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
+  end;
   B.Value := AValue;
 end;
 
@@ -1064,6 +1166,24 @@ begin
   inherited TraceChildren(AHeap);
   if Source <> nil then
     AHeap.MarkValue(Source);
+end;
+
+constructor TJSDestructIteratorRecord.Create(AHeap: TJSHeap;
+  const AIter, ANext: TJSValue);
+begin
+  inherited Create(AHeap, AHeap.ObjectPrototype, 'DestructIteratorRecord');
+  Iter := AIter;
+  NextMethod := ANext;
+  Done := False;
+end;
+
+procedure TJSDestructIteratorRecord.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Iter <> nil then
+    AHeap.MarkValue(Iter);
+  if NextMethod <> nil then
+    AHeap.MarkValue(NextMethod);
 end;
 
 procedure CollectForInNames(AObject: TJSObject; ANames: TJSStringList);
@@ -1150,12 +1270,19 @@ begin
   if Proto <> nil then
     Proto.AddRef;
   Env := AEnv;
+  VarEnv := AEnv;
   ThisValue := AThis;
+  ThisBox := nil;
   NewTarget := ANewTarget;
-  Arguments := TJSValueList.Create;
-  if AArgs <> nil then
-    for I := 0 to AArgs.Count - 1 do
-      Arguments.AddValue(AArgs.ValueAt(I));
+  Arguments := nil;
+  if ((AArgs <> nil) and (AArgs.Count > 0)) or
+    ((Proto <> nil) and (not Proto.UseLocalSlots)) then
+  begin
+    Arguments := TJSValueList.Create;
+    if AArgs <> nil then
+      for I := 0 to AArgs.Count - 1 do
+        Arguments.AddValue(AArgs.ValueAt(I));
+  end;
   if (Proto <> nil) and Proto.UseLocalSlots then
   begin
     Slots := TJSValueList.Create;
@@ -1171,14 +1298,10 @@ begin
   PC := 0;
   LastDebugPC := -1;
   LastDebugLine := -1;
-  EnvStack := TJSEnvList.Create;
-  TryDepths := TJSTryDepthList.Create;
+  EnvStack := nil;
+  TryDepths := nil;
   Completion := nil;
   CompletionCurrent := False;
-  LineCacheStart := 0;
-  LineCacheEnd := -1;
-  LineCacheLine := 0;
-  LineCacheCol := 0;
   SuspendKind := fskNone;
   SuspendPC := -1;
   SuspendNextPC := -1;
@@ -1190,7 +1313,83 @@ begin
   ReturnResume := False;
   Suspended := False;
   EntryChecked := False;
-  SuspendedStack := TJSValueList.Create;
+  SuspendedStack := nil;
+  YieldStarIterator := nil;
+  YieldStarNext := nil;
+  AsyncYieldStarAwaiting := False;
+  AsyncYieldStarKind := grkNext;
+  AsyncYieldStarReturnPC := -1;
+  AsyncContext := nil;
+  GeneratorObject := nil;
+end;
+
+// Переиспользует существующий TJSFrame из пула: меняет Proto с AddRef/Release,
+// очищает списки без их освобождения и сбрасывает состояние кадра.
+// EN: Reuses an existing TJSFrame from the pool: swaps Proto with
+// AddRef/Release, clears lists without freeing them, and resets frame state.
+procedure TJSFrame.Reset(AProto: TJSFunctionProto; AFunction: TJSFunction;
+  AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
+  AArgs: TJSValueList);
+var
+  I: Integer;
+begin
+  if Proto <> AProto then
+  begin
+    if AProto <> nil then
+      AProto.AddRef;
+    if Proto <> nil then
+      Proto.Release;
+    Proto := AProto;
+  end;
+  FunctionValue := AFunction;
+  Env := AEnv;
+  VarEnv := AEnv;
+  ThisValue := AThis;
+  ThisBox := nil;
+  NewTarget := ANewTarget;
+  if Arguments <> nil then
+    Arguments.Clear
+  else if ((AArgs <> nil) and (AArgs.Count > 0)) or
+    ((Proto <> nil) and (not Proto.UseLocalSlots)) then
+    Arguments := TJSValueList.Create;
+  if (Arguments <> nil) and (AArgs <> nil) then
+    for I := 0 to AArgs.Count - 1 do
+      Arguments.AddValue(AArgs.ValueAt(I));
+  if (Proto <> nil) and Proto.UseLocalSlots then
+  begin
+    if Slots = nil then
+      Slots := TJSValueList.Create;
+    Slots.Count := Proto.SlotNames.Count;
+    for I := 0 to Proto.ParamNames.Count - 1 do
+      if (AArgs <> nil) and (I < AArgs.Count) then
+        Slots.SetValueAt(I, AArgs.ValueAt(I));
+  end
+  else if Slots <> nil then
+    Slots.Clear;
+  FieldsInitialized := False;
+  Base := ABase;
+  PC := 0;
+  LastDebugPC := -1;
+  LastDebugLine := -1;
+  if EnvStack <> nil then
+    EnvStack.Clear;
+  if TryDepths <> nil then
+    TryDepths.Clear;
+  Completion := nil;
+  CompletionCurrent := False;
+  SuspendKind := fskNone;
+  SuspendPC := -1;
+  SuspendNextPC := -1;
+  YieldPC := -1;
+  ResumeKind := grkNext;
+  ResumeValue := nil;
+  SuspendValue := nil;
+  SuspendIsResult := False;
+  ReturnResume := False;
+  Suspended := False;
+  EntryChecked := False;
+  if SuspendedStack <> nil then
+    SuspendedStack.Clear;
   YieldStarIterator := nil;
   YieldStarNext := nil;
   AsyncYieldStarAwaiting := False;
@@ -1223,8 +1422,9 @@ begin
   AHeap.MarkValue(ThisValue);
   if NewTarget <> nil then
     AHeap.MarkValue(NewTarget);
-  for I := 0 to Arguments.Count - 1 do
-    AHeap.MarkValue(Arguments.ValueAt(I));
+  if Arguments <> nil then
+    for I := 0 to Arguments.Count - 1 do
+      AHeap.MarkValue(Arguments.ValueAt(I));
   if Slots <> nil then
     for I := 0 to Slots.Count - 1 do
       if Slots.ValueAt(I) <> nil then
@@ -1245,11 +1445,17 @@ begin
     AHeap.MarkValue(AsyncContext);
   if GeneratorObject <> nil then
     AHeap.MarkValue(GeneratorObject);
-  for I := 0 to SuspendedStack.Count - 1 do
-    AHeap.MarkValue(SuspendedStack.ValueAt(I));
+  if SuspendedStack <> nil then
+    for I := 0 to SuspendedStack.Count - 1 do
+      AHeap.MarkValue(SuspendedStack.ValueAt(I));
   AHeap.MarkEnv(Env);
-  for I := 0 to EnvStack.Count - 1 do
-    AHeap.MarkEnv(EnvStack.EnvAt(I));
+  if VarEnv <> nil then
+    AHeap.MarkEnv(VarEnv);
+  if ThisBox <> nil then
+    AHeap.MarkValue(ThisBox);
+  if EnvStack <> nil then
+    for I := 0 to EnvStack.Count - 1 do
+      AHeap.MarkEnv(EnvStack.EnvAt(I));
   if Proto <> nil then
     Proto.Trace(AHeap);
 end;
@@ -1550,6 +1756,7 @@ begin
   FHeap := AHeap;
   FGlobalEnv := AGlobalEnv;
   FCurrentEnv := AGlobalEnv;
+  FCurrentVarEnv := AGlobalEnv;
   FStack := TJSValueStack.Create;
   FFrames := TJSFrameList.Create;
   FGeneratorPrototype := nil;
@@ -1566,6 +1773,8 @@ begin
   FOnDynamicImport := nil;
   FOnImportMeta := nil;
   FTailFrame := nil;
+  FArgsPool := TList.Create;
+  FFreeFrames := TList.Create;
   FHelperCounter := 0;
   FExceptionActive := False;
   FDebugger := ADebugger;
@@ -1579,6 +1788,13 @@ begin
   FDeadlineTick := 0;
   InterlockedExchange(FCancelRequested, 0);
   FBudgetActive := False;
+  FProfileEnabled := False;
+  FProfileTotalCount := 0;
+  FillChar(FProfileOpCount, SizeOf(FProfileOpCount), 0);
+  FProfileSampleInterval := 0;
+  FProfileSampleCounter := 0;
+  FProfileSamples := 0;
+  FOnProfileSample := nil;
   {$IFDEF JS_OP_PROFILE}
   FillChar(FOpProfile, SizeOf(FOpProfile), 0);
   FillChar(FPairProfile, SizeOf(FPairProfile), 0);
@@ -1593,6 +1809,7 @@ end;
 destructor TJSVM.Destroy;
 var
   F: TJSFrame;
+  I: Integer;
 begin
   {$IFDEF JS_OP_PROFILE}
   DumpOpProfile;
@@ -1605,6 +1822,18 @@ begin
   end;
   FFrames.Free;
   FStack.Free;
+  if FArgsPool <> nil then
+  begin
+    for I := 0 to FArgsPool.Count - 1 do
+      TJSValueList(FArgsPool[I]).Free;
+    FArgsPool.Free;
+  end;
+  if FFreeFrames <> nil then
+  begin
+    for I := 0 to FFreeFrames.Count - 1 do
+      TJSFrame(FFreeFrames[I]).Free;
+    FFreeFrames.Free;
+  end;
   inherited Destroy;
 end;
 
@@ -1626,6 +1855,34 @@ begin
             JSOpName(TJSOPCode(J)), ' ', FPairProfile[I, J]);
 end;
 {$ENDIF}
+
+procedure TJSVM.SetProfilingEnabled(AValue: Boolean);
+begin
+  if AValue and (not FProfileEnabled) then
+    FProfileSampleCounter := 0;
+  FProfileEnabled := AValue;
+end;
+
+procedure TJSVM.ResetProfile;
+begin
+  FillChar(FProfileOpCount, SizeOf(FProfileOpCount), 0);
+  FProfileTotalCount := 0;
+  FProfileSampleCounter := 0;
+  FProfileSamples := 0;
+end;
+
+function TJSVM.GetProfileTotal: Int64;
+begin
+  Result := FProfileTotalCount;
+end;
+
+function TJSVM.GetProfileOpcodeCount(AIndex: Integer): Int64;
+begin
+  if (AIndex < 0) or (AIndex > High(FProfileOpCount)) then
+    Result := 0
+  else
+    Result := FProfileOpCount[AIndex];
+end;
 
 // Top-level запуск начинает новый бюджет; вложенные вызовы/eval делят его.
 // EN: Top-level run starts a new budget; nested calls/eval share it.
@@ -1719,6 +1976,8 @@ begin
     FHeap.MarkEnv(FGlobalEnv);
   if FCurrentEnv <> nil then
     FHeap.MarkEnv(FCurrentEnv);
+  if FCurrentVarEnv <> nil then
+    FHeap.MarkEnv(FCurrentVarEnv);
   for I := 0 to FStack.Length - 1 do
     FHeap.MarkValue(FStack.ValueAt(I));
   for I := 0 to FFrames.Count - 1 do
@@ -1745,6 +2004,114 @@ begin
     FHeap.MarkValue(FAsyncGeneratorFunction);
 end;
 
+// Собирает BoundNames binding pattern-а (для VarDeclaredNames eval-кода).
+// EN: Collects BoundNames of a binding pattern (for eval VarDeclaredNames).
+procedure CollectEvalPatternNames(ANode: TJSNode; ANames: TJSStringList);
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      if not ANames.HasName(TJSIdentifier(ANode).Name) then
+        ANames.AddName(TJSIdentifier(ANode).Name);
+    nkSpread:
+      CollectEvalPatternNames(TJSSpreadExpression(ANode).Argument, ANames);
+    nkAssignment:
+      CollectEvalPatternNames(TJSAssignmentExpression(ANode).Left, ANames);
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        CollectEvalPatternNames(TJSArrayLiteral(ANode).Elements.NodeAt(I),
+          ANames);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        CollectEvalPatternNames(P.Value, ANames);
+      end;
+  end;
+end;
+
+// VarDeclaredNames тела eval: var-декларации и function declarations, не
+// заходящие в тела вложенных функций.
+// EN: VarDeclaredNames of an eval body: var declarations and function
+// declarations without descending into nested function bodies.
+procedure CollectEvalVarNames(ANode: TJSNode; ANames: TJSStringList);
+var
+  I: Integer;
+  N: TJSNode;
+  D: TJSVariableDeclarator;
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkProgram:
+      for I := 0 to TJSProgram(ANode).Body.Count - 1 do
+        CollectEvalVarNames(TJSProgram(ANode).Body.NodeAt(I), ANames);
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind = dkVar then
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.NodeAt(I));
+          if D.Target <> nil then
+            CollectEvalPatternNames(D.Target, ANames)
+          else if (D.Name <> '') and (not ANames.HasName(D.Name)) then
+            ANames.AddName(D.Name);
+        end;
+    nkFunction:
+      if TJSFunctionNode(ANode).IsDeclaration and
+        (TJSFunctionNode(ANode).Name <> '') and
+        (not ANames.HasName(TJSFunctionNode(ANode).Name)) then
+        ANames.AddName(TJSFunctionNode(ANode).Name);
+    nkBlock:
+      for I := 0 to TJSBlockStatement(ANode).Body.Count - 1 do
+        CollectEvalVarNames(TJSBlockStatement(ANode).Body.NodeAt(I), ANames);
+    nkIf:
+      begin
+        CollectEvalVarNames(TJSIfStatement(ANode).Consequent, ANames);
+        CollectEvalVarNames(TJSIfStatement(ANode).Alternate, ANames);
+      end;
+    nkDoWhile:
+      CollectEvalVarNames(TJSDoWhileStatement(ANode).Body, ANames);
+    nkWhile:
+      CollectEvalVarNames(TJSWhileStatement(ANode).Body, ANames);
+    nkFor:
+      begin
+        N := TJSForStatement(ANode).Init;
+        if (N <> nil) and (N.Kind = nkVarStatement) then
+          CollectEvalVarNames(N, ANames);
+        CollectEvalVarNames(TJSForStatement(ANode).Body, ANames);
+      end;
+    nkForIn:
+      begin
+        N := TJSForInStatement(ANode).Left;
+        if (N <> nil) and (N.Kind = nkVarStatement) then
+          CollectEvalVarNames(N, ANames);
+        CollectEvalVarNames(TJSForInStatement(ANode).Body, ANames);
+      end;
+    nkWith:
+      CollectEvalVarNames(TJSWithStatement(ANode).Body, ANames);
+    nkSwitch:
+      for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+        CollectEvalVarNames(TJSSwitchStatement(ANode).Cases.NodeAt(I), ANames);
+    nkSwitchCase:
+      for I := 0 to TJSSwitchCase(ANode).Statements.Count - 1 do
+        CollectEvalVarNames(TJSSwitchCase(ANode).Statements.NodeAt(I), ANames);
+    nkTry:
+      begin
+        CollectEvalVarNames(TJSTryStatement(ANode).Block, ANames);
+        CollectEvalVarNames(TJSTryStatement(ANode).CatchBlock, ANames);
+        CollectEvalVarNames(TJSTryStatement(ANode).FinallyBlock, ANames);
+      end;
+    nkLabeled:
+      CollectEvalVarNames(TJSLabeledStatement(ANode).Body, ANames);
+    nkExportNamed, nkExportDefault:
+      CollectEvalVarNames(TJSExportDeclaration(ANode).Declaration, ANames);
+  end;
+end;
+
 // Компилирует и исполняет код в заданном окружении и с заданным this
 // (direct eval/Function/debug eval). Верхнеуровневый прототип освобождается
 // после RunFrame; замыкания держат вложенные прототипы сами.
@@ -1752,17 +2119,24 @@ end;
 // EN: Top-level prototype is released after RunFrame; closures keep nested prototypes themselves.
 function TJSVM.EvalInEnvEx(const ASource: UnicodeString; AEnv: TJSEnv;
   const ASourceName: UnicodeString; const AThis: TJSValue;
-  AStrict: Boolean; APrivateProto: TJSFunctionProto): TJSValue;
+  AStrict: Boolean; APrivateProto: TJSFunctionProto;
+  AVarEnv: TJSEnv; ALexicalFunction: TJSFunction;
+  ALexicalThisBox: TJSThisBox; const ALexicalNewTarget: TJSValue;
+  AAllowSuperProperty: Boolean; AAllowSuperCall: Boolean): TJSValue;
 var
   Parser: TJSParser;
   ProgramNode: TJSProgram;
   Compiler: TJSCompiler;
   Proto: TJSFunctionProto;
-  EvalEnv: TJSEnv;
+  EvalEnv, VarEnv, ThisEnv: TJSEnv;
+  VarNames: TJSStringList;
+  I: Integer;
+  StrictEval: Boolean;
 begin
   if FDebugger <> nil then
     FDebugger.RegisterSource(ASourceName, ASource);
-  Parser := TJSParser.Create(ASource, ASourceName, AStrict);
+  Parser := TJSParser.Create(ASource, ASourceName, AStrict, False,
+    AAllowSuperProperty, AAllowSuperCall);
   ProgramNode := nil;
   try
     try
@@ -1772,7 +2146,7 @@ begin
         if APrivateProto <> nil then
           Compiler.ImportPrivateMappings(APrivateProto.PrivateSources,
             APrivateProto.PrivateTargets);
-        Proto := Compiler.CompileProgram(ProgramNode);
+        Proto := Compiler.CompileEvalProgram(ProgramNode);
       finally
         Compiler.Free;
       end;
@@ -1786,15 +2160,42 @@ begin
         raise EJSThrow.Create('SyntaxError: ' + E.Message,
           ErrorValueForMessage('SyntaxError: ' + E.Message), E.Line, E.Column);
     end;
-    if ProgramNode.IsStrict then
-    begin
-      EvalEnv := TJSEnv.CreateDeclarative(FHeap, AEnv);
-      FHeap.RegisterEnv(EvalEnv);
-    end
+    StrictEval := ProgramNode.IsStrict;
+    // LexicalEnvironment eval-кода всегда новый declarative env; var
+    // bindings (non-strict) уходят в VariableEnvironment вызывающего.
+    // EN: eval LexicalEnvironment is always a fresh declarative env; var
+    // bindings (non-strict) go to the caller's VariableEnvironment.
+    EvalEnv := TJSEnv.CreateDeclarative(FHeap, AEnv);
+    FHeap.RegisterEnv(EvalEnv);
+    if StrictEval then
+      VarEnv := EvalEnv
+    else if AVarEnv <> nil then
+      VarEnv := AVarEnv
     else
-      EvalEnv := AEnv;
+      VarEnv := AEnv;
+    if not StrictEval then
+    begin
+      VarNames := TJSStringList.Create;
+      try
+        CollectEvalVarNames(ProgramNode, VarNames);
+        ThisEnv := EvalEnv;
+        while (ThisEnv <> nil) and (ThisEnv <> VarEnv) do
+        begin
+          if ThisEnv.Kind = jekDeclarative then
+            for I := 0 to VarNames.Count - 1 do
+              if ThisEnv.HasOwnBinding(VarNames.NameAt(I)) then
+                ThrowError('SyntaxError: Identifier ''' +
+                  AnsiString(VarNames.NameAt(I)) +
+                  ''' has already been declared', 0, 0);
+          ThisEnv := ThisEnv.Outer;
+        end;
+      finally
+        VarNames.Free;
+      end;
+    end;
     try
-      Result := RunFrame(Proto, EvalEnv, AThis);
+      Result := RunFrame(Proto, EvalEnv, AThis, ALexicalFunction,
+        ALexicalNewTarget, nil, VarEnv, ALexicalThisBox);
     finally
       Proto.Release;
     end;
@@ -2160,7 +2561,8 @@ end;
 
 function TJSVM.EvalInCurrentEnv(const ASource: UnicodeString): TJSValue;
 begin
-  Result := EvalInEnv(ASource, FCurrentEnv, '<eval>');
+  Result := EvalInEnvEx(ASource, FCurrentEnv, '<eval>', FHeap.Global,
+    False, nil, FCurrentVarEnv);
 end;
 
 // Indirect eval/alias/eval.call исполняется в глобальном окружении.
@@ -2175,8 +2577,10 @@ end;
 function TJSVM.DirectEval(AArgs: TJSValueList): TJSValue;
 var
   F: TJSFrame;
-  StrictCtx: Boolean;
-  ThisArg: TJSValue;
+  StrictCtx, AllowSuperProp, AllowSuperCall: Boolean;
+  ThisArg, NewTarget: TJSValue;
+  LexFn, LexSuper: TJSFunction;
+  LexBox: TJSThisBox;
 begin
   if (AArgs = nil) or (AArgs.Count = 0) then
     Exit(FHeap.Undefined);
@@ -2184,12 +2588,44 @@ begin
     Exit(AArgs.ValueAt(0));
   F := FFrames.LastFrame;
   StrictCtx := (F <> nil) and (F.Proto <> nil) and F.Proto.IsStrict;
+  AllowSuperProp := False;
+  AllowSuperCall := False;
+  LexFn := nil;
+  LexBox := nil;
+  NewTarget := nil;
   if F <> nil then
-    ThisArg := F.ThisValue
+  begin
+    ThisArg := F.ThisValue;
+    LexFn := F.FunctionValue;
+    LexBox := F.ThisBox;
+    NewTarget := F.NewTarget;
+    if LexFn <> nil then
+    begin
+      // Lexical super context наследуется от ближайшей функции/стрелки:
+      // HomeObject разрешает super.x, а derived constructor (или стрелка в
+      // нём) разрешает super().
+      // EN: Lexical super context is inherited from the nearest function or
+      // arrow: HomeObject enables super.x, and a derived constructor (or an
+      // arrow inside it) enables super().
+      AllowSuperProp := LexFn.HomeObject <> nil;
+      if LexFn.SuperFunc <> nil then
+        LexSuper := LexFn.SuperFunc
+      else if LexFn.IsClassConstructor then
+        LexSuper := LexFn
+      else
+        LexSuper := nil;
+      if (LexSuper <> nil) and LexSuper.IsDerivedConstructor then
+        AllowSuperCall := True;
+    end;
+  end
   else
     ThisArg := FHeap.Global;
   Result := EvalInEnvEx(AArgs.ValueAt(0).StringValue, FCurrentEnv, '<eval>',
-    ThisArg, StrictCtx);
+    ThisArg, StrictCtx, nil, FCurrentVarEnv, LexFn, LexBox, NewTarget,
+    AllowSuperProp, AllowSuperCall);
+  if (F <> nil) and (F.ThisBox <> nil) and
+    (not F.ThisBox.Uninitialized) then
+    F.ThisValue := F.ThisBox.Value;
 end;
 
 function TJSVM.CreateFunctionFromSource(const AParams,
@@ -2220,6 +2656,63 @@ end;
 function TJSVM.Peek(AIndex: Integer): TJSValue; inline;
 begin
   Result := FStack.ValueAt(FStack.Length - 1 - AIndex);
+end;
+
+// Per-VM пул списков аргументов, чтобы вызовы функций не создавали
+// TJSValueList на каждом opcode. Списки всегда очищаются при возврате в пул.
+// EN: Per-VM argument-list pool so calls do not allocate a TJSValueList on
+// every call opcode. Lists are always cleared on release.
+function TJSVM.AcquireArgsList: TJSValueList; inline;
+begin
+  if (FArgsPool <> nil) and (FArgsPool.Count > 0) then
+  begin
+    Result := TJSValueList(FArgsPool[FArgsPool.Count - 1]);
+    FArgsPool.Delete(FArgsPool.Count - 1);
+    Result.Clear;
+  end
+  else
+    Result := TJSValueList.Create;
+end;
+
+procedure TJSVM.ReleaseArgsList(AList: TJSValueList); inline;
+begin
+  if AList = nil then
+    Exit;
+  AList.Clear;
+  if (FArgsPool <> nil) and (FArgsPool.Count < 64) then
+    FArgsPool.Add(Pointer(AList))
+  else
+    AList.Free;
+end;
+
+// Per-VM пул TJSFrame для обычных вызовов: переиспользует кадр через Reset.
+// EN: Per-VM TJSFrame pool for ordinary calls; reuses a frame via Reset.
+function TJSVM.AcquireFrame(AProto: TJSFunctionProto; AFunction: TJSFunction;
+  AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
+  AArgs: TJSValueList): TJSFrame;
+begin
+  if (FFreeFrames <> nil) and (FFreeFrames.Count > 0) then
+  begin
+    Result := TJSFrame(FFreeFrames[FFreeFrames.Count - 1]);
+    FFreeFrames.Delete(FFreeFrames.Count - 1);
+    Result.Reset(AProto, AFunction, AEnv, AThis, ANewTarget, ABase, AArgs);
+  end
+  else
+    Result := TJSFrame.Create(AProto, AFunction, AEnv, AThis, ANewTarget,
+      ABase, AArgs);
+end;
+
+procedure TJSVM.ReleaseFrame(AFrame: TJSFrame); inline;
+begin
+  if AFrame = nil then
+    Exit;
+  if (FFreeFrames <> nil) and (FFreeFrames.Count < 64) then
+  begin
+    AFrame.Reset(nil, nil, nil, FHeap.Undefined, nil, 0, nil);
+    FFreeFrames.Add(Pointer(AFrame));
+  end
+  else
+    AFrame.Free;
 end;
 
 function TJSVM.ErrorValueForMessage(const AMessage: AnsiString): TJSValue;
@@ -2262,7 +2755,25 @@ end;
 
 procedure TJSVM.ThrowError(const AMessage: AnsiString;
   ALine, AColumn: Integer);
+var
+  F: TJSFrame;
+  L, C: Integer;
 begin
+  // В активном кадре позиция ошибки всегда соответствует текущей инструкции;
+  // это позволяет не вычислять Line/Col на каждой инструкции горячего цикла.
+  // EN: In an active frame the error location is the current instruction; this
+  // avoids computing Line/Col on every hot-loop instruction.
+  if FFrames.Count > 0 then
+  begin
+    F := FFrames.LastFrame;
+    if (F <> nil) and (F.Proto <> nil) and
+      (F.Proto.Chunk <> nil) and
+      F.Proto.Chunk.LineForPC(F.PC, L, C) then
+    begin
+      ALine := L;
+      AColumn := C;
+    end;
+  end;
   DebugExceptionStop(nil, ALine, AColumn);
   raise EJSThrow.Create(AMessage, nil, ALine, AColumn);
 end;
@@ -2620,6 +3131,161 @@ begin
     Result := TJSObject(R).Get('value');
 end;
 
+// GetIterator для деструктуризации: читает @@iterator и next один раз,
+// создавая внутренний iterator record.
+// EN: Destructuring GetIterator: reads @@iterator and next once, creating an
+// internal iterator record.
+function TJSVM.DestructGetIterator(const AValue: TJSValue): TJSValue;
+var
+  M, Iter, NextMethod: TJSValue;
+  Args: TJSValueList;
+  Rec: TJSDestructIteratorRecord;
+begin
+  if (AValue = nil) or AValue.IsUndefined or AValue.IsNull then
+    ThrowError('TypeError: cannot iterate null/undefined', 0, 0);
+  M := GetPropertyValue(AValue, FHeap.SymbolIterator.StringValue);
+  if not (M is TJSFunction) then
+    ThrowError('TypeError: value is not iterable', 0, 0);
+  Args := TJSValueList.Create;
+  try
+    Iter := CallFunction(TJSFunction(M), AValue, Args, False);
+  finally
+    Args.Free;
+  end;
+  if not Iter.IsObject then
+    ThrowError('TypeError: iterator is not object', 0, 0);
+  NextMethod := TJSObject(Iter).Get('next');
+  Rec := TJSDestructIteratorRecord.Create(FHeap, Iter, NextMethod);
+  FHeap.Register(Rec);
+  Result := Rec;
+end;
+
+// Один шаг iterator record. При abrupt-завершении next/done/value
+// запись помечается [[Done]], чтобы внешний close не вызывался повторно.
+// EN: One step of an iterator record. An abrupt next/done/value completion
+// marks [[Done]] so the outer close is skipped.
+procedure TJSVM.DestructStep(ARecValue: TJSValue; ANeedValue: Boolean;
+  out ADone: Boolean; out AValue: TJSValue);
+var
+  Rec: TJSDestructIteratorRecord;
+  R: TJSValue;
+  Args: TJSValueList;
+begin
+  ADone := True;
+  AValue := FHeap.Undefined;
+  if not (ARecValue is TJSDestructIteratorRecord) then
+    ThrowError('internal: invalid destructuring iterator record', 0, 0);
+  Rec := TJSDestructIteratorRecord(ARecValue);
+  if Rec.Done then
+    Exit;
+  if not (Rec.NextMethod is TJSFunction) then
+  begin
+    Rec.Done := True;
+    ThrowError('TypeError: iterator.next is not a function', 0, 0);
+  end;
+  Args := TJSValueList.Create;
+  try
+    try
+      R := CallFunction(TJSFunction(Rec.NextMethod), Rec.Iter, Args, False);
+    except
+      on EJSThrow do
+      begin
+        Rec.Done := True;
+        raise;
+      end;
+    end;
+  finally
+    Args.Free;
+  end;
+  if not R.IsObject then
+  begin
+    Rec.Done := True;
+    ThrowError('TypeError: iterator result is not object', 0, 0);
+  end;
+  try
+    ADone := TJSObject(R).Get('done').ToBoolean;
+  except
+    on EJSThrow do
+    begin
+      Rec.Done := True;
+      raise;
+    end;
+  end;
+  if ADone then
+  begin
+    Rec.Done := True;
+    Exit;
+  end;
+  if ANeedValue then
+  begin
+    try
+      AValue := TJSObject(R).Get('value');
+    except
+      on EJSThrow do
+      begin
+        Rec.Done := True;
+        raise;
+      end;
+    end;
+  end;
+end;
+
+// Собирает оставшиеся значения iterator-а в массив для rest-элемента.
+// EN: Collects remaining iterator values into an array for a rest element.
+function TJSVM.DestructRestValue(ARecValue: TJSValue): TJSValue;
+var
+  Rest: TJSArray;
+  V: TJSValue;
+  Done: Boolean;
+begin
+  Rest := FHeap.NewArray(FHeap.ArrayPrototype);
+  while True do
+  begin
+    DestructStep(ARecValue, True, Done, V);
+    if Done then
+      Break;
+    Rest.Put(IntToStr(Rest.LengthValue), V, False);
+  end;
+  Result := Rest;
+end;
+
+// IteratorClose (7.4.11) для деструктуризации: на throw-завершении любые
+// ошибки получения/вызова return подавляются, на нормальном — пробрасываются.
+// EN: IteratorClose (7.4.11) for destructuring: on a throw completion any
+// return lookup/call errors are suppressed, on normal completion propagated.
+procedure TJSVM.DestructClose(ARecValue: TJSValue; ASuppress: Boolean);
+var
+  Rec: TJSDestructIteratorRecord;
+  M, R: TJSValue;
+  Args: TJSValueList;
+begin
+  if not (ARecValue is TJSDestructIteratorRecord) then
+    Exit;
+  Rec := TJSDestructIteratorRecord(ARecValue);
+  if Rec.Done then
+    Exit;
+  Rec.Done := True;
+  try
+    M := TJSObject(Rec.Iter).Get('return');
+    if M.IsUndefined or M.IsNull then
+      Exit;
+    if not (M is TJSFunction) then
+      ThrowError('TypeError: iterator.return is not a function', 0, 0);
+    Args := TJSValueList.Create;
+    try
+      R := CallFunction(TJSFunction(M), Rec.Iter, Args, False);
+    finally
+      Args.Free;
+    end;
+    if not R.IsObject then
+      ThrowError('TypeError: iterator.return did not return an object', 0, 0);
+  except
+    on EJSThrow do
+      if not ASuppress then
+        raise;
+  end;
+end;
+
 // Числовой ключ, являющийся каноническим array index 0..2^32-2.
 // EN: Numeric key that is a canonical array index 0..2^32-2.
 function TryArrayIndexNumber(const AValue: TJSValue; out AIndex: Int64): Boolean;
@@ -2684,6 +3350,58 @@ begin
   Result := FHeap.Undefined;
 end;
 
+// Чтение статического свойства с monomorphic/inherited IC по константе.
+// Используется opGetProp и superinstructions opGetThisProp/opGetSlotProp.
+// EN: Static property read with the monomorphic/inherited IC for a constant.
+// Used by opGetProp and the opGetThisProp/opGetSlotProp superinstructions.
+function TJSVM.GetCachedProperty(AProto: TJSFunctionProto;
+  AConstIndex: Integer; const AObj: TJSValue): TJSValue;
+var
+  C: TJSConstant;
+  Name: UnicodeString;
+  O: TJSObject;
+  Cache: TJSPropCacheEntry;
+  P: TJSProperty;
+begin
+  C := AProto.Chunk.Constants.ConstantAt(AConstIndex);
+  Name := C.Name;
+  if AObj.IsObject and
+    ((TJSObject(AObj).Flags and (jofIsArray or jofIsProxy or
+      jofIsIntegerIndexed or jofIsArguments)) = 0) then
+  begin
+    O := TJSObject(AObj);
+    Cache := AProto.Chunk.PropCacheAt(AConstIndex);
+    if (Cache.CachedObj = Pointer(O)) and
+      (Cache.CachedVersion = O.ShapeVersion) and
+      (Cache.CachedEpoch = O.ShapeEpoch) and
+      (Cache.CachedProp <> nil) then
+    begin
+      P := TJSProperty(Cache.CachedProp);
+      if P.Kind = jpkData then
+        Exit(P.Value);
+      Exit(O.GetById(C.NameId, Name));
+    end;
+    Result := O.GetById(C.NameId, Name);
+    P := O.FindDataPropertyById(C.NameId, Name);
+    if P <> nil then
+    begin
+      Cache.CachedObj := Pointer(O);
+      Cache.CachedVersion := O.ShapeVersion;
+      Cache.CachedEpoch := O.ShapeEpoch;
+      Cache.CachedProp := Pointer(P);
+      Cache.PropIndex := O.GetOwnPropertyIndexById(C.NameId, Name);
+    end
+    else
+    begin
+      Cache.CachedObj := nil;
+      Cache.CachedProp := nil;
+      Cache.PropIndex := -1;
+    end;
+    Exit;
+  end;
+  Result := GetPropertyValue(AObj, Name);
+end;
+
 procedure TJSVM.SetPropertyValue(const AObject: TJSValue;
   const AName: UnicodeString; const AValue: TJSValue; AThrow: Boolean);
 begin
@@ -2744,6 +3462,45 @@ begin
   else
     Args.DefineDataProperty('callee', AFunction, True, False, True);
   Result := Args;
+end;
+
+// SetFunctionName по значению ключа (Symbol/строка/число) с префиксом
+// get/set. Не перезаписывает уже изменённое собственное name (например,
+// static name method у анонимного класса).
+// EN: SetFunctionName from a key value with get/set prefix. Does not overwrite
+// an already changed own name (e.g. static name method of an anonymous class).
+procedure TJSVM.ApplyFunctionNameValue(const AValue: TJSValue;
+  const AKey: TJSValue; APrefix: Integer);
+var
+  Name: UnicodeString;
+  P: TJSProperty;
+begin
+  if not AValue.IsObject then
+    Exit;
+  if AKey.IsSymbol then
+  begin
+    if AKey.HasSymbolDescription then
+      Name := '[' + AKey.SymbolDescription + ']'
+    else
+      Name := '';
+  end
+  else
+  begin
+    if AKey.IsString then
+      Name := AKey.StringValue
+    else
+      Name := AKey.PropertyKey;
+  end;
+  if APrefix = 1 then
+    Name := 'get ' + Name
+  else if APrefix = 2 then
+    Name := 'set ' + Name;
+  P := TJSObject(AValue).GetOwnProperty('name');
+  if (P = nil) or ((P.Kind = jpkData) and (not P.Writable) and
+    (not P.Enumerable) and P.Configurable and P.Value.IsString and
+    (P.Value.StringValue = '')) then
+    TJSObject(AValue).DefineDataProperty('name', FHeap.NewString(Name),
+      False, False, True);
 end;
 
 // Выполняет скрытый initializer instance-полей класса на готовом this.
@@ -2824,18 +3581,29 @@ function TJSVM.CreateScriptFrame(AFunction: TJSFunction;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
+  CalleeEnv: TJSEnv;
   B: TJSBinding;
   I: Integer;
   ArgsObj: TJSArray;
   ThisValue: TJSValue;
+  ThisBox: TJSThisBox;
   HasArgumentsParam: Boolean;
 begin
   Proto := TJSFunctionProto(AFunction.Proto);
+  ThisBox := nil;
+  CalleeEnv := nil;
   if Proto.UseLocalSlots then
     Env := AFunction.Env
   else
   begin
-    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+    begin
+      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+      FHeap.RegisterEnv(CalleeEnv);
+      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
+    end
+    else
+      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
     FHeap.RegisterEnv(Env);
     HasArgumentsParam := False;
     for I := 0 to Proto.ParamNames.Count - 1 do
@@ -2859,7 +3627,13 @@ begin
     end;
   end;
   if AFunction.IsArrow then
-    ThisValue := AFunction.ArrowThis
+  begin
+    ThisBox := AFunction.ArrowThisBox;
+    if ThisBox <> nil then
+      ThisValue := ThisBox.Value
+    else
+      ThisValue := AFunction.ArrowThis;
+  end
   else
   begin
     ThisValue := AThis;
@@ -2881,6 +3655,9 @@ begin
   else
     Result := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil, ABase,
       AArgs);
+  Result.ThisBox := ThisBox;
+  if CalleeEnv <> nil then
+    Result.VarEnv := CalleeEnv;
 end;
 
 // Script-вызов получает собственный TJSFrame; native/bound вызовы выполняются
@@ -2896,26 +3673,28 @@ function TJSVM.CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
+  CalleeEnv: TJSEnv;
   B: TJSBinding;
   I: Integer;
   ArgsObj: TJSArray;
   ThisValue, EffectiveNewTarget: TJSValue;
   OldConstructing, HasArgumentsParam: Boolean;
   OldNewTarget: TJSValue;
+  ThisBox: TJSThisBox;
 begin
   if AFunction.IsClassConstructor and (not AConstructing) then
     ThrowError('TypeError: class constructor cannot be invoked without new',
       0, 0);
   if AFunction.IsDefaultDerived then
   begin
-    if (AFunction.HomeObject = nil) or
-      (not (AFunction.HomeObject.Prototype is TJSFunction)) then
+    if (not (AFunction.Prototype is TJSFunction)) or
+      (not TJSFunction(AFunction.Prototype).IsConstructor) then
       ThrowError('TypeError: invalid derived constructor', 0, 0);
     if ANewTarget <> nil then
       EffectiveNewTarget := ANewTarget
     else
       EffectiveNewTarget := AFunction;
-    Result := CallFunction(TJSFunction(AFunction.HomeObject.Prototype), AThis,
+    Result := CallFunction(TJSFunction(AFunction.Prototype), AThis,
       AArgs, True, EffectiveNewTarget);
     RunFieldInitializer(AFunction, AThis);
     if not Result.IsObject then
@@ -2953,13 +3732,21 @@ begin
     Exit(CreateGenerator(AFunction, AThis, AArgs));
   if Proto.IsAsync then
     Exit(CreateAsyncCall(AFunction, AThis, AArgs));
+  CalleeEnv := nil;
   if Proto.UseLocalSlots then
     // Locals/params уже лежат в TJSFrame.Slots; локальный env не нужен.
 // EN: Locals/params already live in TJSFrame.Slots; local env is not needed.
     Env := AFunction.Env
   else
   begin
-    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+    begin
+      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+      FHeap.RegisterEnv(CalleeEnv);
+      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
+    end
+    else
+      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
     FHeap.RegisterEnv(Env);
     HasArgumentsParam := False;
     for I := 0 to Proto.ParamNames.Count - 1 do
@@ -2990,10 +3777,22 @@ begin
       B.Initialized := True;
     end;
   end;
+  ThisBox := nil;
   if AFunction.IsArrow then
-    ThisValue := AFunction.ArrowThis
+  begin
+    ThisBox := AFunction.ArrowThisBox;
+    if ThisBox <> nil then
+      ThisValue := ThisBox.Value
+    else
+      ThisValue := AFunction.ArrowThis;
+  end
   else
   begin
+    if AFunction.IsDerivedConstructor and AConstructing then
+    begin
+      ThisBox := TJSThisBox.Create(FHeap, AThis, True);
+      FHeap.Register(ThisBox);
+    end;
     ThisValue := AThis;
     if not AFunction.StrictMode then
     begin
@@ -3016,7 +3815,7 @@ begin
   else
     EffectiveNewTarget := nil;
   Result := RunFrame(Proto, Env, ThisValue, AFunction, EffectiveNewTarget,
-    AArgs);
+    AArgs, CalleeEnv, ThisBox);
 end;
 
 // new: создаёт объект с prototype функции и вызывает функцию как конструктор;
@@ -3651,7 +4450,7 @@ begin
   Inc(FDebugSuppress);
   try
     Result := EvalInEnvEx(ASource, F.Env, '<debug eval>', F.ThisValue, False,
-      F.Proto);
+      F.Proto, F.VarEnv);
   finally
     Dec(FDebugSuppress);
   end;
@@ -3668,6 +4467,8 @@ procedure TJSVM.SuspendFrame(AFrame: TJSFrame;
 var
   I: Integer;
 begin
+  if AFrame.SuspendedStack = nil then
+    AFrame.SuspendedStack := TJSValueList.Create;
   AFrame.SuspendedStack.Clear;
   for I := AFrame.Base to FStack.Length - 1 do
     AFrame.SuspendedStack.AddValue(FStack.ValueAt(I));
@@ -3688,11 +4489,15 @@ var
 begin
   NewBase := FStack.Length;
   Delta := NewBase - AFrame.Base;
-  for I := 0 to AFrame.TryDepths.Count - 1 do
-    AFrame.TryDepths.SetDepth(I, AFrame.TryDepths.DepthAt(I) + Delta);
-  for I := 0 to AFrame.SuspendedStack.Count - 1 do
-    FStack.PushValue(AFrame.SuspendedStack.ValueAt(I));
-  AFrame.SuspendedStack.Clear;
+  if AFrame.TryDepths <> nil then
+    for I := 0 to AFrame.TryDepths.Count - 1 do
+      AFrame.TryDepths.SetDepth(I, AFrame.TryDepths.DepthAt(I) + Delta);
+  if AFrame.SuspendedStack <> nil then
+  begin
+    for I := 0 to AFrame.SuspendedStack.Count - 1 do
+      FStack.PushValue(AFrame.SuspendedStack.ValueAt(I));
+    AFrame.SuspendedStack.Clear;
+  end;
   AFrame.Base := NewBase;
 end;
 
@@ -3722,6 +4527,8 @@ begin
     E := TJSEnv.CreateDeclarative(FHeap, AEnv);
     FHeap.RegisterEnv(E);
     B := E.CreateMutableBinding(C.FunctionProto.Name, False);
+    B.Mutable := False;
+    B.SloppySilent := True;
     B.Value := Fn;
     B.Initialized := True;
     Fn.Env := E;
@@ -3761,13 +4568,20 @@ begin
     Self.EnsureAsyncFunctionPrototype;
     Fn.Prototype := FAsyncFunctionPrototype;
   end;
-  if Fn.IsClassConstructor then
-    Fn.HomeObject := Fn
-  else if Fn.IsArrow and (AFrame <> nil) and (AFrame.FunctionValue <> nil) then
+  if Fn.IsArrow and (AFrame <> nil) and (AFrame.FunctionValue <> nil) then
+  begin
     Fn.HomeObject := AFrame.FunctionValue.HomeObject;
+    if AFrame.FunctionValue.SuperFunc <> nil then
+      Fn.SuperFunc := AFrame.FunctionValue.SuperFunc
+    else if AFrame.FunctionValue.IsClassConstructor then
+      Fn.SuperFunc := AFrame.FunctionValue;
+  end;
   if Fn.IsArrow then
   begin
-    Fn.ArrowThis := AThis;
+    if (AFrame <> nil) and (AFrame.ThisBox <> nil) then
+      Fn.ArrowThisBox := AFrame.ThisBox
+    else
+      Fn.ArrowThis := AThis;
     if AFrame <> nil then
       Fn.ArrowNewTarget := AFrame.NewTarget
     else
@@ -3815,7 +4629,7 @@ var
   Env: TJSEnv;
   Frame: TJSFrame;
   Iter: TJSForInIterator;
-  OldCurrentEnv: TJSEnv;
+  OldCurrentEnv, OldCurrentVarEnv: TJSEnv;
   OldFPU: TFPUExceptionMask;
   Rest: TJSArray;
   Keys: TJSArray;
@@ -3826,14 +4640,113 @@ var
   ThisVal: TJSValue;
   CodeMem: PByte;
   CodeSize: Integer;
+  ThisWasInitialized: Boolean;
   Suspended: Boolean;
   PendingThrow: TJSValue;
   PendingThrowActive: Boolean;
   DisposeState: TJSAsyncDisposeState;
   DisposeR: TJSFunction;
   PromiseVal: TJSValue;
+  KeyList: TJSStringList;
+  KeyName: UnicodeString;
+  KeyEntry: TJSStringEntry;
+  OwnProp: TJSProperty;
+  Excluded: Boolean;
+  Target: Integer;
+  Cache: TJSPropCacheEntry;
+  O: TJSObject;
+  PropIndex: Integer;
+  InitialFramesCount: Integer;
+  NewBase: Integer;
+  NewThis, NewNewTarget: TJSValue;
+  NewFrame: TJSFrame;
+  NewThisBox: TJSThisBox;
+
+  // Ленивое вычисление позиции текущей инструкции: в горячем цикле Line/Col
+  // обновляются только для debugger, бюджета и диагностических путей.
+  // EN: Lazy current-instruction location: Line/Col are updated in the hot
+  // loop only for debugger, budget, and diagnostic paths.
+  procedure ResolveCurrentLine(out L, C: Integer);
+  begin
+    if (AProto = nil) or (AProto.Chunk = nil) or
+      (not AProto.Chunk.LineForPC(PC, L, C)) then
+    begin
+      L := 0;
+      C := 0;
+    end;
+  end;
+
+  // Peephole-слияние числового сравнения со следующей opJumpIfFalse:
+  // вычисляет условие над Double без создания TJSValue-boolean.
+  // EN: Peephole fusion of a numeric comparison with a following
+  // opJumpIfFalse: computes the condition over Double without a boolean value.
+  function TryFusedCompareJump(AOp: TJSOPCode; ALeft, ARight: TJSValue;
+    out ANewPC: Integer): Boolean;
+  var
+    N1, N2: Double;
+    Condition: Boolean;
+    JumpTarget: Integer;
+  begin
+    Result := False;
+    ANewPC := 0;
+    if (ALeft = nil) or (ARight = nil) or
+      (ALeft.Kind <> jvkNumber) or (ARight.Kind <> jvkNumber) then
+      Exit;
+    N1 := ALeft.NumberValue;
+    N2 := ARight.NumberValue;
+    if IsNaN(N1) or IsNaN(N2) then
+      Exit;
+    if (FDebugger <> nil) and FDebugger.Enabled then
+      Exit;
+    if (CodeMem = nil) or (NextPC + 4 >= CodeSize) then
+      Exit;
+    if TJSOPCode(CodeMem[NextPC]) <> opJumpIfFalse then
+      Exit;
+    case AOp of
+      opStrictEq: Condition := N1 = N2;
+      opStrictNe: Condition := N1 <> N2;
+      opLt: Condition := N1 < N2;
+      opGt: Condition := N1 > N2;
+      opLe: Condition := N1 <= N2;
+      opGe: Condition := N1 >= N2;
+    else
+      Exit;
+    end;
+    if not Condition then
+    begin
+      JumpTarget := PLongInt(PtrUInt(CodeMem) +
+        PtrUInt(NextPC + 1))^;
+      if JumpTarget <= PC then
+        MaybeCollect;
+      ANewPC := JumpTarget;
+    end
+    else
+      ANewPC := NextPC + JSOpSize;
+    Result := True;
+  end;
+  // Загружает локальные переменные цикла из кадра (для trampoline-переходов).
+  // EN: Loads the loop locals from a frame (for trampoline transitions).
+  procedure LoadFrameState(AF: TJSFrame);
+  begin
+    Frame := AF;
+    AProto := Frame.Proto;
+    AEnv := Frame.Env;
+    Env := AEnv;
+    AFunction := Frame.FunctionValue;
+    ANewTarget := Frame.NewTarget;
+    ThisVal := Frame.ThisValue;
+    if Frame.ThisBox <> nil then
+      ThisVal := Frame.ThisBox.Value;
+    CodeMem := PByte(AProto.Chunk.Code.Memory);
+    CodeSize := AProto.Chunk.Code.Size;
+    Base := Frame.Base;
+    FCurrentEnv := Env;
+    FCurrentVarEnv := Frame.VarEnv;
+  end;
+
 begin
   Frame := AFrame;
+  InitialFramesCount := FFrames.Count;
   AProto := Frame.Proto;
   AEnv := Frame.Env;
   AThis := Frame.ThisValue;
@@ -3842,8 +4755,15 @@ begin
   Result := FHeap.Undefined;
   Env := AEnv;
   OldCurrentEnv := FCurrentEnv;
+  OldCurrentVarEnv := FCurrentVarEnv;
   FCurrentEnv := Env;
+  if Frame.VarEnv <> nil then
+    FCurrentVarEnv := Frame.VarEnv
+  else
+    FCurrentVarEnv := Env;
   ThisVal := AThis;
+  if Frame.ThisBox <> nil then
+    ThisVal := Frame.ThisBox.Value;
   // Возобновление: вернуть операндный стек генератора и скорректировать
   // абсолютные глубины try под новую позицию FStack.
   // EN: Resume: restore the generator operand stack and shift absolute try
@@ -3952,6 +4872,7 @@ begin
       while True do
       begin
         InOpcode := False;
+        Frame.PC := PC;
         if (CodeMem = nil) or (PC < 0) or (PC >= CodeSize) then
           Op := opNop
         else
@@ -3972,17 +4893,22 @@ begin
         FProfileDepth := FFrames.Count;
         Inc(FProfileTotal);
         {$ENDIF}
-        if (PC < Frame.LineCacheStart) or (PC > Frame.LineCacheEnd) then
+        if FProfileEnabled then
         begin
-          AProto.Chunk.LineRangeForPC(PC, Line, Col,
-            Frame.LineCacheStart, Frame.LineCacheEnd);
-          Frame.LineCacheLine := Line;
-          Frame.LineCacheCol := Col;
-        end
-        else
-        begin
-          Line := Frame.LineCacheLine;
-          Col := Frame.LineCacheCol;
+          Inc(FProfileOpCount[Ord(Op)]);
+          Inc(FProfileTotalCount);
+          if (FProfileSampleInterval > 0) and (FOnProfileSample <> nil) then
+          begin
+            Inc(FProfileSampleCounter);
+            if FProfileSampleCounter >= FProfileSampleInterval then
+            begin
+              FProfileSampleCounter := 0;
+              ResolveCurrentLine(Line, Col);
+              Inc(FProfileSamples);
+              FOnProfileSample(AProto.SourceName, Line, Col, AProto.Name,
+                Op, FFrames.Count);
+            end;
+          end;
         end;
         // Inline-проверка вместо вызова DebugActive на каждой инструкции:
         // при выключенном отладчике достаточно проверить nil/Enabled/Suppress.
@@ -3990,13 +4916,20 @@ begin
         // EN: enough to check nil/Enabled/Suppress.
         if (FDebugger <> nil) and FDebugger.Enabled and
           (FDebugSuppress = 0) and (not FDebugger.Paused) then
+        begin
+          ResolveCurrentLine(Line, Col);
           DebugCheckInstruction(AProto, Frame, PC, Line, Col);
+        end;
         if FBudgetActive or (FCancelRequested <> 0) then
+        begin
+          ResolveCurrentLine(Line, Col);
           CheckExecutionBudget(Line, Col);
+        end;
         InOpcode := True;
         if PendingThrowActive then
         begin
           PendingThrowActive := False;
+          ResolveCurrentLine(Line, Col);
           DebugExceptionStop(PendingThrow, Line, Col);
           FExceptionActive := True;
           raise EJSThrow.Create('uncaught exception', PendingThrow, Line, Col);
@@ -4013,10 +4946,18 @@ begin
         opLoadFalse:
           Push(FHeap.FalseValue);
         opLoadThis:
-          Push(ThisVal);
+          begin
+            if (Frame.ThisBox <> nil) and Frame.ThisBox.Uninitialized then
+              ThrowError('ReferenceError: this is not initialized', Line, Col);
+            if Frame.ThisBox <> nil then
+              Push(Frame.ThisBox.Value)
+            else
+              Push(ThisVal);
+          end;
         opLoadArgument:
           begin
-            if (A >= 0) and (A < Frame.Arguments.Count) then
+            if (Frame.Arguments <> nil) and (A >= 0) and
+              (A < Frame.Arguments.Count) then
               Push(Frame.Arguments.ValueAt(A))
             else
               Push(FHeap.Undefined);
@@ -4024,9 +4965,10 @@ begin
         opLoadRest:
           begin
             Rest := FHeap.NewArray(FHeap.ArrayPrototype);
-            for J := A to Frame.Arguments.Count - 1 do
-              Rest.Put(IntToStr(Rest.LengthValue),
-                Frame.Arguments.ValueAt(J), False);
+            if Frame.Arguments <> nil then
+              for J := A to Frame.Arguments.Count - 1 do
+                Rest.Put(IntToStr(Rest.LengthValue),
+                  Frame.Arguments.ValueAt(J), False);
             Push(Rest);
           end;
         opLoadSuperProp:
@@ -4160,7 +5102,10 @@ begin
             V2 := Frame.Slots.ValueAt(A);
             if V2 = nil then
               V2 := FHeap.Undefined;
-            Push(AddValues(V, V2));
+            if (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
+              Push(FHeap.NewNumber(V2.NumberValue + V.NumberValue))
+            else
+              Push(AddValues(V, V2));
           end;
         opAddSlot2:
           begin
@@ -4170,7 +5115,10 @@ begin
             V2 := Frame.Slots.ValueAt((Cardinal(A) shr 16) and $FFFF);
             if V2 = nil then
               V2 := FHeap.Undefined;
-            Push(AddValues(V, V2));
+            if (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
+              Push(FHeap.NewNumber(V.NumberValue + V2.NumberValue))
+            else
+              Push(AddValues(V, V2));
           end;
         opResolveRefName:
           begin
@@ -4249,13 +5197,62 @@ begin
               end;
             end;
           end;
+        opDeclareBodyVar:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            B := Env.CreateMutableBindingId(C.NameId, False);
+            if not B.Initialized then
+            begin
+              if (Env.Outer <> nil) and Env.Outer.HasOwnBindingId(C.NameId) then
+                B.Value := Env.Outer.GetBindingValueId(C.NameId, False)
+              else
+                B.Value := FHeap.Undefined;
+              B.Initialized := True;
+            end;
+          end;
+        opDeclareEvalVar:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            E := Frame.VarEnv;
+            if E = nil then
+              E := Env;
+            if E.Kind = jekGlobal then
+            begin
+              if not E.BindingObject.HasProperty(C.Name) then
+                E.BindingObject.DefineDataProperty(C.Name, FHeap.Undefined,
+                  True, True, True);
+            end
+            else
+            begin
+              B := E.CreateMutableBindingId(C.NameId, False);
+              if not B.Initialized then
+              begin
+                B.Value := FHeap.Undefined;
+                B.Initialized := True;
+              end;
+            end;
+          end;
         opPushLexScope:
           begin
+            if Frame.EnvStack = nil then
+              Frame.EnvStack := TJSEnvList.Create;
             Frame.EnvStack.AddEnv(Env);
             Env := TJSEnv.CreateDeclarative(FHeap, Env);
             FHeap.RegisterEnv(Env);
             Frame.Env := Env;
             FCurrentEnv := Env;
+          end;
+        opPushVarEnv:
+          begin
+            if Frame.EnvStack = nil then
+              Frame.EnvStack := TJSEnvList.Create;
+            Frame.EnvStack.AddEnv(Env);
+            Env := TJSEnv.CreateDeclarative(FHeap, Env);
+            FHeap.RegisterEnv(Env);
+            Frame.Env := Env;
+            Frame.VarEnv := Env;
+            FCurrentEnv := Env;
+            FCurrentVarEnv := Env;
           end;
         opRenewLexScope:
           begin
@@ -4269,11 +5266,12 @@ begin
               B2 := E.CreateMutableBindingId(B.NameId, B.Deletable);
               B2.Value := B.Value;
               B2.Mutable := B.Mutable;
+              B2.SloppySilent := B.SloppySilent;
               B2.Initialized := B.Initialized;
               B2.AliasBinding := B.AliasBinding;
               B2.AliasEnv := B.AliasEnv;
             end;
-            if Frame.EnvStack.Count = 0 then
+            if (Frame.EnvStack = nil) or (Frame.EnvStack.Count = 0) then
               ThrowError('internal: renew scope underflow', Line, Col);
             Frame.EnvStack.SetEnvAt(Frame.EnvStack.Count - 1, E);
             Frame.Env := E;
@@ -4473,27 +5471,114 @@ begin
             if not (V is TJSArray) then
               ThrowError('internal: object rest keys', Line, Col);
             Keys := TJSArray(V);
-            if not Src.IsObject then
+            if (Src = nil) or Src.IsUndefined or Src.IsNull then
               ThrowError('TypeError: cannot destructure null or undefined',
                 Line, Col);
-            SourceObj := TJSObject(Src);
             Obj := FHeap.NewObject(FHeap.ObjectPrototype);
-            // Keys — массив уже использованных имён, а не свойств-индексов.
-// EN: Keys is array of already used names, not property indices.
-            for I := 0 to SourceObj.Properties.Count - 1 do
+            if Src.IsString then
             begin
-              P := SourceObj.Properties.PropAt(I);
-              Found := False;
-              for J := 0 to Integer(Keys.LengthValue) - 1 do
-                if Keys.Get(IntToStr(J)).ToString = P.Name then
+              // ToObject для строки: собственные enumerable-индексы.
+              for I := 0 to Length(Src.StringValue) - 1 do
+              begin
+                KeyName := UnicodeString(IntToStr(I));
+                Excluded := False;
+                for J := 0 to Integer(Keys.LengthValue) - 1 do
+                  if Keys.Get(IntToStr(J)).ToString = KeyName then
+                  begin
+                    Excluded := True;
+                    Break;
+                  end;
+                if not Excluded then
+                  TJSObject(Obj).DefineDataProperty(KeyName,
+                    FHeap.NewString(Copy(Src.StringValue, I + 1, 1)),
+                    True, True, True);
+              end;
+            end
+            else if Src.IsObject then
+            begin
+              SourceObj := TJSObject(Src);
+              KeyList := TJSStringList.Create;
+              try
+                SourceObj.CollectOwnKeys(KeyList);
+                for I := 0 to KeyList.Count - 1 do
                 begin
-                  Found := True;
-                  Break;
+                  KeyName := KeyList.NameAt(I);
+                  Excluded := False;
+                  for J := 0 to Integer(Keys.LengthValue) - 1 do
+                    if Keys.Get(IntToStr(J)).ToString = KeyName then
+                    begin
+                      Excluded := True;
+                      Break;
+                    end;
+                  if Excluded then
+                    Continue;
+                  OwnProp := SourceObj.GetOwnProperty(KeyName);
+                  if (OwnProp = nil) or (not OwnProp.Enumerable) then
+                    Continue;
+                  V2 := SourceObj.Get(KeyName);
+                  TJSObject(Obj).DefineDataProperty(KeyName, V2, True, True,
+                    True);
                 end;
-              if P.Enumerable and (not Found) then
-                TJSObject(Obj).Put(P.Name, SourceObj.Get(P.Name), False);
+              finally
+                for I := 0 to KeyList.Count - 1 do
+                begin
+                  KeyEntry := TJSStringEntry(KeyList[I]);
+                  KeyEntry.Free;
+                end;
+                KeyList.Free;
+              end;
             end;
+            // Number/Boolean/BigInt/Symbol примитивы не имеют собственных
+            // enumerable-свойств: результат — пустой объект.
             Push(Obj);
+          end;
+        opDestructGetIterator:
+          begin
+            V := Pop;
+            Push(DestructGetIterator(V));
+          end;
+        opDestructStep:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            V := Env.GetBindingValueId(C.NameId, False);
+            DestructStep(V, True, Found, V2);
+            Push(V2);
+          end;
+        opDestructSkipStep:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            V := Env.GetBindingValueId(C.NameId, False);
+            DestructStep(V, False, Found, V2);
+          end;
+        opDestructRest:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            V := Env.GetBindingValueId(C.NameId, False);
+            Push(DestructRestValue(V));
+          end;
+        opDestructCloseNormal:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            V := Env.GetBindingValueId(C.NameId, False);
+            DestructClose(V, False);
+          end;
+        opDestructCloseAbrupt:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            V := Env.GetBindingValueId(C.NameId, False);
+            DestructClose(V, True);
+          end;
+        opDestructToPropertyKey:
+          begin
+            V := Pop;
+            Push(FHeap.NewString(V.PropertyKey));
+          end;
+        opRequireCoercible:
+          begin
+            V := Pop;
+            if (V = nil) or V.IsUndefined or V.IsNull then
+              ThrowError('TypeError: cannot destructure null or undefined',
+                Line, Col);
           end;
         opNewClosure:
           begin
@@ -4504,13 +5589,23 @@ begin
           begin
             V := Pop;
             Obj := Pop;
-            if (not Obj.IsObject) or (not V.IsObject) then
+            if (not V.IsObject) or (not (Obj.IsObject or Obj.IsNull)) then
               ThrowError('TypeError: invalid class prototype', Line, Col);
-            TJSObject(V).Prototype := TJSObject(Obj);
-            V2 := TJSObject(Obj).Get('prototype');
-            if V2.IsObject then
-              TJSObject(TJSObject(V).Get('prototype')).Prototype :=
-                TJSObject(V2);
+            if Obj.IsNull then
+            begin
+              TJSObject(V).Prototype := FHeap.FunctionPrototype;
+              V2 := TJSObject(V).Get('prototype');
+              if V2.IsObject then
+                TJSObject(V2).Prototype := nil;
+            end
+            else
+            begin
+              TJSObject(V).Prototype := TJSObject(Obj);
+              V2 := TJSObject(Obj).Get('prototype');
+              if V2.IsObject then
+                TJSObject(TJSObject(V).Get('prototype')).Prototype :=
+                  TJSObject(V2);
+            end;
             Push(V);
           end;
         opSetClassFields:
@@ -4520,13 +5615,35 @@ begin
             if (not Obj.IsObject) or (not (V is TJSFunction)) then
               ThrowError('TypeError: invalid class field initializer', Line, Col);
             TJSFunction(Obj).FieldInitializer := TJSFunction(V);
+            V2 := TJSObject(Obj).Get('prototype');
+            if V2.IsObject then
+              TJSFunction(V).HomeObject := TJSObject(V2);
             Push(Obj);
+          end;
+        opSetClassHomeObject:
+          begin
+            if not (Peek(0) is TJSFunction) then
+              ThrowError('TypeError: invalid class constructor home', Line, Col);
+            V2 := TJSObject(Peek(0)).Get('prototype');
+            if V2.IsObject then
+              TJSFunction(Peek(0)).HomeObject := TJSObject(V2);
           end;
         opSetHomeObject:
           begin
             if (not Peek(1).IsObject) or (not (Peek(0) is TJSFunction)) then
               ThrowError('TypeError: invalid static block home', Line, Col);
             TJSFunction(Peek(0)).HomeObject := TJSObject(Peek(1));
+          end;
+        opSetFunctionNameConst:
+          begin
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            Self.ApplyFunctionNameValue(Peek(0), C.Value, 0);
+          end;
+        opSetFunctionNameUnder:
+          begin
+            V := Peek(0);
+            V2 := Peek(1);
+            Self.ApplyFunctionNameValue(V, V2, A);
           end;
         opFreezeObject:
           begin
@@ -4555,6 +5672,8 @@ begin
                 ThrowError('TypeError: with on null/undefined', Line, Col);
               Obj := FHeap.NewObject(FHeap.ObjectPrototype);
             end;
+            if Frame.EnvStack = nil then
+              Frame.EnvStack := TJSEnvList.Create;
             Frame.EnvStack.AddEnv(Env);
             Env := TJSEnv.CreateObjectEnv(FHeap, TJSObject(Obj), Env);
             FHeap.RegisterEnv(Env);
@@ -4563,8 +5682,13 @@ begin
           end;
         opPopScope:
           begin
-            if Frame.EnvStack.Count = 0 then
+            if (Frame.EnvStack = nil) or (Frame.EnvStack.Count = 0) then
               ThrowError('internal: scope stack underflow', Line, Col);
+            if (Frame.Env <> nil) and (Frame.Env = Frame.VarEnv) then
+            begin
+              Frame.VarEnv := Frame.Env.Outer;
+              FCurrentVarEnv := Frame.VarEnv;
+            end;
             Env := Frame.EnvStack.EnvAt(Frame.EnvStack.Count - 1);
             Frame.EnvStack.Delete(Frame.EnvStack.Count - 1);
             Frame.Env := Env;
@@ -4638,11 +5762,11 @@ begin
               V2 := TJSObject(V).Get('return');
               if V2 is TJSFunction then
               begin
-                Args := TJSValueList.Create;
+                Args := AcquireArgsList;
                 try
                   CallFunction(TJSFunction(V2), V, Args, False);
                 finally
-                  Args.Free;
+                  ReleaseArgsList(Args);
                 end;
               end;
             end;
@@ -4667,11 +5791,11 @@ begin
               end
               else if V2 is TJSFunction then
               begin
-                Args := TJSValueList.Create;
+                Args := AcquireArgsList;
                 try
                   V3 := CallFunction(TJSFunction(V2), V, Args, False);
                 finally
-                  Args.Free;
+                  ReleaseArgsList(Args);
                 end;
                 if not V3.IsObject then
                   ThrowError('TypeError: iterator.return did not return an object',
@@ -4692,6 +5816,8 @@ begin
             Obj := Pop;
             if not Obj.IsObject then
               ThrowError('TypeError: invalid object in accessor literal', Line, Col);
+            if V is TJSFunction then
+              TJSFunction(V).HomeObject := TJSObject(Obj);
             P := TJSObject(Obj).GetOwnProperty(Name);
             if (P <> nil) and (P.Kind = jpkAccessor) then
             begin
@@ -4765,15 +5891,56 @@ begin
           end;
         opGetProp:
           begin
-            Name := AProto.Chunk.Constants.ConstantAt(A).Name;
             Obj := Pop;
-            Push(GetPropertyValue(Obj, Name));
+            Push(GetCachedProperty(AProto, A, Obj));
+          end;
+        opGetThisProp:
+          begin
+            if (Frame.ThisBox <> nil) and Frame.ThisBox.Uninitialized then
+              ThrowError('ReferenceError: this is not initialized', Line, Col);
+            if Frame.ThisBox <> nil then
+              Obj := Frame.ThisBox.Value
+            else
+              Obj := ThisVal;
+            Push(GetCachedProperty(AProto, A, Obj));
+          end;
+        opGetSlotProp:
+          begin
+            if Frame.Slots = nil then
+              Obj := FHeap.Undefined
+            else
+              Obj := Frame.Slots.ValueAt(A and $FFFF);
+            if Obj = nil then
+              Obj := FHeap.Undefined;
+            Push(GetCachedProperty(AProto,
+              (Cardinal(A) shr 16) and $FFFF, Obj));
+          end;
+        opGetSlotPropDyn:
+          begin
+            KeyValue := Pop;
+            if Frame.Slots = nil then
+              Obj := FHeap.Undefined
+            else
+              Obj := Frame.Slots.ValueAt(A);
+            if Obj = nil then
+              Obj := FHeap.Undefined;
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
+              TryArrayIndexNumber(KeyValue, ArrIdx) then
+              Push(TJSArray(Obj).GetIndex(ArrIdx))
+            else
+            begin
+              Key := KeyValue.PropertyKey;
+              Push(GetPropertyValue(Obj, Key));
+            end;
           end;
         opGetPropDyn:
           begin
             KeyValue := Pop;
             Obj := Pop;
-            if (Obj is TJSArray) and TryArrayIndexNumber(KeyValue, ArrIdx) then
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
+              TryArrayIndexNumber(KeyValue, ArrIdx) then
               Push(TJSArray(Obj).GetIndex(ArrIdx))
             else
             begin
@@ -4834,11 +6001,60 @@ begin
           end;
         opPutProp:
           begin
-            Name := AProto.Chunk.Constants.ConstantAt(A).Name;
+            C := AProto.Chunk.Constants.ConstantAt(A);
+            Name := C.Name;
             V := Pop;
             Obj := Pop;
-            SetPropertyValue(Obj, Name, V, AProto.IsStrict);
-            Push(V);
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and (jofIsArray or jofIsProxy or
+                jofIsIntegerIndexed or jofIsArguments)) = 0) then
+            begin
+              O := TJSObject(Obj);
+              Cache := AProto.Chunk.PropCacheAt(A);
+              if (Cache.CachedObj = Pointer(O)) and
+                (Cache.CachedVersion = O.ShapeVersion) and
+                (Cache.CachedEpoch = O.ShapeEpoch) and
+                (Cache.PropIndex >= 0) then
+              begin
+                P := O.OwnPropertyAt(Cache.PropIndex);
+                if (P <> nil) and (P.Kind = jpkData) and P.Writable then
+                begin
+                  P.Value := V;
+                  Push(V);
+                end
+                else
+                begin
+                  O.PutById(C.NameId, Name, V, AProto.IsStrict);
+                  Push(V);
+                end;
+              end
+              else
+              begin
+                O.PutById(C.NameId, Name, V, AProto.IsStrict);
+                Push(V);
+                PropIndex := O.GetOwnPropertyIndexById(C.NameId, Name);
+                if PropIndex >= 0 then
+                begin
+                  P := O.OwnPropertyAt(PropIndex);
+                  if (P <> nil) and (P.Kind = jpkData) then
+                  begin
+                    Cache.CachedObj := Pointer(O);
+                    Cache.CachedVersion := O.ShapeVersion;
+                    Cache.CachedEpoch := O.ShapeEpoch;
+                    Cache.CachedProp := Pointer(P);
+                    Cache.PropIndex := PropIndex;
+                  end;
+                end;
+              end;
+            end
+            else
+            begin
+              if Obj.IsObject then
+                TJSObject(Obj).PutById(C.NameId, Name, V, AProto.IsStrict)
+              else
+                SetPropertyValue(Obj, Name, V, AProto.IsStrict);
+              Push(V);
+            end;
           end;
         opInitPropDyn:
           begin
@@ -4847,8 +6063,12 @@ begin
             Obj := Pop;
             if not Obj.IsObject then
               ThrowError('internal: property init on primitive', Line, Col);
+            if (V is TJSFunction) and TJSFunction(V).IsMethod then
+              TJSFunction(V).HomeObject := TJSObject(Obj);
             TJSObject(Obj).DefineDataProperty(Key, V, True, True, True);
-            if (Obj is TJSArray) and JSArrayIndex(Key, ArrIdx) and
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
+              JSArrayIndex(Key, ArrIdx) and
               (ArrIdx >= TJSArray(Obj).LengthValue) then
               TJSArray(Obj).SetLengthValue(FHeap.NewNumber(ArrIdx + 1));
             Push(V);
@@ -4858,7 +6078,9 @@ begin
             V := Pop;
             KeyValue := Pop;
             Obj := Pop;
-            if (Obj is TJSArray) and TryArrayIndexNumber(KeyValue, ArrIdx) then
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
+              TryArrayIndexNumber(KeyValue, ArrIdx) then
               TJSArray(Obj).PutIndex(ArrIdx, V, AProto.IsStrict)
             else
             begin
@@ -4901,60 +6123,75 @@ begin
           begin
             V := Pop;
             V2 := Pop;
-            Push(AddValues(V2, V));
+            if (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
+              Push(FHeap.NewNumber(V2.NumberValue + V.NumberValue))
+            else
+              Push(AddValues(V2, V));
           end;
         opSub, opMul, opDiv, opMod, opPow, opBitAnd, opBitOr, opBitXor,
         opShl, opShr:
           begin
             V := Pop;
             V2 := Pop;
-            V2 := ToNumeric(V2);
-            V := ToNumeric(V);
-            if V2.IsBigInt or V.IsBigInt then
+            if (Op in [opSub, opMul, opDiv]) and
+              (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
             begin
-              if not (V2.IsBigInt and V.IsBigInt) then
-                ThrowError('TypeError: cannot mix BigInt and other types',
-                  Line, Col);
               case Op of
-                opSub: Push(BigIntBinaryValue(V2, V, jbSub, Line, Col));
-                opMul: Push(BigIntBinaryValue(V2, V, jbMul, Line, Col));
-                opDiv: Push(BigIntBinaryValue(V2, V, jbDiv, Line, Col));
-                opMod: Push(BigIntBinaryValue(V2, V, jbMod, Line, Col));
-                opPow: Push(BigIntBinaryValue(V2, V, jbPow, Line, Col));
-                opBitAnd: Push(BigIntBinaryValue(V2, V, jbAnd, Line, Col));
-                opBitOr: Push(BigIntBinaryValue(V2, V, jbOr, Line, Col));
-                opBitXor: Push(BigIntBinaryValue(V2, V, jbXor, Line, Col));
-                opShl: Push(BigIntBinaryValue(V2, V, jbShl, Line, Col));
-                opShr: Push(BigIntBinaryValue(V2, V, jbShr, Line, Col));
+                opSub: Push(FHeap.NewNumber(V2.NumberValue - V.NumberValue));
+                opMul: Push(FHeap.NewNumber(V2.NumberValue * V.NumberValue));
+                opDiv: Push(FHeap.NewNumber(V2.NumberValue / V.NumberValue));
               end;
             end
             else
             begin
-              N1 := V2.NumberValue;
-              N2 := V.NumberValue;
-              case Op of
-                opSub: Push(FHeap.NewNumber(N1 - N2));
-                opMul: Push(FHeap.NewNumber(N1 * N2));
-                opDiv: Push(FHeap.NewNumber(N1 / N2));
-                opMod: Push(FHeap.NewNumber(ModuloValues(V2, V)));
-                // ES2016: ** эквивалентен Math.pow, включая NaN/±Infinity и
-                // знак нуля.
-                // EN: ES2016: ** is equivalent to Math.pow, including
-                // EN: NaN/±Infinity and signed zero.
-                opPow:
-                  Push(FHeap.NewNumber(JSPower(N1, N2)));
-                opBitAnd:
-                  Push(FHeap.NewNumber(ToInt32(N1) and ToInt32(N2)));
-                opBitOr:
-                  Push(FHeap.NewNumber(ToInt32(N1) or ToInt32(N2)));
-                opBitXor:
-                  Push(FHeap.NewNumber(ToInt32(N1) xor ToInt32(N2)));
-                opShl:
-                  Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(N1)) shl
-                    (ToUint32(N2) and 31))));
-                opShr:
-                  Push(FHeap.NewNumber(JSAShr(ToInt32(N1),
-                    Integer(ToUint32(N2) and 31))));
+              V2 := ToNumeric(V2);
+              V := ToNumeric(V);
+              if V2.IsBigInt or V.IsBigInt then
+              begin
+                if not (V2.IsBigInt and V.IsBigInt) then
+                  ThrowError('TypeError: cannot mix BigInt and other types',
+                    Line, Col);
+                case Op of
+                  opSub: Push(BigIntBinaryValue(V2, V, jbSub, Line, Col));
+                  opMul: Push(BigIntBinaryValue(V2, V, jbMul, Line, Col));
+                  opDiv: Push(BigIntBinaryValue(V2, V, jbDiv, Line, Col));
+                  opMod: Push(BigIntBinaryValue(V2, V, jbMod, Line, Col));
+                  opPow: Push(BigIntBinaryValue(V2, V, jbPow, Line, Col));
+                  opBitAnd: Push(BigIntBinaryValue(V2, V, jbAnd, Line, Col));
+                  opBitOr: Push(BigIntBinaryValue(V2, V, jbOr, Line, Col));
+                  opBitXor: Push(BigIntBinaryValue(V2, V, jbXor, Line, Col));
+                  opShl: Push(BigIntBinaryValue(V2, V, jbShl, Line, Col));
+                  opShr: Push(BigIntBinaryValue(V2, V, jbShr, Line, Col));
+                end;
+              end
+              else
+              begin
+                N1 := V2.NumberValue;
+                N2 := V.NumberValue;
+                case Op of
+                  opSub: Push(FHeap.NewNumber(N1 - N2));
+                  opMul: Push(FHeap.NewNumber(N1 * N2));
+                  opDiv: Push(FHeap.NewNumber(N1 / N2));
+                  opMod: Push(FHeap.NewNumber(ModuloValues(V2, V)));
+                  // ES2016: ** эквивалентен Math.pow, включая NaN/±Infinity и
+                  // знак нуля.
+                  // EN: ES2016: ** is equivalent to Math.pow, including
+                  // EN: NaN/±Infinity and signed zero.
+                  opPow:
+                    Push(FHeap.NewNumber(JSPower(N1, N2)));
+                  opBitAnd:
+                    Push(FHeap.NewNumber(ToInt32(N1) and ToInt32(N2)));
+                  opBitOr:
+                    Push(FHeap.NewNumber(ToInt32(N1) or ToInt32(N2)));
+                  opBitXor:
+                    Push(FHeap.NewNumber(ToInt32(N1) xor ToInt32(N2)));
+                  opShl:
+                    Push(FHeap.NewNumber(LongInt(Cardinal(ToInt32(N1)) shl
+                      (ToUint32(N2) and 31))));
+                  opShr:
+                    Push(FHeap.NewNumber(JSAShr(ToInt32(N1),
+                      Integer(ToUint32(N2) and 31))));
+                end;
               end;
             end;
           end;
@@ -5086,18 +6323,28 @@ begin
             V := Frame.Slots.ValueAt(A);
             if V = nil then
               V := FHeap.Undefined;
-            V := ToNumeric(V);
-            if V.IsBigInt then
+            if V.Kind = jvkNumber then
             begin
               if Op = opPreIncSlot then
-                V := BigIntAddSmall(V, 1, Line, Col)
+                V := FHeap.NewNumber(V.NumberValue + 1)
               else
-                V := BigIntAddSmall(V, -1, Line, Col);
+                V := FHeap.NewNumber(V.NumberValue - 1);
             end
-            else if Op = opPreIncSlot then
-              V := FHeap.NewNumber(V.NumberValue + 1)
             else
-              V := FHeap.NewNumber(V.NumberValue - 1);
+            begin
+              V := ToNumeric(V);
+              if V.IsBigInt then
+              begin
+                if Op = opPreIncSlot then
+                  V := BigIntAddSmall(V, 1, Line, Col)
+                else
+                  V := BigIntAddSmall(V, -1, Line, Col);
+              end
+              else if Op = opPreIncSlot then
+                V := FHeap.NewNumber(V.NumberValue + 1)
+              else
+                V := FHeap.NewNumber(V.NumberValue - 1);
+            end;
             Frame.Slots.SetValueAt(A, V);
             Push(V);
           end;
@@ -5106,19 +6353,29 @@ begin
             V := Frame.Slots.ValueAt(A);
             if V = nil then
               V := FHeap.Undefined;
-            V := ToNumeric(V);
-            V2 := V;
-            if V2.IsBigInt then
+            if V.Kind = jvkNumber then
             begin
               if Op = opPostIncSlot then
-                V2 := BigIntAddSmall(V2, 1, Line, Col)
+                V2 := FHeap.NewNumber(V.NumberValue + 1)
               else
-                V2 := BigIntAddSmall(V2, -1, Line, Col);
+                V2 := FHeap.NewNumber(V.NumberValue - 1);
             end
-            else if Op = opPostIncSlot then
-              V2 := FHeap.NewNumber(V2.NumberValue + 1)
             else
-              V2 := FHeap.NewNumber(V2.NumberValue - 1);
+            begin
+              V := ToNumeric(V);
+              V2 := V;
+              if V2.IsBigInt then
+              begin
+                if Op = opPostIncSlot then
+                  V2 := BigIntAddSmall(V2, 1, Line, Col)
+                else
+                  V2 := BigIntAddSmall(V2, -1, Line, Col);
+              end
+              else if Op = opPostIncSlot then
+                V2 := FHeap.NewNumber(V2.NumberValue + 1)
+              else
+                V2 := FHeap.NewNumber(V2.NumberValue - 1);
+            end;
             Frame.Slots.SetValueAt(A, V2);
             Push(V);
           end;
@@ -5169,30 +6426,55 @@ begin
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Push(FHeap.NewBoolean(StrictEquals(V2, V)));
           end;
         opStrictNe:
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Push(FHeap.NewBoolean(not StrictEquals(V2, V)));
           end;
         opLt:
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Push(FHeap.NewBoolean(CompareOrdered(V2, V) = -1));
           end;
         opGt:
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Push(FHeap.NewBoolean(CompareOrdered(V2, V) = 1));
           end;
         opLe:
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Cmp := CompareOrdered(V2, V);
             Push(FHeap.NewBoolean((Cmp = -1) or (Cmp = 0)));
           end;
@@ -5200,6 +6482,11 @@ begin
           begin
             V := Pop;
             V2 := Pop;
+            if TryFusedCompareJump(Op, V2, V, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
             Cmp := CompareOrdered(V2, V);
             Push(FHeap.NewBoolean((Cmp = 1) or (Cmp = 0)));
           end;
@@ -5226,13 +6513,13 @@ begin
               V3 := TJSObject(V).Get(FHeap.SymbolHasInstance.StringValue);
               if V3 is TJSFunction then
               begin
-                Args := TJSValueList.Create;
+                Args := AcquireArgsList;
                 try
                   Args.AddValue(V2);
                   Push(FHeap.NewBoolean(
                     CallFunction(TJSFunction(V3), V, Args, False).ToBoolean));
                 finally
-                  Args.Free;
+                  ReleaseArgsList(Args);
                 end;
                 Handled := True;
               end;
@@ -5303,7 +6590,72 @@ begin
           begin
             MaybeCollect;
             Argc := A;
-            Args := TJSValueList.Create;
+            // Fast path без промежуточного TJSValueList: аргументы уже лежат
+            // на стеке [This, Callee, Arg0..]; копируем их прямо в Slots.
+            // EN: Fast path without an intermediate TJSValueList: arguments
+            // are already on the stack [This, Callee, Arg0..]; copy directly
+            // into Slots.
+            if (FStack.Length >= Argc + 2) and
+              ((FDebugger = nil) or (not FDebugger.Enabled)) then
+            begin
+              NewBase := FStack.Length - Argc - 2;
+              V2 := FStack.ValueAt(NewBase);
+              V := FStack.ValueAt(NewBase + 1);
+              if V is TJSFunction then
+                Fn := TJSFunction(V)
+              else
+                Fn := nil;
+              if (Fn <> nil) and (Fn.FunctionKind = jfkScript) and
+                (Fn.Proto <> nil) and (not Fn.IsClassConstructor) and
+                (not Fn.IsDerivedConstructor) and
+                (not Fn.IsDefaultDerived) and
+                (not TJSFunctionProto(Fn.Proto).IsGenerator) and
+                (not TJSFunctionProto(Fn.Proto).IsAsync) and
+                TJSFunctionProto(Fn.Proto).UseLocalSlots then
+              begin
+                if Fn.IsArrow then
+                begin
+                  NewThisBox := Fn.ArrowThisBox;
+                  if NewThisBox <> nil then
+                    NewThis := NewThisBox.Value
+                  else
+                    NewThis := Fn.ArrowThis;
+                  NewNewTarget := Fn.ArrowNewTarget;
+                end
+                else
+                begin
+                  NewThisBox := nil;
+                  NewThis := V2;
+                  if not Fn.StrictMode then
+                  begin
+                    if NewThis.IsUndefined or NewThis.IsNull then
+                      NewThis := FHeap.Global
+                    else if NewThis.IsString then
+                      NewThis := FHeap.NewStringObject(NewThis.StringValue)
+                    else if NewThis.IsNumber then
+                      NewThis := FHeap.NewNumberObject(NewThis.NumberValue)
+                    else if NewThis.IsBoolean then
+                      NewThis := FHeap.NewBooleanObject(NewThis.BoolValue);
+                  end;
+                  NewNewTarget := nil;
+                end;
+                Frame.PC := NextPC;
+                NewFrame := AcquireFrame(TJSFunctionProto(Fn.Proto), Fn,
+                  Fn.Env, NewThis, NewNewTarget, NewBase, nil);
+                NewFrame.ThisBox := NewThisBox;
+                for I := 0 to TJSFunctionProto(Fn.Proto).ParamNames.Count - 1 do
+                  if I < Argc then
+                    NewFrame.Slots.SetValueAt(I,
+                      FStack.ValueAt(NewBase + 2 + I));
+                FStack.Truncate(NewBase);
+                FFrames.AddFrame(NewFrame);
+                LoadFrameState(NewFrame);
+                PC := 0;
+                Frame.EntryChecked := False;
+                Continue;
+              end;
+            end;
+            Args := AcquireArgsList;
             try
               for I := 0 to Argc - 1 do
                 Args.AddValue(nil);
@@ -5313,17 +6665,18 @@ begin
               V2 := Pop;
               if not (V is TJSFunction) then
                 ThrowError('TypeError: value is not a function', Line, Col);
-              V3 := CallFunction(TJSFunction(V), V2, Args);
+              Fn := TJSFunction(V);
+              V3 := CallFunction(Fn, V2, Args);
               Push(V3);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opCallEval:
           begin
             MaybeCollect;
             Argc := A;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               for I := 0 to Argc - 1 do
                 Args.AddValue(nil);
@@ -5338,15 +6691,18 @@ begin
               else
                 V3 := CallFunction(TJSFunction(V), V2, Args);
               Push(V3);
+              if (Frame.ThisBox <> nil) and
+                (not Frame.ThisBox.Uninitialized) then
+                ThisVal := Frame.ThisBox.Value;
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opTailCall:
           begin
             MaybeCollect;
             Argc := A;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               for I := 0 to Argc - 1 do
                 Args.AddValue(nil);
@@ -5367,11 +6723,33 @@ begin
                 FTailFrame := CreateScriptFrame(TJSFunction(V), V2, Args,
                   Frame.Base);
                 Result := FHeap.Undefined;
+                if FFrames.Count > InitialFramesCount then
+                begin
+                  FFrames.RemoveFrame(Frame);
+                  ReleaseFrame(Frame);
+                  NewFrame := FTailFrame;
+                  FTailFrame := nil;
+                  FFrames.AddFrame(NewFrame);
+                  LoadFrameState(NewFrame);
+                  PC := 0;
+                  Frame.EntryChecked := False;
+                  Continue;
+                end;
               end
               else
                 Result := CallFunction(TJSFunction(V), V2, Args, False);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
+            end;
+            if FFrames.Count > InitialFramesCount then
+            begin
+              V3 := Result;
+              FFrames.RemoveFrame(Frame);
+              ReleaseFrame(Frame);
+              LoadFrameState(FFrames.LastFrame);
+              Push(V3);
+              PC := Frame.PC;
+              Continue;
             end;
             Break;
           end;
@@ -5383,31 +6761,38 @@ begin
             Obj := Pop;
             if not (V2 is TJSFunction) then
               ThrowError('TypeError: value is not a function', Line, Col);
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               ExpandArgs(V, Args);
               V3 := CallFunction(TJSFunction(V2), Obj, Args);
               Push(V3);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opCallSuper:
           begin
             MaybeCollect;
             Argc := A;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               for I := 0 to Argc - 1 do
                 Args.AddValue(nil);
               for I := Argc - 1 downto 0 do
                 Args.SetValueAt(I, Pop);
-              if (Frame.FunctionValue = nil) or
-                (Frame.FunctionValue.HomeObject = nil) or
-                (not (Frame.FunctionValue.HomeObject.Prototype is TJSFunction)) then
+              Fn := Frame.FunctionValue;
+              if (Fn <> nil) and (Fn.SuperFunc <> nil) then
+                Fn := Fn.SuperFunc;
+              if (Fn = nil) or (not (Fn.Prototype is TJSFunction)) or
+                (not TJSFunction(Fn.Prototype).IsConstructor) then
                 ThrowError('TypeError: invalid super constructor', Line, Col);
+              ThisWasInitialized := (Frame.ThisBox <> nil) and
+                (not Frame.ThisBox.Uninitialized);
+              if ThisWasInitialized then
+                ThrowError('ReferenceError: this is already initialized',
+                  Line, Col);
               V3 := CallFunction(
-                TJSFunction(Frame.FunctionValue.HomeObject.Prototype),
+                TJSFunction(Fn.Prototype),
                 ThisVal, Args, True, Frame.NewTarget);
               // Derived constructor: объект, возвращённый родителем (например,
               // встроенным Promise), становится this. Без этого super() для
@@ -5416,47 +6801,60 @@ begin
               // EN: (e.g. built-in Promise) becomes this. Without this,
               // EN: super() lost internal slots for built-in constructors.
               if V3.IsObject then
-              begin
                 ThisVal := V3;
-                Frame.ThisValue := V3;
+              if Frame.ThisBox <> nil then
+              begin
+                Frame.ThisBox.Value := ThisVal;
+                Frame.ThisBox.Uninitialized := False;
               end;
+              Frame.ThisValue := ThisVal;
               if not Frame.FieldsInitialized then
               begin
-                RunFieldInitializer(Frame.FunctionValue, ThisVal);
+                RunFieldInitializer(Fn, ThisVal);
                 Frame.FieldsInitialized := True;
               end;
               Push(ThisVal);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opCallSuperSpread:
           begin
             MaybeCollect;
             V := Pop;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               ExpandArgs(V, Args);
-              if (Frame.FunctionValue = nil) or
-                (Frame.FunctionValue.HomeObject = nil) or
-                (not (Frame.FunctionValue.HomeObject.Prototype is TJSFunction)) then
+              Fn := Frame.FunctionValue;
+              if (Fn <> nil) and (Fn.SuperFunc <> nil) then
+                Fn := Fn.SuperFunc;
+              if (Fn = nil) or (not (Fn.Prototype is TJSFunction)) or
+                (not TJSFunction(Fn.Prototype).IsConstructor) then
                 ThrowError('TypeError: invalid super constructor', Line, Col);
+              ThisWasInitialized := (Frame.ThisBox <> nil) and
+                (not Frame.ThisBox.Uninitialized);
+              if ThisWasInitialized then
+                ThrowError('ReferenceError: this is already initialized',
+                  Line, Col);
               V3 := CallFunction(
-                TJSFunction(Frame.FunctionValue.HomeObject.Prototype),
+                TJSFunction(Fn.Prototype),
                 ThisVal, Args, True, Frame.NewTarget);
               if V3.IsObject then
-              begin
                 ThisVal := V3;
-                Frame.ThisValue := V3;
+              if Frame.ThisBox <> nil then
+              begin
+                Frame.ThisBox.Value := ThisVal;
+                Frame.ThisBox.Uninitialized := False;
               end;
+              Frame.ThisValue := ThisVal;
               if not Frame.FieldsInitialized then
               begin
-                RunFieldInitializer(Frame.FunctionValue, ThisVal);
+                RunFieldInitializer(Fn, ThisVal);
                 Frame.FieldsInitialized := True;
               end;
               Push(ThisVal);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opConstructSpread:
@@ -5466,20 +6864,20 @@ begin
             V2 := Pop;
             if not (V2 is TJSFunction) then
               ThrowError('TypeError: value is not a constructor', Line, Col);
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               ExpandArgs(V, Args);
               V3 := ConstructFunction(TJSFunction(V2), Args);
               Push(V3);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opConstruct:
           begin
             MaybeCollect;
             Argc := A;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               for I := 0 to Argc - 1 do
                 Args.AddValue(nil);
@@ -5491,11 +6889,15 @@ begin
               V3 := ConstructFunction(TJSFunction(V), Args);
               Push(V3);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
           end;
         opSaveTryDepth:
-          Frame.TryDepths.SetDepth(A, FStack.Length);
+          begin
+            if Frame.TryDepths = nil then
+              Frame.TryDepths := TJSTryDepthList.Create;
+            Frame.TryDepths.SetDepth(A, FStack.Length);
+          end;
         opSetCompletion:
           begin
             Frame.Completion := Pop;
@@ -5627,13 +7029,13 @@ begin
                 V := Frame.ResumeValue;
               end;
             end;
-            Args := TJSValueList.Create;
+            Args := AcquireArgsList;
             try
               Args.AddValue(V);
               V2 := CallFunction(TJSFunction(V3), Frame.YieldStarIterator,
                 Args, False);
             finally
-              Args.Free;
+              ReleaseArgsList(Args);
             end;
             Frame.AsyncYieldStarAwaiting := True;
             Frame.AsyncYieldStarReturnPC := A;
@@ -5744,11 +7146,11 @@ begin
                   if not (V3 is TJSFunction) then
                     ThrowError('TypeError: Symbol.dispose is not a function',
                       Line, Col);
-                  Args := TJSValueList.Create;
+                  Args := AcquireArgsList;
                   try
                     V3 := CallFunction(TJSFunction(V3), V, Args, False);
                   finally
-                    Args.Free;
+                    ReleaseArgsList(Args);
                   end;
                 end;
               except
@@ -5766,15 +7168,16 @@ begin
                     Fn := TJSFunction(FHeap.Global.Get('SuppressedError'));
                   if Fn <> nil then
                   begin
-                    Args := TJSValueList.Create;
+                    Args := AcquireArgsList;
                     try
                       Args.AddValue(V3);
                       Args.AddValue(V2);
                       V3 := CallFunction(Fn, FHeap.Undefined, Args, False);
                     finally
-                      Args.Free;
+                      ReleaseArgsList(Args);
                     end;
                   end;
+                  ResolveCurrentLine(Line, Col);
                   raise EJSThrow.Create('uncaught exception', V3, Line, Col);
                 end;
               end;
@@ -5802,11 +7205,11 @@ begin
                   if not (V3 is TJSFunction) then
                     ThrowError('TypeError: Symbol.asyncDispose/dispose is not a function',
                       Line, Col);
-                  Args := TJSValueList.Create;
+                  Args := AcquireArgsList;
                   try
                     Obj := CallFunction(TJSFunction(V3), V, Args, False);
                   finally
-                    Args.Free;
+                    ReleaseArgsList(Args);
                   end;
                   PromiseVal := FAsyncHost.AsyncNewPromise;
                   DisposeState := TJSAsyncDisposeState.Create(FHeap,
@@ -5861,17 +7264,39 @@ begin
             if AProto.IsDerivedConstructor then
             begin
               if Result.IsUndefined then
-                Result := Frame.ThisValue
+              begin
+                if Frame.ThisBox <> nil then
+                begin
+                  if Frame.ThisBox.Uninitialized then
+                    ThrowError('ReferenceError: this is not initialized',
+                      Line, Col);
+                  Result := Frame.ThisBox.Value;
+                end
+                else
+                  Result := Frame.ThisValue;
+              end
               else if not Result.IsObject then
                 ThrowError('TypeError: derived constructor returned non-object',
                   Line, Col);
             end;
+            ResolveCurrentLine(Line, Col);
             DebugReturnStop(Result, AProto.SourceName, Line, Col);
+            if FFrames.Count > InitialFramesCount then
+            begin
+              V3 := Result;
+              FFrames.RemoveFrame(Frame);
+              ReleaseFrame(Frame);
+              LoadFrameState(FFrames.LastFrame);
+              Push(V3);
+              PC := Frame.PC;
+              Continue;
+            end;
             Break;
           end;
         opThrow:
           begin
             V := Pop;
+            ResolveCurrentLine(Line, Col);
             DebugExceptionStop(V, Line, Col);
             FExceptionActive := True;
             raise EJSThrow.Create('uncaught exception', V, Line, Col);
@@ -5889,11 +7314,32 @@ begin
           raise;
         if Ex.Value = nil then
           Ex.Value := ErrorValueForMessage(Ex.Message);
-        H := FindHandler(AProto, PC);
-        if H = nil then
-          raise;
-        while Frame.EnvStack.Count > H.ScopeDepth do
+        if Ex.Line = 0 then
         begin
+          ResolveCurrentLine(Line, Col);
+          Ex.SetLocation(Line, Col);
+        end;
+        H := FindHandler(AProto, PC);
+        while H = nil do
+        begin
+          if FFrames.Count <= InitialFramesCount then
+            raise;
+          // Раскручиваем итеративный дочерний кадр без Pascal-рекурсии.
+          // EN: Unwind an iterative child frame without Pascal recursion.
+          FFrames.RemoveFrame(Frame);
+          ReleaseFrame(Frame);
+          LoadFrameState(FFrames.LastFrame);
+          PC := Frame.PC - JSOpSize;
+          H := FindHandler(AProto, PC);
+        end;
+        while (Frame.EnvStack <> nil) and
+          (Frame.EnvStack.Count > H.ScopeDepth) do
+        begin
+          if (Frame.Env <> nil) and (Frame.Env = Frame.VarEnv) then
+          begin
+            Frame.VarEnv := Frame.Env.Outer;
+            FCurrentVarEnv := Frame.VarEnv;
+          end;
           Env := Frame.EnvStack.EnvAt(Frame.EnvStack.Count - 1);
           Frame.EnvStack.Delete(Frame.EnvStack.Count - 1);
           Frame.Env := Env;
@@ -5903,7 +7349,10 @@ begin
         // Внешние for-in итераторы и уже вычисленные операнды сохраняются.
         // EN: Pop only temporary values that appeared after try entry. Outer for-in iterators and already
         // EN: computed operands are preserved.
-        TryDepth := Frame.TryDepths.DepthAt(H.TryId);
+        if Frame.TryDepths <> nil then
+          TryDepth := Frame.TryDepths.DepthAt(H.TryId)
+        else
+          TryDepth := 0;
         if TryDepth < Base then
           TryDepth := Base;
         FStack.Truncate(TryDepth);
@@ -5921,6 +7370,7 @@ begin
   end;
   finally
     FCurrentEnv := OldCurrentEnv;
+    FCurrentVarEnv := OldCurrentVarEnv;
     if not Suspended then
     begin
       FStack.Truncate(Base);
@@ -6419,6 +7869,7 @@ function TJSVM.CreateGenerator(AFunction: TJSFunction; const AThis: TJSValue;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
+  CalleeEnv: TJSEnv;
   B: TJSBinding;
   I: Integer;
   ArgsObj: TJSArray;
@@ -6430,11 +7881,19 @@ var
   ProtoVal: TJSValue;
 begin
   Proto := TJSFunctionProto(AFunction.Proto);
+  CalleeEnv := nil;
   if Proto.UseLocalSlots then
     Env := AFunction.Env
   else
   begin
-    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+    begin
+      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+      FHeap.RegisterEnv(CalleeEnv);
+      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
+    end
+    else
+      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
     FHeap.RegisterEnv(Env);
     HasArgumentsParam := False;
     for I := 0 to Proto.ParamNames.Count - 1 do
@@ -6458,7 +7917,12 @@ begin
     end;
   end;
   if AFunction.IsArrow then
-    ThisValue := AFunction.ArrowThis
+  begin
+    if AFunction.ArrowThisBox <> nil then
+      ThisValue := AFunction.ArrowThisBox.Value
+    else
+      ThisValue := AFunction.ArrowThis;
+  end
   else
   begin
     ThisValue := AThis;
@@ -6476,6 +7940,9 @@ begin
   end;
   Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
     FStack.Length, AArgs);
+  Frame.ThisBox := AFunction.ArrowThisBox;
+  if CalleeEnv <> nil then
+    Frame.VarEnv := CalleeEnv;
   FFrames.AddFrame(Frame);
   try
     RunFrameCore(Frame, True);
@@ -6509,6 +7976,7 @@ function TJSVM.CreateAsyncGenerator(AFunction: TJSFunction;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
+  CalleeEnv: TJSEnv;
   B: TJSBinding;
   I: Integer;
   ArgsObj: TJSArray;
@@ -6521,11 +7989,19 @@ var
 begin
   Prototype := FAsyncGeneratorPrototype;
   Proto := TJSFunctionProto(AFunction.Proto);
+  CalleeEnv := nil;
   if Proto.UseLocalSlots then
     Env := AFunction.Env
   else
   begin
-    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+    begin
+      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+      FHeap.RegisterEnv(CalleeEnv);
+      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
+    end
+    else
+      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
     FHeap.RegisterEnv(Env);
     HasArgumentsParam := False;
     for I := 0 to Proto.ParamNames.Count - 1 do
@@ -6549,7 +8025,12 @@ begin
     end;
   end;
   if AFunction.IsArrow then
-    ThisValue := AFunction.ArrowThis
+  begin
+    if AFunction.ArrowThisBox <> nil then
+      ThisValue := AFunction.ArrowThisBox.Value
+    else
+      ThisValue := AFunction.ArrowThis;
+  end
   else
   begin
     ThisValue := AThis;
@@ -6567,6 +8048,9 @@ begin
   end;
   Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue,
     AFunction.ArrowNewTarget, FStack.Length, AArgs);
+  Frame.ThisBox := AFunction.ArrowThisBox;
+  if CalleeEnv <> nil then
+    Frame.VarEnv := CalleeEnv;
   FFrames.AddFrame(Frame);
   try
     RunFrameCore(Frame, True);
@@ -7056,6 +8540,7 @@ function TJSVM.CreateAsyncCall(AFunction: TJSFunction; const AThis: TJSValue;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
+  CalleeEnv: TJSEnv;
   B: TJSBinding;
   I: Integer;
   ArgsObj: TJSArray;
@@ -7069,11 +8554,19 @@ begin
     ThrowError('internal: async host is not configured', 0, 0);
   Proto := TJSFunctionProto(AFunction.Proto);
   V := FAsyncHost.AsyncNewPromise;
+  CalleeEnv := nil;
   if Proto.UseLocalSlots then
     Env := AFunction.Env
   else
   begin
-    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+    begin
+      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+      FHeap.RegisterEnv(CalleeEnv);
+      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
+    end
+    else
+      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
     FHeap.RegisterEnv(Env);
     HasArgumentsParam := False;
     for I := 0 to Proto.ParamNames.Count - 1 do
@@ -7097,7 +8590,12 @@ begin
     end;
   end;
   if AFunction.IsArrow then
-    ThisValue := AFunction.ArrowThis
+  begin
+    if AFunction.ArrowThisBox <> nil then
+      ThisValue := AFunction.ArrowThisBox.Value
+    else
+      ThisValue := AFunction.ArrowThis;
+  end
   else
   begin
     ThisValue := AThis;
@@ -7119,6 +8617,9 @@ begin
   else
     Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
       FStack.Length, AArgs);
+  Frame.ThisBox := AFunction.ArrowThisBox;
+  if CalleeEnv <> nil then
+    Frame.VarEnv := CalleeEnv;
   Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
     Self);
   FHeap.Register(Context);
@@ -7478,31 +8979,35 @@ end;
 // their frame survives the return from ExecuteFrameLoop.
 function TJSVM.RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
   const AThis: TJSValue; AFunction: TJSFunction;
-  const ANewTarget: TJSValue; AArgs: TJSValueList): TJSValue;
+  const ANewTarget: TJSValue; AArgs: TJSValueList; AVarEnv: TJSEnv;
+  AThisBox: TJSThisBox): TJSValue;
 var
   Frame: TJSFrame;
   Base: Integer;
 begin
   Base := FStack.Length;
-  Frame := TJSFrame.Create(AProto, AFunction, AEnv, AThis, ANewTarget,
+  Frame := AcquireFrame(AProto, AFunction, AEnv, AThis, ANewTarget,
     Base, AArgs);
+  if AVarEnv <> nil then
+    Frame.VarEnv := AVarEnv;
+  Frame.ThisBox := AThisBox;
   while True do
   begin
     try
       FFrames.AddFrame(Frame);
       Result := RunFrameCore(Frame, False);
     except
-      Frame.Free;
+      ReleaseFrame(Frame);
       raise;
     end;
     if FTailFrame <> nil then
     begin
-      Frame.Free;
+      ReleaseFrame(Frame);
       Frame := FTailFrame;
       FTailFrame := nil;
       Continue;
     end;
-    Frame.Free;
+    ReleaseFrame(Frame);
     Exit;
   end;
 end;

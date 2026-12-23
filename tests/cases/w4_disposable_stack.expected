@@ -1,0 +1,28 @@
+new false true true
+use true null undefined
+move true false true true
+dispose defer,adopt:v,r true
+again true
+disposed ReferenceError
+nonew TypeError
+missing TypeError
+nullprop TypeError
+prim TypeError
+one one
+sup true a b c
+badthis TypeError
+getterthis TypeError
+sub true true true true
+nt true
+sym true DisposableStack 0 2
+async undefined d,ad7,b,a true
+asyncagain true
+amove true true 2,1
+anull true
+apromise true true
+aemptyseq job1,dispose,job2
+anullseq job1,dispose,job2
+asup true r1 r2
+abadthis TypeError
+amissing TypeError
+asym true AsyncDisposableStack

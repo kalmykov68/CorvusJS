@@ -1,0 +1,14 @@
+echo Duk
+duk orderbook_bench_es5.js
+echo --------------
+echo JScript
+../JScript orderbook_bench_es5.js
+echo --------------
+echo qjs
+qjs orderbook_bench_es5.js
+echo --------------
+echo mujs
+mujs orderbook_bench_es5.js
+echo --------------
+echo node
+node orderbook_bench_es5.js

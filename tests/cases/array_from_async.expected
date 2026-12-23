@@ -1,0 +1,7 @@
+1 fromAsync
+sync:1,2,3
+map:1,3,5
+async:1,2,3
+like:a,b,c
+null:ERR:TypeError
+mapbad:ERR:TypeError

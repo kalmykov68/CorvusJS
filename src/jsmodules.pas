@@ -10,7 +10,8 @@ unit jsmodules;
   TJSModuleRecord/TJSEnv для каждого модуля, инстанцирует top-level bindings
   (var/function/let/const/class) и разрешает импорты/экспорты по module
   semantics. Импортируемые имена — неизменяемые alias-ы на bindings
-  экспортёра; namespace читает их значения live. Top-level module code
+  экспортёра; свойства namespace — accessor-ы с нативным getter-ом, читающим
+  binding live (включая hot path opGetProp/GetById). Top-level module code
   исполняется в declarative env с outer = global env, `this` = undefined.
   Evaluation асинхронна: зависимости ожидаются через completion Promise,
   top-level await резюмируется через TJSAsyncContext, запись переходит в
@@ -29,7 +30,8 @@ unit jsmodules;
   TJSModuleRecord/TJSEnv per module, instantiates top-level bindings
   (var/function/let/const/class), and resolves imports/exports by module
   semantics. Imported names are immutable aliases of exporter bindings;
-  namespaces read those values live. Top-level module code runs in a
+  namespace properties are accessors whose native getter reads the binding
+  live (including the opGetProp/GetById fast path). Top-level module code runs in a
   declarative env with the global env as outer and `this` = undefined.
   Evaluation is asynchronous: dependencies are awaited through completion
   Promises, top-level await resumes through TJSAsyncContext, and the record
@@ -213,8 +215,10 @@ type
     Name: UnicodeString;
     Binding: TJSBinding;
     BindingEnv: TJSEnv;
+    Descriptor: TJSProperty;
     constructor Create(const AName: UnicodeString; ABinding: TJSBinding;
       ABindingEnv: TJSEnv);
+    destructor Destroy; override;
   end;
 
   TJSModuleNamespaceEntryList = class(TList)
@@ -233,7 +237,8 @@ type
   private
     FEntries: TJSModuleNamespaceEntryList;
     function ReadEntry(AEntry: TJSModuleNamespaceEntry): TJSValue;
-    procedure RefreshProperty(AEntry: TJSModuleNamespaceEntry);
+    function EntryGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
   public
     constructor Create(AHeap: TJSHeap);
     destructor Destroy; override;
@@ -698,6 +703,13 @@ begin
   Name := AName;
   Binding := ABinding;
   BindingEnv := ABindingEnv;
+  Descriptor := nil;
+end;
+
+destructor TJSModuleNamespaceEntry.Destroy;
+begin
+  Descriptor.Free;
+  inherited Destroy;
 end;
 
 destructor TJSModuleNamespaceEntryList.Destroy;
@@ -745,14 +757,30 @@ begin
   inherited Destroy;
 end;
 
+// Свойства namespace хранятся как accessor с нативным getter-ом: hot path
+// opGetProp/GetById для jpkData не должен кэшировать значение до evaluation
+// модуля, а getter всегда читает live binding.
+// EN: Namespace properties are accessors with a native getter: the opGetProp/
+// GetById jpkData fast path must not cache a pre-evaluation value, and the
+// getter always reads the live binding.
 procedure TJSModuleNamespace.AddEntry(const AName: UnicodeString;
   ABinding: TJSBinding; ABindingEnv: TJSEnv);
+var
+  E: TJSModuleNamespaceEntry;
+  Fn: TJSFunction;
 begin
   if FEntries.Find(AName) <> nil then
     Exit;
-  FEntries.AddEntry(TJSModuleNamespaceEntry.Create(AName, ABinding,
-    ABindingEnv));
-  inherited DefineDataProperty(AName, ABinding.Deref.Value, True, True, False);
+  E := TJSModuleNamespaceEntry.Create(AName, ABinding, ABindingEnv);
+  FEntries.AddEntry(E);
+  Fn := Heap.NewNativeFunction('', 0, @EntryGetter, Pointer(E));
+  inherited DefineAccessorProperty(AName, Fn, nil, True, False);
+end;
+
+function TJSModuleNamespace.EntryGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := ReadEntry(TJSModuleNamespaceEntry(AUserData));
 end;
 
 procedure TJSModuleNamespace.Seal;
@@ -776,16 +804,6 @@ begin
   Result := B.Value;
 end;
 
-procedure TJSModuleNamespace.RefreshProperty(
-  AEntry: TJSModuleNamespaceEntry);
-var
-  P: TJSProperty;
-begin
-  P := Properties.Find(AEntry.Name);
-  if P <> nil then
-    P.Value := ReadEntry(AEntry);
-end;
-
 function TJSModuleNamespace.Get(const AName: UnicodeString): TJSValue;
 var
   E: TJSModuleNamespaceEntry;
@@ -804,8 +822,16 @@ begin
   E := FEntries.Find(AName);
   if E <> nil then
   begin
-    RefreshProperty(E);
-    Exit(Properties.Find(AName));
+    // Для JS-дескриптора namespace остаётся обычным data-свойством с live
+    // значением (writable/enumerable=true, configurable=false).
+    // EN: To JS, the namespace descriptor remains a data property with a live
+    // value (writable/enumerable=true, configurable=false).
+    if E.Descriptor = nil then
+      E.Descriptor := TJSProperty.CreateData(E.Name, ReadEntry(E), True, True,
+        False)
+    else
+      E.Descriptor.Value := ReadEntry(E);
+    Exit(E.Descriptor);
   end;
   Result := inherited GetOwnProperty(AName);
 end;

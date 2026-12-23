@@ -15,21 +15,36 @@ unit jscore;
   EN: indices in a dense list and materializes them into property map on demand.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
-  TJSEnv разрешают имена динамически, а per-heap TJSNameTable выдаёт стабильные
+  TJSThisBox хранит lexical this производного конструктора; TJSEnv разрешают
+  имена динамически, а per-heap TJSNameTable выдаёт стабильные
   NameId для быстрого сравнения bindings. TJSHeap выполняет точный mark & sweep
   (значения и окружения), ведёт free-list примитивов, Protect-корни и
-  post-sweep очередь FinalizationRegistry. WeakRef/FinalizationRegistry
-  очищаются через PruneWeakEntries после mark-фазы. Прототипы
+  post-sweep очередь FinalizationRegistry. WeakMap/WeakSet используют
+  ephemeron-fixpoint в mark-фазе (значение WeakMap помечается только при
+  помеченном ключе), WeakRef/FinalizationRegistry очищаются через
+  PruneWeakEntries после mark-фазы; незарегистрированные Symbol собираются
+  как обычные значения, а символьные ключи свойств живых объектов удерживают
+  свой Symbol. Прототипы
   TJSFunctionCode учитываются refcount-ом, который удерживают функции.
   Установка [[Prototype]] проверяет цепочку и отклоняет цикл, иначе поиск
   отсутствующего свойства зацикливался бы. Горячие accessors TList-наследников
-  читают List^[i] без CheckIndex/Get.
+  читают List^[i] без CheckIndex/Get. ResolveBindingEx проверяет declarative
+  bindings env раньше object properties, чтобы внутренние скрытые temps не
+  задевали proxy has-trap внутри with. TJSObject хранит битовые флаги вида
+  (array/proxy/integer-indexed/function/arguments) для быстрых проверок hot path
+  вместо VMT/виртуальных вызовов. TJSProperty хранит NameId, TJSPropertyMap
+  ищет по целочисленному id, а TJSObject.ShapeVersion инвалидирует property
+  cache при изменении формы/прототипа.
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
   EN: and Protect roots, stores well-known symbols, the Symbol.for registry, the microtask queue,
-  EN: and the post-sweep FinalizationRegistry queue; WeakRef/FinalizationRegistry are pruned via
-  EN: PruneWeakEntries after the mark phase. TJSFunctionCode prototypes
+  EN: and the post-sweep FinalizationRegistry queue; WeakMap/WeakSet use an
+  EN: ephemeron fixpoint in the mark phase (a WeakMap value is marked only when
+  EN: its key is marked), WeakRef/FinalizationRegistry are pruned via
+  EN: PruneWeakEntries after the mark phase; unregistered Symbols are collected
+  EN: like ordinary values, while symbol property keys of live objects retain
+  EN: their Symbol. TJSFunctionCode prototypes
   EN: are refcounted and retained by functions. [[Prototype]] assignment validates the chain and
   EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
@@ -55,6 +70,18 @@ type
   TJSEnvKind = (jekDeclarative, jekObject, jekGlobal);
   TJSFunctionKind = (jfkScript, jfkNative, jfkBound);
 
+const
+  // Битовые флаги горячих проверок вида объекта: заменяют VMT-проверки
+  // `is TJSArray`/virtual IsProxyObject/IsIntegerIndexedObject в hot path.
+  // EN: Bit flags for hot object-kind checks, replacing VMT `is TJSArray` and
+  // virtual IsProxyObject/IsIntegerIndexedObject checks in hot paths.
+  jofIsArray = 1;
+  jofIsProxy = 2;
+  jofIsIntegerIndexed = 4;
+  jofIsFunction = 8;
+  jofIsArguments = 16;
+
+type
   TJSObject = class;
   TJSFunction = class;
   TJSFunctionHost = class;
@@ -123,6 +150,16 @@ type
     function PopValue: TJSValue; inline;
   end;
 
+  // Список объектов: используется GC для weak-контейнеров, зарегистрированных
+  // во время mark-фазы, и не требует дженериков/динамических массивов.
+  // EN: Object list: used by GC for weak containers registered during the mark
+  // phase; avoids generics/dynamic arrays.
+  TJSObjectList = class(TList)
+  public
+    function ObjectAt(AIndex: Integer): TJSObject; inline;
+    procedure AddObject(AObject: TJSObject); inline;
+  end;
+
   EJSThrow = class(Exception)
   private
     FValue: TJSValue;
@@ -131,6 +168,7 @@ type
   public
     constructor Create(const AMessage: AnsiString; AValue: TJSValue;
       ALine, AColumn: Integer); overload;
+    procedure SetLocation(ALine, AColumn: Integer);
     property Value: TJSValue read FValue write FValue;
     property Line: Integer read FLine;
     property Column: Integer read FColumn;
@@ -143,6 +181,8 @@ type
   TJSProperty = class
   public
     Name: UnicodeString;
+    NameId: Integer;
+    OrderIndex: Integer;
     Kind: TJSPropertyKind;
     Value: TJSValue;
     Getter: TJSValue;
@@ -167,6 +207,7 @@ type
   TJSPropertyBucket = class(TList)
   public
     function Find(const AName: UnicodeString): TJSProperty;
+    function FindById(ANameId: Integer): TJSProperty;
   end;
 
   TJSPropertyMap = class
@@ -174,15 +215,27 @@ type
     FOrder: TJSPropertyList;
     FBuckets: TList;
     FCount: Integer;
+    FIndexPropertyCount: Integer;
+    FTombstones: Integer;
+    FLastKey: UnicodeString;
+    FLastProp: TJSProperty;
     FHeap: TJSHeap;
+    FOwner: TJSObject;
     function BucketFor(const AName: UnicodeString): TJSPropertyBucket;
+    function BucketForId(ANameId: Integer): TJSPropertyBucket;
     procedure Rehash;
+    procedure CompactOrder;
+    procedure EnsureCompact; inline;
     function PropertyBytes(AProperty: TJSProperty): Int64;
   public
-    constructor Create(AHeap: TJSHeap);
+    constructor Create(AHeap: TJSHeap; AOwner: TJSObject = nil);
     destructor Destroy; override;
     function Count: Integer;
+    property IndexPropertyCount: Integer read FIndexPropertyCount;
     function Find(const AName: UnicodeString): TJSProperty;
+    function FindById(ANameId: Integer): TJSProperty;
+    function IndexOfById(ANameId: Integer;
+      const AName: UnicodeString): Integer;
     function Has(const AName: UnicodeString): Boolean;
     function PropAt(AIndex: Integer): TJSProperty;
     procedure Put(AProperty: TJSProperty);
@@ -197,10 +250,23 @@ type
     FClassName: UnicodeString;
     FProperties: TJSPropertyMap;
     FExtensible: Boolean;
+  protected
+    FObjFlags: Byte;
+    FShapeVersion: Cardinal;
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       const AClassName: UnicodeString);
     destructor Destroy; override;
+    property Flags: Byte read FObjFlags;
+    property ShapeVersion: Cardinal read FShapeVersion;
+    function GetShapeEpoch: Cardinal; inline;
+    property ShapeEpoch: Cardinal read GetShapeEpoch;
+    procedure BumpShapeVersion; inline;
+    function GetOwnPropertyIndexById(ANameId: Integer;
+      const AName: UnicodeString): Integer;
+    function OwnPropertyAt(AIndex: Integer): TJSProperty;
+    function FindDataPropertyById(ANameId: Integer;
+      const AName: UnicodeString): TJSProperty;
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; virtual;
     function VisiblePrototype: TJSObject; virtual;
     function GetPrototypeForTraversal: TJSObject; virtual;
@@ -236,10 +302,13 @@ type
       AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
       AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean; virtual;
     function Get(const AName: UnicodeString): TJSValue; virtual;
+    function GetById(ANameId: Integer; const AName: UnicodeString): TJSValue; virtual;
     function GetWithReceiver(const AName: UnicodeString;
       const AReceiver: TJSValue): TJSValue; virtual;
     procedure Put(const AName: UnicodeString; AValue: TJSValue;
       AThrow: Boolean); virtual;
+    procedure PutById(ANameId: Integer; const AName: UnicodeString;
+      AValue: TJSValue; AThrow: Boolean); virtual;
     function SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
       const AReceiver: TJSValue; AThrow: Boolean): Boolean; virtual;
     function HasProperty(const AName: UnicodeString): Boolean; virtual;
@@ -249,6 +318,13 @@ type
     procedure PropertyDefined(const AName: UnicodeString;
       const AValue: TJSValue; AIsAccessor: Boolean); virtual;
     procedure TraceChildren(AHeap: TJSHeap); override;
+    // Эфемероны WeakMap: вызывается GC в fixpoint-цикле после сильного mark.
+    // Помечает value только для записей, чей key уже помечен; возвращает
+    // True, если появились новые пометки. Для обычных объектов — no-op.
+    // EN: WeakMap ephemerons: called by GC in the post-strong-mark fixpoint loop.
+    // Marks a value only when its key is already marked; returns True when new
+    // marks were produced. A no-op for ordinary objects.
+    function MarkWeakEphemerons(AHeap: TJSHeap): Boolean; virtual;
     // Удаляет записи weak-коллекции с непомеченными ключами. Вызывается GC
     // после mark-фазы; для обычных объектов — no-op.
     // EN: Drops weak-collection entries whose keys were not marked. Called by
@@ -338,6 +414,11 @@ type
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       const AValue: TJSValue);
+    // Symbol-обёртка должна удерживать Symbol, иначе объект переживёт GC,
+    // а значение-символ будет собран.
+    // EN: A Symbol wrapper must retain the Symbol, otherwise the object could
+    // outlive the collected symbol value.
+    procedure TraceChildren(AHeap: TJSHeap); override;
     property Value: TJSValue read FValue;
   end;
 
@@ -400,6 +481,7 @@ type
     IsStrict: Boolean;
     IsGenerator: Boolean;
     IsAsync: Boolean;
+    IsClassConstructor: Boolean;
     constructor Create;
     destructor Destroy; override;
     procedure AddRef;
@@ -414,6 +496,19 @@ type
   TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
   TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
     AArgs: TJSValueList): TJSValue of object;
+
+  // Box для lexical `this` производного конструктора: до super() this
+  // неинициализирован, после super() значение обновляется для всех стрелок.
+  // EN: Box for derived constructor lexical `this`: uninitialized before
+  // super(), updated after super() for all arrows.
+  TJSThisBox = class(TJSObject)
+  public
+    Value: TJSValue;
+    Uninitialized: Boolean;
+    constructor Create(AHeap: TJSHeap; const AValue: TJSValue;
+      AUninitialized: Boolean);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
 
   TJSFunction = class(TJSObject)
   private
@@ -434,8 +529,10 @@ type
     FIsDerivedConstructor: Boolean;
     FFieldInitializer: TJSFunction;
     FArrowThis: TJSValue;
+    FArrowThisBox: TJSThisBox;
     FArrowNewTarget: TJSValue;
     FHomeObject: TJSObject;
+    FSuperFunc: TJSFunction;
     FBoundTarget: TJSFunction;
     FBoundThis: TJSValue;
     FBoundArgs: TJSValueList;
@@ -478,9 +575,13 @@ type
     property FieldInitializer: TJSFunction read FFieldInitializer
       write FFieldInitializer;
     property ArrowThis: TJSValue read FArrowThis write FArrowThis;
+    property ArrowThisBox: TJSThisBox read FArrowThisBox write FArrowThisBox;
     property ArrowNewTarget: TJSValue read FArrowNewTarget
       write FArrowNewTarget;
     property HomeObject: TJSObject read FHomeObject write FHomeObject;
+    // Лексический конструктор для super() из стрелки внутри конструктора.
+    // EN: Lexical constructor for super() from an arrow inside a constructor.
+    property SuperFunc: TJSFunction read FSuperFunc write FSuperFunc;
     // Сырой payload нативного callback; для замыканий, которые должны
     // переживать GC, владелец хранит traced-объект в скрытом свойстве функции.
     // EN: Raw native callback payload; for closures that must survive GC the
@@ -535,6 +636,13 @@ type
       AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
       override;
     procedure DisableDenseStorage;
+    function CanUseDenseFastPath: Boolean;
+    function DensePush(AValue: TJSValue): Int64;
+    function DensePop(out AValue: TJSValue): Boolean;
+    function DenseShift(out AValue: TJSValue): Boolean;
+    function DenseUnshift(AArgs: TJSValueList; out ANewLen: Int64): Boolean;
+    function DefineDataPropertyNoMaterialize(const AName: UnicodeString;
+      AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
     function TryGetDenseIndex(const AName: UnicodeString;
       out AValue: TJSValue): Boolean;
     procedure SetLengthValue(const AValue: TJSValue;
@@ -545,6 +653,47 @@ type
     property LengthWritable: Boolean read FLengthWritable
       write FLengthWritable;
     property DenseStorage: Boolean read FDense;
+  end;
+
+  // Лёгкий результат RegExp.exec: index/input/groups материализуются в
+  // property map только при первом внешнем обращении к метаданным.
+  // EN: Lightweight RegExp.exec result: index/input/groups materialize into
+  // the property map only on first external metadata access.
+  TJSRegExpResult = class(TJSArray)
+  public
+    FMatchIndex: Integer;
+    FMatchInput: UnicodeString;
+    FMatchGroups: TJSValue;
+    FMaterializedMeta: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      AIndex: Integer; const AInput: UnicodeString; AGroups: TJSValue);
+    procedure MaterializeMeta;
+    function Get(const AName: UnicodeString): TJSValue; override;
+    function GetById(ANameId: Integer; const AName: UnicodeString): TJSValue; override;
+    procedure Put(const AName: UnicodeString; AValue: TJSValue;
+      AThrow: Boolean); override;
+    procedure PutById(ANameId: Integer; const AName: UnicodeString;
+      AValue: TJSValue; AThrow: Boolean); override;
+    function HasProperty(const AName: UnicodeString): Boolean; override;
+    function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
+    function GetProperties: TJSPropertyMap; override;
+    procedure CollectOwnKeys(AList: TJSStringList); override;
+    function DeleteProperty(const AName: UnicodeString;
+      AThrow: Boolean): Boolean; override;
+    function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
+      AWritable, AEnumerable, AConfigurable: Boolean): Boolean; override;
+    function DefineDataPropertyEx(const AName: UnicodeString; AValue: TJSValue;
+      AHasValue, AWritable, AHasWritable, AEnumerable, AHasEnumerable,
+      AConfigurable, AHasConfigurable: Boolean): Boolean; override;
+    function DefineAccessorProperty(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+      override;
+    function DefineAccessorPropertyEx(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+      AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+      override;
+    function PreventExtensions: Boolean; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
   TJSArrayIterationKind = (aikValues, aikKeys, aikEntries);
@@ -600,6 +749,7 @@ type
     constructor Create;
     destructor Destroy; override;
     function InternName(const AName: UnicodeString): Integer;
+    function FindNameId(const AName: UnicodeString): Integer;
     function NameForId(AId: Integer): UnicodeString;
     function Count: Integer;
   end;
@@ -612,6 +762,11 @@ type
     Mutable: Boolean;
     Initialized: Boolean;
     Deletable: Boolean;
+    // Неизменяемая привязка имени named function expression: присваивание
+    // в non-strict коде молча игнорируется, в strict — TypeError.
+    // EN: Immutable named function expression binding: non-strict assignment
+    // is silently ignored, strict throws TypeError.
+    SloppySilent: Boolean;
     // Import binding — неизменяемый alias на binding экспортёра. AliasEnv
     // держит окружение цели для GC; само значение читается из Target.
     // EN: Import binding is an immutable alias of the exporter binding.
@@ -786,6 +941,7 @@ type
     FProtected: TJSProtectedList;
     FMarkValues: TJSValueList;
     FMarkEnvs: TJSEnvList;
+    FWeakContainers: TJSObjectList;
     FUndefined: TJSValue;
     FNull: TJSValue;
     FTrue: TJSValue;
@@ -814,6 +970,8 @@ type
     FNextProtectToken: Int64;
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
+    FNextShapeVersion: Cardinal;
+    FShapeEpoch: Cardinal;
     FSymbolIterator: TJSValue;
     FSymbolAsyncIterator: TJSValue;
     FSymbolToPrimitive: TJSValue;
@@ -924,6 +1082,11 @@ type
 
     procedure MarkValue(AValue: TJSValue);
     procedure MarkEnv(AEnv: TJSEnv);
+    // Регистрирует live WeakMap/WeakSet в списке ephemeron-fixpoint текущей
+    // mark-фазы. Вызывается из TJSCollectionObject.TraceChildren.
+    // EN: Registers a live WeakMap/WeakSet in this mark phase's ephemeron
+    // fixpoint list. Called from TJSCollectionObject.TraceChildren.
+    procedure RegisterWeakContainer(AObject: TJSObject);
     // KeepDuringJob для WeakRef.deref: значения доживают до конца текущей
     // idle-границы даже без других сильных ссылок.
     // EN: KeepDuringJob for WeakRef.deref: values survive until the current
@@ -960,6 +1123,9 @@ type
     property Collecting: Boolean read FCollecting;
     property OnMarkRoots: TJSGCMarkRootsEvent read FOnMarkRoots write FOnMarkRoots;
 
+    function NextShapeVersion: Cardinal;
+    procedure BumpShapeEpoch; inline;
+    property ShapeEpoch: Cardinal read FShapeEpoch;
     property Names: TJSNameTable read FNames;
     property SymbolIterator: TJSValue read FSymbolIterator;
     property SymbolAsyncIterator: TJSValue read FSymbolAsyncIterator;
@@ -1568,6 +1734,17 @@ begin
   Result := E.Id;
 end;
 
+function TJSNameTable.FindNameId(const AName: UnicodeString): Integer;
+var
+  E: TJSNameEntry;
+begin
+  E := BucketFor(AName).FindEntry(AName);
+  if E <> nil then
+    Result := E.Id
+  else
+    Result := 0;
+end;
+
 function TJSNameTable.NameForId(AId: Integer): UnicodeString;
 begin
   if (AId < 1) or (AId > FEntries.Count) then
@@ -1869,6 +2046,16 @@ begin
   Delete(Count - 1);
 end;
 
+function TJSObjectList.ObjectAt(AIndex: Integer): TJSObject; inline;
+begin
+  Result := TJSObject(List^[AIndex]);
+end;
+
+procedure TJSObjectList.AddObject(AObject: TJSObject); inline;
+begin
+  inherited Add(Pointer(AObject));
+end;
+
 constructor EJSThrow.Create(const AMessage: AnsiString; AValue: TJSValue;
   ALine, AColumn: Integer);
 begin
@@ -1878,11 +2065,19 @@ begin
   FColumn := AColumn;
 end;
 
+procedure EJSThrow.SetLocation(ALine, AColumn: Integer);
+begin
+  FLine := ALine;
+  FColumn := AColumn;
+end;
+
 constructor TJSProperty.CreateData(const AName: UnicodeString; AValue: TJSValue;
   AWritable, AEnumerable, AConfigurable: Boolean);
 begin
   inherited Create;
   Name := AName;
+  NameId := 0;
+  OrderIndex := -1;
   Kind := jpkData;
   Value := AValue;
   Getter := nil;
@@ -1897,6 +2092,8 @@ constructor TJSProperty.CreateAccessor(const AName: UnicodeString;
 begin
   inherited Create;
   Name := AName;
+  NameId := 0;
+  OrderIndex := -1;
   Kind := jpkAccessor;
   Value := nil;
   Getter := AGetter;
@@ -1951,17 +2148,37 @@ begin
   Result := nil;
 end;
 
-constructor TJSPropertyMap.Create(AHeap: TJSHeap);
+function TJSPropertyBucket.FindById(ANameId: Integer): TJSProperty;
+var
+  I: Integer;
+begin
+  if ANameId <= 0 then
+    Exit(nil);
+  for I := 0 to Count - 1 do
+  begin
+    Result := TJSProperty(Items[I]);
+    if Result.NameId = ANameId then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+constructor TJSPropertyMap.Create(AHeap: TJSHeap; AOwner: TJSObject);
 var
   I: Integer;
 begin
   inherited Create;
   FHeap := AHeap;
+  FOwner := AOwner;
   FOrder := TJSPropertyList.Create;
   FBuckets := TList.Create;
   for I := 0 to 15 do
     FBuckets.Add(Pointer(TJSPropertyBucket.Create));
   FCount := 0;
+  FIndexPropertyCount := 0;
+  FTombstones := 0;
+  FLastKey := '';
+  FLastProp := nil;
 end;
 
 function TJSPropertyMap.PropertyBytes(AProperty: TJSProperty): Int64;
@@ -1972,12 +2189,22 @@ end;
 destructor TJSPropertyMap.Destroy;
 var
   I: Integer;
+  P: TJSProperty;
 begin
+  EnsureCompact;
   if FHeap <> nil then
     for I := 0 to FOrder.Count - 1 do
-      FHeap.NoteMemory(-PropertyBytes(FOrder.PropAt(I)));
+    begin
+      P := FOrder.PropAt(I);
+      if P <> nil then
+        FHeap.NoteMemory(-PropertyBytes(P));
+    end;
   for I := 0 to FOrder.Count - 1 do
-    FOrder.PropAt(I).Free;
+  begin
+    P := FOrder.PropAt(I);
+    if P <> nil then
+      P.Free;
+  end;
   FOrder.Free;
   for I := 0 to FBuckets.Count - 1 do
     TJSPropertyBucket(FBuckets[I]).Free;
@@ -1998,11 +2225,44 @@ begin
   Result := TJSPropertyBucket(FBuckets[Index]);
 end;
 
-function TJSPropertyMap.Find(const AName: UnicodeString): TJSProperty;
+function TJSPropertyMap.BucketForId(ANameId: Integer): TJSPropertyBucket;
+var
+  Index: Cardinal;
 begin
+  Index := Cardinal(ANameId) mod Cardinal(FBuckets.Count);
+  Result := TJSPropertyBucket(FBuckets[Index]);
+end;
+
+function TJSPropertyMap.Find(const AName: UnicodeString): TJSProperty;
+var
+  NameId: Integer;
+begin
+  if (FLastProp <> nil) and (FLastKey = AName) then
+    Exit(FLastProp);
   if FCount = 0 then
     Exit(nil);
-  Result := BucketFor(AName).Find(AName);
+  if FHeap <> nil then
+  begin
+    NameId := FHeap.Names.FindNameId(AName);
+    if NameId > 0 then
+      Result := BucketForId(NameId).FindById(NameId)
+    else
+      Result := nil;
+  end
+  else
+    Result := BucketFor(AName).Find(AName);
+  if Result <> nil then
+  begin
+    FLastKey := AName;
+    FLastProp := Result;
+  end;
+end;
+
+function TJSPropertyMap.FindById(ANameId: Integer): TJSProperty;
+begin
+  if (FCount = 0) or (ANameId <= 0) then
+    Exit(nil);
+  Result := BucketForId(ANameId).FindById(ANameId);
 end;
 
 function TJSPropertyMap.Has(const AName: UnicodeString): Boolean;
@@ -2010,8 +2270,58 @@ begin
   Result := Find(AName) <> nil;
 end;
 
+procedure TJSPropertyMap.CompactOrder;
+var
+  I, WritePos: Integer;
+  P: TJSProperty;
+begin
+  if FTombstones = 0 then
+    Exit;
+  WritePos := 0;
+  for I := 0 to FOrder.Count - 1 do
+  begin
+    P := TJSProperty(FOrder.List^[I]);
+    if P <> nil then
+    begin
+      if WritePos <> I then
+        FOrder.List^[WritePos] := Pointer(P);
+      P.OrderIndex := WritePos;
+      Inc(WritePos);
+    end;
+  end;
+  for I := WritePos to FOrder.Count - 1 do
+    FOrder.List^[I] := nil;
+  FOrder.Count := WritePos;
+  FTombstones := 0;
+end;
+
+procedure TJSPropertyMap.EnsureCompact; inline;
+begin
+  if FTombstones > 0 then
+    CompactOrder;
+end;
+
+function TJSPropertyMap.IndexOfById(ANameId: Integer;
+  const AName: UnicodeString): Integer;
+var
+  I: Integer;
+  P: TJSProperty;
+begin
+  EnsureCompact;
+  for I := 0 to FOrder.Count - 1 do
+  begin
+    P := FOrder.PropAt(I);
+    if (ANameId > 0) and (P.NameId = ANameId) then
+      Exit(I);
+    if (ANameId <= 0) and (P.Name = AName) then
+      Exit(I);
+  end;
+  Result := -1;
+end;
+
 function TJSPropertyMap.PropAt(AIndex: Integer): TJSProperty;
 begin
+  EnsureCompact;
   Result := FOrder.PropAt(AIndex);
 end;
 
@@ -2026,13 +2336,17 @@ var
   B: TJSPropertyBucket;
   P: TJSProperty;
 begin
+  EnsureCompact;
   NewBuckets := TList.Create;
   for I := 0 to FBuckets.Count * 2 - 1 do
     NewBuckets.Add(Pointer(TJSPropertyBucket.Create));
   for I := 0 to FOrder.Count - 1 do
   begin
     P := FOrder.PropAt(I);
-    J := Integer(JSHashString(P.Name) mod Cardinal(NewBuckets.Count));
+    if P.NameId > 0 then
+      J := Integer(Cardinal(P.NameId) mod Cardinal(NewBuckets.Count))
+    else
+      J := Integer(JSHashString(P.Name) mod Cardinal(NewBuckets.Count));
     TJSPropertyBucket(NewBuckets[J]).Add(Pointer(P));
   end;
   for I := 0 to FBuckets.Count - 1 do
@@ -2048,12 +2362,25 @@ end;
 procedure TJSPropertyMap.Put(AProperty: TJSProperty);
 var
   Existing: TJSProperty;
+  Idx: Int64;
+  Replacing: Boolean;
 begin
+  if (AProperty.NameId = 0) and (FHeap <> nil) then
+    AProperty.NameId := FHeap.Names.InternName(AProperty.Name);
   Existing := Find(AProperty.Name);
-  if Existing <> nil then
+  FLastKey := '';
+  FLastProp := nil;
+  Replacing := Existing <> nil;
+  if Replacing then
   begin
-    BucketFor(AProperty.Name).Remove(Pointer(Existing));
-    FOrder.RemoveProp(Existing);
+    if JSArrayIndex(Existing.Name, Idx) then
+      Dec(FIndexPropertyCount);
+    if Existing.NameId > 0 then
+      BucketForId(Existing.NameId).Remove(Pointer(Existing))
+    else
+      BucketFor(AProperty.Name).Remove(Pointer(Existing));
+    AProperty.OrderIndex := Existing.OrderIndex;
+    FOrder.List^[Existing.OrderIndex] := Pointer(AProperty);
     Existing.Free;
     Dec(FCount);
   end
@@ -2066,9 +2393,20 @@ begin
       raise;
     end;
   end;
-  BucketFor(AProperty.Name).Add(Pointer(AProperty));
-  FOrder.AddProp(AProperty);
+  if AProperty.NameId > 0 then
+    BucketForId(AProperty.NameId).Add(Pointer(AProperty))
+  else
+    BucketFor(AProperty.Name).Add(Pointer(AProperty));
+  if not Replacing then
+  begin
+    AProperty.OrderIndex := FOrder.Count;
+    FOrder.AddProp(AProperty);
+  end;
+  if JSArrayIndex(AProperty.Name, Idx) then
+    Inc(FIndexPropertyCount);
   Inc(FCount);
+  if FOwner <> nil then
+    FOwner.BumpShapeVersion;
   if FCount > FBuckets.Count * 2 then
     Rehash;
 end;
@@ -2080,31 +2418,65 @@ end;
 procedure TJSPropertyMap.Delete(const AName: UnicodeString);
 var
   Existing: TJSProperty;
+  Idx: Int64;
 begin
   Existing := Find(AName);
+  FLastKey := '';
+  FLastProp := nil;
   if Existing = nil then
     Exit;
-  BucketFor(AName).Remove(Pointer(Existing));
-  FOrder.RemoveProp(Existing);
+  if JSArrayIndex(Existing.Name, Idx) then
+    Dec(FIndexPropertyCount);
+  if Existing.NameId > 0 then
+    BucketForId(Existing.NameId).Remove(Pointer(Existing))
+  else
+    BucketFor(AName).Remove(Pointer(Existing));
+  if (Existing.OrderIndex >= 0) and (Existing.OrderIndex < FOrder.Count) then
+  begin
+    FOrder.List^[Existing.OrderIndex] := nil;
+    Inc(FTombstones);
+  end
+  else
+    FOrder.RemoveProp(Existing);
   if FHeap <> nil then
     FHeap.NoteMemory(-PropertyBytes(Existing));
   Existing.Free;
   Dec(FCount);
+  if FOwner <> nil then
+    FOwner.BumpShapeVersion;
+  if (FTombstones > 64) and (FTombstones > FCount) then
+    CompactOrder;
 end;
 
 procedure TJSPropertyMap.Clear;
 var
   I: Integer;
+  P: TJSProperty;
 begin
+  EnsureCompact;
   if FHeap <> nil then
     for I := 0 to FOrder.Count - 1 do
-      FHeap.NoteMemory(-PropertyBytes(FOrder.PropAt(I)));
+    begin
+      P := FOrder.PropAt(I);
+      if P <> nil then
+        FHeap.NoteMemory(-PropertyBytes(P));
+    end;
   for I := 0 to FOrder.Count - 1 do
-    FOrder.PropAt(I).Free;
+  begin
+    P := FOrder.PropAt(I);
+    if P <> nil then
+      P.Free;
+  end;
   FOrder.Clear;
   for I := 0 to FBuckets.Count - 1 do
     TJSPropertyBucket(FBuckets[I]).Clear;
   FCount := 0;
+  FIndexPropertyCount := 0;
+  FTombstones := 0;
+  FLastKey := '';
+  FLastProp := nil;
+  if FOwner <> nil then
+    FOwner.BumpShapeVersion;
 end;
 
 constructor TJSObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
@@ -2114,8 +2486,71 @@ begin
   FHeap := AHeap;
   FPrototype := APrototype;
   FClassName := AClassName;
-  FProperties := TJSPropertyMap.Create(FHeap);
+  FProperties := TJSPropertyMap.Create(FHeap, Self);
   FExtensible := True;
+  FObjFlags := 0;
+  if FHeap <> nil then
+    FShapeVersion := FHeap.NextShapeVersion
+  else
+    FShapeVersion := 1;
+end;
+
+procedure TJSObject.BumpShapeVersion; inline;
+begin
+  Inc(FShapeVersion);
+  if FShapeVersion = 0 then
+    FShapeVersion := 1;
+  if FHeap <> nil then
+    FHeap.BumpShapeEpoch;
+end;
+
+function TJSObject.GetShapeEpoch: Cardinal; inline;
+begin
+  if FHeap <> nil then
+    Result := FHeap.ShapeEpoch
+  else
+    Result := 0;
+end;
+
+function TJSObject.GetOwnPropertyIndexById(ANameId: Integer;
+  const AName: UnicodeString): Integer;
+begin
+  Result := FProperties.IndexOfById(ANameId, AName);
+end;
+
+function TJSObject.OwnPropertyAt(AIndex: Integer): TJSProperty;
+begin
+  if (AIndex < 0) or (AIndex >= FProperties.Count) then
+    Exit(nil);
+  Result := FProperties.PropAt(AIndex);
+end;
+
+// Возвращает data-свойство из собственного/прототипного property map для
+// monomorphic IC; exotic/array/proxy/typed-пути не кэшируются.
+// EN: Returns an own/inherited data property for the monomorphic IC; exotic/
+// array/proxy/typed paths are not cached.
+function TJSObject.FindDataPropertyById(ANameId: Integer;
+  const AName: UnicodeString): TJSProperty;
+var
+  C: TJSObject;
+  P: TJSProperty;
+begin
+  C := Self;
+  while C <> nil do
+  begin
+    if (C.FObjFlags and (jofIsArray or jofIsProxy or jofIsIntegerIndexed or
+      jofIsArguments)) <> 0 then
+      Exit(nil);
+    P := C.FProperties.FindById(ANameId);
+    if P <> nil then
+    begin
+      if P.Kind = jpkData then
+        Exit(P);
+      Exit(nil);
+    end;
+    C := C.FPrototype;
+  end;
+  Result := nil;
 end;
 
 destructor TJSObject.Destroy;
@@ -2152,6 +2587,7 @@ begin
     C := C.FPrototype;
   end;
   FPrototype := APrototype;
+  BumpShapeVersion;
   Result := True;
 end;
 
@@ -2173,6 +2609,14 @@ begin
   for I := 0 to FProperties.Count - 1 do
   begin
     P := FProperties.PropAt(I);
+    // Property map хранит symbol-ключ внутренней строкой; живое свойство
+    // должно удерживать Symbol, чтобы getOwnPropertySymbols/Reflect.ownKeys
+    // сохраняли identity после сборки.
+    // EN: The property map stores a symbol key as an internal string; a live
+    // property must retain the Symbol so getOwnPropertySymbols/Reflect.ownKeys
+    // preserve identity after collection.
+    if JSIsSymbolKey(P.Name) then
+      AHeap.MarkValue(AHeap.SymbolByKey(P.Name));
     if P.Value <> nil then
       AHeap.MarkValue(P.Value);
     if P.Getter <> nil then
@@ -2185,6 +2629,11 @@ end;
 function TJSObject.GetOwnProperty(const AName: UnicodeString): TJSProperty;
 begin
   Result := FProperties.Find(AName);
+end;
+
+function TJSObject.MarkWeakEphemerons(AHeap: TJSHeap): Boolean;
+begin
+  Result := False;
 end;
 
 procedure TJSObject.PruneWeakEntries;
@@ -2579,13 +3028,51 @@ begin
   C := Self;
   while C <> nil do
   begin
-    if (C <> Self) and C.IsProxyObject then
+    if (C <> Self) and ((C.FObjFlags and jofIsProxy) <> 0) then
       Exit(C.GetWithReceiver(AName, Self));
-    if (C is TJSArray) and (AName = 'length') then
+    if ((C.FObjFlags and jofIsArray) <> 0) and (AName = 'length') then
       Exit(FHeap.NewNumber(TJSArray(C).LengthValue));
-    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+    if ((C.FObjFlags and jofIsArray) <> 0) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(V);
     P := C.FProperties.Find(AName);
+    if P <> nil then
+    begin
+      if P.Kind = jpkData then
+        Exit(P.Value);
+      if P.Getter is TJSFunction then
+        Exit(CallJSFunction(P.Getter, Self, nil, False));
+      Exit(FHeap.Undefined);
+    end;
+    C := C.FPrototype;
+  end;
+  Result := FHeap.Undefined;
+end;
+
+// Быстрый Get по уже интернированному NameId: для обычных объектов поиск
+// в property map идёт без хэширования/сравнения UnicodeString.
+// EN: Fast Get by an already interned NameId: for ordinary objects property-map
+// lookup avoids string hashing/comparison.
+function TJSObject.GetById(ANameId: Integer;
+  const AName: UnicodeString): TJSValue;
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  if (ANameId <= 0) or (FObjFlags <> 0) then
+    Exit(Get(AName));
+  C := Self;
+  while C <> nil do
+  begin
+    if (C <> Self) and
+      ((C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed or jofIsArguments)) <> 0) then
+      Exit(C.GetWithReceiver(AName, Self));
+    if ((C.FObjFlags and jofIsArray) <> 0) and (AName = 'length') then
+      Exit(FHeap.NewNumber(TJSArray(C).LengthValue));
+    if ((C.FObjFlags and jofIsArray) <> 0) and
+      TJSArray(C).TryGetDenseIndex(AName, V) then
+      Exit(V);
+    P := C.FProperties.FindById(ANameId);
     if P <> nil then
     begin
       if P.Kind = jpkData then
@@ -2632,7 +3119,7 @@ begin
   C := FPrototype;
   while C <> nil do
   begin
-    if C.IsProxyObject or C.IsIntegerIndexedObject then
+    if (C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0 then
     begin
       C.SetWithReceiver(AName, AValue, Self, AThrow);
       Exit;
@@ -2641,7 +3128,7 @@ begin
     // создаём собственное свойство у extensible-получателя.
     // EN: Dense data property of prototype behaves like ordinary writable data: create own property
     // EN: on extensible receiver.
-    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+    if ((C.FObjFlags and jofIsArray) <> 0) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Break;
     P := C.FProperties.Find(AName);
     if P <> nil then
@@ -2676,6 +3163,82 @@ begin
   DefineDataProperty(AName, AValue, True, True, True);
 end;
 
+// Быстрый Put по интернированному NameId для обычных объектов; exotic/array
+// пути делегируются обычному Put.
+// EN: Fast Put by an interned NameId for ordinary objects; exotic/array paths
+// delegate to the regular Put.
+procedure TJSObject.PutById(ANameId: Integer; const AName: UnicodeString;
+  AValue: TJSValue; AThrow: Boolean);
+var
+  P: TJSProperty;
+  C: TJSObject;
+  V: TJSValue;
+begin
+  if (ANameId <= 0) or (FObjFlags <> 0) then
+  begin
+    Put(AName, AValue, AThrow);
+    Exit;
+  end;
+  P := FProperties.FindById(ANameId);
+  if P <> nil then
+  begin
+    if P.Kind = jpkData then
+    begin
+      if P.Writable then
+        P.Value := AValue
+      else if AThrow then
+        raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+    end
+    else
+    begin
+      if P.Setter is TJSFunction then
+        CallJSFunction(P.Setter, Self, AValue, True)
+      else if AThrow then
+        raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+    end;
+    Exit;
+  end;
+  C := FPrototype;
+  while C <> nil do
+  begin
+    if (C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed or jofIsArguments)) <> 0 then
+    begin
+      C.SetWithReceiver(AName, AValue, Self, AThrow);
+      Exit;
+    end;
+    if ((C.FObjFlags and jofIsArray) <> 0) and
+      TJSArray(C).TryGetDenseIndex(AName, V) then
+      Break;
+    P := C.FProperties.FindById(ANameId);
+    if P <> nil then
+    begin
+      if P.Kind = jpkAccessor then
+      begin
+        if P.Setter is TJSFunction then
+          CallJSFunction(P.Setter, Self, AValue, True)
+        else if AThrow then
+          raise EJSThrow.Create('TypeError: property has no setter', nil, 0, 0);
+        Exit;
+      end;
+      if not P.Writable then
+      begin
+        if AThrow then
+          raise EJSThrow.Create('TypeError: property is read-only', nil, 0, 0);
+        Exit;
+      end;
+      Break;
+    end;
+    C := C.GetPrototypeForTraversal;
+  end;
+  if not FExtensible then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: object is not extensible', nil, 0, 0);
+    Exit;
+  end;
+  DefineDataProperty(AName, AValue, True, True, True);
+end;
+
 // Как Get, но accessor получает явный receiver (нужно для super: getter
 // должен видеть this производного объекта, а не home prototype).
 // EN: Like Get, but accessor receives explicit receiver (needed for super: getter must see derived
@@ -2690,11 +3253,11 @@ begin
   C := Self;
   while C <> nil do
   begin
-    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+    if (C <> Self) and ((C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0) then
       Exit(C.GetWithReceiver(AName, AReceiver));
-    if (C is TJSArray) and (AName = 'length') then
+    if ((C.FObjFlags and jofIsArray) <> 0) and (AName = 'length') then
       Exit(FHeap.NewNumber(TJSArray(C).LengthValue));
-    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+    if ((C.FObjFlags and jofIsArray) <> 0) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(V);
     P := C.FProperties.Find(AName);
     if P <> nil then
@@ -2724,12 +3287,12 @@ begin
   C := Self;
   while C <> nil do
   begin
-    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+    if (C <> Self) and ((C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0) then
     begin
       Result := C.SetWithReceiver(AName, AValue, AReceiver, AThrow);
       Exit;
     end;
-    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+    if ((C.FObjFlags and jofIsArray) <> 0) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Break;
     // GetOwnProperty (а не FProperties.Find) нужен, чтобы увидеть exotic
     // integer-indexed свойство typed array в цепочке прототипов.
@@ -2813,11 +3376,11 @@ begin
   C := Self;
   while C <> nil do
   begin
-    if (C <> Self) and (C.IsProxyObject or C.IsIntegerIndexedObject) then
+    if (C <> Self) and ((C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0) then
       Exit(C.HasProperty(AName));
-    if (C is TJSArray) and (AName = 'length') then
+    if ((C.FObjFlags and jofIsArray) <> 0) and (AName = 'length') then
       Exit(True);
-    if (C is TJSArray) and TJSArray(C).TryGetDenseIndex(AName, V) then
+    if ((C.FObjFlags and jofIsArray) <> 0) and TJSArray(C).TryGetDenseIndex(AName, V) then
       Exit(True);
     if C.FProperties.Has(AName) then
       Exit(True);
@@ -2994,6 +3557,7 @@ begin
   FRefCount := 1;
   IsGenerator := False;
   IsAsync := False;
+  IsClassConstructor := False;
 end;
 
 destructor TJSFunctionCode.Destroy;
@@ -3027,6 +3591,7 @@ constructor TJSFunction.CreateNative(AHeap: TJSHeap; const AName: UnicodeString;
   ALength: Integer; ACallback: TJSFunctionCallback; AUserData: Pointer);
 begin
   inherited Create(AHeap, AHeap.FunctionPrototype, 'Function');
+  FObjFlags := FObjFlags or jofIsFunction;
   FFunctionKind := jfkNative;
   FProto := nil;
   FEnv := nil;
@@ -3043,8 +3608,10 @@ begin
   FIsDerivedConstructor := False;
   FFieldInitializer := nil;
   FArrowThis := nil;
+  FArrowThisBox := nil;
   FArrowNewTarget := nil;
   FHomeObject := nil;
+  FSuperFunc := nil;
   FBoundTarget := nil;
   FBoundThis := nil;
   FBoundArgs := nil;
@@ -3058,6 +3625,21 @@ end;
 // prototype-объект; FEnv — замыкание на момент создания.
 // EN: Script function holds prototype by refcount and gets its own prototype object; FEnv is closure
 // EN: at creation time.
+constructor TJSThisBox.Create(AHeap: TJSHeap; const AValue: TJSValue;
+  AUninitialized: Boolean);
+begin
+  inherited Create(AHeap, AHeap.ObjectPrototype, 'ThisBox');
+  Value := AValue;
+  Uninitialized := AUninitialized;
+end;
+
+procedure TJSThisBox.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Value <> nil then
+    AHeap.MarkValue(Value);
+end;
+
 constructor TJSFunction.CreateScript(AHeap: TJSHeap; APrototype: TJSObject;
   AProto: TJSFunctionCode; AEnv: TJSEnv; AStrict: Boolean;
   AIsArrow: Boolean; AIsMethod: Boolean);
@@ -3065,6 +3647,7 @@ var
   ProtoObj: TJSObject;
 begin
   inherited Create(AHeap, APrototype, 'Function');
+  FObjFlags := FObjFlags or jofIsFunction;
   FFunctionKind := jfkScript;
   FProto := AProto;
   if FProto <> nil then
@@ -3085,8 +3668,10 @@ begin
   FIsDerivedConstructor := False;
   FFieldInitializer := nil;
   FArrowThis := nil;
+  FArrowThisBox := nil;
   FArrowNewTarget := nil;
   FHomeObject := nil;
+  FSuperFunc := nil;
   FBoundTarget := nil;
   FBoundThis := nil;
   FBoundArgs := nil;
@@ -3111,8 +3696,9 @@ begin
       ProtoObj.DefineDataProperty('constructor', Self, True, False, True);
     DefineDataProperty('prototype', ProtoObj, True, False, False);
   end;
-  if FStrictMode and ((AProto = nil) or (not AProto.IsGenerator)) and
-    ((AProto = nil) or (not AProto.IsAsync)) then
+  if FStrictMode and (not AIsArrow) and (not AIsMethod) and
+    ((AProto = nil) or ((not AProto.IsGenerator) and
+      (not AProto.IsAsync) and (not AProto.IsClassConstructor))) then
   begin
     DefineAccessorProperty('caller',
       AHeap.NewNativeFunction('', 0, @AHeap.RestrictedFunctionThrower, nil),
@@ -3135,6 +3721,7 @@ var
   I, ALength: Integer;
 begin
   inherited Create(AHeap, AHeap.FunctionPrototype, 'Function');
+  FObjFlags := FObjFlags or jofIsFunction;
   FFunctionKind := jfkBound;
   FProto := nil;
   FEnv := nil;
@@ -3151,8 +3738,10 @@ begin
   FIsDerivedConstructor := False;
   FFieldInitializer := nil;
   FArrowThis := nil;
+  FArrowThisBox := nil;
   FArrowNewTarget := nil;
   FHomeObject := nil;
+  FSuperFunc := nil;
   FBoundTarget := ATarget;
   FBoundThis := AThis;
   FIsConstructor := (ATarget <> nil) and ATarget.IsConstructor;
@@ -3194,10 +3783,14 @@ begin
     FProto.Trace(AHeap);
   if FArrowThis <> nil then
     AHeap.MarkValue(FArrowThis);
+  if FArrowThisBox <> nil then
+    AHeap.MarkValue(FArrowThisBox);
   if FArrowNewTarget <> nil then
     AHeap.MarkValue(FArrowNewTarget);
   if FHomeObject <> nil then
     AHeap.MarkValue(FHomeObject);
+  if FSuperFunc <> nil then
+    AHeap.MarkValue(FSuperFunc);
   if FFieldInitializer <> nil then
     AHeap.MarkValue(FFieldInitializer);
   if FBoundTarget <> nil then
@@ -3342,6 +3935,7 @@ constructor TJSArray.Create(AHeap: TJSHeap; APrototype: TJSObject;
   const AClassName: UnicodeString);
 begin
   inherited Create(AHeap, APrototype, AClassName);
+  FObjFlags := FObjFlags or jofIsArray;
   FLength := 0;
   FLengthWritable := True;
   FDense := True;
@@ -3395,6 +3989,155 @@ procedure TJSArray.DisableDenseStorage;
 begin
   MaterializeElements;
   FDense := False;
+end;
+
+// Проверяет, что dense fast-path не обходит proxy/typed-array exotic и
+// индексные свойства в цепочке прототипов.
+// EN: Checks that the dense fast path does not bypass proxy/typed-array
+// exotics or indexed properties in the prototype chain.
+function TJSArray.CanUseDenseFastPath: Boolean;
+var
+  C: TJSObject;
+begin
+  Result := False;
+  if (not FDense) or (not FExtensible) or (not FLengthWritable) then
+    Exit;
+  if (FObjFlags and jofIsArray) = 0 then
+    Exit;
+  C := FPrototype;
+  while C <> nil do
+  begin
+    if (C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed or
+      jofIsArguments)) <> 0 then
+      Exit;
+    if (C is TJSArray) and TJSArray(C).FDense and
+      (TJSArray(C).FElements <> nil) and
+      (TJSArray(C).FElements.Count > 0) then
+      Exit;
+    if C.FProperties.IndexPropertyCount > 0 then
+      Exit;
+    C := C.FPrototype;
+  end;
+  Result := True;
+end;
+
+function TJSArray.DensePush(AValue: TJSValue): Int64;
+var
+  OldCount: Integer;
+begin
+  Result := -1;
+  if (not CanUseDenseFastPath) or (FLength >= JSDenseArrayMaxLength) then
+    Exit;
+  if FElements = nil then
+    FElements := TJSValueList.Create;
+  OldCount := FElements.Count;
+  if OldCount < FLength then
+  begin
+    FElements.Count := FLength;
+    Heap.NoteMemory(Int64(FLength - OldCount) * SizeOf(Pointer));
+  end
+  else if OldCount > FLength then
+  begin
+    Heap.NoteMemory(-Int64(OldCount - FLength) * SizeOf(Pointer));
+    FElements.Count := FLength;
+  end;
+  FElements.AddValue(AValue);
+  Heap.NoteMemory(SizeOf(Pointer));
+  Inc(FLength);
+  Result := FLength;
+end;
+
+function TJSArray.DensePop(out AValue: TJSValue): Boolean;
+begin
+  AValue := Heap.Undefined;
+  if (not CanUseDenseFastPath) or (FLength <= 0) then
+    Exit(False);
+  if (FElements <> nil) and (FElements.Count > FLength) then
+  begin
+    Heap.NoteMemory(-Int64(FElements.Count - FLength) * SizeOf(Pointer));
+    FElements.Count := FLength;
+  end;
+  if (FElements <> nil) and (FElements.Count = FLength) then
+  begin
+    AValue := FElements.ValueAt(FElements.Count - 1);
+    if AValue = nil then
+      AValue := Heap.Undefined;
+    FElements.SetValueAt(FElements.Count - 1, nil);
+    FElements.Count := FElements.Count - 1;
+    Heap.NoteMemory(-SizeOf(Pointer));
+  end;
+  Dec(FLength);
+  Result := True;
+end;
+
+function TJSArray.DenseShift(out AValue: TJSValue): Boolean;
+var
+  Cnt: Integer;
+begin
+  AValue := Heap.Undefined;
+  if (not CanUseDenseFastPath) or (FLength <= 0) then
+    Exit(False);
+  if FElements <> nil then
+  begin
+    Cnt := FElements.Count;
+    if Cnt > FLength then
+    begin
+      Heap.NoteMemory(-Int64(Cnt - FLength) * SizeOf(Pointer));
+      FElements.Count := FLength;
+      Cnt := FLength;
+    end;
+    if Cnt > 0 then
+    begin
+      AValue := FElements.ValueAt(0);
+      if AValue = nil then
+        AValue := Heap.Undefined;
+      if Cnt > 1 then
+        System.Move(FElements.List^[1], FElements.List^[0],
+          (Cnt - 1) * SizeOf(Pointer));
+      FElements.SetValueAt(Cnt - 1, nil);
+      FElements.Count := Cnt - 1;
+      Heap.NoteMemory(-SizeOf(Pointer));
+    end;
+  end;
+  Dec(FLength);
+  Result := True;
+end;
+
+function TJSArray.DenseUnshift(AArgs: TJSValueList;
+  out ANewLen: Int64): Boolean;
+var
+  OldCount, NewCount, I: Integer;
+begin
+  ANewLen := FLength;
+  if (not CanUseDenseFastPath) or (AArgs = nil) or
+    (FLength + AArgs.Count >= JSDenseArrayMaxLength) then
+    Exit(False);
+  if AArgs.Count = 0 then
+    Exit(True);
+  if FElements = nil then
+    FElements := TJSValueList.Create;
+  OldCount := FElements.Count;
+  if OldCount < FLength then
+  begin
+    FElements.Count := FLength;
+    Heap.NoteMemory(Int64(FLength - OldCount) * SizeOf(Pointer));
+  end
+  else if OldCount > FLength then
+  begin
+    Heap.NoteMemory(-Int64(OldCount - FLength) * SizeOf(Pointer));
+    FElements.Count := FLength;
+  end;
+  NewCount := FLength + AArgs.Count;
+  FElements.Count := NewCount;
+  Heap.NoteMemory(Int64(AArgs.Count) * SizeOf(Pointer));
+  if FLength > 0 then
+    System.Move(FElements.List^[0], FElements.List^[AArgs.Count],
+      FLength * SizeOf(Pointer));
+  for I := 0 to AArgs.Count - 1 do
+    FElements.SetValueAt(I, AArgs.ValueAt(I));
+  FLength := FLength + AArgs.Count;
+  ANewLen := FLength;
+  Result := True;
 end;
 
 constructor TJSArrayIterator.Create(AHeap: TJSHeap; const ATarget: TJSValue;
@@ -3653,7 +4396,7 @@ begin
       C := FPrototype;
       while C <> nil do
       begin
-        if C.IsProxyObject or C.IsIntegerIndexedObject then
+        if (C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0 then
         begin
           C.SetWithReceiver(AName, AValue, Self, AThrow);
           Exit;
@@ -3731,7 +4474,7 @@ begin
       C := FPrototype;
       while C <> nil do
       begin
-        if C.IsProxyObject or C.IsIntegerIndexedObject then
+        if (C.FObjFlags and (jofIsProxy or jofIsIntegerIndexed)) <> 0 then
         begin
           C.SetWithReceiver(Name, AValue, Self, AThrow);
           Exit;
@@ -3880,6 +4623,15 @@ begin
   if FDense and (JSArrayIndex(AName, Index) or
     ((FElements <> nil) and (FElements.Count > 0))) then
     MaterializeElements;
+  Result := inherited DefineDataProperty(AName, AValue, AWritable,
+    AEnumerable, AConfigurable);
+end;
+
+// Служебное свойство result-объекта: не materialize-ит dense-элементы.
+// EN: Result-object metadata property: does not materialize dense elements.
+function TJSArray.DefineDataPropertyNoMaterialize(const AName: UnicodeString;
+  AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
+begin
   Result := inherited DefineDataProperty(AName, AValue, AWritable,
     AEnumerable, AConfigurable);
 end;
@@ -4092,6 +4844,177 @@ begin
   FLength := NewLen;
 end;
 
+constructor TJSRegExpResult.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  AIndex: Integer; const AInput: UnicodeString; AGroups: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'Array');
+  FMatchIndex := AIndex;
+  FMatchInput := AInput;
+  FMatchGroups := AGroups;
+  FMaterializedMeta := False;
+end;
+
+procedure TJSRegExpResult.MaterializeMeta;
+begin
+  if FMaterializedMeta then
+    Exit;
+  MaterializeElements;
+  FMaterializedMeta := True;
+  TJSArray(Self).DefineDataPropertyNoMaterialize('index',
+    Heap.NewNumber(FMatchIndex), True, True, True);
+  TJSArray(Self).DefineDataPropertyNoMaterialize('input',
+    Heap.NewString(FMatchInput), True, True, True);
+  if FMatchGroups <> nil then
+    TJSArray(Self).DefineDataPropertyNoMaterialize('groups', FMatchGroups,
+      True, True, True)
+  else
+    TJSArray(Self).DefineDataPropertyNoMaterialize('groups', Heap.Undefined,
+      True, True, True);
+end;
+
+function TJSRegExpResult.Get(const AName: UnicodeString): TJSValue;
+begin
+  if not FMaterializedMeta then
+  begin
+    if AName = 'index' then
+      Exit(Heap.NewNumber(FMatchIndex));
+    if AName = 'input' then
+      Exit(Heap.NewString(FMatchInput));
+    if AName = 'groups' then
+    begin
+      if FMatchGroups <> nil then
+        Exit(FMatchGroups);
+      Exit(Heap.Undefined);
+    end;
+  end;
+  Result := inherited Get(AName);
+end;
+
+function TJSRegExpResult.GetById(ANameId: Integer;
+  const AName: UnicodeString): TJSValue;
+begin
+  if not FMaterializedMeta then
+  begin
+    if AName = 'index' then
+      Exit(Heap.NewNumber(FMatchIndex));
+    if AName = 'input' then
+      Exit(Heap.NewString(FMatchInput));
+    if AName = 'groups' then
+    begin
+      if FMatchGroups <> nil then
+        Exit(FMatchGroups);
+      Exit(Heap.Undefined);
+    end;
+  end;
+  Result := inherited GetById(ANameId, AName);
+end;
+
+procedure TJSRegExpResult.Put(const AName: UnicodeString; AValue: TJSValue;
+  AThrow: Boolean);
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  inherited Put(AName, AValue, AThrow);
+end;
+
+procedure TJSRegExpResult.PutById(ANameId: Integer;
+  const AName: UnicodeString; AValue: TJSValue; AThrow: Boolean);
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  inherited PutById(ANameId, AName, AValue, AThrow);
+end;
+
+function TJSRegExpResult.HasProperty(const AName: UnicodeString): Boolean;
+begin
+  if (not FMaterializedMeta) and
+    ((AName = 'index') or (AName = 'input') or (AName = 'groups')) then
+    Exit(True);
+  Result := inherited HasProperty(AName);
+end;
+
+function TJSRegExpResult.GetOwnProperty(const AName: UnicodeString): TJSProperty;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited GetOwnProperty(AName);
+end;
+
+function TJSRegExpResult.GetProperties: TJSPropertyMap;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited GetProperties;
+end;
+
+procedure TJSRegExpResult.CollectOwnKeys(AList: TJSStringList);
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  inherited CollectOwnKeys(AList);
+end;
+
+function TJSRegExpResult.DeleteProperty(const AName: UnicodeString;
+  AThrow: Boolean): Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited DeleteProperty(AName, AThrow);
+end;
+
+function TJSRegExpResult.DefineDataProperty(const AName: UnicodeString;
+  AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited DefineDataProperty(AName, AValue, AWritable, AEnumerable,
+    AConfigurable);
+end;
+
+function TJSRegExpResult.DefineDataPropertyEx(const AName: UnicodeString;
+  AValue: TJSValue; AHasValue, AWritable, AHasWritable, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited DefineDataPropertyEx(AName, AValue, AHasValue, AWritable,
+    AHasWritable, AEnumerable, AHasEnumerable, AConfigurable, AHasConfigurable);
+end;
+
+function TJSRegExpResult.DefineAccessorProperty(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited DefineAccessorProperty(AName, AGetter, ASetter,
+    AEnumerable, AConfigurable);
+end;
+
+function TJSRegExpResult.DefineAccessorPropertyEx(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited DefineAccessorPropertyEx(AName, AGetter, ASetter,
+    AHasGetter, AHasSetter, AEnumerable, AHasEnumerable, AConfigurable,
+    AHasConfigurable);
+end;
+
+function TJSRegExpResult.PreventExtensions: Boolean;
+begin
+  if not FMaterializedMeta then
+    MaterializeMeta;
+  Result := inherited PreventExtensions;
+end;
+
+procedure TJSRegExpResult.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if FMatchGroups <> nil then
+    AHeap.MarkValue(FMatchGroups);
+end;
+
 function TJSStringList.NameAt(AIndex: Integer): UnicodeString;
 begin
   Result := TJSStringEntry(List^[AIndex]).Name;
@@ -4143,6 +5066,7 @@ begin
   Mutable := AMutable;
   Initialized := AInitialized;
   Deletable := ADeletable;
+  SloppySilent := False;
   AliasBinding := nil;
   AliasEnv := nil;
 end;
@@ -4439,17 +5363,23 @@ begin
   E := Self;
   while E <> nil do
   begin
-    if E.FObject <> nil then
-    begin
-      Name := E.FHeap.Names.NameForId(AId);
-      if E.ObjectHasBinding(Name) then
-        Exit(E);
-    end;
+    // Declarative bindings самого env (включая внутренние скрытые temps,
+    // созданные opDeclareVar внутри with) имеют приоритет и не должны
+    // вызывать proxy has-trap объекта with.
+    // EN: Declarative bindings of the env itself (including internal hidden
+    // temps created by opDeclareVar inside with) take priority and must not
+    // trigger the with object's proxy has trap.
     B := E.FBindings.FindById(AId);
     if B <> nil then
     begin
       ABinding := B;
       Exit(E);
+    end;
+    if E.FObject <> nil then
+    begin
+      Name := E.FHeap.Names.NameForId(AId);
+      if E.ObjectHasBinding(Name) then
+        Exit(E);
     end;
     E := E.FOuter;
   end;
@@ -4572,7 +5502,11 @@ begin
       ' before initialization', nil, 0, 0);
   end;
   if not B.Mutable then
+  begin
+    if (not AStrict) and B.SloppySilent then
+      Exit;
     raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
+  end;
   B.Value := AValue;
 end;
 
@@ -4620,7 +5554,7 @@ begin
     end;
     if B.Mutable then
       B.Value := AValue
-    else
+    else if not ((not AStrict) and B.SloppySilent) then
       raise EJSThrow.Create('TypeError: assignment to constant binding', nil, 0, 0);
     Exit;
   end;
@@ -4856,10 +5790,10 @@ end;
 
 procedure TJSWeakRefObject.PruneWeakEntries;
 begin
-  // Target не трассируется: если после mark он не помечен, ссылка
-  // становится пустой. Symbol-цели живут в FValues как корни и не очищаются.
-  // EN: The target is not traced: an unmarked target is emptied after mark.
-  // EN: Symbol targets live in FValues as roots and are never cleared.
+  // Target (object или незарегистрированный Symbol) не трассируется: если
+  // после mark он не помечен, ссылка становится пустой.
+  // EN: The target (object or unregistered Symbol) is not traced: an unmarked
+  // target is emptied after mark.
   if (FTarget <> nil) and (not FTarget.FMark) then
     FTarget := nil;
 end;
@@ -4963,8 +5897,12 @@ var
 begin
   // Мёртвые target удаляются из ячеек, а callback/heldValue попадают в
   // post-sweep очередь. Сама очередь выполняется вне CollectGarbage.
+  // Мёртвый unregister token очищается, чтобы не оставался указатель на
+  // собранный объект/Symbol (иначе возможен ложный unregister после reuse).
   // EN: Dead targets leave their cells, and callback/heldValue enter the
-  // post-sweep queue. The queue itself runs outside CollectGarbage.
+  // post-sweep queue. The queue itself runs outside CollectGarbage. A dead
+  // unregister token is cleared so no pointer to a collected object/Symbol
+  // remains (otherwise reuse could cause a false unregister match).
   for I := FEntries.Count - 1 downto 0 do
   begin
     E := FEntries.EntryAt(I);
@@ -4973,7 +5911,10 @@ begin
       FEntries.Delete(I);
       FHeap.EnqueueFinalizationJob(FCallback, E.HeldValue);
       E.Free;
-    end;
+    end
+    else if (E.UnregisterToken <> nil) and
+      (not E.UnregisterToken.FMark) then
+      E.UnregisterToken := nil;
   end;
 end;
 
@@ -5005,6 +5946,21 @@ begin
   inherited Add(Pointer(AEntry));
 end;
 
+function TJSHeap.NextShapeVersion: Cardinal;
+begin
+  Inc(FNextShapeVersion);
+  if FNextShapeVersion = 0 then
+    FNextShapeVersion := 1;
+  Result := FNextShapeVersion;
+end;
+
+procedure TJSHeap.BumpShapeEpoch; inline;
+begin
+  Inc(FShapeEpoch);
+  if FShapeEpoch = 0 then
+    FShapeEpoch := 1;
+end;
+
 constructor TJSHeap.Create;
 begin
   inherited Create;
@@ -5018,6 +5974,7 @@ begin
   FProtected := TJSProtectedList.Create;
   FMarkValues := TJSValueList.Create;
   FMarkEnvs := TJSEnvList.Create;
+  FWeakContainers := TJSObjectList.Create;
   FTypedArrayPrototypes := TJSValueList.Create;
   FUndefined := TJSValue.Create(jvkUndefined);
   FValues.AddValue(FUndefined);
@@ -5052,6 +6009,8 @@ begin
   FNextProtectToken := 0;
   FNextPrivateId := 0;
   FNextSymbolId := 0;
+  FNextShapeVersion := 0;
+  FShapeEpoch := 0;
   FSymbolIterator := nil;
   FSymbolAsyncIterator := nil;
   FSymbolToPrimitive := nil;
@@ -5124,6 +6083,7 @@ begin
   FProtected.Free;
   FMarkValues.Free;
   FMarkEnvs.Free;
+  FWeakContainers.Free;
   FTypedArrayPrototypes.Free;
   for I := 0 to FEnvs.Count - 1 do
     FEnvs.EnvAt(I).Free;
@@ -5357,11 +6317,15 @@ begin
 end;
 
 // Обратный поиск symbol-значения по внутреннему ключу свойства. Нужен для
-// Object.getOwnPropertySymbols/Reflect.ownKeys: property map хранит только
-// строковый ключ, а наружу нужно вернуть primitive Symbol.
+// Object.getOwnPropertySymbols/Reflect.ownKeys и для mark-фазы: property map
+// хранит только строковый ключ, поэтому живой объект с символьным свойством
+// дополнительно помечает соответствующий Symbol. Во время mark-фазы в FValues
+// ещё есть все значения (включая непомеченные), после sweep — только живые.
 // EN: Reverse lookup of a symbol value by its internal property key. Needed by
-// EN: Object.getOwnPropertySymbols/Reflect.ownKeys: the property map stores only
-// EN: the string key, but the API must return the primitive Symbol.
+// EN: Object.getOwnPropertySymbols/Reflect.ownKeys and by marking: the property
+// EN: map stores only the string key, so a live object with a symbol property
+// EN: additionally marks the matching Symbol. During marking FValues still
+// EN: contains all values (including unmarked ones); after sweep only live ones.
 function TJSHeap.SymbolByKey(const AKey: UnicodeString): TJSValue;
 var
   I: Integer;
@@ -5515,6 +6479,13 @@ begin
   FValue := AValue;
 end;
 
+procedure TJSymbolObject.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if FValue <> nil then
+    AHeap.MarkValue(FValue);
+end;
+
 function TJSHeap.NewSymbolObject(const AValue: TJSValue): TJSymbolObject;
 begin
   Result := TJSymbolObject.Create(Self, FSymbolPrototype, AValue);
@@ -5555,6 +6526,13 @@ begin
     Exit;
   AEnv.FMark := True;
   FMarkEnvs.AddEnv(AEnv);
+end;
+
+procedure TJSHeap.RegisterWeakContainer(AObject: TJSObject);
+begin
+  if (AObject = nil) or (FWeakContainers.IndexOf(Pointer(AObject)) >= 0) then
+    Exit;
+  FWeakContainers.AddObject(AObject);
 end;
 
 procedure TJSHeap.KeepValue(AValue: TJSValue);
@@ -5620,13 +6598,12 @@ begin
   MarkValue(FSymbolPrototype);
   for I := 0 to FGlobalSymbols.Count - 1 do
     MarkValue(FGlobalSymbols.EntryAt(I).Value);
-  // Symbol-значения не собираются: property map хранит только внутренний
-  // строковый ключ, поэтому иначе getOwnPropertySymbols терял бы identity.
-  // EN: Symbol values are never collected: the property map stores only the
-  // EN: internal string key, so otherwise getOwnPropertySymbols would lose identity.
-  for I := 0 to FValues.Count - 1 do
-    if FValues.ValueAt(I).FKind = jvkSymbol then
-      MarkValue(FValues.ValueAt(I));
+  // Незарегистрированные Symbol не являются безусловными корнями: они
+  // помечаются как значения и через символьные ключи свойств живых объектов
+  // (TJSObject.TraceChildren). Well-known и Symbol.for помечены выше.
+  // EN: Unregistered Symbols are not unconditional roots: they are marked as
+  // values and through symbol property keys of live objects
+  // (TJSObject.TraceChildren). Well-known and Symbol.for are marked above.
   for I := 0 to FProtected.Count - 1 do
     MarkValue(FProtected.EntryAt(I).Value);
   for I := 0 to FKeptValues.Count - 1 do
@@ -5809,6 +6786,7 @@ function TJSHeap.CollectGarbage: Int64;
 var
   Live, I: Integer;
   V: TJSValue;
+  Progress: Boolean;
 begin
   if FCollecting or (FNativeDepth > 0) then
     Exit(0);
@@ -5816,6 +6794,7 @@ begin
   try
     FMarkValues.Clear;
     FMarkEnvs.Clear;
+    FWeakContainers.Clear;
     // Сбрасываем возможные метки от прерванной/предыдущей сборки, чтобы
     // достижимость считалась с нуля.
     // EN: Reset possible marks from interrupted/previous collection so reachability is computed from
@@ -5830,12 +6809,25 @@ begin
     if Assigned(FOnMarkRoots) then
       FOnMarkRoots(Self);
     ProcessMarkWork;
-    // WeakMap/WeakSet: до sweep удаляем записи, ключи которых не помечены.
-    // Значения WeakMap трассируются, пока жива сама коллекция (упрощение
-    // ephemeron-семантики, см. docs/ARCHITECTURE.md §15.55).
-    // EN: WeakMap/WeakSet: before sweep drop entries whose keys were not marked.
-    // EN: WeakMap values are traced while the collection itself is alive
-    // EN: (simplified ephemeron semantics, see docs/ARCHITECTURE.md §15.55).
+    // Ephemeron-fixpoint: WeakMap-значение помечается только при уже
+    // помеченном ключе. После новых пометок нужно снова обойти их детей:
+    // они могут пометить ключ следующей WeakMap (цепочки/циклы эфемеронов).
+    // EN: Ephemeron fixpoint: a WeakMap value is marked only when its key is
+    // already marked. New marks require tracing their children again, since
+    // they may mark the key of another WeakMap (ephemeron chains/cycles).
+    repeat
+      Progress := False;
+      for I := 0 to FWeakContainers.Count - 1 do
+        if FWeakContainers.ObjectAt(I).MarkWeakEphemerons(Self) then
+          Progress := True;
+      if Progress then
+        ProcessMarkWork;
+    until not Progress;
+    FWeakContainers.Clear;
+    // WeakMap/WeakSet: до sweep удаляем записи, ключи которых не помечены
+    // (object и незарегистрированный Symbol).
+    // EN: WeakMap/WeakSet: before sweep drop entries whose keys were not
+    // marked (object and unregistered Symbol).
     for I := 0 to FValues.Count - 1 do
     begin
       V := FValues.ValueAt(I);

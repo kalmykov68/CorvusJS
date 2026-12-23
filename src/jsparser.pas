@@ -12,10 +12,14 @@ unit jsparser;
   Дополнительно ES2019–ES2021: optional catch binding, `??` с запретом
   смешивания с `||`/`&&`, логические присваивания и optional chaining
   (`?.`/`?.[]`/`?.()`), включая запрет его использования как цели
-  присваивания/update; module goal (`TJSProgram.IsModule`) с import/export,
+  присваивания/update; контекстные early errors для `super`/`super()`
+  (обычные/async функции, стрелки, методы, конструкторы, static blocks и
+  field initializers); module goal (`TJSProgram.IsModule`) с import/export,
   dynamic `import()`/`import.meta` (MOD-4), import attributes/JSON (MOD-5) и
   top-level await (ASY-4)
-  только на top-level.
+  только на top-level. Разбор using/await using в statement и for-head,
+  ранние ошибки rest/default и strict-целей в patterns, запрет using
+  в switch-клаузах и destructuring-binding patterns.
   Устройство: один токен текущего просмотра плюс буферы FNext/FNext2 (для
   async arrows); выражения
   разбираются по приоритетам операторов; директивы "use strict" включают
@@ -72,6 +76,13 @@ type
     FModuleGoal: Boolean;
     FHasTopLevelAwait: Boolean;
     FInClassInitializerDepth: Integer;
+    FBlockDepth: Integer;
+    FInSwitchClause: Boolean;
+    FInStatementListItem: Boolean;
+    FAllowSuperProperty: Boolean;
+    FAllowSuperCall: Boolean;
+    FInitialAllowSuperProperty: Boolean;
+    FInitialAllowSuperCall: Boolean;
     function IsPunct(const AText: UnicodeString): Boolean;
     function IsKeyword(const AText: UnicodeString): Boolean;
     function IsIdentifierToken: Boolean;
@@ -100,6 +111,10 @@ type
     function ParseImportSpecifier: TJSNode;
     function ParseExportSpecifier: TJSNode;
     function ParseStatement: TJSNode;
+    function ParseSubStatement: TJSNode;
+    procedure ValidateUsingList(ABody: TJSNodeList; AParams: TJSNodeList);
+    procedure ValidateUsingCatchParam(ABlock: TJSNode;
+      const ACatchName: UnicodeString; ACatchTarget: TJSNode);
     function ParseBlockStatement: TJSBlockStatement;
     function ParsePlainStatementList(const AEndPunct: UnicodeString): TJSNodeList;
     function ParseDirectiveStatementList(const AEndPunct: UnicodeString;
@@ -108,7 +123,10 @@ type
       AKind: TJSDeclarationKind = dkVar;
       AAllowConstNoInit: Boolean = False): TJSVariableStatement;
     function IsUsingDeclarationStart: Boolean;
-    function ParseUsingStatement(AIsAwait: Boolean): TJSVariableStatement;
+    function IsAwaitUsingDeclarationStart: Boolean;
+    procedure ValidateAwaitUsingContext;
+    function ParseUsingStatement(AIsAwait: Boolean;
+      AExpectSemicolon: Boolean = True): TJSVariableStatement;
     function ParseVariableDeclarator: TJSVariableDeclarator;
     function ParseBindingPattern: TJSNode;
     function ParseBindingElement: TJSNode;
@@ -117,13 +135,17 @@ type
     function ConvertToPattern(ANode: TJSNode;
       AAllowMember: Boolean = False): TJSNode;
     procedure CollectBindingNames(ANode: TJSNode; ANames: TJSNodeList);
+    function BindingPatternHasName(ANode: TJSNode;
+      const AName: UnicodeString): Boolean;
+    function HasVarDeclaredName(ANode: TJSNode;
+      const AName: UnicodeString): Boolean;
     function ParamsAreSimple(AFunction: TJSFunctionNode): Boolean;
     function ParseFunction(AIsDeclaration: Boolean;
       AIsAsync: Boolean = False; AAllowAnonymous: Boolean = False): TJSFunctionNode;
     function ParseFunctionBody(AFunction: TJSFunctionNode): TJSBlockStatement;
     function ParseClass(AIsDeclaration: Boolean;
       AAllowAnonymous: Boolean = False): TJSClassNode;
-    function ParseClassElement: TJSClassElement;
+    function ParseClassElement(ADerived: Boolean): TJSClassElement;
     function ParseArrowBody(AParams: TJSNodeList; ALine,
       AColumn: Integer; AIsAsync: Boolean = False): TJSFunctionNode;
     function AsyncCallToParams(ACall: TJSCallExpression): TJSNodeList;
@@ -180,7 +202,9 @@ type
     function IsAssignmentOperator(const AText: UnicodeString): Boolean;
   public
     constructor Create(const ASource, ASourceName: UnicodeString;
-      AStrictContext: Boolean = False; AIsModule: Boolean = False);
+      AStrictContext: Boolean = False; AIsModule: Boolean = False;
+      AAllowSuperProperty: Boolean = False;
+      AAllowSuperCall: Boolean = False);
     destructor Destroy; override;
     function Parse: TJSProgram;
   end;
@@ -188,7 +212,8 @@ type
 implementation
 
 constructor TJSParser.Create(const ASource, ASourceName: UnicodeString;
-  AStrictContext: Boolean; AIsModule: Boolean);
+  AStrictContext: Boolean; AIsModule: Boolean;
+  AAllowSuperProperty: Boolean; AAllowSuperCall: Boolean);
 begin
   inherited Create;
   FLexer := TJSLexer.Create(ASource, ASourceName);
@@ -210,6 +235,13 @@ begin
   FFunctionDepth := 0;
   FHasTopLevelAwait := False;
   FInClassInitializerDepth := 0;
+  FBlockDepth := 0;
+  FInSwitchClause := False;
+  FInStatementListItem := False;
+  FAllowSuperProperty := AAllowSuperProperty;
+  FAllowSuperCall := AAllowSuperCall;
+  FInitialAllowSuperProperty := AAllowSuperProperty;
+  FInitialAllowSuperCall := AAllowSuperCall;
 end;
 
 destructor TJSParser.Destroy;
@@ -245,6 +277,11 @@ begin
   FInAsyncParams := False;
   FHasTopLevelAwait := False;
   FInClassInitializerDepth := 0;
+  FBlockDepth := 0;
+  FInSwitchClause := False;
+  FInStatementListItem := False;
+  FAllowSuperProperty := FInitialAllowSuperProperty;
+  FAllowSuperCall := FInitialAllowSuperCall;
   FLastIdentifierEscaped := False;
   FArgumentsTrailingComma := False;
   FCurrent := FLexer.NextToken;
@@ -441,6 +478,9 @@ end;
 procedure TJSParser.CheckStrictBindingName(const AName: UnicodeString;
   ALine, AColumn: Integer);
 begin
+  if (FInClassInitializerDepth > 0) and (AName = 'await') then
+    ErrorAt('await is not a valid binding name in class static block',
+      ALine, AColumn);
   if not FStrictMode then
     Exit;
   if (AName = 'eval') or (AName = 'arguments') then
@@ -450,6 +490,8 @@ begin
 end;
 
 function TJSParser.ParsePlainStatementList(const AEndPunct: UnicodeString): TJSNodeList;
+var
+  OuterList: Boolean;
 begin
   Result := TJSNodeList.Create;
   while True do
@@ -461,8 +503,15 @@ begin
     end
     else if IsPunct(AEndPunct) then
       Break;
-    Result.AddNode(Self.ParseStatement);
+    OuterList := FInStatementListItem;
+    FInStatementListItem := True;
+    try
+      Result.AddNode(Self.ParseStatement);
+    finally
+      FInStatementListItem := OuterList;
+    end;
   end;
+  ValidateUsingList(Result, nil);
 end;
 
 // Разбирает список операторов и распознаёт директивный пролог: строковый
@@ -477,6 +526,7 @@ var
   ExprStmt: TJSExpressionStatement;
   Lit: TJSLiteral;
   InPrologue: Boolean;
+  OuterList: Boolean;
   OctalLine, OctalCol: Integer;
 begin
   Result := TJSNodeList.Create;
@@ -493,11 +543,17 @@ begin
     end
     else if IsPunct(AEndPunct) then
       Break;
-    if AModuleItems and
-      (IsKeyword('import') or IsKeyword('export')) then
-      Stmt := ParseModuleItem
-    else
-      Stmt := ParseStatement;
+    OuterList := FInStatementListItem;
+    FInStatementListItem := True;
+    try
+      if AModuleItems and
+        (IsKeyword('import') or IsKeyword('export')) then
+        Stmt := ParseModuleItem
+      else
+        Stmt := ParseStatement;
+    finally
+      FInStatementListItem := OuterList;
+    end;
     Result.AddNode(Stmt);
     if InPrologue then
     begin
@@ -533,6 +589,7 @@ begin
   end;
   if ASawStrict and (OctalLine <> 0) then
     ErrorAt('octal escape in strict mode', OctalLine, OctalCol);
+  ValidateUsingList(Result, nil);
 end;
 
 // ModuleItem: import/export разрешены только на верхнем уровне module goal;
@@ -845,22 +902,36 @@ begin
   if IsKeyword('var') then
     Exit(ParseVariableStatement(True));
   if IsKeyword('let') then
-    Exit(ParseVariableStatement(True, dkLet));
+  begin
+    if (not FStrictMode) and (PeekToken.Kind = tkPunctuator) and
+      ((PeekToken.Text = '=') or (PeekToken.Text = ';')) then
+    begin
+      // `let = ...` / `let;` в sloppy — expression с identifier `let`.
+    end
+    else
+      Exit(ParseVariableStatement(True, dkLet));
+  end;
   if IsKeyword('const') then
     Exit(ParseVariableStatement(True, dkConst));
-  if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'await') and
-    (not FCurrent.HasEscape) and (PeekToken.Kind = tkIdentifier) and
-    (PeekToken.Text = 'using') and (PeekToken2.Kind = tkIdentifier) then
+  if IsAwaitUsingDeclarationStart then
   begin
-    if not (FInAsync or (FModuleGoal and (FFunctionDepth = 0) and
-      (not FInAsyncParams) and (FInClassInitializerDepth = 0))) then
-      Error('await using is only allowed in async functions and module top level');
-    if FModuleGoal and (not FInAsync) and (FFunctionDepth = 0) then
-      FHasTopLevelAwait := True;
+    if not FInStatementListItem then
+      Error('await using declaration is not allowed in this context');
+    if FInSwitchClause then
+      Error('await using declaration is not allowed directly in switch clause');
+    ValidateAwaitUsingContext;
     Exit(ParseUsingStatement(True));
   end;
   if IsUsingDeclarationStart then
+  begin
+    if not FInStatementListItem then
+      Error('using declaration is not allowed in this context');
+    if FInSwitchClause then
+      Error('using declaration is not allowed directly in switch clause');
+    if (not FModuleGoal) and (FFunctionDepth = 0) and (FBlockDepth = 0) then
+      Error('using declaration is not allowed at top level of script');
     Exit(ParseUsingStatement(False));
+  end;
   if IsAsyncFunctionStart then
   begin
     Advance;
@@ -900,15 +971,41 @@ begin
   Result := ParseExpressionStatement;
 end;
 
+// Single-statement позиции (if/loop/label/with body) не являются
+// StatementList: using-декларация там запрещена.
+// EN: Single-statement positions (if/loop/label/with body) are not a
+// StatementList: using declarations are forbidden there.
+function TJSParser.ParseSubStatement: TJSNode;
+var
+  OuterList: Boolean;
+begin
+  OuterList := FInStatementListItem;
+  FInStatementListItem := False;
+  try
+    Result := Self.ParseStatement;
+  finally
+    FInStatementListItem := OuterList;
+  end;
+end;
+
 function TJSParser.ParseBlockStatement: TJSBlockStatement;
 var
   L, C: Integer;
+  OuterSwitch: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectPunct('{');
   Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
-  Result.Body := ParsePlainStatementList('}');
+  Inc(FBlockDepth);
+  OuterSwitch := FInSwitchClause;
+  FInSwitchClause := False;
+  try
+    Result.Body := ParsePlainStatementList('}');
+  finally
+    FInSwitchClause := OuterSwitch;
+    Dec(FBlockDepth);
+  end;
   ExpectPunct('}');
 end;
 
@@ -987,38 +1084,45 @@ var
   L, C: Integer;
   Arr: TJSNodeList;
   Elem: TJSNode;
+  OuterIn: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectPunct('[');
   Arr := TJSNodeList.Create;
+  OuterIn := FInAllowed;
+  FInAllowed := True;
   try
-    while not IsPunct(']') do
-    begin
-      if IsPunct(',') then
+    try
+      while not IsPunct(']') do
       begin
-        Arr.AddNode(nil);
-        Advance;
-        Continue;
-      end;
-      if IsPunct('...') then
-      begin
-        Elem := Track(TJSSpreadExpression.Create(FCurrent.Line,
-          FCurrent.Column, nil));
-        Advance;
-        TJSSpreadExpression(Elem).Argument := ParseBindingPattern;
-        Arr.AddNode(Elem);
+        if IsPunct(',') then
+        begin
+          Arr.AddNode(nil);
+          Advance;
+          Continue;
+        end;
+        if IsPunct('...') then
+        begin
+          Elem := Track(TJSSpreadExpression.Create(FCurrent.Line,
+            FCurrent.Column, nil));
+          Advance;
+          TJSSpreadExpression(Elem).Argument := ParseBindingPattern;
+          Arr.AddNode(Elem);
+          if not IsPunct(']') then
+            Error('rest element must be last');
+          Break;
+        end;
+        Arr.AddNode(ParseBindingElement);
         if not IsPunct(']') then
-          Error('rest element must be last');
-        Break;
+          ExpectPunct(',');
       end;
-      Arr.AddNode(ParseBindingElement);
-      if not IsPunct(']') then
-        ExpectPunct(',');
+    except
+      Arr.Free;
+      raise;
     end;
-  except
-    Arr.Free;
-    raise;
+  finally
+    FInAllowed := OuterIn;
   end;
   ExpectPunct(']');
   Result := Track(TJSArrayLiteral.Create(L, C));
@@ -1034,14 +1138,18 @@ var
   Prop: TJSPropertyNode;
   KeyName: UnicodeString;
   KeyExpr, Target: TJSNode;
+  OuterIn: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectPunct('{');
   Props := TJSNodeList.Create;
+  OuterIn := FInAllowed;
+  FInAllowed := True;
   try
-    while not IsPunct('}') do
-    begin
+    try
+      while not IsPunct('}') do
+      begin
       KL := FCurrent.Line;
       KC := FCurrent.Column;
       if IsPunct('...') then
@@ -1081,9 +1189,12 @@ begin
       if not IsPunct('}') then
         ExpectPunct(',');
     end;
-  except
-    Props.Free;
-    raise;
+    except
+      Props.Free;
+      raise;
+    end;
+  finally
+    FInAllowed := OuterIn;
   end;
   ExpectPunct('}');
   Result := Track(TJSObjectLiteral.Create(L, C));
@@ -1100,12 +1211,17 @@ var
   I: Integer;
   E: TJSNode;
   P: TJSPropertyNode;
+  RestSeen: Boolean;
 begin
   if ANode = nil then
     Exit(nil);
   case ANode.Kind of
     nkIdentifier:
-      Result := ANode;
+      begin
+        CheckStrictBindingName(TJSIdentifier(ANode).Name, ANode.Line,
+          ANode.Column);
+        Result := ANode;
+      end;
     nkMember:
       if AAllowMember and (not JSHasOptionalChain(ANode)) then
         Result := ANode
@@ -1113,8 +1229,11 @@ begin
         ErrorAt('invalid binding pattern', ANode.Line, ANode.Column);
     nkSpread:
       begin
-        TJSSpreadExpression(ANode).Argument := ConvertToPattern(
-          TJSSpreadExpression(ANode).Argument, AAllowMember);
+        E := TJSSpreadExpression(ANode).Argument;
+        if (E <> nil) and (E.Kind = nkAssignment) then
+          ErrorAt('rest element cannot have an initializer', E.Line, E.Column);
+        TJSSpreadExpression(ANode).Argument := ConvertToPattern(E,
+          AAllowMember);
         Result := ANode;
       end;
     nkAssignment:
@@ -1127,24 +1246,63 @@ begin
       end;
     nkArrayLiteral:
       begin
+        RestSeen := False;
         for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
         begin
           E := TJSArrayLiteral(ANode).Elements.NodeAt(I);
-          if E <> nil then
+          if E = nil then
+          begin
+            if RestSeen then
+              ErrorAt('rest element must be last', ANode.Line, ANode.Column);
+            Continue;
+          end;
+          if E.Kind = nkSpread then
+          begin
+            if RestSeen then
+              ErrorAt('rest element must be last', E.Line, E.Column);
+            RestSeen := True;
             TJSArrayLiteral(ANode).Elements.Items[I] := Pointer(
               ConvertToPattern(E, AAllowMember));
+          end
+          else
+          begin
+            if RestSeen then
+              ErrorAt('rest element must be last', E.Line, E.Column);
+            TJSArrayLiteral(ANode).Elements.Items[I] := Pointer(
+              ConvertToPattern(E, AAllowMember));
+          end;
         end;
+        if RestSeen and TJSArrayLiteral(ANode).TrailingComma then
+          ErrorAt('rest element must be last', ANode.Line, ANode.Column);
         Result := ANode;
       end;
     nkObjectLiteral:
       begin
+        RestSeen := False;
         for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
         begin
           P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
-          if P.IsMethod or (P.ObjKind in [opkGet, opkSet]) then
-            ErrorAt('invalid binding pattern', P.Line, P.Column);
-          P.Value := ConvertToPattern(P.Value, AAllowMember);
+          if P.ObjKind = opkSpread then
+          begin
+            if RestSeen then
+              ErrorAt('rest property must be last', P.Line, P.Column);
+            if (P.Value <> nil) and (P.Value.Kind = nkAssignment) then
+              ErrorAt('rest property cannot have an initializer', P.Line,
+                P.Column);
+            RestSeen := True;
+            P.Value := ConvertToPattern(P.Value, AAllowMember);
+          end
+          else
+          begin
+            if RestSeen then
+              ErrorAt('rest property must be last', P.Line, P.Column);
+            if P.IsMethod or (P.ObjKind in [opkGet, opkSet]) then
+              ErrorAt('invalid binding pattern', P.Line, P.Column);
+            P.Value := ConvertToPattern(P.Value, AAllowMember);
+          end;
         end;
+        if RestSeen and TJSObjectLiteral(ANode).TrailingComma then
+          ErrorAt('rest property must be last', ANode.Line, ANode.Column);
         Result := ANode;
       end;
   else
@@ -1177,6 +1335,246 @@ begin
         P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
         CollectBindingNames(P.Value, ANames);
       end;
+  end;
+end;
+
+function TJSParser.BindingPatternHasName(ANode: TJSNode;
+  const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  if ANode = nil then
+    Exit(False);
+  case ANode.Kind of
+    nkIdentifier:
+      Exit(TJSIdentifier(ANode).Name = AName);
+    nkSpread:
+      Exit(BindingPatternHasName(TJSSpreadExpression(ANode).Argument, AName));
+    nkAssignment:
+      Exit(BindingPatternHasName(TJSAssignmentExpression(ANode).Left, AName));
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        if BindingPatternHasName(TJSArrayLiteral(ANode).Elements.NodeAt(I),
+          AName) then
+          Exit(True);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        if BindingPatternHasName(P.Value, AName) then
+          Exit(True);
+      end;
+  end;
+  Result := False;
+end;
+
+// Ищет var-объявление с данным именем в Statement (не заходя во вложенные
+// функции/классы) для early error ForDeclaration vs VarDeclaredNames.
+// EN: Searches for a var declaration with the given name in a Statement
+// without entering nested functions/classes (ForDeclaration early error).
+function TJSParser.HasVarDeclaredName(ANode: TJSNode;
+  const AName: UnicodeString): Boolean;
+var
+  I: Integer;
+  N: TJSNode;
+  D: TJSVariableDeclarator;
+begin
+  if ANode = nil then
+    Exit(False);
+  case ANode.Kind of
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind = dkVar then
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(
+            TJSVariableStatement(ANode).Declarations.NodeAt(I));
+          if D.Target <> nil then
+          begin
+            if BindingPatternHasName(D.Target, AName) then
+              Exit(True);
+          end
+          else if D.Name = AName then
+            Exit(True);
+        end;
+    nkBlock:
+      for I := 0 to TJSBlockStatement(ANode).Body.Count - 1 do
+        if HasVarDeclaredName(TJSBlockStatement(ANode).Body.NodeAt(I),
+          AName) then
+          Exit(True);
+    nkIf:
+      Exit(HasVarDeclaredName(TJSIfStatement(ANode).Consequent, AName) or
+        HasVarDeclaredName(TJSIfStatement(ANode).Alternate, AName));
+    nkDoWhile:
+      Exit(HasVarDeclaredName(TJSDoWhileStatement(ANode).Body, AName));
+    nkWhile:
+      Exit(HasVarDeclaredName(TJSWhileStatement(ANode).Body, AName));
+    nkFor:
+      begin
+        N := TJSForStatement(ANode).Init;
+        if (N <> nil) and (N.Kind = nkVarStatement) and
+          (TJSVariableStatement(N).DeclarationKind = dkVar) and
+          HasVarDeclaredName(N, AName) then
+          Exit(True);
+        Exit(HasVarDeclaredName(TJSForStatement(ANode).Body, AName));
+      end;
+    nkForIn:
+      begin
+        N := TJSForInStatement(ANode).Left;
+        if (N <> nil) and (N.Kind = nkVarStatement) and
+          (TJSVariableStatement(N).DeclarationKind = dkVar) and
+          HasVarDeclaredName(N, AName) then
+          Exit(True);
+        Exit(HasVarDeclaredName(TJSForInStatement(ANode).Body, AName));
+      end;
+    nkSwitch:
+      for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+      begin
+        N := TJSSwitchStatement(ANode).Cases.NodeAt(I);
+        if (N.Kind = nkSwitchCase) and
+          HasVarDeclaredName(N, AName) then
+          Exit(True);
+      end;
+    nkSwitchCase:
+      for I := 0 to TJSSwitchCase(ANode).Statements.Count - 1 do
+        if HasVarDeclaredName(TJSSwitchCase(ANode).Statements.NodeAt(I),
+          AName) then
+          Exit(True);
+    nkLabeled:
+      Exit(HasVarDeclaredName(TJSLabeledStatement(ANode).Body, AName));
+    nkTry:
+      Exit(HasVarDeclaredName(TJSTryStatement(ANode).Block, AName) or
+        HasVarDeclaredName(TJSTryStatement(ANode).CatchBlock, AName) or
+        HasVarDeclaredName(TJSTryStatement(ANode).FinallyBlock, AName));
+  end;
+  Result := False;
+end;
+
+// Ранние ошибки using/await using в StatementList: дубликаты BindingNames,
+// конфликты с другими лексическими объявлениями, параметрами функции и
+// VarDeclaredNames этого же списка.
+// EN: Early errors for using/await using in a StatementList: duplicate
+// BindingNames, conflicts with other lexical declarations, function parameters,
+// and VarDeclaredNames of the same list.
+procedure TJSParser.ValidateUsingList(ABody: TJSNodeList;
+  AParams: TJSNodeList);
+var
+  UsingNames, OtherNames, ParamNames: TJSStringList;
+  I, J: Integer;
+  N: TJSNode;
+  VS: TJSVariableStatement;
+  D: TJSVariableDeclarator;
+
+  procedure AddPatternNames(ANode: TJSNode; AList: TJSStringList);
+  var
+    K: Integer;
+    LNodes: TJSNodeList;
+  begin
+    if ANode = nil then
+      Exit;
+    LNodes := TJSNodeList.Create;
+    try
+      CollectBindingNames(ANode, LNodes);
+      for K := 0 to LNodes.Count - 1 do
+        AList.AddName(TJSIdentifier(LNodes.NodeAt(K)).Name);
+    finally
+      LNodes.Free;
+    end;
+  end;
+
+begin
+  if ABody = nil then
+    Exit;
+  UsingNames := TJSStringList.Create;
+  OtherNames := TJSStringList.Create;
+  ParamNames := TJSStringList.Create;
+  try
+    if AParams <> nil then
+      for I := 0 to AParams.Count - 1 do
+        AddPatternNames(AParams.NodeAt(I), ParamNames);
+    for I := 0 to ABody.Count - 1 do
+    begin
+      N := ABody.NodeAt(I);
+      if N.Kind = nkVarStatement then
+      begin
+        VS := TJSVariableStatement(N);
+        for J := 0 to VS.Declarations.Count - 1 do
+        begin
+          D := TJSVariableDeclarator(VS.Declarations.NodeAt(J));
+          if VS.IsUsing then
+          begin
+            if UsingNames.HasName(D.Name) then
+              ErrorAt('duplicate using binding', D.Line, D.Column);
+            UsingNames.AddName(D.Name);
+          end
+          else if VS.DeclarationKind in [dkLet, dkConst] then
+          begin
+            if D.Target <> nil then
+              AddPatternNames(D.Target, OtherNames)
+            else
+              OtherNames.AddName(D.Name);
+          end;
+        end;
+      end
+      else if (N.Kind = nkClass) and TJSClassNode(N).IsDeclaration then
+        OtherNames.AddName(TJSClassNode(N).Name)
+      else if (N.Kind = nkFunction) and TJSFunctionNode(N).IsDeclaration then
+      begin
+        if TJSFunctionNode(N).Name <> '' then
+          OtherNames.AddName(TJSFunctionNode(N).Name);
+      end;
+    end;
+    for I := 0 to UsingNames.Count - 1 do
+    begin
+      if OtherNames.HasName(UsingNames.NameAt(I)) then
+        Error('using binding conflicts with lexical declaration');
+      if ParamNames.HasName(UsingNames.NameAt(I)) then
+        Error('using binding conflicts with parameter');
+      for J := 0 to ABody.Count - 1 do
+        if HasVarDeclaredName(ABody.NodeAt(J), UsingNames.NameAt(I)) then
+          Error('using binding conflicts with var declaration');
+    end;
+  finally
+    UsingNames.Free;
+    OtherNames.Free;
+    ParamNames.Free;
+  end;
+end;
+
+// CatchClause: using-binding в теле catch не может совпадать с catch-параметром.
+// EN: CatchClause: a using binding in the catch body cannot match the catch parameter.
+procedure TJSParser.ValidateUsingCatchParam(ABlock: TJSNode;
+  const ACatchName: UnicodeString; ACatchTarget: TJSNode);
+var
+  I, J: Integer;
+  Body: TJSNodeList;
+  N: TJSNode;
+  VS: TJSVariableStatement;
+  D: TJSVariableDeclarator;
+begin
+  if (ABlock = nil) or (ABlock.Kind <> nkBlock) then
+    Exit;
+  Body := TJSBlockStatement(ABlock).Body;
+  if Body = nil then
+    Exit;
+  for I := 0 to Body.Count - 1 do
+  begin
+    N := Body.NodeAt(I);
+    if (N.Kind <> nkVarStatement) or
+      (not TJSVariableStatement(N).IsUsing) then
+      Continue;
+    VS := TJSVariableStatement(N);
+    for J := 0 to VS.Declarations.Count - 1 do
+    begin
+      D := TJSVariableDeclarator(VS.Declarations.NodeAt(J));
+      if (ACatchTarget <> nil) and
+        BindingPatternHasName(ACatchTarget, D.Name) then
+        ErrorAt('using binding conflicts with catch parameter',
+          D.Line, D.Column);
+      if (ACatchTarget = nil) and (D.Name = ACatchName) then
+        ErrorAt('using binding conflicts with catch parameter',
+          D.Line, D.Column);
+    end;
   end;
 end;
 
@@ -1230,15 +1628,39 @@ end;
 function TJSParser.IsUsingDeclarationStart: Boolean;
 begin
   Result := IsIdentifierToken and (FCurrent.Text = 'using') and
-    (not FCurrent.HasEscape) and (PeekToken.Kind = tkIdentifier);
+    (not FCurrent.HasEscape) and (PeekToken.Kind = tkIdentifier) and
+    (not PeekToken.NewlineBefore);
 end;
 
-function TJSParser.ParseUsingStatement(AIsAwait: Boolean): TJSVariableStatement;
+function TJSParser.IsAwaitUsingDeclarationStart: Boolean;
+begin
+  Result := (FCurrent <> nil) and (FCurrent.Kind = tkIdentifier) and
+    (FCurrent.Text = 'await') and (not FCurrent.HasEscape) and
+    (PeekToken.Kind = tkIdentifier) and
+    (PeekToken.Text = 'using') and (not PeekToken.HasEscape) and
+    (not PeekToken.NewlineBefore) and (PeekToken2.Kind = tkIdentifier) and
+    (not PeekToken2.NewlineBefore);
+end;
+
+procedure TJSParser.ValidateAwaitUsingContext;
+begin
+  if FInClassInitializerDepth > 0 then
+    Error('await using is not allowed in class static initialization');
+  if not (FInAsync or (FModuleGoal and (FFunctionDepth = 0) and
+    (not FInAsyncParams) and (FInClassInitializerDepth = 0))) then
+    Error('await using is only allowed in async functions and module top level');
+  if FModuleGoal and (not FInAsync) and (FFunctionDepth = 0) then
+    FHasTopLevelAwait := True;
+end;
+
+function TJSParser.ParseUsingStatement(AIsAwait: Boolean;
+  AExpectSemicolon: Boolean): TJSVariableStatement;
 var
   L, C, DL, DC: Integer;
   Name: UnicodeString;
   Init: TJSNode;
   Decl: TJSVariableDeclarator;
+  J: Integer;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -1260,15 +1682,23 @@ begin
     if not IsIdentifierToken then
       Error('using requires a binding identifier');
     Name := ParseIdentifier;
+    if Name = 'let' then
+      ErrorAt('using binding cannot be named let', DL, DC);
     CheckStrictBindingName(Name, DL, DC);
-    if not AcceptPunct('=') then
+    for J := 0 to Result.Declarations.Count - 1 do
+      if TJSVariableDeclarator(Result.Declarations.NodeAt(J)).Name = Name then
+        ErrorAt('duplicate using binding', DL, DC);
+    Init := nil;
+    if AcceptPunct('=') then
+      Init := ParseAssignmentExpression
+    else if AExpectSemicolon then
       Error('using declaration requires an initializer');
-    Init := ParseAssignmentExpression;
     Decl := TJSVariableDeclarator(Track(TJSVariableDeclarator.Create(DL, DC,
       Name, Init)));
     Result.Declarations.AddNode(Decl);
   until not AcceptPunct(',');
-  ExpectSemicolon;
+  if AExpectSemicolon then
+    ExpectSemicolon;
 end;
 
 // FunctionDeclaration/FunctionExpression: имя, параметры и тело. Проверки
@@ -1282,7 +1712,8 @@ var
   Name: UnicodeString;
   ParamNode: TJSNode;
   RestSeen, IsGenerator, OuterGenerator, OuterGeneratorParams: Boolean;
-  OuterAsync, OuterAsyncParams: Boolean;
+  OuterAsync, OuterAsyncParams, OuterAllowSuperProp, OuterAllowSuperCall: Boolean;
+  OuterClassInit: Integer;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -1297,10 +1728,20 @@ begin
   OuterGeneratorParams := FInGeneratorParams;
   OuterAsync := FInAsync;
   OuterAsyncParams := FInAsyncParams;
+  OuterAllowSuperProp := FAllowSuperProperty;
+  OuterAllowSuperCall := FAllowSuperCall;
+  OuterClassInit := FInClassInitializerDepth;
   FInGenerator := False;
   FInGeneratorParams := False;
   FInAsync := False;
   FInAsyncParams := False;
+  FAllowSuperProperty := False;
+  FAllowSuperCall := False;
+  // Вложенная функция — граница для ContainsAwait static block: `await`
+  // допустим как имя/параметр внутри неё.
+  // EN: A nested function is a ContainsAwait boundary for a static block:
+  // `await` is allowed as its name/parameter.
+  FInClassInitializerDepth := 0;
   IsGenerator := IsPunct('*');
   if IsGenerator then
     Advance;
@@ -1370,6 +1811,9 @@ begin
   FInGeneratorParams := OuterGeneratorParams;
   FInAsync := OuterAsync;
   FInAsyncParams := OuterAsyncParams;
+  FAllowSuperProperty := OuterAllowSuperProp;
+  FAllowSuperCall := OuterAllowSuperCall;
+  FInClassInitializerDepth := OuterClassInit;
 end;
 
 // Тело функции имеет собственный strict-контекст и FInAllowed=True;
@@ -1380,7 +1824,8 @@ function TJSParser.ParseFunctionBody(
   AFunction: TJSFunctionNode): TJSBlockStatement;
 var
   L, C: Integer;
-  OuterStrict, OuterIn, OuterGenerator, OuterAsync: Boolean;
+  OuterStrict, OuterIn, OuterGenerator, OuterAsync, OuterSwitch: Boolean;
+  OuterClassInit: Integer;
   BodyList: TJSNodeList;
   SawStrict: Boolean;
 begin
@@ -1391,18 +1836,27 @@ begin
   OuterIn := FInAllowed;
   OuterGenerator := FInGenerator;
   OuterAsync := FInAsync;
+  OuterClassInit := FInClassInitializerDepth;
+  OuterSwitch := FInSwitchClause;
   FInAllowed := True;
   FInGenerator := AFunction.IsGenerator;
   FInAsync := AFunction.IsAsync;
+  FInClassInitializerDepth := 0;
+  FInSwitchClause := False;
   Inc(FFunctionDepth);
+  Inc(FBlockDepth);
   try
     BodyList := ParseDirectiveStatementList('}', SawStrict);
+    ValidateUsingList(BodyList, AFunction.Params);
   finally
+    Dec(FBlockDepth);
     Dec(FFunctionDepth);
     FInAllowed := OuterIn;
     FStrictMode := OuterStrict;
     FInGenerator := OuterGenerator;
     FInAsync := OuterAsync;
+    FInClassInitializerDepth := OuterClassInit;
+    FInSwitchClause := OuterSwitch;
   end;
   ExpectPunct('}');
   Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
@@ -1677,7 +2131,7 @@ begin
     end;
     EL := FCurrent.Line;
     EC := FCurrent.Column;
-    Element := ParseClassElement;
+    Element := ParseClassElement(Result.SuperClass <> nil);
     if Element.ElementKind = cekConstructor then
     begin
       if HasCtor then
@@ -1700,7 +2154,7 @@ begin
   end;
 end;
 
-function TJSParser.ParseClassElement: TJSClassElement;
+function TJSParser.ParseClassElement(ADerived: Boolean): TJSClassElement;
 var
   L, C, PL, PC: Integer;
   IsStatic, IsAccessor, IsGenerator, IsAsync: Boolean;
@@ -1715,6 +2169,7 @@ var
   IsComputed: Boolean;
   SaveStrict: Boolean;
   OuterGenerator, OuterGeneratorParams, OuterAsync, OuterAsyncParams: Boolean;
+  OuterAllowSuperProp, OuterAllowSuperCall: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -1731,11 +2186,29 @@ begin
   end;
   if IsStatic and IsPunct('{') then
   begin
+    OuterAllowSuperProp := FAllowSuperProperty;
+    OuterAllowSuperCall := FAllowSuperCall;
+    OuterGenerator := FInGenerator;
+    OuterGeneratorParams := FInGeneratorParams;
+    OuterAsync := FInAsync;
+    OuterAsyncParams := FInAsyncParams;
+    FAllowSuperProperty := True;
+    FAllowSuperCall := False;
+    FInGenerator := False;
+    FInGeneratorParams := False;
+    FInAsync := False;
+    FInAsyncParams := False;
     Inc(FInClassInitializerDepth);
     try
       Body := ParseBlockStatement;
     finally
       Dec(FInClassInitializerDepth);
+      FInGenerator := OuterGenerator;
+      FInGeneratorParams := OuterGeneratorParams;
+      FInAsync := OuterAsync;
+      FInAsyncParams := OuterAsyncParams;
+      FAllowSuperProperty := OuterAllowSuperProp;
+      FAllowSuperCall := OuterAllowSuperCall;
     end;
     Exit(TJSClassElement(Track(TJSClassElement.Create(L, C, cekStaticBlock,
       '', nil, True, nil, nil, Body))));
@@ -1810,11 +2283,29 @@ begin
     if IsPunct('=') then
     begin
       Advance;
+      OuterAllowSuperProp := FAllowSuperProperty;
+      OuterAllowSuperCall := FAllowSuperCall;
+      OuterGenerator := FInGenerator;
+      OuterGeneratorParams := FInGeneratorParams;
+      OuterAsync := FInAsync;
+      OuterAsyncParams := FInAsyncParams;
+      FAllowSuperProperty := True;
+      FAllowSuperCall := False;
+      FInGenerator := False;
+      FInGeneratorParams := False;
+      FInAsync := False;
+      FInAsyncParams := False;
       Inc(FInClassInitializerDepth);
       try
         FieldInit := ParseAssignmentExpression;
       finally
         Dec(FInClassInitializerDepth);
+        FInGenerator := OuterGenerator;
+        FInGeneratorParams := OuterGeneratorParams;
+        FInAsync := OuterAsync;
+        FInAsyncParams := OuterAsyncParams;
+        FAllowSuperProperty := OuterAllowSuperProp;
+        FAllowSuperCall := OuterAllowSuperCall;
       end;
     end
     else
@@ -1835,6 +2326,10 @@ begin
   FInGeneratorParams := IsGenerator;
   FInAsync := False;
   FInAsyncParams := IsAsync;
+  OuterAllowSuperProp := FAllowSuperProperty;
+  OuterAllowSuperCall := FAllowSuperCall;
+  FAllowSuperProperty := True;
+  FAllowSuperCall := (Kind = cekConstructor) and ADerived;
   ExpectPunct('(');
   if IsAccessor and (AccessorKind = 'get') then
   begin
@@ -1887,6 +2382,8 @@ begin
   finally
     FStrictMode := SaveStrict;
   end;
+  FAllowSuperProperty := OuterAllowSuperProp;
+  FAllowSuperCall := OuterAllowSuperCall;
   Fn.IsStrict := True;
   Result := TJSClassElement(Track(TJSClassElement.Create(L, C, Kind, KeyName,
     KeyExpr, IsStatic, Fn)));
@@ -1903,10 +2400,10 @@ begin
   ExpectPunct('(');
   Test := ParseExpression;
   ExpectPunct(')');
-  Consequent := Self.ParseStatement;
+  Consequent := Self.ParseSubStatement;
   Alternate := nil;
   if AcceptKeyword('else') then
-    Alternate := Self.ParseStatement;
+    Alternate := Self.ParseSubStatement;
   Result := Track(TJSIfStatement.Create(L, C, Test, Consequent, Alternate));
 end;
 
@@ -1918,7 +2415,7 @@ begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectKeyword('do');
-  Body := Self.ParseStatement;
+  Body := Self.ParseSubStatement;
   ExpectKeyword('while');
   ExpectPunct('(');
   Test := ParseExpression;
@@ -1938,7 +2435,7 @@ begin
   ExpectPunct('(');
   Test := ParseExpression;
   ExpectPunct(')');
-  Body := Self.ParseStatement;
+  Body := Self.ParseSubStatement;
   Result := Track(TJSWhileStatement.Create(L, C, Test, Body));
 end;
 
@@ -1976,7 +2473,30 @@ begin
   end
   else
   begin
-    if IsKeyword('var') or IsKeyword('let') or IsKeyword('const') then
+    if IsAwaitUsingDeclarationStart then
+    begin
+      ValidateAwaitUsingContext;
+      SaveIn := FInAllowed;
+      FInAllowed := False;
+      try
+        Init := ParseUsingStatement(True, False);
+      finally
+        FInAllowed := SaveIn;
+      end;
+    end
+    else if IsUsingDeclarationStart and
+      not ((PeekToken.Text = 'of') and (PeekToken2.Kind = tkIdentifier) and
+        (PeekToken2.Text = 'of')) then
+    begin
+      SaveIn := FInAllowed;
+      FInAllowed := False;
+      try
+        Init := ParseUsingStatement(False, False);
+      finally
+        FInAllowed := SaveIn;
+      end;
+    end
+    else if IsKeyword('var') or IsKeyword('let') or IsKeyword('const') then
     begin
       SaveIn := FInAllowed;
       FInAllowed := False;
@@ -2005,6 +2525,9 @@ begin
     begin
       if IsAwait then
         Error('for await requires of');
+      if (Init <> nil) and (Init.Kind = nkVarStatement) and
+        TJSVariableStatement(Init).IsUsing then
+        Error('using declaration is not allowed in for-in');
       Advance;
       if (Init <> nil) and (Init.Kind in [nkArrayLiteral, nkObjectLiteral]) then
         Init := ConvertToPattern(Init, True);
@@ -2014,7 +2537,7 @@ begin
             Error('for-in declaration cannot have initializer');
       Right := ParseExpression;
       ExpectPunct(')');
-      Body := Self.ParseStatement;
+      Body := Self.ParseSubStatement;
       Exit(Track(TJSForInStatement.Create(L, C, Init, Right, Body)));
     end;
     if (FCurrent.Kind = tkIdentifier) and (FCurrent.Text = 'of') and
@@ -2024,12 +2547,25 @@ begin
       if (Init <> nil) and (Init.Kind in [nkArrayLiteral, nkObjectLiteral]) then
         Init := ConvertToPattern(Init, True);
       if (Init <> nil) and (Init.Kind = nkVarStatement) then
+      begin
+        if TJSVariableStatement(Init).IsUsing and
+          (TJSVariableStatement(Init).Declarations.Count <> 1) then
+          Error('for-of using declaration must have one binding');
         for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
           if TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I)).Init <> nil then
             Error('for-of declaration cannot have initializer');
+      end;
       Right := ParseExpression;
       ExpectPunct(')');
-      Body := Self.ParseStatement;
+      Body := Self.ParseSubStatement;
+      if (Init <> nil) and (Init.Kind = nkVarStatement) and
+        TJSVariableStatement(Init).IsUsing then
+      begin
+        for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
+          if HasVarDeclaredName(Body,
+            TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I)).Name) then
+            Error('for-of using binding conflicts with var in body');
+      end;
       ForNode := TJSForInStatement(Track(TJSForInStatement.Create(L, C, Init,
         Right, Body, True)));
       ForNode.IsAwait := IsAwait;
@@ -2052,7 +2588,13 @@ begin
   if not IsPunct(')') then
     Update := ParseExpression;
   ExpectPunct(')');
-  Body := Self.ParseStatement;
+  Body := Self.ParseSubStatement;
+  if (Init <> nil) and (Init.Kind = nkVarStatement) and
+    TJSVariableStatement(Init).IsUsing then
+    for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
+      if HasVarDeclaredName(Body,
+        TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I)).Name) then
+        Error('for using binding conflicts with var in body');
   Result := Track(TJSForStatement.Create(L, C, Init, Test, Update, Body));
 end;
 
@@ -2117,7 +2659,7 @@ begin
   ExpectPunct('(');
   ObjExpr := ParseExpression;
   ExpectPunct(')');
-  Body := Self.ParseStatement;
+  Body := Self.ParseSubStatement;
   Result := Track(TJSWithStatement.Create(L, C, ObjExpr, Body));
 end;
 
@@ -2128,7 +2670,7 @@ var
   ResultNode: TJSSwitchStatement;
   CaseNode: TJSSwitchCase;
   Test: TJSNode;
-  DefaultSeen: Boolean;
+  DefaultSeen, OuterSwitch, OuterList: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -2139,6 +2681,9 @@ begin
   ExpectPunct('{');
   ResultNode := TJSSwitchStatement(Track(TJSSwitchStatement.Create(L, C, Disc)));
   DefaultSeen := False;
+  OuterSwitch := FInSwitchClause;
+  FInSwitchClause := True;
+  try
   while not IsPunct('}') do
   begin
     if IsKeyword('case') then
@@ -2160,8 +2705,19 @@ begin
     else
       Error('expected case or default');
     while not (IsKeyword('case') or IsKeyword('default') or IsPunct('}')) do
-      CaseNode.Statements.AddNode(Self.ParseStatement);
+    begin
+      OuterList := FInStatementListItem;
+      FInStatementListItem := True;
+      try
+        CaseNode.Statements.AddNode(Self.ParseStatement);
+      finally
+        FInStatementListItem := OuterList;
+      end;
+    end;
     ResultNode.Cases.AddNode(CaseNode);
+  end;
+  finally
+    FInSwitchClause := OuterSwitch;
   end;
   ExpectPunct('}');
   Result := ResultNode;
@@ -2221,6 +2777,8 @@ begin
       ExpectPunct(')');
     end;
     CatchBlock := ParseBlockStatement;
+    if (CatchBlock <> nil) and ((ParamName <> '') or (CatchTarget <> nil)) then
+      ValidateUsingCatchParam(CatchBlock, ParamName, CatchTarget);
   end;
   if IsKeyword('finally') then
   begin
@@ -2253,7 +2811,7 @@ begin
   C := FCurrent.Column;
   Name := ParseIdentifier;
   ExpectPunct(':');
-  Body := Self.ParseStatement;
+  Body := Self.ParseSubStatement;
   Result := Track(TJSLabeledStatement.Create(L, C, Name, Body));
 end;
 
@@ -2404,6 +2962,7 @@ var
   Ret: TJSReturnStatement;
   Expr: TJSNode;
   OuterGenerator, OuterAsync, OuterAsyncParams: Boolean;
+  OuterClassInit: Integer;
 begin
   ExpectPunct('=>');
   Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(ALine, AColumn, '', False)));
@@ -2418,15 +2977,18 @@ begin
     OuterGenerator := FInGenerator;
     OuterAsync := FInAsync;
     OuterAsyncParams := FInAsyncParams;
+    OuterClassInit := FInClassInitializerDepth;
     FInGenerator := False;
     FInAsync := AIsAsync;
     FInAsyncParams := False;
+    FInClassInitializerDepth := 0;
     try
       Expr := ParseAssignmentExpression;
     finally
       FInGenerator := OuterGenerator;
       FInAsync := OuterAsync;
       FInAsyncParams := OuterAsyncParams;
+      FInClassInitializerDepth := OuterClassInit;
     end;
     Body := TJSBlockStatement(Track(TJSBlockStatement.Create(ALine, AColumn)));
     Ret := TJSReturnStatement(Track(TJSReturnStatement.Create(Expr.Line,
@@ -3112,6 +3674,7 @@ var
   NewToken: TToken;
   Name: UnicodeString;
   Options: TJSNode;
+  OuterIn: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
@@ -3232,6 +3795,13 @@ begin
         if FCurrent.Text = 'super' then
         begin
           Advance;
+          if IsPunct('(') then
+          begin
+            if not FAllowSuperCall then
+              ErrorAt('super() is not allowed in this context', L, C);
+          end
+          else if not FAllowSuperProperty then
+            ErrorAt('super property is not allowed in this context', L, C);
           Exit(Track(TJSSuperExpression.Create(L, C)));
         end;
         if FCurrent.Text = 'true' then
@@ -3280,7 +3850,13 @@ begin
             end;
             Error('unexpected token');
           end;
-          Expr := ParseExpression;
+          OuterIn := FInAllowed;
+          FInAllowed := True;
+          try
+            Expr := ParseExpression;
+          finally
+            FInAllowed := OuterIn;
+          end;
           ExpectPunct(')');
           Expr.Parenthesized := True;
           Exit(Expr);
@@ -3394,31 +3970,42 @@ function TJSParser.ParseArrayLiteral: TJSNode;
 var
   L, C: Integer;
   Arr: TJSArrayLiteral;
+  OuterIn: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectPunct('[');
   Arr := TJSArrayLiteral(Track(TJSArrayLiteral.Create(L, C)));
-  while not IsPunct(']') do
-  begin
-    if IsPunct(',') then
+  OuterIn := FInAllowed;
+  FInAllowed := True;
+  try
+    while not IsPunct(']') do
     begin
-      Arr.Elements.AddNode(nil);
-      Advance;
-      Continue;
+      if IsPunct(',') then
+      begin
+        Arr.Elements.AddNode(nil);
+        Advance;
+        Continue;
+      end;
+      if IsPunct('...') then
+      begin
+        L := FCurrent.Line;
+        C := FCurrent.Column;
+        Advance;
+        Arr.Elements.AddNode(Track(TJSSpreadExpression.Create(L, C,
+          ParseAssignmentExpression)));
+      end
+      else
+        Arr.Elements.AddNode(ParseAssignmentExpression);
+      if not IsPunct(']') then
+      begin
+        ExpectPunct(',');
+        if IsPunct(']') then
+          Arr.TrailingComma := True;
+      end;
     end;
-    if IsPunct('...') then
-    begin
-      L := FCurrent.Line;
-      C := FCurrent.Column;
-      Advance;
-      Arr.Elements.AddNode(Track(TJSSpreadExpression.Create(L, C,
-        ParseAssignmentExpression)));
-    end
-    else
-      Arr.Elements.AddNode(ParseAssignmentExpression);
-    if not IsPunct(']') then
-      ExpectPunct(',');
+  finally
+    FInAllowed := OuterIn;
   end;
   ExpectPunct(']');
   Result := Arr;
@@ -3469,15 +4056,19 @@ var
   IsAccessor, IsMethod, IsGenerator, IsAsync, ShorthandPossible,
     RestSeen: Boolean;
   OuterGenerator, OuterGeneratorParams, OuterAsync, OuterAsyncParams: Boolean;
+  OuterAllowSuperProp, OuterAllowSuperCall: Boolean;
   AccessorKind: UnicodeString;
   Peek: TToken;
   PL, PC: Integer;
   ParamNode: TJSNode;
+  OuterIn: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
   ExpectPunct('{');
   Obj := TJSObjectLiteral(Track(TJSObjectLiteral.Create(L, C)));
+  OuterIn := FInAllowed;
+  FInAllowed := True;
   while not IsPunct('}') do
   begin
     KL := FCurrent.Line;
@@ -3490,7 +4081,11 @@ begin
         opkSpread, Value)));
       Obj.Properties.AddNode(Prop);
       if not IsPunct('}') then
+      begin
         ExpectPunct(',');
+        if IsPunct('}') then
+          Obj.TrailingComma := True;
+      end;
       Continue;
     end;
     IsAsync := False;
@@ -3547,6 +4142,10 @@ begin
       FInGeneratorParams := False;
       FInAsync := False;
       FInAsyncParams := False;
+      OuterAllowSuperProp := FAllowSuperProperty;
+      OuterAllowSuperCall := FAllowSuperCall;
+      FAllowSuperProperty := True;
+      FAllowSuperCall := False;
       ExpectPunct('(');
       if AccessorKind = 'get' then
       begin
@@ -3567,6 +4166,8 @@ begin
       FInAsync := OuterAsync;
       FInAsyncParams := OuterAsyncParams;
       ParseFunctionBody(Fn);
+      FAllowSuperProperty := OuterAllowSuperProp;
+      FAllowSuperCall := OuterAllowSuperCall;
       if AccessorKind = 'get' then
         Prop := TJSPropertyNode(Track(TJSPropertyNode.Create(KL, KC, KeyName,
           opkGet, Fn, KeyExpr)))
@@ -3587,7 +4188,7 @@ begin
       end
       else
       begin
-        ShorthandPossible := FCurrent.Kind = tkIdentifier;
+        ShorthandPossible := IsIdentifierToken;
         KeyName := ParsePropertyName;
       end;
       IsMethod := False;
@@ -3614,6 +4215,10 @@ begin
         FInGeneratorParams := IsGenerator;
         FInAsync := False;
         FInAsyncParams := IsAsync;
+        OuterAllowSuperProp := FAllowSuperProperty;
+        OuterAllowSuperCall := FAllowSuperCall;
+        FAllowSuperProperty := True;
+        FAllowSuperCall := False;
         ExpectPunct('(');
         if not IsPunct(')') then
         begin
@@ -3646,6 +4251,8 @@ begin
         FInAsync := OuterAsync;
         FInAsyncParams := OuterAsyncParams;
         ParseFunctionBody(Fn);
+        FAllowSuperProperty := OuterAllowSuperProp;
+        FAllowSuperCall := OuterAllowSuperCall;
         Value := Fn;
       end
       else
@@ -3672,8 +4279,13 @@ begin
     end;
     Obj.Properties.AddNode(Prop);
     if not IsPunct('}') then
+    begin
       ExpectPunct(',');
+      if IsPunct('}') then
+        Obj.TrailingComma := True;
+    end;
   end;
+  FInAllowed := OuterIn;
   ExpectPunct('}');
   Result := Obj;
 end;

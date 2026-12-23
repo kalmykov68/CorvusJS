@@ -8,7 +8,8 @@ unit jsproxy;
   `Proxy.revocable`.
   Устройство: TJSProxy/TJSProxyFunction хранят target/handler в
   TJSProxyState; property-операции делегируются в state, который вызывает
-  handler-ловушки через TJSVM. Обычные объекты не меняют fast-path.
+  handler-ловушки через TJSVM. Обычные объекты не меняют fast-path; конструктор
+  выставляет битовый флаг jofIsProxy для горячих проверок.
   Связи: создаётся jsengine после stdlib; использует jscore/jsvm. }
 
 interface
@@ -1041,6 +1042,7 @@ constructor TJSProxy.Create(AHeap: TJSHeap; AVM: TJSVM;
   ATarget, AHandler: TJSObject);
 begin
   inherited Create(AHeap, ATarget.Prototype, ATarget.ClassName);
+  FObjFlags := FObjFlags or jofIsProxy;
   FState := TJSProxyState.Create(AHeap, AVM, ATarget, AHandler);
 end;
 
@@ -1209,6 +1211,7 @@ begin
     raise;
   end;
   FInitializing := False;
+  FObjFlags := FObjFlags or jofIsProxy;
   IsConstructor := ATarget.IsConstructor;
 end;
 

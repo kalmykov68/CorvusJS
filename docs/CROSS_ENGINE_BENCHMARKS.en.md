@@ -12,8 +12,8 @@ The absolute numbers here are indicative: the practical reference point is the
 application-level scenario and the gap to BESEN, not the precision of
 micro-benchmarks.
 
-Functional check on 2026-12-22: ES5.1 Test262 8087/8087 (15269/15269),
-supported subset 6707/6707 (13237/13237); the measurement numbers below are a
+Functional check on 2026-12-23: ES5.1 Test262 8087/8087 (15269/15269),
+supported subset 7306/7306 (14419/14419); the measurement numbers below are a
 historical slice and were not recomputed for the latest changes.
 
 ## Environment
@@ -87,17 +87,77 @@ Raw output: `tmp/profile/app_bench_system.md`.
 
 | Engine | application, ticks/s |
 |---|---:|
-| CorvusJS (FPC, O1) | 26.1 |
-| QuickJS 2021 | 614.6 |
-| Duktape 2.7 | 207.2 |
-| MuJS 1.3.3 | 204.6 |
-| BESEN (JIT) | 87.1 |
-| Node.js 20 (V8) | 13 316.7 |
+| CorvusJS (FPC, O1) | 82.2 |
+| QuickJS | 1 153.3 |
+| Duktape | 418.6 |
+| MuJS | 375.4 |
+| BESEN | 156.2 |
+| Node.js (V8) | 28 313.3 |
 
-Here CorvusJS is about 3.3× slower than BESEN, 7.9× slower than Duktape and
-23.6× slower than QuickJS; Node JIT is expectedly orders of magnitude faster.
-This is closer to a real load than the micro-benchmarks, but still synthetic:
-there is no file I/O, startup, large strings, network or real GC pressure.
+Here CorvusJS is about 1.9× slower than BESEN, 4.6–5.1× slower than
+MuJS/Duktape and 14× slower than QuickJS; Node JIT is expectedly orders of
+magnitude faster. This is closer to a real load than the micro-benchmarks, but
+still synthetic: there is no file I/O, startup, large strings, network or real
+GC pressure.
+
+## S/M batch benchmark (2026-12-23)
+
+`bench/bench_sm.js` measures the new hot paths: inherited/own property IC,
+method lookup, slot call fast path, and number compare+jump. Command:
+`python3 bench/run_compare.py --benchmark bench/bench_sm.js --runs 3`.
+Median `ops/sec`, three process runs:
+
+| Engine | inherited_prop | own_prop | method_call | slot_call | number_branch |
+|---|---:|---:|---:|---:|---:|
+| JScript | 1 696 000 | 956 000 | 1 160 000 | 1 180 000 | 3 308 000 |
+| QuickJS | 44 984 000 | 22 528 000 | 21 908 000 | 32 636 000 | 64 668 000 |
+| Duktape | 7 984 000 | 5 408 000 | 5 748 000 | 7 488 000 | 29 932 000 |
+| MuJS | 7 352 000 | 4 612 000 | 6 216 000 | 6 300 000 | 12 456 000 |
+| BESEN | 5 551 197.7 | 3 202 514.5 | 1 525 699.5 | 1 644 952.7 | 15 989 642.2 |
+| Node.js (V8) | 2 838 900 000 | 1 903 552 000 | 1 751 080 000 | 2 475 176 000 | 1 731 528 000 |
+
+CorvusJS remains slower than interpreters on property/call, but inherited IC and
+the slot-call fast path produce predictable values; `number_branch` shows the
+expected compare+jump fusion gain.
+
+## OrderBook ES5 benchmark (2026-12-23)
+
+`bench/orderbook_bench_es5.js` is the **primary application-level ES5
+benchmark** (order book, event bus, analytics, JSON snapshots, 50,000 ticks,
+volume-invariant check); it is more informative than isolated micro-benchmarks.
+Format: `ticks/sec`; median of three runs (2026-12-23):
+
+| Engine | Elapsed | Throughput | Trades |
+|---|---:|---:|---:|
+| JScript | 5902 ms | 8 472 ticks/sec | 29 522 |
+| QuickJS | 261 ms | 191 571 ticks/sec | 29 522 |
+| Duktape | 654 ms | 76 453 ticks/sec | 29 522 |
+| MuJS | 593 ms | 84 317 ticks/sec | 29 522 |
+| BESEN | 20 150 ms | 2 481 ticks/sec | 29 522 |
+| Node.js (V8) | 73 ms | 684 932 ticks/sec | 29 522 |
+
+JScript is about 3.4× faster than BESEN on this application scenario, but
+about 9–10× slower than Duktape/MuJS, about 23× slower than QuickJS, and about
+81× slower than Node.js (V8/JIT). All engines passed the volume-invariant check.
+
+## Post-P1–P4 microbenchmark (2026-12-23)
+
+`python3 bench/run_compare.py --runs 3` after dense fast paths, tombstones/MRU,
+lightweight `RegExp.exec`, and property/call superinstructions (`ops/sec`,
+median of three runs):
+
+| Engine | loop | call | bindings | property | array | regexp |
+|---|---:|---:|---:|---:|---:|---:|
+| JScript | 1 925 610 | 1 687 552 | 282 624 | 794 624 | 873 052 | 30 118 |
+| QuickJS | 83 410 944 | 37 289 984 | 3 950 592 | 17 580 032 | 35 790 848 | 1 085 440 |
+| Duktape | 16 613 376 | 9 371 648 | 4 196 352 | 3 497 984 | 5 382 144 | 448 765 |
+| MuJS | 10 928 128 | 9 699 328 | 1 411 072 | 2 859 008 | 5 586 944 | 417 792 |
+| BESEN | 4 328 601 | 1 928 498 | 1 475 952 | 1 419 689 | 1 706 715 | 71 917 |
+| Node.js (V8) | 2 394 079 232 | 2 657 730 560 | 2 536 476 672 | 69 083 136 | 1 162 264 576 | 7 034 880 |
+
+Microbenchmarks remain auxiliary: use OrderBook ES5 and `app_bench.js` for
+application decisions; on `regexp` the gap to BESEN changed direction, showing
+the sensitivity of the micro-test to the build/environment version.
 
 ## Interpretation
 

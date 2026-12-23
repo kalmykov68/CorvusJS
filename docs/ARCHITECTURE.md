@@ -17,18 +17,19 @@ Array/String/Object/Promise/Set/Error/Math/JSON-дополнения, Iterator h
 resizable/transferable buffers и integer-indexed descriptor internals),
 Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`),
 `Proxy`/`Proxy.revocable` (full traps and invariant matrix), ES2025 Set
-methods, Promise.try/withResolvers и
-explicit-resource-management с байткодом, стековой VM и mark & sweep GC;
-сборка и тесты зелёные. Test262: ES5.1 — 8087/8087 файлов (15269/15269
-запусков), полный курируемый ES2015–ES2026 supported-subset — 6707/6707
-файлов (13237/13237 запусков). Публичный API движка — `TJSEngine`
-(`src/jsengine.pas`), worker host-API — `TJSWorker` (`src/jsworker.pas`). W3-0: Proxy/typed-array/Set/Promise-долги закрыты;
-HOST-4 (`WeakRef`/`FinalizationRegistry`) и F12 (host worker runtime)
-закрыты; R-1 защита от stack
-overflow реализована (итеративные простые кванторы + per-match RangeError
-для сложных grouped-паттернов). Принята целевая архитектура **ALG-3**
-(§24.5, §24.10.1b): Pike VM с тегами для backref-free паттернов +
-explicit-stack backtracking VM с undo-log/мемоизацией для backrefs.
+methods, Promise.try/withResolvers, explicit-resource-management (`using`/
+`await using`, `DisposableStack`/`AsyncDisposableStack`), `Array.fromAsync`,
+console/source maps/heap snapshot, `Promise`/`queueMicrotask`, `Reflect`,
+`**`, RegExp `y` и ES2015–ES2017 library statics); сборка и тесты зелёные.
+Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков), полный курируемый
+ES2015–ES2026 supported-subset — 7306/7306 файлов (14419/14419 запусков).
+Публичный API движка — `TJSEngine` (`src/jsengine.pas`), worker host-API —
+`TJSWorker` (`src/jsworker.pas`). W3-0: Proxy/typed-array/Set/Promise-долги
+закрыты; HOST-4 (`WeakRef`/`FinalizationRegistry`) и F12 (host worker runtime)
+закрыты; **R-1a/R-1b закрыты по ALG-3** (§24.5, §24.10.1b): Pike VM с тегами
+для backref-free паттернов + explicit-stack backtracking VM с undo-log/
+мемоизацией для backrefs. Per-match `RangeError` остаётся только на
+NP-трудных backref-фрагментах и fallback-случаях.
 
 **Проверка:**
 ```
@@ -67,8 +68,16 @@ pipe-сессии REPL/debug_cli, differential-фаззинг против Node 
 Этапы C закрыты (C3a/C3b — host async, C4a/C4b — Intl, C0/R-1a/R-1b/C1/C2 —
 RegExp и SAB); C4b реализовал embedded Intl-данные для
 en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY. Полный CLDR в план не входит.
-Этап D (Temporal/decorators/source phase imports/Array.fromAsync/browser
-Worker/importScripts/full realm harness) — внешний блокер. Инструменты хоста
+Этап D (Temporal/decorators/source phase imports/browser
+Worker/importScripts/full realm harness) — внешний блокер. Post-C closeout
+2026-12-23 закрыл Waves 1–3 (function/parser, destructuring, RegExp),
+W4–W7 (residual correctness, GC/weak+host, tooling/Intl, further perf);
+`Array.fromAsync`, `DisposableStack`/`AsyncDisposableStack`, `console`,
+source maps, heap snapshot, module CLI, binary FS, ephemeron WeakMap и
+symbol GC реализованы. Остаточный
+accepted debt — в §24.10. Следующий незаблокированный трек — дальнейшая
+post-C стабилизация по канонической матрице; Stage D не является следующим.
+Инструменты хоста
 (вне ES-конформанса): `TJSEngineRunner` — запуск приватного `TJSEngine` в
 отдельном потоке (§15.83, USER §8.5, реализован); DAP оценён как отдельный
 адаптер и в ближайшем плане не реализуется.
@@ -1079,7 +1088,8 @@ type
 4. **M14.4 (готово).** Публичный API, callback событий, `tests/debug_test.lpr`,
    документация `docs/USER_API_MANUAL.md`.
 5. **M14.5 (частично).** CLI-отладчик реализован в M28; удалённый
-   JSON/DAP-протокол и профилировщик остаются отдельными задачами.
+   JSON/DAP-протокол остаётся отдельной задачей; runtime-профилировщик
+   реализован в `TJSEngine` (§15.84).
 
 #### Критерии готовности M14
 
@@ -1162,9 +1172,12 @@ type
   глобального состояния и общих файловых кэшей нет.
 - По умолчанию выключено. При включении требуется явный sandbox-root; пути
   трактуются относительно него.
-- Абсолютные пути вне root, `..`-выход и (в первой версии) symlink-выходы
-  отклоняются. Проверка канонического пути выполняется до операции.
-- Строки — UTF-8 на границе файловой системы и `UnicodeString` внутри движка.
+- Абсолютные пути вне root, `..`-выход и symlink/junction-компоненты
+  (Unix `fpReadLink`; Windows `FILE_ATTRIBUTE_REPARSE_POINT`) отклоняются.
+  Проверка канонического пути выполняется до операции.
+- Текст на границе — UTF-8, внутри движка `UnicodeString`; бинарный API
+  передаёт сырые байты через `ArrayBuffer`/typed array/`DataView` без
+  декодирования.
 - Ошибки — типизированные JS-исключения (`EJSThrow`), без `Halt` и утечек
   Pascal-исключений наружу.
 - Файловые значения никогда не становятся неявными GC-корнями; возвращаемые
@@ -1191,7 +1204,10 @@ type
 занят). Реализованный набор синхронных функций:
 
 - `fs.readFile(path[, encoding])` — текст (по умолчанию UTF-8);
-- `fs.writeFile(path, data[, encoding])`, `fs.appendFile(...)`;
+- `fs.writeFile(path, data[, encoding])`, `fs.appendFile(...)` (также
+  принимают `ArrayBuffer`/typed array/`DataView`);
+- `fs.readFileBinary(path)` (`ArrayBuffer`), `fs.writeFileBinary`/
+  `fs.appendFileBinary` — сырые байты без UTF-8-декодирования;
 - `fs.exists(path)`, `fs.stat(path)` (size/mtime/isFile/isDirectory);
 - `fs.remove(path)`, `fs.rename(old, new)`;
 - `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
@@ -1376,8 +1392,10 @@ mapped arguments; `arguments/define_property/freeze` остаются зелён
 операция выполняется сразу, результат/ошибка ставятся в per-engine очередь M13,
 а JS-callback вызывается только из `ProcessDeferred`.
 
-- `fs.readFile(path, callback)` / `fs.readFile(path, encoding, callback)`.
-- `fs.writeFile`/`appendFile` с callback последним аргументом.
+- `fs.readFile(path, callback)` / `fs.readFile(path, encoding, callback)`;
+  `fs.readFileBinary(path, callback)` возвращает `ArrayBuffer`.
+- `fs.writeFile`/`appendFile`/`writeFileBinary`/`appendFileBinary` с callback
+  последним аргументом.
 - `fs.stat/readDir/remove/rename/mkdir/rmdir` с callback последним.
 - Callback получает `(err, result?)`; успех — `err = null`, ошибка — JS-значение
   из `EJSThrow.Value` или строка сообщения.
@@ -1389,8 +1407,9 @@ mapped arguments; `arguments/define_property/freeze` остаются зелён
   по контракту, но не параллельный I/O. F12 worker runtime не делает fs
   асинхронным: настоящий параллельный fs I/O остаётся вне подмножества.
 
-Реализовано и покрыто `fs_test`: read/write/stat/error callback, отсутствие
-вызова до `ProcessDeferred`, аргументы и работа после Disable/re-enable.
+Реализовано и покрыто `fs_test`: read/write/stat/error callback, binary API,
+отсутствие вызова до `ProcessDeferred`, аргументы и работа после
+Disable/re-enable.
 
 ### 15.14. Unicode case mapping и locale-методы (M24, реализовано)
 
@@ -1512,9 +1531,10 @@ M29 заменяет первый-success matcher на continuation-passing:
 Реализовано и покрыто `regex4.js`: `(a|ab)c`, вложенные альтернативы,
 greedy/lazy quantifiers, captures/lookahead и сброс captures между итерациями.
 Корпус сравнения с Node не даёт расхождений в поддерживаемом наборе.
-Простые кванторы обрабатываются итеративно; для сложных grouped-паттернов
-действует per-match RangeError. Полная замена на ALG-3 (explicit-stack +
-Pike VM) — R-1a/R-1b (см. §24.5, §24.10.1b).
+Простые кванторы обрабатываются итеративно; ALG-3 реализован —
+R-1a/R-1b закрыты (Pike VM + explicit-stack VM с undo-log/мемоизацией).
+Остаточный fallback на R-1a сохраняет per-match `RangeError` для
+NP-трудных backref-фрагментов (см. §24.5, §24.10.1b).
 
 ### 15.20. Direct/indirect eval (M30, реализовано)
 
@@ -1601,8 +1621,8 @@ M35/M37, class fields/private/static blocks — в M46–M50/M56.
 Реализовано и покрыто `classes.js`: declaration/expression, methods/static/
 get/set, non-enumerable prototype methods, methods без `prototype` и запрет
 `new method`, constructor-only-new, TDZ класса. `extends/super` реализованы в
-M35, `new.target` — в M37, computed super/receiver getters — в M38. Текущие
-ограничения: `extends null` и отдельные редкие формы.
+M35, `new.target` — в M37, computed super/receiver getters — в M38. `extends null`
+реализован; остаются отдельные редкие формы.
 
 ### 15.24. Стрелочные функции (M34, реализовано)
 
@@ -1629,7 +1649,8 @@ no prototype); остальные тесты зелёные.
   `this`; `opLoadSuperProp` читает свойство с super-prototype.
 - Derived class поддерживает default derived constructor; `new.target`
   добавлен в M37, computed super/receiver getters — в M38. `extends null`
-  остаётся ограничением.
+  поддержан: `C.prototype` имеет prototype `null`, constructor наследует
+  `Function.prototype`, а `super()`/default derived дают `TypeError`.
 - Class methods остаются non-constructors, static наследование идёт через
   `C.[[Prototype]]`.
 
@@ -1804,7 +1825,9 @@ data-property на receiver; `classes*`/`super_computed` зелёные.
   `super.x`/`super[x]` из static block читает superclass через prototype chain
   с `this=class`.
 - Static block остаётся скрытой функцией, вызываемой сразу при определении.
-- Private fields внутри static block поддержаны (M50/M56). `super()` в static block не поддержан.
+- Private fields внутри static block поддержаны (M50/M56). `super()` в static
+  block — ранняя `SyntaxError` (static block не конструктор); `super.x` и
+  `super[x]` поддержаны.
 
 Реализовано и покрыто `class_static_block.js`: super static method, super
 getter и class name внутри static block; остальные `class*` зелёные.
@@ -1871,9 +1894,15 @@ computed keys, method без prototype/new.
 - Compiler прологом параметров эмитит `opLoadArgument`/`opLoadRest` и
   инициализацию pattern-ов через `opInitializeName`; defaults вычисляются
   последовательно и видят только уже инициализированные параметры.
-- Array pattern использует length/index (array, string, array-like), array rest
-  собирается `opArrayRest`; object pattern использует own/inherited `Get`,
-  object rest — `opObjectRest` с массивом исключённых ключей.
+- Array pattern использует iterator protocol (`opDestructGetIterator`/
+  `opDestructStep`/`opDestructSkipStep`/`opDestructRest`) с корректным
+  `IteratorClose` на normal/abrupt completion; object pattern использует
+  own/inherited `Get`, object rest — `opObjectRest`.
+- Object rest вычисляет computed keys один раз (через `opDestructToPropertyKey`)
+  и исключает их из результата; `super.x`/`super[x]` поддержаны как
+  assignment targets в patterns.
+- `using`/`await using` в `for`-head поддержаны; destructuring в `using`
+  отклоняется как ранняя `SyntaxError` по грамматике спецификации.
 - Для стрелок pattern-параметры извлекаются из expression-формы и
   нормализуются тем же `ParseBindingPattern`-подобным преобразованием.
 - Параметр, инициализируемый позже, при чтении из default остаётся
@@ -1888,18 +1917,18 @@ patterns, function length, arguments, arrows, методы и конструкт
 
 - `TJSVariableDeclarator.Target` хранит binding pattern; `TJSVariableStatement`
   и hoisting собирают все имена pattern-а.
-- Compiler применяет единый `CompileBindingPattern`: identifiers через
-  store/initialize, массивы/объекты рекурсивно, defaults через проверку
-  `undefined`, rest через `opArrayRest`/`opObjectRest`.
+- Compiler применяет единый `CompilePattern`: identifiers через
+  store/initialize, массивы через iterator protocol, объекты рекурсивно,
+  defaults через проверку `undefined`, rest через `opDestructRest`/`opObjectRest`.
 - `var/let/const [..] = ...` и `({a} = ...)` используют тот же механизм;
   destructuring assignment сохраняет RHS как результат выражения.
 - `catch` поддерживает binding pattern через скрытое имя исключения и
   последующую инициализацию pattern-а; `for-in` — через общий pattern-store.
-- Assignment patterns поддерживают identifiers и member targets (object/key
-  вычисляются после RHS, запись через `opPutPropDyn`).
-- Ограничение: computed key в object pattern с object rest вычисляется дважды
-  (для чтения и для списка исключённых ключей); `super.x` как assignment target
-  внутри pattern не поддержан.
+- Assignment patterns поддерживают identifiers, member targets и
+  `super.x`/`super[x]`; object/key вычисляются после RHS.
+- Array destructuring закрывает итератор при normal completion (если он не
+  исчерпан) и при abrupt completion с подавлением ошибки `return` на
+  throw-пути; elision потребляет элемент без чтения значения.
 
 Реализовано и покрыто `destructuring.js`: var/let/const, assignment, defaults,
 rest, nested, member targets, catch и for-in; остальные тесты зелёные.
@@ -2081,6 +2110,8 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
   без `PropertyKey`/строкового property map.
 - Эффект: `array` +28%, `property` +17%; проверка —
   `tests/cases/dense_array.js`, полный Test262 8087/8087 + 15269/15269.
+- PLAN stage 1 (2026-12-23): dense fast-path для `push/pop/shift/unshift`
+  (O(1) push/pop, сдвиг с учётом holes/length); см. §24.10.6.
 
 ### 15.52. Superinstructions (пилот реализован)
 
@@ -2099,6 +2130,9 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
 - Эффект: `loop` +18%, `property` +11%, `array` +12%; от baseline `loop`
   8.25×, `array` 10.04×. Проверка — `tests/cases/superinstructions.js`,
   полный Test262 8087/8087 + 15269/15269.
+- PLAN stage 4 (2026-12-23): property/call superinstructions
+  `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn` с IC; лёгкий
+  `TJSRegExpResult` и tombstones+MRU — §24.10.6.
 
 ### 15.53. Frame slots для locals/params (реализовано)
 
@@ -2196,10 +2230,9 @@ M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллек�
 - Новый внутренний юнит `jscollections.pas`; `Map`/`Set` — нативные
   `TJSObject`-наследники с `TList`-списком записей, `SameValueZero`,
   `size`, `forEach` и итераторами по существующему `Symbol.iterator`.
-- `WeakMap`/`WeakSet` хранят ключи без трассировки; после mark-фазы GC
-  вызывает `PruneWeakEntries` у живых объектов и удаляет записи с
-  непомеченными ключами. Это приближение ephemeron-семантики: значения
-  `WeakMap` живут, пока живёт сама коллекция; документируется как ограничение.
+- `WeakMap`/`WeakSet` используют полноценный ephemeron-fixpoint в mark-фазе:
+  значение `WeakMap` помечается только при живом ключе; цепочки/циклы
+  поддерживаются, непомеченные object/symbol-ключи чистятся после mark.
 - Итераторы и записи — обычные GC-трассируемые объекты; глобального состояния
   нет.
 
@@ -2256,11 +2289,9 @@ M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллек�
 
 **Ограничения.**
 
-- `WeakMap`/`WeakSet` используют упрощённую ephemeron-семантику: значения
-  `WeakMap` удерживаются, пока жива сама коллекция, а не только ключ.
-- Symbol-значения не собираются GC: property map хранит только внутренний
-  строковый ключ, иначе `getOwnPropertySymbols`/`Reflect.ownKeys` теряли бы
-  identity. Реестр `Symbol.for` также является GC-корнем.
+- Symbol-значения собираются GC; identity сохраняется через символьные ключи
+  property map, `getOwnPropertySymbols`/`Reflect.ownKeys` и weak-коллекции.
+  `Symbol.for` остаётся per-heap GC-корнем.
 - Микрозадачи Promise/`queueMicrotask` выполняются движком на idle-границе:
   в конце `Evaluate`/`ExecuteFile` и после callback-ов `ProcessDeferred`.
   Таймеры по-прежнему прокручивает host; CLI/REPL их не крутят.
@@ -2296,8 +2327,8 @@ M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллек�
 
 **Конформанс-прогон и исправления (2026-12-18).**
 
-- Курируемый ES2015–ES2026 Test262-срез зелёный: 6707/6707 файлов,
-  13237/13237 запусков; ES5.1-срез остаётся 8087/8087.
+- Курируемый ES2015–ES2026 Test262-срез зелёный: 7306/7306 файлов,
+  14419/14419 запусков; ES5.1-срез остаётся 8087/8087.
 - Итераторы получили настоящие `%ArrayIteratorPrototype%`,
   `%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
   `%SetIteratorPrototype%` с `next`, `@@iterator` и `Symbol.toStringTag`;
@@ -2454,15 +2485,16 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   (loose matching не применяется). Данные — Unicode 15.1, сгенерированы в
   `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py`.
 - **`v`-режим:** операции классов `&&` (intersection) и `--` (difference),
-  вложенные классы и `\q{...}`-альтернативы. `\q` с set-операциями и
-  negated-классом пока отклоняется.
-- **Duplicate named groups:** одинаковые имена разрешены (в альтернативах);
-  `groups` получает первую совпавшую группу. Полная статическая проверка
-  «duplicate только в разных альтернативах» не выполняется.
+  вложенные классы и `\q{...}`-альтернативы. `\q` поддержан с set-операциями
+  и negated-классами (при запрете multi-char/пустых строк в negated class по
+  `MayContainStrings`); выбор — самая длинная подходящая строка.
+- **Duplicate named groups:** одинаковые имена допустимы только в
+  непересекающихся альтернативах; статическая проверка выполняется во всех
+  режимах. `groups` получает первую совпавшую группу, а `\k<name>` при
+  дубликатах выбирает сматчившуюся группу.
 - **Named backrefs и replacements:** `\k<name>` и `$<name>` используют
-  именованные capture-группы; invalid/unknown имя в `u`-режиме —
-  SyntaxError. Forward-reference на группу, объявленную позже, пока не
-  разрешается.
+  именованные capture-группы; forward-reference на группу, объявленную позже,
+  разрешается; invalid/unknown имя в `u`-режиме — SyntaxError.
 - **Флаги:** `u` и `v` взаимоисключающие; `uv`/`vu` — SyntaxError.
 - **Inline modifiers:** `(?ims-ims:...)` с scoped-флагами; применяются к
   non-capturing группе.
@@ -2471,12 +2503,16 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `Array.prototype.concat` учитывает `Symbol.isConcatSpreadable`, а
   `with` — `Symbol.unscopables` (включая Array.prototype-набор).
 - **`String.fromCodePoint`** добавлен для Test262-harness.
-- **Тест:** `regexp_unicode.js`, `regexp_unicode_edges.js`.
+- **Тест:** `regexp_unicode.js`, `regexp_unicode_edges.js`,
+  `regexp_wave3_named_groups.js`, `regexp_v_strings.js`, `regexp_r1_stress.js`,
+  `regexp_nonbmp_fold_stress.js`.
 - **Ограничения:** Unicode-данные 15.1 (Test262 генерирует часть тестов для
   более новых версий); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …)
-  не входят в подмножество; `i` для property escapes делает BMP simple case
-  folding; тяжёлые generated property-тесты Test262 не входят в курируемый
-  прогон.
+  требуют отсутствующего UCD-пакета и остаются accepted debt; simple case
+  folding для `i` реализован, включая non-BMP (литералы, классы, property
+  escapes, lookaround/backrefs и v-mode string classes); ленивые квантификаторы
+  в lookbehind требуют backward-матчера; тяжёлые generated property-тесты
+  остаются вне курируемого прогона.
 
 ### 15.60. Генераторы `function*`/`yield`/`yield*` (ASY-1, реализовано)
 
@@ -2511,10 +2547,11 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **Тесты:** `tests/cases/generator_es6.js`, `gc_test` (выживание
   приостановленного кадра), `debug_test` (пауза/шаг после resume).
 - **Test262:** курируемый срез расширен generator-путями и
-  `GeneratorFunction/GeneratorPrototype`; 6707/6707 файлов, 13237/13237
-  запусков. Generated `dstr`-кейсы и несколько тестов, зависящих от
-  раздельного parameter/body environment, name-inference и named function
-  expression binding, исключены как отдельные общие пробелы движка.
+  `GeneratorFunction/GeneratorPrototype`, включая generated `dstr`-кейсы;
+  текущий полный срез — 7306/7306 файлов, 14419/14419 запусков.
+  Раздельное parameter/body environment, name inference, named function
+  expression binding, ранние ошибки `super` и strict async for-await dstr
+  закрыты в Wave 1–4.
 
 ### 15.61. Async functions/`await` (ASY-2, реализовано)
 
@@ -2537,7 +2574,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   после await и просмотр locals проверены `debug_test`; GC-выживание
   приостановленного кадра — `gc_test`.
 - **Тесты:** `async_await.js`; Test262-срез расширен async-функциями, async
-  arrows/methods и `AsyncFunction` (6707/6707 файлов, 13237/13237 запусков).
+  arrows/methods и `AsyncFunction` (7306/7306 файлов, 14419/14419 запусков).
   Async generators — §15.63; top-level await — §15.64/§24.9.
 
 ### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
@@ -2554,7 +2591,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **Тесты:** `tests/cases/async_iteration.js` (sync/async iterables,
   generators, strings, arguments, promise values, break/close);
   Test262-срез расширен `for-await-of`/`Symbol.asyncIterator`
-  (6707/6707 файлов, 13237/13237 запусков).
+  (7306/7306 файлов, 14419/14419 запусков).
 - Async generators (`async function*`, async `yield`/`yield*`) реализованы
   в §15.63.
 
@@ -2574,7 +2611,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `Symbol.asyncIterator`, `Symbol.toStringTag`; функции не конструкторы,
   их `.prototype` наследует `%AsyncGeneratorPrototype%`.
 - **Тесты:** `async_generator.js`; Test262-срез расширен async generator
-  путями (6707/6707 файлов, 13237/13237 запусков); GC/debugger — `gc_test`/
+  путями (7306/7306 файлов, 14419/14419 запусков); GC/debugger — `gc_test`/
   `debug_test`.
 
 ### 15.64. Модули ES2015: MOD-1 + MOD-2 + MOD-3 (реализовано)
@@ -2634,7 +2671,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   разрешение specifier-а, module namespace/descriptor, block functions,
   кэш, `this`/top-level var и запрет записи в импорт. Полный `run_tests.sh`
   зелёный; ES5.1 Test262 8087/8087 (15269/15269), supported-subset
-  6707/6707 (13237/13237). Dynamic `import()`/`import.meta` реализованы в
+  7306/7306 (14419/14419). Dynamic `import()`/`import.meta` реализованы в
   §15.65, import attributes/JSON-модули — §15.66; top-level await — §24.9.
 
 ### 15.65. Dynamic `import()` и `import.meta` (MOD-4, реализовано)
@@ -2699,11 +2736,10 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `get`/`has`/`delete` возвращают `undefined`/`false`. Это соответствует ES2023 `symbols-as-weakmap-keys`.
 - Symbol хранится в обычном entry-list, identity определяется внутренним
   ключом (`StringValue`), поэтому два `Symbol("x")` не совпадают.
-- Object-ключи по-прежнему не удерживаются GC и вычищаются
-  `PruneWeakEntries`. Symbol-значения в текущей модели heap не собираются
-  (они всегда GC-корни для сохранения identity), поэтому symbol-записи живут
-  до явного `delete`/уничтожения коллекции; это осознанное ограничение модели
-  символов, а не сильное удержание object-ключей.
+- Object- и незарегистрированные symbol-ключи не удерживаются GC и
+  вычищаются после mark-фазы; symbol-значения собираются GC с сохранением
+  identity через символьные ключи property map, поэтому `Symbol.for`-реестр
+  остаётся GC-корнем, а обычные symbol-ы — нет.
 - Тесты: `tests/cases/es6_collections_extra.js` (set/get/has/delete, ctor,
   разные symbol-ы) и `tests/gc_test.lpr` (symbol-записи переживают GC).
 
@@ -2762,9 +2798,16 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 ### 15.71. Explicit resource management: `using`/`await using` (HOST-5/HOST-6, реализовано)
 
 - Parser понимает `using x = expr;` и `await using x = expr;` в statement
-  list/block, script и module top level; `await using` разрешён в async
-  function и module top level. Несколько declarators допускаются; destructuring
-  и `for (using ...)` не поддерживаются.
+  list/block, script и module top level, а также `for (using ...)`/
+  `for (await using ...)`; `await using` разрешён в async function и module
+  top level. Несколько declarators допускаются; destructuring в `using`
+  запрещён грамматикой и даёт раннюю `SyntaxError`.
+- `for (using x = init; ...)` держит binding на scope всего цикла и
+  освобождает в конце оператора, включая ошибки последующих инициализаторов;
+  `for (using x of ...)`/`for (await using x of ...)` создаёт fresh binding
+  на итерацию и освобождает в конце каждой итерации. Реализованы
+  `DisposableStack`/`AsyncDisposableStack` (`use`/`adopt`/`defer`/`dispose`/
+  `move`/`disposeAsync`, `Symbol.dispose`/`Symbol.asyncDispose`, `SuppressedError`).
 - Compiler понижает `using` в вложенные try/finally в обратном порядке.
   Инициализатор хранится в скрытой binding-переменной текущего scope; обычная
   binding создаётся как `let`-подобная (`dkConst`) и видна в остатке блока.
@@ -2851,7 +2894,7 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   fixed-length SAB `slice`/species реализован в C1, growable — в C2;
   integer-indexed exotic `DefineOwnProperty/[[Set]]` покрыт отдельно.
 - Тест: `tests/cases/typedarray_es6.js/.expected`; Test262-срез расширен
-  ArrayBuffer/DataView/TypedArray; текущий полный срез — 6707/6707
+  ArrayBuffer/DataView/TypedArray; текущий полный срез — 7306/7306
   файлов.
 
 
@@ -2912,8 +2955,8 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   остальные задачи продолжают выполняться. `EJSBudgetExceeded` пробрасывается.
 - `WeakRef`/`FinalizationRegistry` — per-heap intrinsics; constructor callback
   использует `newTarget.prototype` с fallback на встроенный прототип и
-  `CanBeHeldWeakly` из `TJSHeap`. Symbol-цели не собираются текущим GC, поэтому
-  `deref` для них остаётся валидным.
+  `CanBeHeldWeakly` из `TJSHeap`. Symbol-цели участвуют в GC; `deref`/cleanup
+  очищаются после потери сильных ссылок с сохранением identity символов.
 - Тесты: `tests/cases/weakref_finalization_es2021.js`, `tests/gc_test.lpr`
   (сборка target, очистка, callback и unregister) и Test262
   `built-ins/WeakRef`/`built-ins/FinalizationRegistry` в поддерживаемом срезе.
@@ -2999,7 +3042,9 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   Данные встроены в `src/jsintldata.pas` (CLDR 44/Unicode 15.1, генератор
   `scripts/gen_intl_data.py`).
 - NumberFormat: decimal/percent/currency, grouping, min integer/fraction
-  digits, `currencyDisplay` (symbol/code/narrowSymbol), `signDisplay`
+  digits, `currencyDisplay` (symbol/code/narrowSymbol/name; `name` — one/few/
+  many/other для семи валют с учётом видимых дробных разрядов и plural-
+  метаданных локали, fallback — en-US-строка кода валюты), `signDisplay`
   (auto/always/never/exceptZero), `numberingSystem` (latn/arab/arabext/deva/
   beng/thai/fullwide), `format`/`formatToParts`/`resolvedOptions`.
 - DateTimeFormat: year/month/day/hour/minute/second, `timeZone: "UTC"` или
@@ -3008,25 +3053,37 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `format`/`formatToParts`/`resolvedOptions`.
 - Collator: sensitivity base/accent/variant, `numeric` (естественный порядок
   чисел), `usage` sort/search, `caseFirst` false/upper/lower, `collation`
-  (сохраняется в resolvedOptions; сравнение root/en fallback); PluralRules:
-  cardinal categories en/de/fr/ru/tr, ordinal — en-US; min/max digits
-  сохраняются в resolvedOptions; select/selectRange/resolvedOptions.
+  (сохраняется в resolvedOptions). Встроенные локали без metadata используют
+  root/en fallback сравнения; JSON/программные локали могут задать алфавит
+  `CollationOrder` и дефолты `CollationCaseFirst`/`CollationNumeric`, которые
+  применяются, если JS-опция не задана. PluralRules: cardinal categories
+  en/de/fr/ru/tr, ordinal — en-US, а также CLDR-подобные правила из JSON/
+  программных параметров (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/
+  `not within`); видимые дробные разряды влияют на категорию; без правил —
+  en-US cardinal fallback; min/max digits сохраняются в resolvedOptions;
+  select/selectRange/resolvedOptions.
 - Программные параметры локали: `TJSEngine.RegisterIntlLocale` +
   `TJSIntlLocaleParams`/`DefaultIntlLocaleParams` (разделители, позиция
   процента/валюты, дата/время, `HourCycle`, `NumberingSystem`, `Calendar`,
-  символы семи валют); `TJSEngine.IntlDefaultLocale` задаёт локаль по
-  умолчанию per-engine, fallback exact→language→default→en-US.
-  `LoadIntlLocale`/`RegisterIntlLocaleJSON` остаются загрузкой из UTF-8 JSON
-  (поля `percentBefore`, `numberingSystem`, `calendar`, `hourCycle`).
-- Полный CLDR, IANA timezone database и locale-sensitive collation **не
-  входят в план**: набор данных фиксирован, расширение — программная
-  настройка параметров/JSON; решение зафиксировано 2026-12-22.
+  символы семи валют, `PluralCardinal`/`PluralOrdinal`, `CollationOrder`/
+  `CollationCaseFirst`/`CollationNumeric`); `TJSEngine.IntlDefaultLocale`
+  задаёт локаль по умолчанию per-engine, fallback
+  exact→language→default→en-US. `LoadIntlLocale`/`RegisterIntlLocaleJSON`
+  загружают UTF-8 JSON (`percentBefore`, `numberingSystem`, `calendar`,
+  `hourCycle`, `plural` с cardinal/ordinal по категориям, `collation` —
+  строка или объект `order`/`caseFirst`/`numeric`, алиас `collationOrder`);
+  некорректное plural-условие даёт `RangeError` и локаль не регистрируется.
+- Полный CLDR, IANA timezone database и полный locale-sensitive collation
+  **не входят в план**: набор данных фиксирован, расширение — программная
+  настройка параметров/JSON (включая практические plural/collation metadata);
+  решение зафиксировано 2026-12-22.
 - Bound `format`/`compare` — traced TJSFunction-наследник, owner не
   становится dangling после GC.
 - Тесты `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
   `intl_options.js`, `tests/intl_file_test.lpr`,
-  `tests/intl_programmatic_test.lpr`. C4a policy и C4b implementation
-  закрыты (§24.10.1d).
+  `tests/intl_programmatic_test.lpr`, `tests/intl_w6_test.lpr`. C4a policy и
+  C4b implementation закрыты (§24.10.1d); W6 расширил JSON/программные
+  plural/collation metadata и `currencyDisplay:"name"`.
 
 
 ### 15.82. UI-пример: редактор и отладчик (`ui/`)
@@ -3034,10 +3091,13 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - `ui/CorvusJSui.lpi` — Lazarus/LCL-проект, использующий `TJSEngine`.
   `OtherUnitFiles` содержит `../src`; требуются пакеты LCL и SynEdit.
 - Возможности: редактор JavaScript с подсветкой, открытие/сохранение,
-  Run, Debug, Continue, Step Into/Over/Out, Stop, breakpoint-ы по строкам,
-  Call Stack, Locals, Watch (DebugEvaluate в выбранном кадре), Output для
-  `print(...)`/ошибок, Status Bar с причиной паузы и `source:line`. Вкладка
-  Watch видна только на паузе и исчезает после Continue/Stop.
+  Run, Debug, Continue, Step Into/Over/Out, Stop, breakpoint-ы по строкам
+  (persistent по полному пути файла/документа и история watch-выражений в
+  `ui-state.txt` в пользовательском каталоге конфигурации), Call Stack,
+  Locals, Watch (DebugEvaluate в выбранном кадре), Output для
+  `print(...)`/`console.*`/ошибок, Status Bar с причиной паузы и
+  `source:line`. Вкладка Watch видна только на паузе и исчезает после
+  Continue/Stop.
 - `Debug` всегда ставит pending pause до `Evaluate`, поэтому останавливается
   на входе; Step-кнопки активны сразу. Breakpoint-ы задаются в строках
   редактора и переносятся в движок через `SetBreakpoint`.
@@ -3051,9 +3111,10 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - Сборка: Linux — `lazbuild --build-mode=Linux ui/CorvusJSui.lpi`;
   Windows x86_64 — `lazbuild --build-mode=Win32 ui/CorvusJSui.lpi`
   (проверено, PE32+ GUI). Инструкция — `ui/README.md`.
-- Ограничения: нет gutter-марок, сохранения breakpoint-ов, DAP/remote
-  debugger, фонового выполнения и полноценного проекта; `Debug` всегда
-  стартует с паузой на входе.
+- Ограничения: нет gutter-марок, DAP/remote debugger, фонового выполнения,
+  истории запусков/недавних файлов и полноценного проекта; сохраняются только
+  breakpoint-ы по файлам и история watch-выражений; `Debug` всегда стартует с
+  паузой на входе.
 
 ### 15.83. Host-обёртка потока `TJSEngineRunner`
 
@@ -3124,12 +3185,34 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   дублей при одновременных `Poll`+`OnEvent`. Публичное описание API и пример —
   `docs/USER_API_MANUAL.md` §8.5.
 
+### 15.84. Host tooling: console, profiler, source maps, heap snapshot (W6)
+
+- `jstooling.pas`: per-engine глобальный `console` (`log/info/warn/error/
+  debug`), методы пересылают аргументы в глобальный `print` экземпляра
+  (включая host-override) и всегда возвращают `undefined`; без `print` —
+  тот же UTF-8 формат (аргументы через пробел + перевод строки). Глобального
+  состояния нет.
+- `jsengine.pas`: runtime-профилировщик (`StartProfiler`/`StopProfiler`/
+  `ResetProfiler`, `ProfilerInstructionCount`, `ProfilerOpcodeCount`/`Name`,
+  `ProfilerSamples`, `ProfilerSampleInterval`, `TJSProfileEvent`,
+  `ProfilerSnapshotJSON`); `HeapSnapshotJSON` (`corvusjs-heap-snapshot-v1`,
+  агрегатные счётчики без указателей, GC не запускает). Compile-time
+  `-dJS_OP_PROFILE` остаётся отдельным механизмом.
+- `jssourcemap.pas`: per-engine реестр Source Map v3 (обычные и indexed
+  `sections`, `names`, `sourcesContent`, `sourceRoot`), 1-based координаты,
+  mapped-геттеры отладчика/ошибок (`DebugMapped*`, `LastErrorMapped*`),
+  `MapSourceLocation`/`MapSourceLocationEx`, `MapStackString`; внешние
+  `url`-секции отклоняются `EArgumentException`, `Error.stack` движок не
+  синтезирует.
+- Тесты: `tooling_w6_test`, `profiler_test`, `tooling_console`.
+
 ## 16. CLI
 
 ```
 JScript file.js
 JScript -e "code"
 JScript --debug file.js # line-oriented CLI debugger
+JScript --module file.js # module goal (-m); .mjs также включает module mode
 JScript                 # REPL, если stdin интерактивный или подан pipe
 JScript -h | --help
 ```
@@ -3141,6 +3224,12 @@ JScript -h | --help
 - Синтаксические ошибки печатаются с именем файла, строкой и колонкой; ошибки
   выполнения выводят значение/сообщение исключения.
 - Дополнительные аргументы после имени файла не используются.
+- Module mode (`--module`/`-m` или расширение `.mjs`) ставит локальный
+  file-loader: разрешает относительные/абсолютные specifier-ы, `file://` URL и
+  bare-пакеты (`node_modules`, `package.json` `main`/`module`/`index.js`,
+  scoped/subpath) от referrer-а, поддерживает JSON-модули/import attributes и
+  крутит deferred/microtask очередь до settle completion Promise (TLA).
+  Rejection модуля печатается в stderr и даёт ненулевой exit code.
 
 ### CLI debugger
 
@@ -3407,7 +3496,7 @@ JScript -h | --help
   `proper_tail_calls`.
 - [x] W3-A. Дешёвые независимые задачи закрыты; далее W3-B.
 - [x] W3-0. Proxy/typed-array/base64/resizable/Set/Promise/asyncDispose
-  долги закрыты; `run_es2015.py` 6707/6707, `run_es5.py` 8087/8087.
+  долги закрыты; `run_es2015.py` 7306/7306, `run_es5.py` 8087/8087.
 - [x] W3-B/BIN-4. BigInt: primitive, литералы, арифметика/сравнения/битовые,
   `BigInt.asIntN/asUintN`, JSON/Number ошибки — §15.73; тест `bigint_es6`.
 - [x] W3-B/BIN-1. ArrayBuffer/DataView/typed arrays, включая BigInt-виды —
@@ -3432,7 +3521,8 @@ JScript -h | --help
   параметры, JSON, default locale и JS-опции) — §15.81; тесты
   `intl_es6`, `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`,
   `intl_file_test`, `intl_programmatic_test`.
-- [x] W3-B (крупные дорожки). Этап B закрыт; далее R-1/оптимизации.
+- [x] W3-B (крупные дорожки). Этап B закрыт; далее — post-C стабилизация и
+  оптимизации.
 - [x] W3-C (зависимости). `BigInt64Array`/`BigUint64Array` готовы в `BIN-1`;
   fixed-length и growable SharedArrayBuffer/Atomics готовы (C1/C2);
   Stage 3-фичи — внешние блокеры. Полный план — §24.10/FUTURE §11.
@@ -3444,7 +3534,8 @@ JScript -h | --help
   backref-free/lookaround-free/non-Unicode паттернов; fallback на R-1a для
   Unicode, lookaround, backrefs и квантификаторов над nullable-телом.
   Catchable `RangeError` остаётся для NP-трудных backref-фрагментов.
-  Следующий этап — `C1` (§24.10.1b).
+  ALG-3 закрыт; все этапы C (`C0`…`C4b`) закрыты. Stage D внешне
+  заблокирован; незаблокированный остаток — post-C стабилизация (§24.10).
 
 Критерий завершения каждого этапа: `./compile.sh` без ошибок и `./tests/run_tests.sh` зелёный.
 
@@ -3921,9 +4012,10 @@ JScript -h | --help
   String.includes RegExp-check; Map/WeakMap getOrInsert*; включены
   align-detached-buffer/globalThis/proxy-missing-checks/upsert Test262-наборы.
   Test262: ES5.1 8087/8087 (15269/15269),
-  supported-subset 6707/6707 (13237/13237). R-1: итеративные простые
-  кванторы + per-match RangeError; полная explicit-stack переработка —
-  отдельный spike.
+  supported-subset 6707/6707 (13237/13237). R-1 на тот момент: итеративные
+  простые кванторы + per-match RangeError; полная explicit-stack переработка
+  оставалась отдельным spike. Позже закрыты R-1a/R-1b по ALG-3 (2026-12-22,
+  §24.10.1b).
 - 2026-12-21 — HOST-4 закрыт: `WeakRef`/`FinalizationRegistry`.
   `TJSWeakRefObject` хранит target без трассировки и очищает его после mark;
   `TJSFinalizationRegistryObject` ведёт ячейки с слабыми target/token и
@@ -4011,9 +4103,34 @@ JScript -h | --help
   десятичная запятая, `%` с пробелом, `BYN`=`Br`, дата `DD.MM.YYYY`,
   24-часовое время, cardinal one/few/many/other и ordinal few/other;
   генератор `scripts/gen_intl_data.py` обновлён, тест `intl_be.js`.
+- 2026-12-23 — post-C closeout Wave 1–3: раздельные parameter/body
+  environments, early errors `super`, name inference, named function expression
+  binding, `extends null`; iterator destructuring с `IteratorClose`, object rest
+  с однократным вычислением ключей, `super` pattern target, `for (using ...)`;
+  forward/duplicate named groups и `\q` set-операции. Тесты `wave1_semantics`,
+  `wave2_destructuring`, `regexp_wave3_named_groups`, `regexp_v_strings`,
+  `regexp_r1_stress`; Test262 7306/7306 (14419/14419).
+- 2026-12-23 — W4–W7 и `Array.fromAsync`: residual semantic (direct eval/
+  static-field `super`, `DisposableStack`/`AsyncDisposableStack`, strict
+  async-dstr, using errors), RegExp simple folding/anchored optimization,
+  ephemeron GC + symbol GC, CLI module mode, binary FS, SAB grow accounting,
+  `console`/source maps/`HeapSnapshotJSON`, Intl plural/collation/
+  `currencyDisplay:"name"`, inherited-property IC/shape epoch и direct-stack
+  call fast path. Полный `run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269)
+  и ES2015–ES2026 7306/7306 (14419/14419) зелёные.
+- 2026-12-23 — `docs/PLAN.txt` stages 1–4: dense fast-path Array methods,
+  tombstones+MRU в `TJSPropertyMap`, лёгкий `TJSRegExpResult`, superinstructions
+  `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn`. Полный `run_tests.sh`,
+  ES5 8087/8087 и ES2015–ES2026 7306/7306 зелёные; OrderBook ES5 median
+  8472 ticks/sec; opcode-профиль 52 955 762 → 47 492 184 инструкций.
+- 2026-12-23 — синхронизированы документы post-C: R-1a/R-1b считаются
+  закрытыми по ALG-3, удалены устаревшие «следующий C1»/«R-1 deferred»,
+  добавлена каноническая матрица `Closed`/`Accepted debt`/`Out of scope`
+  (§24.10). Stage D не является следующим незаблокированным треком;
+  незаблокированный остаток — post-C стабилизация.
 
 
-## 22. Текущее состояние реализации (обновлено 2026-12-22)
+## 22. Текущее состояние реализации (обновлено 2026-12-23)
 
 Сборка: Linux x86_64 — `./compile.sh` → `./JScript`; Windows x86_64 —
 `lazbuild --build-mode=Windows_x64 JScript.lpi` → `JScript_win64.exe`
@@ -4093,11 +4210,28 @@ JScript -h | --help
   `TThread` с приватным `TJSEngine`, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
   `Cancel`/`Pause`/breakpoint-ы/`DebugEvaluate`, модули/top-level await,
   deferred/таймеры, `OnOutput`; проверено `threaded_runner_test`.
+- Post-C closeout/W4–W7 (2026-12-23): Waves 1–3 (parameter/body environment,
+  early `super`, name inference, named function binding, `extends null`,
+  iterator destructuring/`IteratorClose`, object rest single key evaluation,
+  `super` pattern target, `for (using ...)`, forward/duplicate named groups и
+  `\q` set operations), W4–W7 (direct eval/static-field `super`,
+  `DisposableStack`/`AsyncDisposableStack`, `Array.fromAsync`, ephemeron
+  WeakMap/symbol GC, CLI module mode, binary FS, SAB grow accounting,
+  `console`/source maps/`HeapSnapshotJSON`, host profiler API, UI persistent
+  breakpoints, Intl plural/collation metadata/`currencyDisplay:"name"`,
+  non-BMP simple case folding, inherited-property IC/shape epoch, direct-stack
+  call fast path) и PLAN stages 1–4 (dense Array fast paths, tombstones+MRU,
+  лёгкий `RegExpResult`, property/call superinstructions). Тесты `wave1_*`,
+  `wave2_*`, `regexp_wave3_named_groups`, `regexp_v_strings`,
+  `regexp_nonbmp_fold_stress`, `regexp_r1_stress`, `regexp_w4_residual`,
+  `w4_*`, `array_from_async`, `plan_opt`, `tooling_console`, `tooling_w6_test`,
+  `intl_w6_test`, `profiler_test`, `sab_w5_test`, `module_cli_test`;
+  OrderBook ES5 — основной прикладной benchmark (§24.10.6).
 - ES5.1 Test262: 8087/8087 файлов и 15269/15269 запусков;
   актуальный отчёт `tests/test262/report-es5.json`. Курируемый
-  supported-subset: 6707/6707 файлов, 13237/13237 запусков,
+  supported-subset: 7306/7306 файлов, 14419/14419 запусков,
   `tests/test262/report-es2015.json`; W3-0 debt отсутствует.
-  дальнейшие работы — property lookup/global/with, call overhead и поддержание
+  Дальнейшие работы — дальнейшая post-C стабилизация по §24.10 и поддержание
   полного прогона Test262.
 
 - Отладчик M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
@@ -4210,31 +4344,35 @@ JScript -h | --help
 - `Object.defineProperty`/`defineProperties`/`create` реализуют полный
   `DefineOneProperty`, включая `Array.length`, mapped `arguments` и
   ArraySetLength с остановкой на non-configurable индексе.
-- RegExp: не все редкие углы ES5 (special casing, отдельные legacy-escape,
-  performance на больших backtracking-шаблонах). Unicode RegExp реализован
-  в практическом объёме §15.59: данные UCD 15.1, emoji string properties
-  (`RGI_Emoji`/`Basic_Emoji`) не входят, `\q` с set-операциями/negated
-  классами отклоняется, duplicate named groups без полной статической
-  проверки, `i` для property escapes — BMP simple case folding.
-- Continuation-матчер RegExp: простые кванторы обрабатываются итеративно,
-  сложные grouped-паттерны защищены per-match лимитами и дают catchable
-  `RangeError: regular expression too complex` вместо stack overflow.
-  Полная explicit-stack переработка для 10^6 code units и тяжёлых generated
-  property-тестов Test262 (`Any`, `Assigned`, `Script_*`) остаётся spike
-  R-1 (§24.5).
-- Генераторы: параметры/hoisting выполняются при вызове, но раздельное
-  parameter/body environment и полная iterator-семантика destructuring
-  (generated `dstr`, elision/IteratorClose) остаются общими пробелами
-  движка; поэтому соответствующие Test262-кейсы исключены из курируемого
-  generator/async-среза. Name inference и named function expression binding
-  также общие ограничения; ранние ошибки `super` в async functions/arrows
-  (вне методов) пока не проверяются парсером и исключены из async-среза.
+- RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`/`Basic_Emoji`)
+  требуют отсутствующего UCD-пакета и остаются accepted debt; simple case
+  folding для `i` реализован, включая non-BMP (литералы, классы, property
+  escapes, lookaround/backrefs и v-mode string classes); ленивые квантификаторы
+  внутри lookbehind требуют backward-матчера. Forward named refs, duplicate
+  named group validation и `\q` с set-операциями/negated classes реализованы.
+- RegExp: R-1a/R-1b закрыты по ALG-3 (§24.5, §24.10.1b). Pike VM
+  обслуживает backref-free/lookaround-free/non-Unicode паттерны без
+  nullable-quant; остальные случаи идут через R-1a с per-match лимитами и
+  catchable `RangeError: regular expression too complex` вместо stack
+  overflow. `RangeError` остаётся на NP-трудных backref-фрагментах и
+  fallback-случаях. Тяжёлые generated property-тесты Test262 (`Any`,
+  `Assigned`, `Script_*`) остаются вне курируемого среза из-за объёма/данных
+  Unicode; их отдельный аудит — задача post-C, а не ожидающий R-1 spike.
+- Генераторы/async/destructuring: раздельное parameter/body environment,
+  name inference, named function expression binding, ранние ошибки `super`,
+  direct eval с лексическим `HomeObject`/`SuperFunc`, `super` в static field
+  initializer, iterator-деструктуризация с `IteratorClose`/elision, object rest
+  с однократным вычислением ключей, strict async for-await dstr и
+  `DisposableStack`/`AsyncDisposableStack` реализованы в W4. Остаются:
+  отдельные early errors/края `using` и emoji string properties RegExp.
 - `Number::toString`/`toFixed`/`toPrecision` точны для decimal binary double;
   для дробных radix (кроме 10) запись implementation-defined и ограничена
   32 разрядами.
 - GC реализован как stop-the-world mark & sweep; поколений и инкрементальности
-  нет. Сборка идёт в safe points (обратные переходы, call/construct), внутри
-  нативных вызовов и активного исключения откладывается.
+  нет (accepted debt W7). Сборка идёт в safe points (обратные переходы,
+  call/construct), внутри нативных вызовов и активного исключения
+  откладывается. WeakMap/WeakSet используют ephemeron-fixpoint, symbol-значения
+  собираются с сохранением identity.
 - `TJSValue`/`TJSEnv` собираются GC; `TJSFunctionProto` учитываются refcount-ом
   и освобождаются на границах `Evaluate`/GC; bound-функции трассируются.
 - Память примитивов переиспользуется через ограниченный free-list; большие
@@ -4245,9 +4383,10 @@ JScript -h | --help
   числовой array-index `PropertyKey` (§15.49), lazy `arguments`, frame-level
   SEH, прямой доступ к `TList`, inline-декодирование, dense Array (§15.51),
   superinstructions (§15.52), frame slots (§15.53) и MemoryLimit (§15.54)
-  внедрены. Property lookup/global/with и строковые динамические ключи
-  остаются строковыми; главные оставшиеся ограничения — GC/allocator,
-  shape/inline caches и backtracking RegExp.
+  внедрены; W7 добавил monomorphic/inherited IC и shape epoch для hot-path
+  property lookup. Dynamic/string keys, global/with и host-объекты остаются
+  строковыми; главные оставшиеся ограничения — GC/allocator, shape
+  transitions и backtracking RegExp.
 
 Ближайшие задачи (в порядке приоритета):
 
@@ -4256,13 +4395,16 @@ JScript -h | --help
    этап A завершён. `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2`, ядро
    `OBJ-1`/`OBJ-2`, `HOST-4`, F12, BIN-3, HOST-1 и HOST-3 закрыты; этап B
    завершён. Зависимости и блокеры — §24.10.
-2. R-1a/R-1b закрыты (ALG-3); затем GC/allocator, shape/inline caches,
-   call overhead (см. §24.3/§24.5/§24.10.1b).
+2. R-1a/R-1b закрыты (ALG-3), Wave 1–3 post-C closeout закрыты (function/
+   destructuring/RegExp). Незаблокированный остаток — принятые долги из
+   §24.10, затем GC/allocator, shape/inline caches, call overhead
+   (см. §24.3/§24.5/§24.10.1b).
 3. Поддержание ES5.1 и курируемого ES2015–ES2026 Test262 в зелёном
    состоянии; timeout не подгонять.
 4. Host-обёртка потока `TJSEngineRunner` (§15.83, USER §8.5) реализована;
-   DAP/CLI remote и профилировщик остаются отдельными задачами без
-   текущего срока.
+   host profiler API, `console`, source maps, heap snapshot и UI persistent
+   breakpoints реализованы (§15.84/§15.82); DAP/CLI remote остаётся отдельной
+   задачей без текущего срока.
 6. ES2015–ES2017 без крупного рефакторинга (M59–M61) завершён: методы/Symbol/
    Reflect/`**`/RegExp `y`, `Map`/`Set`/weak-коллекции, `Promise`/
    `queueMicrotask`; генераторы, async/await и модули закрыты. Практическое
@@ -4273,10 +4415,11 @@ JScript -h | --help
    §15.73/§15.74/§15.76/§15.77;
    практический Unicode RegExp — §15.59.
 
-- `ui/` — Lazarus/LCL пример редактора и отладчика: Run/Debug, breakpoint-ы,
-  Step Into/Over/Out, Continue/Stop, Call Stack/Locals/Watch/Output,
-  подсветка breakpoint-ов и текущей строки. Собирается для Linux и Windows,
-  инструкция — `ui/README.md`; см. §15.82.
+- `ui/` — Lazarus/LCL пример редактора и отладчика: Run/Debug, persistent
+  breakpoint-ы по файлам и история watch-выражений, Step Into/Over/Out,
+  Continue/Stop, Call Stack/Locals/Watch/Output, подсветка breakpoint-ов и
+  текущей строки. Собирается для Linux и Windows, инструкция —
+  `ui/README.md`; см. §15.82.
 
 ### 22.1. Закрытые пробелы встраивания
 
@@ -4390,7 +4533,7 @@ JScript -h | --help
   найденные расхождения (`String.prototype.at`, `Array.prototype.slice` с
   отрицательными границами, `split` с пустым RegExp).
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
-  supported-subset: **6707/6707 файлов, 13237/13237 запусков** (sloppy/strict,
+  supported-subset: **7306/7306 файлов, 14419/14419 запусков** (sloppy/strict,
   harness, отчёт `report-es2015.json`; добавлены `BigInt`, BigInt-литералы,
   ArrayBuffer/DataView/typed arrays).
   Неподдерживаемые возможности
@@ -4405,9 +4548,10 @@ JScript -h | --help
   USER §8.5): отдельный поток, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
   `Cancel`/`Pause`/debug-команды, модули/top-level await, deferred/таймеры,
   тест `tests/threaded_runner_test.lpr`.
-- **[ ] 6b. Tooling.** DAP/remote-отладка, source maps, профилировщик,
-  heap snapshot, `console`; без этого движок неудобен для прикладных
-  разработчиков.
+- **[x] 6b. Tooling.** Реализованы `console`, Source Map v3 registry, mapped
+  debugger/error coordinates, `HeapSnapshotJSON`, runtime profiler host API и
+  UI persistent breakpoints (§15.84, §15.82); DAP/remote остаётся отдельной
+  задачей (см. §24.10).
 - **[x] 7. Runtime-минимум.** `Map`/`Set`/`WeakMap`/`WeakSet` и
   `Promise`/`queueMicrotask` реализованы (M60/M61, §15.55), генераторы —
   ASY-1 (§15.60), `async/await` — ASY-2 (§15.61), async iteration — ASY-3a
@@ -4448,7 +4592,7 @@ JScript -h | --help
 - Waves 0/1 roadmap, ASY-1…ASY-4 и MOD-1/MOD-2/MOD-3 закрыты в практическом
   объёме; добавлены TLA-сценарии и edge-тесты ES2019–ES2026. Все штатные
   прогоны зелёные: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087
-  (15269/15269), курируемый supported-subset 6707/6707 (13237/13237).
+  (15269/15269), курируемый supported-subset 7306/7306 (14419/14419).
 - Unicode-таблицы RegExp: `src/jsunicode.pas`, генератор
   `python3 scripts/gen_unicode_regex.py`; данные UCD 15.1, emoji string
   properties (`RGI_Emoji`/`Basic_Emoji`) намеренно не включены.
@@ -4510,11 +4654,13 @@ object/class methods), `yield`/`yield*`, `next/return/throw`,
 - На NP-трудных backref-фрагментах сохраняется per-match бюджет и catchable
   `RangeError` (нет SIGSEGV).
 - Unicode-данные 15.1 против Unicode 17 в части generated-тестов; emoji
-  string properties и `\q`-set-операции/negated classes вне подмножества;
-  duplicate named groups принимаются без полной статической проверки;
-  `i` для property escapes — BMP simple case folding.
-- Оптимизации (shape/inline caches, GC/allocator, call overhead) — следующие
-  perf-направления; RegExp R-1a/R-1b закрыты.
+  string properties требуют отсутствующего UCD-пакета; simple case folding
+  для `i` реализован, включая non-BMP (включая property escapes). Forward
+  named refs, static duplicate validation и `\q` set-операции/negated classes
+  реализованы.
+- Дальнейшая оптимизация: inherited IC/shape epoch и direct-stack call уже
+  внедрены в W7; оставшиеся направления — GC/allocator, shape transitions,
+  compare/jump fusion и backtracking RegExp.
 
 ### 24.4. Как продолжать
 
@@ -4524,16 +4670,19 @@ object/class methods), `yield`/`yield*`, `next/return/throw`,
 4. Перед завершением: `./compile.sh`, `./tests/run_tests.sh`, ES5/ES2015
    Test262, обновить `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.
 
-### 24.5. R-1: защита RegExp и отложенная explicit-stack переработка
+### 24.5. R-1: защита RegExp и ALG-3 (закрыт)
 
 **Статус:** защита реализована (W3-0); C0 (2026-12-22) расширил итеративный
 путь, затем **R-1a/R-1b закрыты** по ALG-3. Простые атомы и branchless-группы
 идут итеративным путём; Pike VM даёт линейный путь для backref-free/
 lookaround-free/non-Unicode паттернов, R-1a и per-match лимиты обслуживают
-остальные случаи. Полная explicit-stack переработка для 10^6 code units
-зафиксирована как **ALG-3 (гибрид)**: Pike VM с тегами на регулярном (backref-free) фрагменте
-и explicit-stack backtracking VM с undo-log + мемоизацией для backrefs;
-решение и план — §24.5 «Решение ALG-3», §24.10.1b.
+остальные случаи. **ALG-3 (гибрид) реализован**: Pike VM с тегами на
+регулярном (backref-free) фрагменте и explicit-stack backtracking VM с
+undo-log + мемоизацией для backrefs. Полная explicit-stack переработка как
+отдельный проект не требуется; остаточный fallback на R-1a сохраняет
+per-match бюджет и catchable `RangeError` на NP-трудных фрагментах.
+**Диагноз, варианты и «целевая схема» ниже — исторический контекст до
+реализации ALG-3; актуальная схема — §24.10.1b.**
 
 **Диагноз.** Переполнение вызывает не глубина AST (она ограничена шаблоном),
 а рекурсия по длине subject в continuation-матчере:
@@ -4729,9 +4878,9 @@ suspension point, fulfilled/rejected resume, `try/catch/finally`, await в
 циклах, возврат Promise/adoption, `%AsyncFunction%`, микрозадачи,
 `this`/`arguments`, GC и debugger. Тесты: `tests/cases/async_await.js`,
 `gc_test`, `debug_test`; курируемый Test262-срез расширен async-путями
-(6707/6707 файлов, 13237/13237 запусков). Ранние ошибки `super` в async
-function/arrow и generated `dstr` остаются общими ограничениями парсера и
-исключены из среза.
+(7306/7306 файлов, 14419/14419 запусков). Ранние ошибки `super` в async
+function/arrow и generated `dstr`, strict async for-await dstr закрыты в
+Wave 1–4.
 
 ### 24.7. ASY-3a: async iteration (реализовано)
 
@@ -4801,9 +4950,10 @@ resume; ошибка одной микрозадачи не ломает оче�
 (3) циклы + TLA требуют разделения «in progress» и «dependency settled»;
 (4) rejection нельзя терять в `LastError`; (5) бюджет/отмена/отладчик между
 boundary; (6) host обязан крутить `ProcessDeferred` для внешних Promise;
-(7) CLI не имеет module-режима, поэтому TLA-тесты живут в
-`tests/modules_test.lpr`; (8) документальные имена статусов должны совпадать
-с `TJSModuleStatus`.
+(7) на этапе ASY-4 CLI ещё не имел module-режима, поэтому TLA-тесты жили в
+`tests/modules_test.lpr` (W5 добавил CLI module mode и `module_cli_test.sh` для
+TLA через `--module`/`.mjs`); (8) документальные имена статусов должны
+совпадать с `TJSModuleStatus`.
 
 **Тесты ASY-4.** `tests/modules_test.lpr`: resolved/не-Promise await,
 caught/uncaught rejection, порядок графа, цикл с await, `for await`,
@@ -4815,23 +4965,33 @@ Iterator/Set и RegExp indices/backreference.
 ### 24.10. Актуальный план и блокеры
 
 План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. W3-0, этап A,
-этап B, HOST-4, F12, BIN-3, HOST-1 и HOST-3 закрыты. Актуальная работа —
-этап C (без внешних блокеров) и этап D (внешние блокеры). Каждый пункт
-завершается зелёными `./compile.sh`, `./tests/run_tests.sh`, релевантным
-Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MANUAL.md`/
-`AGENTS.md`/чек-листами.
+этап B, HOST-4, F12, BIN-3, HOST-1 и HOST-3 закрыты. Все этапы C
+(`C0`…`C4b`) закрыты; актуальная незаблокированная работа — post-C
+стабилизация известных долгов/ограничений, а Stage D остаётся внешне
+заблокированным. Каждый пункт завершается зелёными `./compile.sh`,
+`./tests/run_tests.sh`, релевантным Test262-срезом и обновлёнными
+`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
+
+**Статусная матрица (каноническая):**
+
+| Категория | Что относится | Правило |
+|---|---|---|
+| **Closed** | W3-0, этапы A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Wave 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, PLAN.txt stages 1–4, W4–W7 (практический объём) | не переоткрывать без регрессии; см. §22.2 и §24.10.0 |
+| **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits; GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
+| **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
 
 #### 24.10.0. Закрытая база (не переоткрывать без регрессии)
 
-- W3-0 закрыт: Proxy/typed-array/Set/Promise/asyncDispose долги, R-1 защита.
+- W3-0 закрыт: Proxy/typed-array/Set/Promise/asyncDispose долги;
+  R-1a/R-1b закрыты по ALG-3.
 - Этап A закрыт: `MOD-4/5`, `OBJ-4/5`, `ASY-5/6`, `LIB-19`, `HOST-5/6`.
 - Этап B закрыт: `BIN-4/1/6/5/2/3` (fixed-length), `OBJ-1/2` ядро, `HOST-4`,
   F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + программные параметры/JSON/default locale).
 - Базовая линия: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py`
-  6707/6707 (13237/13237), локальные тесты зелёные.
+  7306/7306 (14419/14419), локальные тесты зелёные.
 
-#### 24.10.1. Этап C — порядок (без внешних блокеров)
+#### 24.10.1. Этап C — закрытый порядок (все пункты closed)
 
 Задачи внутри этапа объединяются только при общем модульном контуре и общем
 наборе проверок. RegExp VM, binary storage, Intl data и host async не смешивать.
@@ -4849,7 +5009,9 @@ Test262-срезом и обновлёнными `ARCHITECTURE.md`/`USER_API_MAN
 | C4b | Intl expansion одним data-пакетом: `jsintldata.pas`, шесть локалей (tr-TR/be-BY добавлены 2026-12-22) и согласованные опции `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` | C4a | **закрыт** (2026-12-22): `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`, `intl_file_test`; Collator fallback, intl402 вне курируемого среза |
 
 Порядок и anti-blocking правила:
-- Все этапы C (`C0`…`C4b`) закрыты; следующий — Stage D (внешние блокеры).
+- Все этапы C (`C0`…`C4b`) закрыты. Stage D — только внешние блокеры;
+  незаблокированный следующий трек — post-C стабилизация по матрице выше,
+  не Stage D.
 - `C1 -> C2`: growable SAB не начинать до закрытия fixed-length buffer инвариантов.
 - `C3a -> C3b`: parallel/non-blocking I/O не реализовывать без sandbox/lifecycle контракта.
 - `C4a -> C4b`: не заявлять «полный Intl» без data policy; расширять только перечисленными локалями.
@@ -5011,9 +5173,13 @@ collation вне выбранного набора **не входят в пла
 - Ограничения: полный CLDR, IANA timezone database, длинные/гибкие
   date-time форматы и locale-sensitive collation **не входят в план**
   (решение 2026-12-22); параметры локали задаются программно/JSON.
-  Все этапы C закрыты; следующий — Stage D по внешним блокерам.
+  Все этапы C закрыты; незаблокированный следующий трек — post-C
+  стабилизация (§24.10), Stage D остаётся внешним блокером.
 
 #### 24.10.1a. C0 — детальный план (R-1 RegExp explicit-stack spike)
+
+**Исторический план:** C0 закрыт, затем ALG-3 закрыл R-1a/R-1b
+(§24.10.1b). Ниже — контекст принятого решения, не активная работа.
 
 **Проблема.** Текущий continuation-matcher (`Match*Cont` + `RunCont`) использует
 нативный стек Pascal: каждое повторение/продолжение увеличивает глубину
@@ -5255,12 +5421,90 @@ catastrophic backtracking за линейное время, изменение R
 
 #### 24.10.2. Этап D — внешние блокеры
 
-- `HOST-2` (`Temporal`), decorators, source phase imports, `Array.fromAsync` —
+- `HOST-2` (`Temporal`), decorators, source phase imports —
   только после Stage 4/финализации семантики.
 - Immutable ArrayBuffer — в C1 только если семантика зафиксирована; иначе D.
 - Browser `Worker` global/`importScripts` — отдельный product/host контракт.
 - Full cross-realm Test262/async harness/100% ES2026 — отдельная harness/realm
   инфраструктура.
+
+#### 24.10.4. Post-C performance plan (источник: `docs/PLAN.txt`)
+
+Цель — оптимизация горячего цикла `RunFrameCore`, вызовов и поиска свойств без
+изменения ECMAScript-семантики. Порядок выбран топологически: сначала
+независимые локальные правки с низким риском, затем изменения объектной
+модели/кэшей и в конце инвазивный frame trampoline. Каждый шаг опирается
+только на предыдущие; `P1`–`P5` можно вести параллельно, если не смешивать
+правки одного файла.
+
+| Шаг | Работы | Модули | Зависит от | Риск / критерий |
+|---|---|---|---|---|
+| **P1** | Ленивое вычисление `Line`/`Col` в `RunFrameCore`: убрать обновление из каждой инструкции; вычислять только для debugger, `ThrowError`, `DebugExceptionStop`, `DebugReturnStop`, `EJSThrow`/`EJSBudgetExceeded` | `jsvm.pas` | — | низкий; line/column диагностики и debugger не меняются |
+| **P2** | Пул `FArgsPool: TList` для `TJSValueList`: `AcquireArgsList`/`ReleaseArgsList`, замена `Create/Free` в `opCall`, `opCallEval`, `opTailCall`, `opConstruct`, `opCallSuper`, spread-вариантах | `jsvm.pas` | — | низкий; очистка/лимит пула, отсутствие утечек и stale-значений |
+| **P3** | Number fast-path (`jvkNumber`): `opAdd`/`opAddSlot`/`opAddSlot2`, `opSub/Mul/Div`, slot `Pre/PostInc/Dec` без `AddValues`/`ToNumeric` для чисел | `jsvm.pas` | — | низкий-средний; не-number ветки и `-0`/`NaN`/BigInt сохраняют семантику |
+| **P4** | Ленивая инициализация списков `TJSFrame` (`Arguments`, `EnvStack`, `TryDepths`, `SuspendedStack`) и nil-safe `Trace`/`Destroy` | `jsvm.pas` | — | низкий; меньше аллокаций до введения пула кадров |
+| **P5** | Битовые флаги `TJSObject` (`jofIsArray`, `jofIsProxy`, `jofIsIntegerIndexed`, `jofIsFunction`), установка в конструкторах и замена VMT-проверок в горячих путях | `jscore.pas`, `jsvm.pas` | — | низкий-средний; все наследники выставляют флаги, `TJSArguments` сбрасывает array-бит |
+| **P6** | Peephole-слияние числовых сравнений (`opLt/Gt/Le/Ge/StrictEq/StrictNe`) со следующей `opJumpIfFalse`: прямой `Double`-переход без создания boolean | `jsvm.pas` | P3 | средний; `NaN`, backedge/GC safe point, корректный target |
+| **P7** | `NameId` в `TJSProperty`/`TJSPropertyMap`: `FindById`/`BucketForId`, `GetById`/`PutById`, передача `C.NameId` из пула констант в `opGetProp`/`opPutProp` | `jscore.pas`, `jsvm.pas` | P5 (порядок; технически независим) | средний; строковый fallback для динамических ключей и host-путей |
+| **P8** | Monomorphic IC для `opGetProp`/`opPutProp`: `FShapeVersion` в `TJSObject`, `TJSPropCacheEntry` в `TJSChunk`, инвалидация на `Put/Delete/Clear/TrySetPrototype`, исключение array/proxy/typed | `jscore.pas`, `jsopcode.pas`, `jsvm.pas` | P5, P7 | средний-высокий; корректная инвалидация, только own data-свойства |
+| **P9** | Пул `FFreeFrames` + `TJSFrame.Reset` (AddRef/Release proto, Clear списков), возврат кадра в `finally` с лимитом пула | `jsvm.pas` | P4 | средний; lifecycle/GC-трассировка кадров |
+| **P10** | Итеративный Frame Trampoline для синхронных script-функций со слотами: `opCall` → новый кадр из пула, `opReturn`/exception unwind без рекурсии Pascal; отдельный этап для debugger/finally/GC | `jsvm.pas` | P2, P4, P9 | высокий; семантика вызовов, исключений, отладчика и GC-корней |
+
+Порядок выполнения: **P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9 → P10**.
+P1–P5 — простые независимые работы; P6 идёт после P3; P7–P8 — property
+lookup; P9–P10 — frame/call trampoline. RegExp/Intl/binary-модули в этот
+план не смешиваются. Проверки по `AGENTS.md`: `./compile.sh` и релевантные
+тесты/бенчмарки после каждого шага; полный `run_tests.sh`/Test262 — по явному
+запросу или когда это необходимо для оценки риска.
+
+**Статус (2026-12-23):** P1–P10 реализованы и проверены сборкой, целевыми
+локальными тестами, `debug_test`/`budget_test`/`gc_test`, полным ES5.1
+Test262 (8087/8087, 15269/15269) и полным курируемым ES2015–ES2026 Test262
+(7306/7306, 14419/14419). Следующие perf-направления вне этого плана —
+поколения/инкрементальность GC, shape transitions и дальнейшие inline caches.
+
+#### 24.10.5. Оставшийся post-C план (объединённые волны)
+
+Чтобы сократить число итераций, оставшиеся пункты сгруппированы по
+модульному контуру и возможному параллелизму. Внутри волны треки можно вести
+параллельно, но не смешивать изменения одного файла и не смешивать
+RegExp/binary/Intl/host-async в одном изменении.
+
+| Волна | Объединённые пункты | Зависит от |
+|---|---|---|
+| **W4. Residual correctness** | semantic residual (direct eval `super`, static field `super`, strict async for-await dstr, `DisposableStack`/`AsyncDisposableStack`, using early errors, `$<name>` без captures, `\u{...}` в именах) + RegExp residual (emoji string properties, аудит тяжёлых generated-тестов, `i` property escapes) | — |
+| **W5. Memory & host** | GC/weak semantics (ephemeron-fixpoint, symbol GC/weak-symbol identity) + SAB grow/accounting + CLI module mode + async FS backend/бинарный API/Windows symlink | W4 |
+| **W6. Product surface** | tooling (`console`, source maps, heap snapshot, profiler/DAP/UI) + Intl extension (plural/collation для JSON-локалей, `currencyDisplay:"name"`) | закрытые C4b/debug API; можно параллелить с W5 |
+| **W7. Further performance** | дополнительные inline caches (inherited property + shape epoch), direct-stack args для call fast path; поколения/инкрементальный GC и shape transitions | W4, W5 |
+
+Порядок: **W4 → (W5 ∥ W6) → W7**. `Stage D` остаётся внешне
+заблокированным и в критический путь не входит. Полные `run_tests.sh`/
+Test262 — по явному запросу или когда это необходимо для оценки риска
+(`AGENTS.md`).
+
+**Статус W4–W7 (2026-12-23):** W4–W7 реализованы в практическом объёме:
+semantic residual и `DisposableStack`/`AsyncDisposableStack`, ephemeron GC и
+symbol GC, CLI module mode (bare/`file://`), binary FS, SAB grow accounting,
+`console`/source maps (sections/names/sourcesContent)/heap snapshot, host
+profiler API, UI persistent breakpoints, Intl plural/collation/
+`currencyDisplay:"name"`, non-BMP case folding, inherited-property IC/shape
+epoch и direct-stack call fast path. Accepted debt: emoji string
+properties/lookbehind lazy/generated property tests; Windows symlink runtime
+untested; true parallel FS backend; DAP/remote, UI run history/open tabs;
+source maps external `url` sections/Error.stack synthesis; Intl practical
+plural/CLDR limits; GC generations/incremental и shape transitions.
+
+#### 24.10.6. Performance plan `docs/PLAN.txt` (2026-12-23, закрыт)
+
+Этапы 1–4 реализованы: dense fast-path `Array.push/pop/shift/unshift`,
+O(1) tombstones в `TJSPropertyMap` + MRU-кэш, облегчённый `TJSRegExpResult`
+с ленивыми `index/input/groups`, superinstructions `opGetThisProp`/
+`opGetSlotProp`/`opGetSlotPropDyn` с IC. Полный `run_tests.sh`,
+Test262 7306/7306 (14419/14419) и ES5 8087/8087 (15269/15269) зелёные.
+OrderBook ES5 median: 8472 ticks/sec; app_bench: 82.2 ticks/s; opcode-профиль
+OrderBook: 52 955 762 → 47 492 184 инструкций (около −10%).
+Микробенчмарки/детали — `docs/CROSS_ENGINE_BENCHMARKS.md` и
+`docs/PERFORMANCE_PROFILING.md`.
 
 #### 24.10.3. История закрытых планов (кратко)
 
@@ -5512,9 +5756,10 @@ W3-0 (§24.10.0) закрыт. Аудит зависимостей показа�
   fallback) плюс программные параметры/JSON/default locale; полный
   CLDR/timezone/collation вне плана (решение 2026-12-22).
   `HOST-3` реализован на Unicode 15.0.0-таблицах.
-- `HOST-2` Temporal, decorators, source phase imports, `Array.fromAsync` —
+- `HOST-2` Temporal, decorators, source phase imports —
   после финализации спецификации/Stage 4.
-- R-1 RegExp stack overflow — отдельный spike, не в этом порядке, но не забывать.
+- R-1a/R-1b закрыты (ALG-3, §24.5/§24.10.1b); остаточный fallback на R-1a
+  сохраняет per-match лимиты на NP-трудных backref-фрагментах.
 
 #### История: критерий готовности плана
 

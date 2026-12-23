@@ -3,7 +3,7 @@ program intl_programmatic_test;
 
 { intl_programmatic_test — программная настройка Intl на уровне TJSEngine.
   Проверяет IntlDefaultLocale, RegisterIntlLocale с TJSIntlLocaleParams,
-  изоляцию движков и встроенную локаль tr-TR. }
+  изоляцию движков, встроенную локаль tr-TR и plural/currency metadata. }
 
 uses
   SysUtils, jscore, jsengine;
@@ -84,6 +84,7 @@ begin
     P.Hour12 := False;
     P.HourCycle := 'h23';
     P.NumberingSystem := 'latn';
+    P.PluralCardinal.One := 'n within 1..2 and c = 0 and e = 0';
     E.RegisterIntlLocale('it-IT', P);
     E.IntlDefaultLocale := 'it-IT';
     Check(E.IntlDefaultLocale = 'it-IT', 'programmatic default locale');
@@ -110,10 +111,33 @@ begin
       'intl-prog-resolved').ToString = 'it-IT',
       'programmatic resolved locale');
 
+    // Программные plural-правила (within + c/e) используются PluralRules и
+    // currencyDisplay:"name" (display-name падает на en-US-строку USD).
+    Check(E.Evaluate('new Intl.PluralRules("it-IT").select(1.5)',
+      'intl-prog-plural-within').ToString = 'one',
+      'programmatic plural within');
+    Check(E.Evaluate('new Intl.PluralRules("it-IT").select(3)',
+      'intl-prog-plural-other').ToString = 'other',
+      'programmatic plural other');
+    Check(E.Evaluate('new Intl.NumberFormat("it-IT",' +
+      '{style:"currency",currency:"USD",currencyDisplay:"name",' +
+      'minimumFractionDigits:0,maximumFractionDigits:0}).format(2)',
+      'intl-prog-cur-name').ToString = '2 US dollar',
+      'programmatic plural in currency display name');
+
+    // Видимые дробные разряды из minFractionDigits влияют на select().
+    Check(E.Evaluate('new Intl.PluralRules("en-US",' +
+      '{minimumFractionDigits:2}).select(1)',
+      'intl-prog-en-min2').ToString = 'other',
+      'plural visible fraction digits');
+
     Check(Other.IntlDefaultLocale = 'en-US', 'other engine default');
     Check(Other.Evaluate('new Intl.NumberFormat("it-IT").resolvedOptions().locale',
       'intl-prog-other').ToString = 'en-US',
       'programmatic locale is per-engine');
+    Check(Other.Evaluate('new Intl.PluralRules("it-IT").select(1.5)',
+      'intl-prog-other-plural').ToString = 'other',
+      'programmatic plural metadata is per-engine');
 
     WriteLn('intl programmatic ok');
   finally

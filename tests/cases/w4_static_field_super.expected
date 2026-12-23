@@ -1,0 +1,5 @@
+static S1 S2 S3 k true
+inst 15
+priv 4 S4
+order S5 1 1
+errs SyntaxError SyntaxError

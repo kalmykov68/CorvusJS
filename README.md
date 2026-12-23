@@ -1,4 +1,4 @@
-**Last updated:** 2026-12-22
+**Last updated:** 2026-12-23
 
 > English version. Russian original: [README.ru.md](README.ru.md).
 
@@ -15,8 +15,8 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 - Base standard: **ECMA-262 5.1** is complete; ES5.1 Test262 slice:
   **8087/8087 files, 15269/15269 runs**.
 - ES2015–ES2026 is a **practical supported subset**, not a claim of full
-  conformance to every edition. Curated Test262 slice: **6707/6707 files,
-  13237/13237 runs** (typed arrays/base64/resizable, Proxy invariants,
+  conformance to every edition. Curated Test262 slice: **7306/7306 files,
+  14419/14419 runs** (typed arrays/base64/resizable, Proxy invariants,
   `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management,
   fixed-length and growable `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
   practical `Intl` for `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`, plus
@@ -25,7 +25,25 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `docs/ARCHITECTURE.md` §22.2).
 - Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
   see **Verification** for the fuzzer command.
-- Recent additions (2026-12-22): `TJSEngineRunner` (threaded host wrapper with
+- Recent additions (2026-12-23): post-C closeout Waves 1–3 — separate
+  parameter/body environments, early `super` errors, name inference, named
+  function expression binding, `extends null`; iterator destructuring with
+  `IteratorClose`/elision, object rest with single computed-key evaluation,
+  `super` pattern targets, `for (using ...)`; forward/duplicate named groups
+  and `\q` string-set operations. Test262 slice: 7306/7306 files,
+  14419/14419 runs.
+- W4–W7 additions: direct eval/static-field `super`, `DisposableStack`/
+  `AsyncDisposableStack`, `Array.fromAsync`, ephemeron WeakMap/symbol GC,
+  CLI module mode, binary FS, SAB grow accounting, `console`/source maps/heap
+  snapshot, host profiler API, UI persistent breakpoints, Intl
+  plural/collation/`currencyDisplay:"name"`, non-BMP simple case folding,
+  inherited-property IC/shape epoch and direct-stack call fast path.
+- `docs/PLAN.txt` stages 1–4: dense Array `push/pop/shift/unshift` fast paths,
+  property-map tombstones+MRU, lightweight `RegExpResult`, and property/call
+  superinstructions. The OrderBook ES5 benchmark is the primary
+  application-level reference (2026-12-23: 8 472 ticks/sec median; see
+  `docs/CROSS_ENGINE_BENCHMARKS.md`).
+- Additions (2026-12-22): `TJSEngineRunner` (threaded host wrapper with
   `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/modules);
   `scripts/fuzz_compare.py` and `tests/cases/differential_regressions.js`;
   Intl locales `tr-TR` and `be-BY`, `RegisterIntlLocale`/`IntlDefaultLocale` and
@@ -57,12 +75,14 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   top-level await, RegExp inline modifiers, `using`/`await using`.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and a practical `Intl`
   subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
-  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; Collator root/en fallback).
+  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; built-in Collator uses
+  root/en fallback, JSON/programmatic locales can supply collation metadata).
   Locale parameters can be set programmatically (`RegisterIntlLocale`), loaded
   per engine from UTF-8 JSON (`TJSEngine.LoadIntlLocale`), or selected as the
-  per-engine default (`IntlDefaultLocale`); practical JS options such as
+  per-engine default (`IntlDefaultLocale`); practical JS options include
   `numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`
-  and `signDisplay` are supported.
+  (including `name`), `signDisplay`, `numeric`, `caseFirst`, and `usage`, and
+  JSON/programmatic locales support plural rules and collation metadata.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -91,13 +111,22 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   and ArrayBuffer transfer).
 - Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
+- Host tooling: per-engine `console` (`log/info/warn/error/debug` routed through
+  `print`), Source Map v3 registry (regular/indexed `sections`, `names`,
+  `sourcesContent`, mapped frame/error coordinates, `MapStackString`),
+  `HeapSnapshotJSON`, runtime profiler API (`StartProfiler`/sampling callback/
+  `ProfilerSnapshotJSON`), binary `fs.readFileBinary`/`writeFileBinary`/
+  `appendFileBinary`, and CLI module mode (`--module`/`-m` or `.mjs`; relative,
+  absolute, `file://` and bare `node_modules` resolution, TLA).
 - Not implemented / not planned: browser `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, full CLDR/Intl (not planned: six built-in locales +
   programmatic parameters/JSON/default locale), Stage 3 proposals (`Temporal`,
-  decorators, source phase imports, `Array.fromAsync`), full cross-realm/async
-  Test262 harness and full ES2026 conformance. Symbols are GC roots, so
-  weak-symbol collection semantics are simplified; very heavy backreference
-  RegExp patterns may raise a catchable `RangeError` under the step budget.
+  decorators, source phase imports), full cross-realm/async
+  Test262 harness and full ES2026 conformance. Symbols are collected by GC with
+  identity preserved through symbolic property-map keys; WeakMap/WeakSet use
+  ephemeron-fixpoint semantics and `Symbol.for` remains a GC root; very heavy
+  backreference RegExp patterns may raise a catchable `RangeError` under the
+  step budget.
   Unicode RegExp uses UCD 15.1 in the practical scope (no emoji string
   properties); R-1a uses an iterative explicit-stack matcher with an undo log
   and memoization, so long subjects and typical backref-free branching
@@ -106,7 +135,12 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   tagged Pike VM (R-1b) covers backref-free/lookaround-free/non-Unicode
   patterns linearly, while NP-hard backreference fragments remain protected by
   a catchable `RangeError` (see `docs/ARCHITECTURE.md` §24.5/§24.10.1b).
-  Large-stage backlog: `docs/FUTURE_ES_FEATURES.md`.
+  Accepted post-C debt: emoji string properties/lazy lookbehind/generated
+  property tests, true parallel FS backend, Windows symlink runtime untested,
+  DAP/remote, UI run history/open tabs, source maps external `url` sections/
+  Error.stack synthesis, Intl practical plural/CLDR limits, GC
+  generations/incremental and shape transitions. Large-stage backlog:
+  `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.
@@ -168,11 +202,20 @@ Result: `ui/CorvusJSui.exe` (PE32+ GUI executable).
 ./JScript script.js
 ./JScript -e 'print(1 + 2)'
 ./JScript --debug script.js
+./JScript --module script.mjs   # or -m; .mjs enables module mode automatically
 ./JScript
 ```
 
 Without arguments, the REPL starts. Timers/deferred queue in the CLI and REPL
 are not pumped automatically — this is the responsibility of the embedding application.
+
+Module mode uses the CLI's local file loader: relative/absolute specifiers,
+`file://` URLs and bare packages (`node_modules`, `package.json` `main`/
+`module`/`index.js`, scoped packages and subpaths) are resolved from the
+referrer, JSON modules/import attributes are supported, and the deferred/
+microtask queue is pumped until the completion Promise settles (top-level
+await). A module evaluation rejection is reported on stderr and exits with a
+nonzero status.
 
 ## Embedding
 
@@ -284,10 +327,18 @@ function calls:
 python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3
 ```
 
+For the most informative application-level comparison use the ES5 order-book
+stress benchmark (order book, event bus, analytics, JSON snapshots, invariant
+checks):
+
+```sh
+python3 bench/run_compare.py --benchmark bench/orderbook_bench_es5.js --runs 3
+```
+
 The current slice and methodology — in `docs/CROSS_ENGINE_BENCHMARKS.en.md`; details
 about the runner — in `bench/run_compare.py --help`. For practical evaluation, the
-application-level scenario and the gap to BESEN matter more than exact absolute
-values of microbenchmarks.
+OrderBook ES5 / application-level scenario and the gap to BESEN matter more than
+exact absolute values of microbenchmarks.
 
 ## Release
 
