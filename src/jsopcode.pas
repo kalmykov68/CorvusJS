@@ -17,7 +17,9 @@ unit jsopcode;
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
   SlotNames для frame-slot locals и params, а ModuleSpecifier — для динамического
-  import/import.meta.
+  import/import.meta. Опкоды opDestruct* обслуживают iterator-деструктуризацию
+  (GetIterator/Step/Rest/Close/ToPropertyKey) и RequireCoercible. TJSChunk
+  хранит TJSPropCacheEntry для monomorphic inline cache opGetProp/opPutProp.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
   EN: Purpose: opcodes, packed instruction stream, const pool, line/column table, handlers, function proto.
   EN: Design: 1-byte opcode + int32 operand in TMemoryStream; constants in TJSConstantList;
@@ -56,22 +58,28 @@ type
     opLoadSlot2, opStoreSlotPop, opStoreSlotConstPop, opStoreSlotCompletion,
     opAddSlot, opAddSlot2, opBitAndConstSlot, opBitOrConstSlot,
     opResolveRefName, opGetRefValue,
-    opPutRefName, opPutRefKeepOld, opDeclareVar, opDeleteName,
-    opPushLexScope, opRenewLexScope, opDeclareLet, opDeclareConst,
+    opPutRefName, opPutRefKeepOld, opDeclareVar, opDeclareBodyVar,
+    opDeclareEvalVar, opDeleteName,
+    opPushLexScope, opPushVarEnv, opRenewLexScope, opDeclareLet, opDeclareConst,
     opInitializeName,
     opLoadSuperProp, opLoadSuperPropDyn, opPutSuperProp, opPutSuperPropDyn,
     opLoadNewTarget, opLoadThis, opLoadArgument, opLoadRest,
     opPop, opDup, opDup2, opSwap, opSwapUnder, opRot4,
     opNewObject, opNewArray, opNewClosure, opInitClass, opSetClassFields,
-    opSetHomeObject, opFreezeObject,
+    opSetClassHomeObject, opSetHomeObject, opFreezeObject,
+    opSetFunctionNameConst, opSetFunctionNameUnder,
     opPushScope, opPopScope,
-    opGetProp, opGetPropDyn, opPutProp, opPutPropDyn, opInitPropDyn,
+    opGetProp, opGetThisProp, opGetSlotProp, opGetSlotPropDyn,
+    opGetPropDyn, opPutProp, opPutPropDyn, opInitPropDyn,
     opPrivateGet, opPrivatePut, opPrivateBrand, opPrivateIn,
     opDeleteProp, opDeletePropDyn, opPutGetter, opPutSetter,
     opDefineMethod, opDefineGetter, opDefineSetter,
     opDefineMethodDyn, opDefineGetterDyn, opDefineSetterDyn,
     opArrayAppend, opArrayHole, opArraySpread, opSpreadObject,
     opArrayRest, opObjectRest,
+    opDestructGetIterator, opDestructStep, opDestructSkipStep,
+    opDestructRest, opDestructCloseNormal, opDestructCloseAbrupt,
+    opDestructToPropertyKey, opRequireCoercible,
     opAdd, opSub, opMul, opDiv, opMod, opPow,
     opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr,
     opNeg, opPos, opBitNot, opNot, opTypeOf, opTypeOfName, opToString, opVoid, opInc, opDec,
@@ -154,16 +162,28 @@ type
     procedure AddHandler(AHandler: TJSHandler);
   end;
 
+  TJSPropCacheEntry = class
+  public
+    CachedObj: Pointer;
+    CachedVersion: Cardinal;
+    CachedEpoch: Cardinal;
+    CachedProp: Pointer;
+    PropIndex: Integer;
+    constructor Create;
+  end;
+
   TJSChunk = class
   private
     FLineData: PPointerList;
     FLastLineIndex: Integer;
+    FPropCaches: TList;
   public
     Code: TMemoryStream;
     Constants: TJSConstantList;
     Lines: TJSLineList;
     constructor Create;
     destructor Destroy; override;
+    function PropCacheAt(AIndex: Integer): TJSPropCacheEntry;
     function Position: Integer;
     procedure Emit(AOp: TJSOPCode; AOperand: Integer = 0);
     procedure Patch(APosition, AValue: Integer);
@@ -201,11 +221,11 @@ type
     SourceName: UnicodeString;
     MaxStack: Integer;
     IsArrow: Boolean;
-    IsClassConstructor: Boolean;
     IsMethod: Boolean;
     IsDefaultDerived: Boolean;
     IsDerivedConstructor: Boolean;
     HasComplexParams: Boolean;
+    HasParameterExpressions: Boolean;
     // Есть with или direct eval: identifier-LHS обязан сохранять Reference,
     // иначе RHS/eval может изменить цель записи.
     // EN: There is with or direct eval: identifier LHS must keep Reference, otherwise RHS/eval may
@@ -281,8 +301,11 @@ begin
     opPutRefName: Result := 'put_ref_name';
     opPutRefKeepOld: Result := 'put_ref_keep_old';
     opDeclareVar: Result := 'declare_var';
+    opDeclareBodyVar: Result := 'declare_body_var';
+    opDeclareEvalVar: Result := 'declare_eval_var';
     opDeleteName: Result := 'delete_name';
     opPushLexScope: Result := 'push_lex_scope';
+    opPushVarEnv: Result := 'push_var_env';
     opRenewLexScope: Result := 'renew_lex_scope';
     opDeclareLet: Result := 'declare_let';
     opDeclareConst: Result := 'declare_const';
@@ -306,11 +329,17 @@ begin
     opNewClosure: Result := 'new_closure';
     opInitClass: Result := 'init_class';
     opSetClassFields: Result := 'set_class_fields';
+    opSetClassHomeObject: Result := 'set_class_home_object';
     opSetHomeObject: Result := 'set_home_object';
     opFreezeObject: Result := 'freeze_object';
+    opSetFunctionNameConst: Result := 'set_function_name_const';
+    opSetFunctionNameUnder: Result := 'set_function_name_under';
     opPushScope: Result := 'push_scope';
     opPopScope: Result := 'pop_scope';
     opGetProp: Result := 'get_prop';
+    opGetThisProp: Result := 'get_this_prop';
+    opGetSlotProp: Result := 'get_slot_prop';
+    opGetSlotPropDyn: Result := 'get_slot_prop_dyn';
     opGetPropDyn: Result := 'get_prop_dyn';
     opPutProp: Result := 'put_prop';
     opPutPropDyn: Result := 'put_prop_dyn';
@@ -335,6 +364,14 @@ begin
     opSpreadObject: Result := 'spread_object';
     opArrayRest: Result := 'array_rest';
     opObjectRest: Result := 'object_rest';
+    opDestructGetIterator: Result := 'destruct_get_iterator';
+    opDestructStep: Result := 'destruct_step';
+    opDestructSkipStep: Result := 'destruct_skip_step';
+    opDestructRest: Result := 'destruct_rest';
+    opDestructCloseNormal: Result := 'destruct_close_normal';
+    opDestructCloseAbrupt: Result := 'destruct_close_abrupt';
+    opDestructToPropertyKey: Result := 'destruct_to_property_key';
+    opRequireCoercible: Result := 'require_coercible';
     opAdd: Result := 'add';
     opSub: Result := 'sub';
     opMul: Result := 'mul';
@@ -480,12 +517,23 @@ begin
   inherited Add(Pointer(AHandler));
 end;
 
+constructor TJSPropCacheEntry.Create;
+begin
+  inherited Create;
+  CachedObj := nil;
+  CachedVersion := 0;
+  CachedEpoch := 0;
+  CachedProp := nil;
+  PropIndex := -1;
+end;
+
 constructor TJSChunk.Create;
 begin
   inherited Create;
   Code := TMemoryStream.Create;
   Constants := TJSConstantList.Create;
   Lines := TJSLineList.Create;
+  FPropCaches := TList.Create;
   FLineData := nil;
   FLastLineIndex := -1;
 end;
@@ -501,7 +549,22 @@ begin
   for I := 0 to Lines.Count - 1 do
     Lines.LineAt(I).Free;
   Lines.Free;
+  for I := 0 to FPropCaches.Count - 1 do
+    TObject(FPropCaches[I]).Free;
+  FPropCaches.Free;
   inherited Destroy;
+end;
+
+function TJSChunk.PropCacheAt(AIndex: Integer): TJSPropCacheEntry;
+begin
+  while FPropCaches.Count <= AIndex do
+    FPropCaches.Add(nil);
+  Result := TJSPropCacheEntry(FPropCaches[AIndex]);
+  if Result = nil then
+  begin
+    Result := TJSPropCacheEntry.Create;
+    FPropCaches[AIndex] := Pointer(Result);
+  end;
 end;
 
 function TJSChunk.Position: Integer;
@@ -805,6 +868,7 @@ begin
   IsDefaultDerived := False;
   IsDerivedConstructor := False;
   HasComplexParams := False;
+  HasParameterExpressions := False;
   HasDynamicScope := False;
   NeedsArguments := False;
   UseLocalSlots := False;

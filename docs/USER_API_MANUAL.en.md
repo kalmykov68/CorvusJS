@@ -41,7 +41,9 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   `constructor.resolve`/`then` fail);
 - strict-mode proper tail calls for a direct `return call(...)`;
 - `using`/`await using` with `Symbol.dispose`/`Symbol.asyncDispose`,
-  reverse-order disposal, and `SuppressedError`;
+  reverse-order disposal, `SuppressedError`, `for (using ...)`/
+  `for (using ... of ...)`, rejection of destructuring in `using`, and
+  `DisposableStack`/`AsyncDisposableStack`;
 - `AsyncIterator` and async iterator helpers (`map/filter/take/drop/flatMap`,
   `toArray/forEach/some/every/find/reduce`, `AsyncIterator.from`);
 - unhandled-rejection diagnostics: `OnUnhandledRejection` and
@@ -58,7 +60,7 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
 - ES2019–ES2021 syntax: optional catch binding `catch {}`, numeric separators
   (`1_000`), `??`, logical assignment `||=`/`&&=`/`??=`, hashbang `#!` on the
   first line, optional chaining `?.`/`?.[]`/`?.()`;
-- ES2019–ES2026 library: `globalThis`, `Array.at/findLast/findLastIndex/
+- ES2019–ES2026 library: `globalThis`, `Array.fromAsync`, `Array.at/findLast/findLastIndex/
   flat/flatMap/toSorted/toReversed/toSpliced/with`, `Object.fromEntries/
   hasOwn/groupBy`, `Map.groupBy`, `String.at/trimStart/trimEnd/replaceAll/
   matchAll/isWellFormed/toWellFormed`, `Symbol.matchAll`, Iterator helpers,
@@ -88,12 +90,18 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`, modules/top-level await);
 - `String.prototype.normalize` and practical `Intl`
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; programmatic locale parameters, JSON,
-  `IntlDefaultLocale`, and practical JS options).
+  `IntlDefaultLocale`, practical JS options, plural/collation metadata for
+  JSON/programmatic locales, and `currencyDisplay:"name"`);
+- host tooling: per-engine `console` (`log/info/warn/error/debug` via `print`),
+  runtime profiler (`StartProfiler`/sampling callback), a Source Map v3
+  registry (`RegisterSourceMap`/`MapSourceLocation*`/`MapStackString`), and
+  `HeapSnapshotJSON`; details in §8.6.
 
 The following are **not yet implemented**: browser `Worker`
 global/`importScripts` and immutable ArrayBuffer. Full CLDR/Intl is not on
 the plan (decision 2026-12-22: the built-in locales plus programmatic
-parameters/JSON are sufficient). ES2015 modules
+parameters/JSON are sufficient); remaining accepted debt is listed in §11 and
+`ARCHITECTURE.md` §24.10. ES2015 modules
 (`import`/`export`) and top-level await are implemented; the backlog for large
 stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
 group (with comments and expected results) are in §12.
@@ -949,8 +957,9 @@ end;
 - `deref()` returns the target or `undefined`; a target returned by `deref()`
   is additionally retained until the end of the current idle boundary
   (KeepDuringJob).
-- Symbols are not collected by the current GC, so a WeakRef to a symbol stays
-  valid.
+- Symbol values are collected by GC (identity is preserved through symbolic
+  property-map keys); a WeakRef to a symbol clears after strong references are
+  lost.
 - Do not retain a `TJSValue` target in a Pascal field without `Protect`: that
   is an ordinary strong host reference, not a WeakRef.
 
@@ -1154,7 +1163,11 @@ is the CLDR 44/Unicode 15.1 (ICU 74.2) subset for `en-US`, `ru-RU`, `de-DE`,
 `fr-FR`, `tr-TR`, and `be-BY` (≤ 4 MiB, read-only Pascal tables in
 `jsintldata.pas`).
 `format`/`compare` are traced bound functions, so they can be stored in a JS
-variable.
+variable. W6 additionally supports plural rules (operands `n/i/v/w/f/t/c/e`,
+`in`/`within`/`not in`/`not within`) and collation metadata (alphabet,
+`caseFirst`/`numeric` defaults) for JSON/programmatic locales, and
+`currencyDisplay:"name"` for `NumberFormat` (one/few/many/other, visible
+fraction digits and the locale's plural metadata).
 
 Full CLDR is not on the plan: the fixed set is sufficient, while parameters
 for a specific locale can be supplied programmatically
@@ -1251,6 +1264,8 @@ defaults; boolean fields are applied as given, so an uninitialized
 | `NumberingSystem` | `latn`/`arab`/`arabext`/`deva`/`beng`/`thai`/`fullwide`; otherwise `latn` |
 | `Calendar` | `gregory`/`iso8601`; formatting is always Gregorian |
 | `CurrencyUSD/EUR/RUB/GBP/JPY/TRY/BYN` | symbols for the seven supported currencies |
+| `PluralCardinal`, `PluralOrdinal` | CLDR-like plural-rule conditions for `zero`/`one`/`two`/`few`/`many`/`other` (operands `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/`not within`); an empty condition uses built-in/en-US fallback. Invalid syntax raises `RangeError` and the locale is not registered |
+| `CollationOrder`, `CollationCaseFirst`, `CollationNumeric` | collation alphabet (character string), default `caseFirst` (`false`/`upper`/`lower`) and default `numeric` for `Collator`; empty `CollationOrder` means root/en fallback |
 
 ```pascal
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
@@ -1344,13 +1359,20 @@ print(JSON.stringify(nf.formatToParts(12.5)));
 // [{"type":"integer","value":"١٢"},{"type":"decimal","value":"."},
 //  {"type":"integer","value":"٥"}]
 
-// currencyDisplay: symbol (default), code, narrowSymbol.
+// currencyDisplay: symbol (default), code, narrowSymbol, name.
 print(new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', currencyDisplay: 'code'
 }).format(1234.5)); // USD 1,234.50
 print(new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol'
 }).format(1234.5)); // $1,234.50
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'name'
+}).format(1)); // 1.00 US dollars
+print(new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', currencyDisplay: 'name',
+  minimumFractionDigits: 0, maximumFractionDigits: 0
+}).format(1)); // 1 US dollar
 
 // signDisplay: auto, always, never, exceptZero.
 print(new Intl.NumberFormat('en-US', {signDisplay: 'always'}).format(12.5));
@@ -1380,6 +1402,9 @@ print(new Intl.DateTimeFormat('en-US', {
 
 // Collator: numeric enables natural number order;
 // sensitivity is base/accent/variant; caseFirst is false/upper/lower.
+// JSON/programmatic locales with metadata supply the alphabet and defaults
+// for caseFirst/numeric; built-in locales without metadata use root/en
+// fallback, and explicit options override it.
 var col = new Intl.Collator('en-US', {numeric: true});
 print(col.compare('a2', 'a10') < 0); // true
 print(new Intl.Collator('en-US', {caseFirst: 'lower'}).compare('a', 'A') < 0);
@@ -1389,8 +1414,10 @@ print(JSON.stringify(new Intl.Collator('en-US', {
 }).resolvedOptions()));
 
 // PluralRules: type cardinal/ordinal and min/max digits are stored in
-// resolvedOptions(); category rules exist for built-in locales, while a
-// loaded locale without rules uses en-US cardinal.
+// resolvedOptions(); category rules exist for built-in locales and for
+// JSON/programmatic locales with metadata; visible fraction digits affect the
+// category (e.g. minFractionDigits:2 makes 1 other); a locale without rules
+// uses en-US cardinal.
 print(JSON.stringify(new Intl.PluralRules('en-US', {
   type: 'ordinal', minimumIntegerDigits: 2,
   minimumFractionDigits: 1, maximumFractionDigits: 2
@@ -1398,12 +1425,15 @@ print(JSON.stringify(new Intl.PluralRules('en-US', {
 ```
 
 Option limits: `numberingSystem` supports only the listed digit systems;
-`currencyDisplay:"name"` is not implemented (use `symbol`/`code`);
-`calendar` affects `resolvedOptions` while date formatting is always
+`currencyDisplay:"name"` is implemented for the seven currencies and built-in
+locales (unknown names fall back to the en-US string for the same currency
+code); `calendar` affects `resolvedOptions` while date formatting is always
 Gregorian; `timeZone` supports `UTC` and local time (there is no IANA
-timezone database); `collation` is stored in `resolvedOptions`, while sorting
-uses the built-in comparator; `RelativeTimeFormat` and the full locale option
-set are outside the subset.
+timezone database); `collation` is stored in `resolvedOptions`; built-in
+locales use root/en fallback sorting (or the metadata alphabet from
+programmatic/JSON parameters); plural rules cover the practical CLDR-like
+subset; `RelativeTimeFormat` and the full locale option set are outside the
+subset.
 
 ### 7.5.4. Loading additional Intl locales from JSON
 
@@ -1437,19 +1467,41 @@ not affect other instances. The default locale is set separately:
     "order": "DMY", "dateSeparator": ".", "dateTimeSeparator": " ",
     "hour12": false, "hourCycle": "h23", "am": "AM", "pm": "PM"
   },
-  "currencies": { "EUR": "€", "USD": "$" }
+  "currencies": { "EUR": "€", "USD": "$" },
+  "plural": {
+    "cardinal": {
+      "one": "n = 1",
+      "few": "n % 10 in 2..4 and n % 100 not in 12..14"
+    },
+    "ordinal": { "one": "n % 10 = 1 and n % 100 != 11" }
+  },
+  "collation": {
+    "order": "zyxwvutsrqponmlkjihgfedcba",
+    "caseFirst": "lower",
+    "numeric": true
+  }
 }
 ```
 
-- `number`/`date`/`currencies` are optional; missing fields come from en-US.
-  For booleans, absence means the en-US default; set `percentBefore` or
-  `hour12:false` explicitly.
+- `number`/`date`/`currencies`/`plural`/`collation` are optional; missing
+  fields come from en-US. For booleans, absence means the en-US default; set
+  `percentBefore` or `hour12:false` explicitly.
 - Supported JSON `currencies` keys: USD/EUR/RUB/GBP/JPY/TRY/BYN; other codes use the
   code itself.
 - `numberingSystem` and `calendar` are optional top-level fields with the
   same accepted values as JS options and `TJSIntlLocaleParams`.
-- PluralRules for a loaded locale without built-in rules uses en-US cardinal;
-  Collator uses root/en fallback.
+- `plural` accepts `cardinal`/`ordinal` with categories
+  `zero`/`one`/`two`/`few`/`many`/`other`; conditions use operands
+  `n/i/v/w/f/t/c/e` and operators `=`, `!=`, `%`, `in`, `not in`, `within`,
+  `not within`, `and`/`or`. An invalid condition raises a JS `RangeError` and
+  the locale is not registered. A locale without rules uses built-in/en-US
+  fallback.
+- `collation` can be a string alphabet (`"collation": "zyx..."`) or an object
+  with `order`/`caseFirst`/`numeric` (the top-level `collationOrder` alias is
+  also accepted). An empty `order` means root/en fallback; metadata is the
+  default for `Collator` when the JS option is not specified.
+- PluralRules for a loaded locale without rules uses en-US cardinal;
+  Collator without `collation.order` uses root/en fallback.
 - The host reads files by explicit path; there is no directory scan, network
   loading, or global registry. Read/JSON errors propagate to the caller.
 
@@ -1746,10 +1798,11 @@ property RegExpStepLimit: Int64;  // matcher steps per ExecAt, 0 = unlimited
 - R-1a uses an explicit-stack VM with an undo log and memoization: the native
   stack does not grow with subject length, and typical branching backref-free
   quantifiers (`(a|aa)*`, `b*b+`) are polynomial and complete without error.
-- Exceeding a limit (primarily on the NP-hard backreference fragment, and
-  before R-1b also on very large backref-free branching) throws `EJSThrow`
-  with `RangeError: regular expression too complex` — a catchable JavaScript
-  exception, never a process crash/SIGSEGV (V8/JSC/PCRE2 practice).
+- Exceeding a limit (on the NP-hard backreference fragment and in R-1a
+  fallback cases, including very large backref-free branching outside Pike VM)
+  throws `EJSThrow` with `RangeError: regular expression too complex` — a
+  catchable JavaScript exception, never a process crash/SIGSEGV (V8/JSC/PCRE2
+  practice).
 - R-1b selects the tagged Pike VM for backref-free/lookaround-free/non-Unicode
   patterns without quantifiers over nullable bodies: O(m·n) time, O(m) memory,
   no budget. Unicode, lookaround, backrefs, and nullable-quant patterns use
@@ -3124,6 +3177,44 @@ finally
 end;
 ```
 
+## 8.6. Profiler, source maps, and heap snapshot
+
+- `console`: a per-engine global object with `log`/`info`/`warn`/`error`/
+  `debug` methods. Every method forwards its arguments to the instance's
+  global `print` (including a host-overridden `print`), so output flows
+  through the normal CLI/UI/runner channel; the return value is always
+  `undefined`. If `print` is missing or not a function, the same UTF-8 format
+  is used (space-joined arguments plus a newline). There is no sharing of
+  `console` state between instances.
+- Runtime profiler: `TJSEngine.StartProfiler`/`StopProfiler`/`ResetProfiler`
+  enable per-engine opcode counters and a sampling callback. Available:
+  `ProfilerEnabled`, `ProfilerSampleInterval` (interval in instructions; `0`
+  means counters only), `ProfilerSamples`, `OnProfileSample` (`TJSProfileEvent`:
+  `ASourceName`, `ALine`, `AColumn`, `AFunctionName`, `AOpcode`, `ADepth`),
+  `ProfilerInstructionCount`, `ProfilerOpcodeCount`/`ProfilerOpcodeName`, and
+  `ProfilerSnapshotJSON` (`enabled`, `instructions`, `samples`,
+  `sampleInterval`, `opcodes`). There is no global state; callback values are
+  valid only during the callback. Compile-time `-dJS_OP_PROFILE` remains a
+  separate mechanism.
+- Source maps (Source Map v3): `RegisterSourceMap(GeneratedSource, JSON)`
+  registers a regular or indexed map (`sections`, `names`, `sourcesContent`,
+  `sourceRoot`); `ClearSourceMaps` clears the per-engine registry.
+  `MapSourceLocation`/`MapSourceLocationEx` take 1-based generated
+  line/column and return 1-based original coordinates (plus the original name/
+  content in `Ex`); if no map exists they return `False`. External `url`
+  sections are not loaded (`EArgumentException`). Mapped coordinates are
+  exposed through `DebugMappedCurrentSource/Line/Column`,
+  `DebugMappedFrameSource/Line/Column`, and
+  `LastErrorMappedSource/Line/Column`; without a map they equal the raw
+  coordinates. `MapStackString` rewrites `source:line:col` references in a
+  supplied stack text; the engine does not synthesize `Error.stack` itself.
+- `HeapSnapshotJSON` returns aggregate JSON in format
+  `corvusjs-heap-snapshot-v1` (`memoryUsed`, `peakMemory`, `memoryLimit`,
+  `liveValues`, `liveEnvs`, `protectedValues`, `collections`,
+  `lastCollected`, `gcAutoEnabled`, `gcThreshold`, `deferredCount`,
+  `deferredErrors`, `unhandledRejections`, `breakpoints`) without internal
+  pointers; it does not trigger GC.
+
 ## 9. Debugger (M14/M57)
 
 The debugger is built into `TJSEngine`; the mode is disabled by default. Enable it:
@@ -3356,9 +3447,10 @@ The CLI debugger (`JScript --debug file.js`) supports `b/d/c/s/n/o/r/bt`,
 `watch/unwatch/watches`, `q`; call/return/throw print the function name,
 return/exception value.
 
-Current limitations: the debugger is single-threaded, remote/DAP protocol and
-profiler are not implemented; pausing on native exceptions outside the VM is not
-implemented.
+Current limitations: the debugger is single-threaded and the remote/DAP protocol
+is not implemented; the host profiler API (`StartProfiler`/`StopProfiler`/
+sampling callback/`ProfilerSnapshotJSON`) is provided by `TJSEngine`; pausing
+on native exceptions outside the VM is not implemented.
 
 ## 10. File extension (M16/M23)
 
@@ -3381,16 +3473,22 @@ After enabling, the synchronous functions are available:
 
 - `fs.readFile(path[, encoding])` / `fs.writeFile(path, data[, encoding])` /
   `fs.appendFile(path, data[, encoding])` — UTF-8 text; other encodings
-  are rejected.
+  are rejected. `writeFile`/`appendFile` also accept binary values
+  (`ArrayBuffer`, typed arrays, `DataView`) and write raw bytes.
+- `fs.readFileBinary(path)` returns an `ArrayBuffer` with raw bytes;
+  `fs.writeFileBinary(path, data)` / `fs.appendFileBinary(path, data)` accept
+  `ArrayBuffer`/typed arrays/`DataView` without UTF-8 decoding.
 - `fs.exists(path)`, `fs.stat(path)` — `stat` returns `size`, `mtime` (ms Unix
   epoch), `isFile`, `isDirectory`.
 - `fs.remove(path)`, `fs.rename(old, new)`.
 - `fs.mkdir(path)`, `fs.rmdir(path)`, `fs.readDir(path)`.
 
-Paths are relative to `FileSystemRoot`; absolute paths, `..` escapes and Unix symlink escapes
-are rejected. `writeFile`/`appendFile` require `fsoWrite`, creating a new file
-— also `fsoCreate`; deletion — `fsoDelete`; directory listing — `fsoList`;
-`exists/stat` — `fsoMeta`. Errors arrive as JS exceptions (`EJSThrow`).
+Paths are relative to `FileSystemRoot`; absolute paths, `..` escapes and
+symlink/junction components are rejected (Unix `fpReadLink`; on Windows
+`FILE_ATTRIBUTE_REPARSE_POINT`). `writeFile`/`appendFile` (and their binary
+forms) require `fsoWrite`, creating a new file — also `fsoCreate`; deletion —
+`fsoDelete`; directory listing — `fsoList`; `exists/stat` — `fsoMeta`.
+Errors arrive as JS exceptions (`EJSThrow`).
 
 `EnableFileSystem` can be called again: the old `fs` is detached, the root and
 permissions are replaced. After `DisableFileSystem` the global `fs` is removed, and already
@@ -3403,6 +3501,8 @@ Async forms accept a callback as the last argument:
 fs.readFile('a.txt', function (err, data) { /* err === null on success */ });
 fs.writeFile('b.txt', 'x', function (err) {});
 fs.stat('b.txt', function (err, st) {});
+fs.readFileBinary('a.bin', function (err, buf) { /* buf is an ArrayBuffer */ });
+fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 ```
 
 ### 10.1. Async-form contract (C3a/C3b)
@@ -3424,11 +3524,19 @@ The operation is performed immediately, but the callback is placed in the per-en
 and is called only from `ProcessDeferred`. This is an async API by contract, but not
 parallel I/O: the F12 worker runtime does not make `fs` asynchronous.
 
-Limitations of the current version: UTF-8 text without a binary API; on Windows
-the symlink check is not implemented. There are no global `require`, `process` or
-`readFile/writeFile` outside `fs`.
+Limitations of the current version: text uses UTF-8 by default and the binary
+API works with raw bytes without decoding; on Windows symlink/junction
+components are rejected via `FILE_ATTRIBUTE_REPARSE_POINT` (the branch builds
+for win64; runtime on Windows is untested). Async forms are JS-visible
+asynchrony through the deferred queue, not OS-level parallel I/O; a true
+parallel backend remains the host's responsibility. There are no global
+`require`, `process` or `readFile/writeFile` outside `fs`.
 
 ## 11. Limitations and recommendations
+
+The canonical status matrix (`Closed` / `Accepted debt` / `Out of scope`) is in
+`ARCHITECTURE.md` §24.10; the items below are accepted limitations and
+external/out-of-plan features.
 
 - Do not create `TJSValue` via `TJSValue.Create` directly: use
   `NewNumber/NewString/...`, `UndefinedValue`, or engine values.
@@ -3448,8 +3556,9 @@ the symlink check is not implemented. There are no global `require`, `process` o
 - FS async forms do not create background threads: callbacks are executed only
   via `ProcessDeferred` in the host's event loop.
 - Local bindings are optimized (`NameId` + sorted-index, a single lookup,
-  Reference cache); the public API has not changed. Property lookup,
-  global/with and host objects still use string keys; for
+  Reference cache); the public API has not changed. Hot-path property lookup
+  uses monomorphic/inherited inline caches and a shape epoch; dynamic/string
+  keys, global/with and host objects still use the string path; for
   performance-sensitive places, check the profile.
   Reference point of the internal benchmark (`-O1`, development machine): lookup
   of `TJSBindingList` at `N=256` — ~68 ns, `env_get` — ~128 ns, env construction —
@@ -3459,18 +3568,34 @@ the symlink check is not implemented. There are no global `require`, `process` o
   limitations; fractional `Number.toString` for radix ≠ 10 is
   implementation-defined and limited to 32 digits; `Date.parse` does not accept
   extended/abbreviated non-ES5 ISO forms.
-- Unicode RegExp: UCD 15.1; named backreferences/`$<name>` require the group
-  to be declared before the reference (forward references are not resolved);
-  `u` and `v` are mutually exclusive; emoji string properties are out of scope.
+- Unicode RegExp: UCD 15.1; emoji string properties need an absent UCD package
+  and are out of scope; `u` and `v` are mutually exclusive; simple case folding
+  for `i` is implemented, including non-BMP (literals, classes, property
+  escapes, lookaround/backrefs and v-mode string classes). Forward named
+  references, static duplicate named-group validation, and `\q` with set
+  operations/negated classes are implemented.
+- Remaining post-C limitations: RegExp emoji string properties need an absent
+  UCD package; lazy quantifiers inside lookbehind are limited; Windows symlink
+  runtime is untested (win64 build ok); true parallel FS I/O remains a host
+  backend; DAP/remote and UI run history/open tabs are not implemented; source
+  maps do not load external `url` sections or synthesize Error.stack; Intl
+  practical plural/collation/CLDR limits; GC generations/incremental and shape
+  transitions are accepted debt.
 - Browser `Worker` global/`importScripts` remains outside the subset.
-  Full CLDR/Intl is not on the plan (use the built-in locales,
-  `RegisterIntlLocale`/JSON, and `IntlDefaultLocale`).
-- RegExp: simple quantifiers (`a*`, `.*`, `[^z]*`, ...) are iterative and
-  match 10^5+ code units. Complex grouped/alternation/lookbehind patterns are
-  protected by per-match depth/step limits and throw a catchable
-  `RangeError: regular expression too complex` instead of overflowing the
-  stack. Full explicit-stack rework for 10^6 code units remains a separate
-  spike; see `ARCHITECTURE.md` §24.5.
+  Full CLDR/Intl is not on the plan (use built-in locales, external JSON
+  locale metadata, `IntlDefaultLocale`, and practical options).
+- WeakMap/WeakSet use an ephemeron fixpoint: WeakMap values live only while the
+  key is live; object and non-registered symbol keys are pruned after mark.
+  Symbols are collected with identity preserved through symbolic property-map
+  keys; `Symbol.for` remains a per-heap GC root.
+- RegExp: R-1a/R-1b are closed under ALG-3 (§8.1.1, `ARCHITECTURE.md`
+  §24.10.1b). Pike VM serves backref-free/lookaround-free/non-Unicode patterns
+  without nullable-quant; the remaining cases use R-1a with per-match limits
+  and a catchable `RangeError: regular expression too complex` instead of
+  stack overflow. `RangeError` remains on NP-hard backref fragments and
+  fallback cases. A separate "full explicit-stack rework" is not planned;
+  heavy generated Test262 property tests remain outside the curated slice and
+  need a separate audit.
 
 ## 12. Detailed examples of implemented JavaScript features
 

@@ -34,6 +34,11 @@ if ! diff -u "$ROOT/tests/debug_cli.expected" "$OUT" >/dev/null; then
 else
   echo "ok: debug_cli"
 fi
+if ! "$ROOT/tests/module_cli_test.sh"; then
+  FAILED=1
+else
+  echo "ok: module_cli"
+fi
 rm -f "$OUT"
 if command -v python3 >/dev/null 2>&1; then
   if command -v node >/dev/null 2>&1; then
@@ -71,6 +76,15 @@ if command -v fpc >/dev/null 2>&1; then
     fi
   else
     echo "FAIL: workers_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/sab_w5_test" "$ROOT/tests/sab_w5_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/sab_w5_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: sab_w5_test build"
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
@@ -179,6 +193,33 @@ if command -v fpc >/dev/null 2>&1; then
     fi
   else
     echo "FAIL: intl_programmatic_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/intl_w6_test" "$ROOT/tests/intl_w6_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/intl_w6_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: intl_w6_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/tooling_w6_test" "$ROOT/tests/tooling_w6_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/tooling_w6_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: tooling_w6_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/profiler_test" "$ROOT/tests/profiler_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/profiler_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: profiler_test build"
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \

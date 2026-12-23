@@ -13,7 +13,7 @@ frame 1 <global>
 reason Breakpoint
 at tests/debug_cli.js:4:5
 frame 1/1 <global>
-locals 71, breakpoints 1
+locals 74, breakpoints 1
 frame 0 work
 watch1: i = 0
 watch1: i = 0

@@ -1,0 +1,17 @@
+forward true true true true
+forwardGroups bab b b
+dup1 b undefined b b
+dupBackref true true false
+dupRepeat aabb undefined b b
+dupRepeat2 false
+dupOrder y,x b b
+dupProp x,y,z a undefined d
+dupIdx 2-3 undefined 2-3
+dupLast aac undefined undefined
+dupReplace [a]b [b]a [a][b] [a][b]x[a][b]
+badDup SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError no
+goodDup no no no
+badName SyntaxError SyntaxError SyntaxError
+legacyK true true
+missingK SyntaxError SyntaxError SyntaxError
+escName true a a

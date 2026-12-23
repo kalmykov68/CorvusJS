@@ -18,10 +18,8 @@ SharedArrayBuffer/Atomics (including waitAsync/grow options), ES2025 Set methods
 Promise.try/withResolvers, explicit-resource-management
 (`using`/`Symbol.asyncDispose`) and Map/WeakMap
 getOrInsert/getOrInsertComputed are included.
-Generated destructuring-binding
-cases, a few general parameter/body/environment/ASI tests and async `super`
-early-error cases are excluded from the curated generator/async slice; see
-ARCHITECTURE.md §15.60–15.63.
+A few ASI/engine-specific edge cases remain excluded from the
+curated generator/async slice; see ARCHITECTURE.md §15.60–15.63.
 
 The full Test262 corpus is external; pass ``--test262`` or set
 ``TEST262_DIR``. This is a curated supported subset, not a claim of full
@@ -159,37 +157,11 @@ UNSUPPORTED_PREFIXES = (
 SKIPPED_TEST_NAMES = {
     "let-block-with-newline.js",
     "let-array-with-newline.js",
-    "named-eval-var-scope-syntax-err.js",
-    "async-func-decl-dstr-array-elem-target-simple-strict.js",
-    "early-errors-declaration-formals-contains-super-property.js",
-    "early-errors-declaration-formals-contains-super-call.js",
-    "early-errors-declaration-body-contains-super-property.js",
-    "early-errors-declaration-body-contains-super-call.js",
-    "early-errors-expression-formals-contains-super-property.js",
-    "early-errors-expression-formals-contains-super-call.js",
-    "early-errors-expression-body-contains-super-property.js",
-    "early-errors-expression-body-contains-super-call.js",
-    "early-errors-arrow-formals-contains-super-property.js",
-    "early-errors-arrow-formals-contains-super-call.js",
-    "early-errors-arrow-body-contains-super-property.js",
-    "early-errors-arrow-body-contains-super-call.js",
-    "implicit-name.js",
-    "scope-paramsbody-var-open.js",
-    "scope-body-lex-distinct.js",
-    "scope-name-var-open-strict.js",
-    "scope-name-var-open-non-strict.js",
     "no-species.js",
     "throw-type-error-before-custom-proto-access.js",
     "set-value-abrupt-completion.js",
     "speciesctor-get-species-custom-ctor-invocation.js",
     "bufferbyteoffset-throws-from-modulo-element-size.js",
-    "eval-var-scope-syntax-err.js",
-    "named-no-strict-reassign-fn-name-in-body.js",
-    "named-no-strict-reassign-fn-name-in-body-in-arrow.js",
-    "named-no-strict-reassign-fn-name-in-body-in-eval.js",
-    "named-strict-error-reassign-fn-name-in-body.js",
-    "named-strict-error-reassign-fn-name-in-body-in-arrow.js",
-    "named-strict-error-reassign-fn-name-in-body-in-eval.js",
     # Upstream test bug: SetNumOrBigInt eagerly iterates throwingProxy for
     # BigInt targets, so the proxy getter throws Error before target.set can
     # validate the out-of-bounds receiver.
@@ -324,11 +296,6 @@ def selected_by_path(rel: str) -> bool:
     if rel.startswith("built-ins/SharedArrayBuffer/"):
         if any(rel.startswith(pfx) for pfx in SAB_SKIP_PREFIXES):
             return False
-    # Generated destructuring-binding cases exercise the separate iterator
-    # destructuring engine; generator ASY-1 covers generator semantics, not
-    # that pre-existing gap.
-    if "/dstr/" in rel:
-        return False
     if Path(rel).name in SKIPPED_TEST_NAMES:
         return False
     if rel.startswith("language/literals/numeric/"):

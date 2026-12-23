@@ -1,0 +1,6 @@
+unicodeLong true true true
+lookaheadLong true true
+lookbehindLong true true
+backrefLong true true false
+unicodeEmojiLong true true
+unicodeBackrefLong true false

@@ -1,0 +1,15 @@
+proto 1 20 next,next,next,return
+rest 5 6|7 next,next,next,next
+done 9 undefined next,next
+empty-close return
+close-suppress default-error next,return
+abrupt-close store-error next,set,return
+done-close-skip next,set:undefined
+key-once 1 1 b,c
+obj-rest 1  1 99
+str-rest ab true
+super-target 11,22
+using-for body,head
+using-for-init init-error r1
+using-for-of b1,d1,b2,d2
+await-using-for-of ab1,ad1,ab2,ad2

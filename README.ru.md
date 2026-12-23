@@ -1,4 +1,4 @@
-**Последнее обновление:** 2026-12-22
+**Последнее обновление:** 2026-12-23
 
 > Русская версия. English version: [README.md](README.md).
 
@@ -16,7 +16,7 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   **8087/8087 файлов, 15269/15269 запусков**.
 - ES2015–ES2026 — **практическое поддерживаемое подмножество**, а не заявление
   о полном конформансе каждого выпуска. Курируемый Test262-срез:
-  **6707/6707 файлов, 13237/13237 запусков** (typed arrays/base64/resizable,
+  **7306/7306 файлов, 14419/14419 запусков** (typed arrays/base64/resizable,
   инварианты Proxy, `WeakRef`/`FinalizationRegistry`, Set methods, explicit
   resource management, fixed-length и growable `SharedArrayBuffer`/`Atomics`,
   `String.prototype.normalize`, практическое `Intl` для
@@ -25,7 +25,23 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   CLDR/Intl исключены/вне плана и перечислены в `docs/ARCHITECTURE.md` §22.2).
 - Сборка, `tests/run_tests.sh` и differential-фаззинг против Node зелёные;
   команда фаззера — в разделе **Проверка**.
-- Последние добавления (2026-12-22): `TJSEngineRunner` (потоковая host-обёртка
+- Последние добавления (2026-12-23): post-C closeout Волн 1–3 — раздельные
+  parameter/body environments, early errors `super`, name inference, named
+  function expression binding, `extends null`; iterator destructuring с
+  `IteratorClose`/elision, object rest с однократным вычислением ключей,
+  `super` pattern target, `for (using ...)`; forward/duplicate named groups и
+  `\q` string-set операции. Test262-срез: 7306/7306 файлов, 14419/14419 запусков.
+- Добавления W4–W7: direct eval/static-field `super`, `DisposableStack`/
+  `AsyncDisposableStack`, `Array.fromAsync`, ephemeron WeakMap/GC symbol,
+  CLI module mode, binary FS, SAB grow accounting, `console`/source maps/heap
+  snapshot, host profiler API, UI persistent breakpoints, Intl
+  plural/collation/`currencyDisplay:"name"`, non-BMP simple case folding,
+  inherited-property IC/shape epoch и direct-stack call fast path.
+- Этапы 1–4 `docs/PLAN.txt`: dense fast-path `Array.push/pop/shift/unshift`,
+  tombstones+MRU в property map, лёгкий `RegExpResult` и property/call
+  superinstructions. OrderBook ES5 — основной прикладной benchmark
+  (2026-12-23: 8 472 ticks/sec median; см. `docs/CROSS_ENGINE_BENCHMARKS.md`).
+- Добавления (2026-12-22): `TJSEngineRunner` (потоковая host-обёртка
   с `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/модули);
   `scripts/fuzz_compare.py` и `tests/cases/differential_regressions.js`;
   локали Intl `tr-TR` и `be-BY`, `RegisterIntlLocale`/`IntlDefaultLocale` и
@@ -56,12 +72,15 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `using`/`await using`.
 - `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) и практическое подмножество
   `Intl` (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
-  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; Collator root/en fallback).
-  Параметры локали задаются программно (`RegisterIntlLocale`), загружаются
-  per-engine из UTF-8 JSON (`TJSEngine.LoadIntlLocale`) или выбираются локалью
-  по умолчанию (`IntlDefaultLocale`); поддержаны практические JS-опции
-  (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`,
-  `signDisplay`).
+  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; встроенный Collator
+  использует root/en fallback, JSON/программные локали могут задавать
+  collation-метаданные). Параметры локали задаются программно
+  (`RegisterIntlLocale`), загружаются per-engine из UTF-8 JSON
+  (`TJSEngine.LoadIntlLocale`) или выбираются локалью по умолчанию
+  (`IntlDefaultLocale`); поддержаны практические JS-опции (`numberingSystem`,
+  `calendar`, `hourCycle`, `timeZone`, `currencyDisplay` включая `name`,
+  `signDisplay`, `numeric`, `caseFirst`, `usage`), а JSON/программные локали
+  могут задавать plural-правила и collation-метаданные.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -90,13 +109,22 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   и transfer ArrayBuffer).
 - Host API объектов: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
   `BindPublished` и `HasLiveWrapperForObject` (безопасный O(N)-запрос живого wrapper-а).
+- Host tooling: per-engine `console` (`log/info/warn/error/debug` через `print`),
+  реестр Source Map v3 (обычные/indexed `sections`, `names`, `sourcesContent`,
+  mapped-координаты кадров/ошибок, `MapStackString`), `HeapSnapshotJSON`,
+  runtime profiler API (`StartProfiler`/sampling callback/
+  `ProfilerSnapshotJSON`), бинарные `fs.readFileBinary`/`writeFileBinary`/
+  `appendFileBinary` и CLI module mode (`--module`/`-m` или `.mjs`; относительные,
+  абсолютные, `file://` и bare `node_modules` specifier-ы, TLA).
 - Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
   локалей + программные параметры/JSON/default locale), Stage 3 (`Temporal`,
-  decorators, source phase imports, `Array.fromAsync`), полный cross-realm/
-  async harness Test262 и полный конформанс ES2026. Символы являются GC-корнями,
-  поэтому сборка weak-symbol упрощена; очень тяжёлые backreference-паттерны
-  RegExp могут дать перехватываемый `RangeError` по бюджету шагов.
+  decorators, source phase imports), полный cross-realm/
+  async harness Test262 и полный конформанс ES2026. Symbol-значения собираются
+  GC с сохранением identity через символьные ключи property map;
+  WeakMap/WeakSet используют ephemeron-fixpoint, `Symbol.for` остаётся
+  GC-корнем; очень тяжёлые backreference-паттерны RegExp могут дать
+  перехватываемый `RangeError` по бюджету шагов.
   Unicode RegExp реализован в практическом объёме UCD 15.1 (без emoji string
   properties); R-1a — итеративный explicit-stack-матчер с undo-log и
   мемоизацией, поэтому длинные subject и типовые backref-free ветвления
@@ -104,8 +132,12 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   стек и завершаются без ложного `RangeError`; tagged Pike VM (R-1b) линейно
   обрабатывает backref-free/lookaround-free/non-Unicode паттерны, а NP-трудные
   backref-фрагменты по-прежнему защищены перехватываемым `RangeError`
-  (см. `docs/ARCHITECTURE.md` §24.5/§24.10.1b). Backlog —
-  `docs/FUTURE_ES_FEATURES.md`.
+  (см. `docs/ARCHITECTURE.md` §24.5/§24.10.1b). Accepted debt post-C:
+  emoji string properties/lazy lookbehind/generated property tests, true
+  parallel FS backend, Windows symlink runtime untested, DAP/remote, UI run
+  history/open tabs, source maps external `url` sections/Error.stack synthesis,
+  Intl practical plural/CLDR limits, GC generations/incremental и shape
+  transitions. Backlog — `docs/FUTURE_ES_FEATURES.md`.
 
 Подробности и актуальные ограничения — в `docs/ARCHITECTURE.md` и
 `docs/USER_API_MANUAL.md`.
@@ -167,11 +199,19 @@ lazbuild --build-mode=Win32 ui/CorvusJSui.lpi
 ./JScript script.js
 ./JScript -e 'print(1 + 2)'
 ./JScript --debug script.js
+./JScript --module script.mjs   # или -m; расширение .mjs включает module mode
 ./JScript
 ```
 
 Без аргументов запускается REPL. Таймеры/deferred-очередь в CLI и REPL
 автоматически не прокручиваются — это обязанность встраивающего приложения.
+
+Module mode использует локальный file-loader CLI: относительные/абсолютные
+specifier-ы, `file://` URL и bare-пакеты (`node_modules`, `package.json`
+`main`/`module`/`index.js`, scoped-пакеты и subpath) разрешаются от
+referrer-а, поддерживаются JSON-модули/import attributes, а deferred/microtask
+очередь прокручивается до settle completion Promise (top-level await).
+Rejection модуля печатается в stderr и даёт ненулевой код выхода.
 
 ## Встраивание
 
@@ -284,10 +324,18 @@ Node.js — это V8 с JIT; он полезен как верхняя гран
 python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3
 ```
 
+Для наиболее информативного прикладного сравнения используйте ES5
+order-book stress benchmark (стакан заявок, событийная шина, аналитика,
+JSON-снимки, проверка инвариантов):
+
+```sh
+python3 bench/run_compare.py --benchmark bench/orderbook_bench_es5.js --runs 3
+```
+
 Актуальный срез и методика — в `docs/CROSS_ENGINE_BENCHMARKS.md`; подробности
 runner-а — в `bench/run_compare.py --help`. Для практической оценки важнее
-application-level сценарий и отставание от BESEN, чем точные абсолютные
-значения микробенчмарков.
+OrderBook ES5 / application-level сценарий и отставание от BESEN, чем точные
+абсолютные значения микробенчмарков.
 
 ## Release
 

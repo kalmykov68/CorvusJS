@@ -13,7 +13,13 @@ unit jstypedarray;
   byteOffset/byteLength.
   Устройство: все чтения/записи выполняются через PByte и явный little-endian
   для typed arrays; DataView принимает littleEndian-флаг. Backing store входит
-  в MemoryLimit, а buffer является GC-ребёнком каждого view.
+  в MemoryLimit (growable SAB списывает только фактическую дельту роста,
+  проверяет лимит до ReallocMem и откатывает учёт при ошибке), а buffer
+  является GC-ребёнком каждого view. Shared store учитывается один раз на heap
+  (per-heap account с учётом всех wrapper-ов и снимком при росте из другого
+  heap-а); доступ к shared-байтам и grow сериализуются критической секцией
+  store. TJSTypedArray выставляет битовый флаг jofIsIntegerIndexed для горячих
+  проверок.
   EN: Design: reads/writes go through PByte with explicit little-endian for
   typed arrays; DataView honors littleEndian. The backing store is counted by
   MemoryLimit and each view traces its buffer.
@@ -48,10 +54,35 @@ type
     procedure RemoveWaiter(AWaiter: TJSAtomicsWaiter);
   end;
 
+  // Учёт shared backing store в одном heap-е: один TJSSharedBufferData может
+  // иметь несколько wrapper-ов в одном engine (structured clone roundtrip),
+  // поэтому байты хранилища считаются один раз на heap. AccountedLength —
+  // ровно та величина, которая была добавлена в MemoryUsed этого heap-а
+  // (рост, инициированный другим engine, не перекладывается на этот heap).
+  // EN: Accounting of a shared backing store in one heap: several wrappers in
+  // one engine may reference the same store, so bytes are counted once per
+  // heap. AccountedLength is the amount actually added to that heap's
+  // MemoryUsed (growth initiated by another engine is not charged here).
+  TJSSharedHeapAccount = class
+  public
+    Heap: TJSHeap;
+    AccountedLength: Int64;
+    WrapperCount: Integer;
+  end;
+
+  TJSSharedHeapAccountList = class(TList)
+  public
+    function Find(AHeap: TJSHeap): TJSSharedHeapAccount;
+    procedure AddAccount(AAccount: TJSSharedHeapAccount);
+    procedure RemoveAccount(AAccount: TJSSharedHeapAccount);
+  end;
+
   // Backing store SharedArrayBuffer: байты и waiters общие для нескольких
   // движков; refcount и lock защищают доступ между worker-потоками.
+  // Accounts хранит per-heap учёт под тем же Lock.
   // EN: SharedArrayBuffer backing store: bytes and waiters are shared by
   // multiple engines; refcount and lock protect cross-worker access.
+  // Accounts tracks per-heap accounting under the same Lock.
   TJSSharedBufferData = class
   private
     FRefCount: Integer;
@@ -62,12 +93,20 @@ type
     Growable: Boolean;
     Lock: TCriticalSection;
     Waiters: TJSAtomicsWaiterList;
+    Accounts: TJSSharedHeapAccountList;
     constructor Create(AByteLength: Int64; AMaxByteLength: Int64 = -1;
       AGrowable: Boolean = False);
     destructor Destroy; override;
     procedure Grow(ANewLength: Int64);
     procedure AddRef;
     procedure Release;
+    // Вызываются под Lock: добавляет wrapper в учёт heap-а (AIsNew=True для
+    // первого wrapper-а этого heap-а, без списания) либо снимает его.
+    // EN: Called under Lock: adds a wrapper to a heap's account (AIsNew=True
+    // for the heap's first wrapper, no charge yet) or releases one.
+    function AcquireHeapAccount(AHeap: TJSHeap;
+      out AIsNew: Boolean): TJSSharedHeapAccount;
+    procedure ReleaseHeapAccount(AAccount: TJSSharedHeapAccount);
     function AddWaiter(AWithEvent: Boolean = True): TJSAtomicsWaiter;
     procedure RemoveWaiter(AWaiter: TJSAtomicsWaiter);
     function NotifyWaiters(ACount: Integer): Integer;
@@ -83,6 +122,7 @@ type
     FCreatedResizable: Boolean;
     FDetached: Boolean;
     FShared: TJSSharedBufferData;
+    FSharedAccount: TJSSharedHeapAccount;
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject; AByteLength: Int64;
       AMaxByteLength: Int64 = -1; AResizable: Boolean = False);
@@ -95,6 +135,8 @@ type
     function GetByteLength: Int64;
     function GetMaxByteLength: Int64;
     function GetGrowable: Boolean;
+    procedure LockShared;
+    procedure UnlockShared;
     procedure GrowShared(ANewLength: Int64);
     property Bytes: PByte read GetBytes;
     property ByteLength: Int64 read GetByteLength;
@@ -174,8 +216,10 @@ type
     function RequireValidLength: Int64;
     function GetElement(AIndex: Int64): TJSValue;
     procedure SetElement(AIndex: Int64; const AValue: TJSValue);
+    function GetByteLengthValue: Int64;
     property Buffer: TJSArrayBuffer read FBuffer;
     property ByteOffset: Int64 read FByteOffset;
+    property ByteLength: Int64 read GetByteLengthValue;
     property LengthValue: Int64 read GetLengthValue;
     property AutoLength: Boolean read FAutoLength;
     property Kind: TJSTypedArrayKind read FKind;
@@ -882,6 +926,35 @@ begin
     Delete(I);
 end;
 
+function TJSSharedHeapAccountList.Find(AHeap: TJSHeap): TJSSharedHeapAccount;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := TJSSharedHeapAccount(Items[I]);
+    if Result.Heap = AHeap then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+procedure TJSSharedHeapAccountList.AddAccount(
+  AAccount: TJSSharedHeapAccount);
+begin
+  inherited Add(Pointer(AAccount));
+end;
+
+procedure TJSSharedHeapAccountList.RemoveAccount(
+  AAccount: TJSSharedHeapAccount);
+var
+  I: Integer;
+begin
+  I := IndexOf(Pointer(AAccount));
+  if I >= 0 then
+    Delete(I);
+end;
+
 constructor TJSSharedBufferData.Create(AByteLength: Int64;
   AMaxByteLength: Int64; AGrowable: Boolean);
 begin
@@ -897,6 +970,7 @@ begin
   FRefCount := 1;
   Lock := TCriticalSection.Create;
   Waiters := TJSAtomicsWaiterList.Create;
+  Accounts := TJSSharedHeapAccountList.Create;
   if AByteLength > 0 then
   begin
     try
@@ -960,6 +1034,19 @@ begin
     FreeMem(Bytes);
     Bytes := nil;
   end;
+  // Штатно список пуст: каждый wrapper снимает свой учёт в Destroy до
+  // Release store. Оставшиеся записи освобождаем без обращения к heap-у,
+  // чтобы не оставить утечку при аварийном пути.
+  // EN: Normally empty: every wrapper releases its account in Destroy before
+  // releasing the store. Free leftovers without touching the heap to avoid a
+  // leak on an abnormal path.
+  if Accounts <> nil then
+  begin
+    for I := 0 to Accounts.Count - 1 do
+      TJSSharedHeapAccount(Accounts.Items[I]).Free;
+    Accounts.Free;
+    Accounts := nil;
+  end;
   Waiters.Free;
   Lock.Free;
   inherited Destroy;
@@ -988,6 +1075,50 @@ begin
   end;
   if FreeIt then
     Free;
+end;
+
+// Вызывается под Lock. Первый wrapper данного heap-а получает запись с
+// AccountedLength=0 (вызывающая сторона выставляет и списывает байты после
+// успешного NoteMemory); повторные wrapper-ы только увеличивают счётчик.
+// EN: Called under Lock. The first wrapper for a heap gets an entry with
+// AccountedLength=0 (caller charges and sets bytes after NoteMemory succeeds);
+// additional wrappers only increment the count.
+function TJSSharedBufferData.AcquireHeapAccount(AHeap: TJSHeap;
+  out AIsNew: Boolean): TJSSharedHeapAccount;
+begin
+  Result := Accounts.Find(AHeap);
+  if Result <> nil then
+  begin
+    AIsNew := False;
+    Inc(Result.WrapperCount);
+  end
+  else
+  begin
+    AIsNew := True;
+    Result := TJSSharedHeapAccount.Create;
+    Result.Heap := AHeap;
+    Result.AccountedLength := 0;
+    Result.WrapperCount := 1;
+    Accounts.AddAccount(Result);
+  end;
+end;
+
+// Вызывается под Lock. При уходе последнего wrapper-а heap-а снимает ровно
+// учтённую сумму; при ошибке первичного NoteMemory AccountedLength=0, поэтому
+// списание безопасно и ничего не уводит MemoryUsed в минус.
+// EN: Called under Lock. When the heap's last wrapper leaves, subtracts the
+// exact accounted amount; if the initial NoteMemory failed AccountedLength=0,
+// so the subtraction is safe and never underflows MemoryUsed.
+procedure TJSSharedBufferData.ReleaseHeapAccount(
+  AAccount: TJSSharedHeapAccount);
+begin
+  Dec(AAccount.WrapperCount);
+  if AAccount.WrapperCount > 0 then
+    Exit;
+  if AAccount.AccountedLength <> 0 then
+    AAccount.Heap.NoteMemory(-AAccount.AccountedLength);
+  Accounts.RemoveAccount(AAccount);
+  AAccount.Free;
 end;
 
 function TJSSharedBufferData.AddWaiter(AWithEvent: Boolean): TJSAtomicsWaiter;
@@ -1037,6 +1168,10 @@ begin
   Result := FShared <> nil;
 end;
 
+// Raw pointer читается без удержания lock; для shared-буфера вызывающая
+// сторона обязана держать LockShared на время работы с указателем.
+// EN: The raw pointer is returned without keeping the lock; for a shared
+// buffer the caller must hold LockShared while using the pointer.
 function TJSArrayBuffer.GetBytes: PByte;
 begin
   if FShared <> nil then
@@ -1048,7 +1183,14 @@ end;
 function TJSArrayBuffer.GetByteLength: Int64;
 begin
   if FShared <> nil then
-    Result := FShared.ByteLength
+  begin
+    FShared.Lock.Enter;
+    try
+      Result := FShared.ByteLength;
+    finally
+      FShared.Lock.Leave;
+    end;
+  end
   else
     Result := FByteLength;
 end;
@@ -1056,7 +1198,14 @@ end;
 function TJSArrayBuffer.GetMaxByteLength: Int64;
 begin
   if FShared <> nil then
-    Result := FShared.MaxByteLength
+  begin
+    FShared.Lock.Enter;
+    try
+      Result := FShared.MaxByteLength;
+    finally
+      FShared.Lock.Leave;
+    end;
+  end
   else
     Result := FMaxByteLength;
 end;
@@ -1069,14 +1218,71 @@ begin
     Result := FCreatedResizable;
 end;
 
+// Сериализует доступ к байтам shared backing store с его grow/realloc.
+// Критическая секция рекурсивна, поэтому вложенные вызовы допустимы.
+// EN: Serializes access to shared backing-store bytes with grow/realloc.
+// The critical section is recursive, so nested calls are safe.
+procedure TJSArrayBuffer.LockShared;
+begin
+  if FShared <> nil then
+    FShared.Lock.Enter;
+end;
+
+procedure TJSArrayBuffer.UnlockShared;
+begin
+  if FShared <> nil then
+    FShared.Lock.Leave;
+end;
+
+// Рост shared-буфера учитывается в MemoryLimit того heap-а, который его
+// инициировал: списывается только фактическая дельта store (ANewLength -
+// текущая ByteLength), а не разница со снимком wrapper-а; лимит проверяется
+// до ReallocMem, при ошибке рост откатывается без изменения store и учёта.
+// Per-heap account один на store, поэтому несколько wrapper-ов в одном heap-е
+// не дают двойного счёта; AccountedLength растёт на фактическую дельту.
+// EN: Shared growth is charged to the initiating heap: only the actual store
+// delta (ANewLength - current ByteLength) is charged, not the wrapper snapshot;
+// the limit is checked before ReallocMem and a failed grow rolls back without
+// changing the store or accounting. The per-heap account is shared by all
+// wrappers in one heap, preventing double counting; AccountedLength grows by
+// the actual delta.
 procedure TJSArrayBuffer.GrowShared(ANewLength: Int64);
+var
+  Delta: Int64;
 begin
   if FShared = nil then
     raise EJSThrow.Create('TypeError: not a SharedArrayBuffer', nil, 0, 0);
   if not FShared.Growable then
     raise EJSThrow.Create('TypeError: SharedArrayBuffer is not growable',
       nil, 0, 0);
-  FShared.Grow(ANewLength);
+  FShared.Lock.Enter;
+  try
+    if ANewLength < FShared.ByteLength then
+      raise EJSThrow.Create('RangeError: SharedArrayBuffer cannot shrink',
+        nil, 0, 0);
+    if ANewLength > FShared.MaxByteLength then
+      raise EJSThrow.Create('RangeError: SharedArrayBuffer is too large',
+        nil, 0, 0);
+    if ANewLength = FShared.ByteLength then
+      Exit;
+    Delta := ANewLength - FShared.ByteLength;
+    if FSharedAccount = nil then
+      raise EJSThrow.Create('TypeError: not a SharedArrayBuffer', nil, 0, 0);
+    if Delta > 0 then
+      Heap.NoteMemory(Delta);
+    try
+      FShared.Grow(ANewLength);
+    except
+      if Delta > 0 then
+        Heap.NoteMemory(-Delta);
+      raise;
+    end;
+    if Delta > 0 then
+      Inc(FSharedAccount.AccountedLength, Delta);
+    FByteLength := FShared.ByteLength;
+  finally
+    FShared.Lock.Leave;
+  end;
 end;
 
 constructor TJSArrayBuffer.Create(AHeap: TJSHeap; APrototype: TJSObject;
@@ -1084,6 +1290,7 @@ constructor TJSArrayBuffer.Create(AHeap: TJSHeap; APrototype: TJSObject;
 begin
   inherited Create(AHeap, APrototype, 'ArrayBuffer');
   FShared := nil;
+  FSharedAccount := nil;
   FResizable := AResizable;
   FCreatedResizable := AResizable;
   FDetached := False;
@@ -1114,32 +1321,71 @@ end;
 
 constructor TJSArrayBuffer.CreateShared(AHeap: TJSHeap; APrototype: TJSObject;
   AData: TJSSharedBufferData);
+var
+  IsNewAccount: Boolean;
+  Account: TJSSharedHeapAccount;
+  SnapshotLength: Int64;
 begin
   inherited Create(AHeap, APrototype, 'ArrayBuffer');
   FShared := AData;
   FShared.AddRef;
-  FBytes := AData.Bytes;
-  FByteLength := AData.ByteLength;
-  FMaxByteLength := AData.MaxByteLength;
-  FResizable := AData.Growable;
-  FCreatedResizable := AData.Growable;
-  FDetached := False;
+  FSharedAccount := nil;
   try
-    AHeap.NoteMemory(FByteLength);
+    // Снимок состояния store и per-heap учёт под одним lock: другой worker
+    // мог одновременно растить store, а NoteMemory может бросить лимит.
+    // EN: Snapshot store state and per-heap accounting under one lock: another
+    // worker may grow the store concurrently and NoteMemory may raise a limit.
+    FShared.Lock.Enter;
+    try
+      Account := FShared.AcquireHeapAccount(AHeap, IsNewAccount);
+      FSharedAccount := Account;
+      if IsNewAccount then
+      begin
+        SnapshotLength := FShared.ByteLength;
+        try
+          AHeap.NoteMemory(SnapshotLength);
+        except
+          // AccountedLength=0: снятие не спишет незаряженные байты.
+          // EN: AccountedLength=0, so release subtracts nothing uncharged.
+          FShared.ReleaseHeapAccount(Account);
+          FSharedAccount := nil;
+          raise;
+        end;
+        Account.AccountedLength := SnapshotLength;
+      end;
+      FBytes := AData.Bytes;
+      FByteLength := AData.ByteLength;
+      FMaxByteLength := AData.MaxByteLength;
+      FResizable := AData.Growable;
+      FCreatedResizable := AData.Growable;
+    finally
+      FShared.Lock.Leave;
+    end;
   except
     FShared.Release;
     FShared := nil;
+    FSharedAccount := nil;
     FBytes := nil;
     FByteLength := 0;
     raise;
   end;
+  FDetached := False;
 end;
 
 destructor TJSArrayBuffer.Destroy;
 begin
   if FShared <> nil then
   begin
-    Heap.NoteMemory(-FByteLength);
+    FShared.Lock.Enter;
+    try
+      if FSharedAccount <> nil then
+      begin
+        FShared.ReleaseHeapAccount(FSharedAccount);
+        FSharedAccount := nil;
+      end;
+    finally
+      FShared.Lock.Leave;
+    end;
     FShared.Release;
     FShared := nil;
   end
@@ -1215,18 +1461,28 @@ begin
 end;
 
 function TJSDataView.GetByteLength: Int64;
+var
+  BufLen: Int64;
 begin
-  if (FBuffer = nil) or FBuffer.Detached then
+  if FBuffer = nil then
     Exit(0);
-  if FAutoLength then
-  begin
-    if FBuffer.ByteLength <= FByteOffset then
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached then
       Exit(0);
-    Exit(FBuffer.ByteLength - FByteOffset);
+    BufLen := FBuffer.ByteLength;
+    if FAutoLength then
+    begin
+      if BufLen <= FByteOffset then
+        Exit(0);
+      Exit(BufLen - FByteOffset);
+    end;
+    if FByteOffset + FByteLength > BufLen then
+      Exit(0);
+    Result := FByteLength;
+  finally
+    FBuffer.UnlockShared;
   end;
-  if FByteOffset + FByteLength > FBuffer.ByteLength then
-    Exit(0);
-  Result := FByteLength;
 end;
 
 // IsViewOutOfBounds: detached buffer или view за пределами текущего
@@ -1236,12 +1492,22 @@ end;
 // EN: byteLength (resizable shrink). An auto-length view with offset ==
 // EN: byteLength stays in-bounds (length 0).
 function TJSDataView.IsOutOfBounds: Boolean;
+var
+  BufLen: Int64;
 begin
-  if (FBuffer = nil) or FBuffer.Detached then
+  if FBuffer = nil then
     Exit(True);
-  if FAutoLength then
-    Exit(FByteOffset > FBuffer.ByteLength);
-  Result := FByteOffset + FByteLength > FBuffer.ByteLength;
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached then
+      Exit(True);
+    BufLen := FBuffer.ByteLength;
+    if FAutoLength then
+      Exit(FByteOffset > BufLen);
+    Result := FByteOffset + FByteLength > BufLen;
+  finally
+    FBuffer.UnlockShared;
+  end;
 end;
 
 procedure TJSDataView.TraceChildren(AHeap: TJSHeap);
@@ -1255,6 +1521,7 @@ constructor TJSTypedArray.Create(AHeap: TJSHeap; APrototype: TJSObject;
   AByteOffset, ALength: Int64; AAutoLength: Boolean);
 begin
   inherited Create(AHeap, APrototype, TypedArrayKindName(AKind));
+  FObjFlags := FObjFlags or jofIsIntegerIndexed;
   FBuffer := ABuffer;
   FKind := AKind;
   FByteOffset := AByteOffset;
@@ -1267,13 +1534,22 @@ end;
 // EN: IsIntegerIndexedOutOfBounds: detached buffer, a fixed view beyond the
 // EN: current buffer.byteLength, or an auto-length view with offset > byteLength.
 function TJSTypedArray.IsOutOfBounds: Boolean;
+var
+  BufLen: Int64;
 begin
-  if (FBuffer = nil) or FBuffer.Detached then
+  if FBuffer = nil then
     Exit(True);
-  if FAutoLength then
-    Exit(FByteOffset > FBuffer.ByteLength);
-  Result := FByteOffset + FLength * TypedArrayKindBytes(FKind) >
-    FBuffer.ByteLength;
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached then
+      Exit(True);
+    BufLen := FBuffer.ByteLength;
+    if FAutoLength then
+      Exit(FByteOffset > BufLen);
+    Result := FByteOffset + FLength * TypedArrayKindBytes(FKind) > BufLen;
+  finally
+    FBuffer.UnlockShared;
+  end;
 end;
 
 // ValidateTypedArray/out-of-bounds gate: TypeError до чтения аргументов.
@@ -1290,41 +1566,52 @@ var
   P: PByte;
   Q: QWord;
 begin
-  if (AIndex < 0) or (AIndex >= LengthValue) or (FBuffer = nil) or
-    (FBuffer.Bytes = nil) then
+  if (FBuffer = nil) or (AIndex < 0) then
     Exit(Heap.Undefined);
-  P := FBuffer.Bytes;
-  case FKind of
-    takInt8:
-      Result := Heap.NewNumber(ShortInt(ReadUIntAt(P, FByteOffset + AIndex, 1, True)));
-    takUint8, takUint8Clamped:
-      Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex, 1, True));
-    takInt16:
-      Result := Heap.NewNumber(SmallInt(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True)));
-    takUint16:
-      Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True));
-    takInt32:
-      Result := Heap.NewNumber(LongInt(ReadUIntAt(P, FByteOffset + AIndex * 4, 4, True)));
-    takUint32:
-      Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex * 4, 4, True));
-    takFloat16:
-      Result := Heap.NewNumber(HalfToDouble(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True)));
-    takFloat32:
-      Result := Heap.NewNumber(ReadFloatAt(P, FByteOffset + AIndex * 4, 4, True));
-    takFloat64:
-      Result := Heap.NewNumber(ReadFloatAt(P, FByteOffset + AIndex * 8, 8, True));
-    takBigInt64:
-      begin
-        Q := ReadUIntAt(P, FByteOffset + AIndex * 8, 8, True);
-        Result := Heap.NewBigInt(UnicodeString(IntToStr(Int64(Q))));
-      end;
-    takBigUint64:
-      begin
-        Q := ReadUIntAt(P, FByteOffset + AIndex * 8, 8, True);
-        Result := Heap.NewBigInt(UnicodeString(UIntToStr(Q)));
-      end;
-  else
-    Result := Heap.Undefined;
+  // Lock на время чтения длины, указателя и самих байтов: конкурентный
+  // SharedArrayBuffer.grow может перенести backing store через ReallocMem.
+  // EN: Hold the lock while reading length, pointer, and bytes: a concurrent
+  // SharedArrayBuffer.grow may move the backing store via ReallocMem.
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached or (AIndex >= LengthValue) or
+      (FBuffer.Bytes = nil) then
+      Exit(Heap.Undefined);
+    P := FBuffer.Bytes;
+    case FKind of
+      takInt8:
+        Result := Heap.NewNumber(ShortInt(ReadUIntAt(P, FByteOffset + AIndex, 1, True)));
+      takUint8, takUint8Clamped:
+        Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex, 1, True));
+      takInt16:
+        Result := Heap.NewNumber(SmallInt(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True)));
+      takUint16:
+        Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True));
+      takInt32:
+        Result := Heap.NewNumber(LongInt(ReadUIntAt(P, FByteOffset + AIndex * 4, 4, True)));
+      takUint32:
+        Result := Heap.NewNumber(ReadUIntAt(P, FByteOffset + AIndex * 4, 4, True));
+      takFloat16:
+        Result := Heap.NewNumber(HalfToDouble(ReadUIntAt(P, FByteOffset + AIndex * 2, 2, True)));
+      takFloat32:
+        Result := Heap.NewNumber(ReadFloatAt(P, FByteOffset + AIndex * 4, 4, True));
+      takFloat64:
+        Result := Heap.NewNumber(ReadFloatAt(P, FByteOffset + AIndex * 8, 8, True));
+      takBigInt64:
+        begin
+          Q := ReadUIntAt(P, FByteOffset + AIndex * 8, 8, True);
+          Result := Heap.NewBigInt(UnicodeString(IntToStr(Int64(Q))));
+        end;
+      takBigUint64:
+        begin
+          Q := ReadUIntAt(P, FByteOffset + AIndex * 8, 8, True);
+          Result := Heap.NewBigInt(UnicodeString(UIntToStr(Q)));
+        end;
+    else
+      Result := Heap.Undefined;
+    end;
+  finally
+    FBuffer.UnlockShared;
   end;
 end;
 
@@ -1404,28 +1691,33 @@ begin
   // конверсии и не трогаем освобождённый указатель.
   // EN: ToNumber/ToBigInt may detach the buffer: re-read state after coercion
   // EN: and never touch the freed pointer.
-  if (FBuffer = nil) or FBuffer.Detached then
+  if FBuffer = nil then
     Exit;
-  if (AIndex < 0) or (AIndex >= LengthValue) then
-    Exit;
-  P := FBuffer.Bytes;
-  if P = nil then
-    Exit;
-  case FKind of
-    takInt8, takUint8, takUint8Clamped:
-      WriteUIntAt(P, FByteOffset + AIndex, 1, Q, True);
-    takInt16, takUint16:
-      WriteUIntAt(P, FByteOffset + AIndex * 2, 2, Q, True);
-    takInt32, takUint32:
-      WriteUIntAt(P, FByteOffset + AIndex * 4, 4, Q, True);
-    takFloat16:
-      WriteUIntAt(P, FByteOffset + AIndex * 2, 2, DoubleToHalfBits(N), True);
-    takFloat32:
-      WriteFloatAt(P, FByteOffset + AIndex * 4, 4, N, True);
-    takFloat64:
-      WriteFloatAt(P, FByteOffset + AIndex * 8, 8, N, True);
-    takBigInt64, takBigUint64:
-      WriteUIntAt(P, FByteOffset + AIndex * 8, 8, Q, True);
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached or (AIndex < 0) or (AIndex >= LengthValue) then
+      Exit;
+    P := FBuffer.Bytes;
+    if P = nil then
+      Exit;
+    case FKind of
+      takInt8, takUint8, takUint8Clamped:
+        WriteUIntAt(P, FByteOffset + AIndex, 1, Q, True);
+      takInt16, takUint16:
+        WriteUIntAt(P, FByteOffset + AIndex * 2, 2, Q, True);
+      takInt32, takUint32:
+        WriteUIntAt(P, FByteOffset + AIndex * 4, 4, Q, True);
+      takFloat16:
+        WriteUIntAt(P, FByteOffset + AIndex * 2, 2, DoubleToHalfBits(N), True);
+      takFloat32:
+        WriteFloatAt(P, FByteOffset + AIndex * 4, 4, N, True);
+      takFloat64:
+        WriteFloatAt(P, FByteOffset + AIndex * 8, 8, N, True);
+      takBigInt64, takBigUint64:
+        WriteUIntAt(P, FByteOffset + AIndex * 8, 8, Q, True);
+    end;
+  finally
+    FBuffer.UnlockShared;
   end;
   // Materialized descriptor must not go stale after an indexed write.
   // EN: Materialized descriptor must not go stale after an indexed write.
@@ -1690,20 +1982,33 @@ end;
 
 function TJSTypedArray.GetLengthValue: Int64;
 var
-  Bytes: Int64;
+  Bytes, BufLen: Int64;
 begin
-  if (FBuffer = nil) or FBuffer.Detached then
+  if FBuffer = nil then
     Exit(0);
-  if FAutoLength then
-  begin
-    if FBuffer.ByteLength <= FByteOffset then
+  FBuffer.LockShared;
+  try
+    if FBuffer.Detached then
       Exit(0);
-    Exit((FBuffer.ByteLength - FByteOffset) div TypedArrayKindBytes(FKind));
+    BufLen := FBuffer.ByteLength;
+    if FAutoLength then
+    begin
+      if BufLen <= FByteOffset then
+        Exit(0);
+      Exit((BufLen - FByteOffset) div TypedArrayKindBytes(FKind));
+    end;
+    Bytes := FLength * TypedArrayKindBytes(FKind);
+    if FByteOffset + Bytes > BufLen then
+      Exit(0);
+    Result := FLength;
+  finally
+    FBuffer.UnlockShared;
   end;
-  Bytes := FLength * TypedArrayKindBytes(FKind);
-  if FByteOffset + Bytes > FBuffer.ByteLength then
-    Exit(0);
-  Result := FLength;
+end;
+
+function TJSTypedArray.GetByteLengthValue: Int64;
+begin
+  Result := LengthValue * TypedArrayKindBytes(FKind);
 end;
 
 procedure TJSTypedArray.TraceChildren(AHeap: TJSHeap);
@@ -2375,72 +2680,79 @@ begin
   else
     Little := (AArgs <> nil) and (AArgs.Count > 1) and
       AArgs.ValueAt(1).ToBoolean;
-  if D.IsOutOfBounds then
+  if D.Buffer = nil then
     raise EJSThrow.Create('TypeError: DataView buffer is detached', nil, 0, 0);
-  if (Offset < 0) or (Offset > D.GetByteLength - Size) then
-    raise EJSThrow.Create('RangeError: DataView offset is out of bounds', nil, 0,
-      0);
-  P := D.Buffer.Bytes;
-  case Op of
-    dvoGetInt8:
-      Result := FHeap.NewNumber(ShortInt(ReadUIntAt(P, D.ByteOffset + Offset, 1, Little)));
-    dvoGetUint8:
-      Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 1, Little));
-    dvoGetInt16:
-      Result := FHeap.NewNumber(SmallInt(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little)));
-    dvoGetUint16:
-      Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little));
-    dvoGetInt32:
-      Result := FHeap.NewNumber(LongInt(ReadUIntAt(P, D.ByteOffset + Offset, 4, Little)));
-    dvoGetUint32:
-      Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 4, Little));
-    dvoGetFloat16:
-      Result := FHeap.NewNumber(HalfToDouble(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little)));
-    dvoGetFloat32:
-      Result := FHeap.NewNumber(ReadFloatAt(P, D.ByteOffset + Offset, 4, Little));
-    dvoGetFloat64:
-      Result := FHeap.NewNumber(ReadFloatAt(P, D.ByteOffset + Offset, 8, Little));
-    dvoGetBigInt64:
-      begin
-        Q := ReadUIntAt(P, D.ByteOffset + Offset, 8, Little);
-        Result := FHeap.NewBigInt(UnicodeString(IntToStr(Int64(Q))));
-      end;
-    dvoGetBigUint64:
-      begin
-        Q := ReadUIntAt(P, D.ByteOffset + Offset, 8, Little);
-        Result := FHeap.NewBigInt(UnicodeString(UIntToStr(Q)));
-      end;
-    dvoSetInt8, dvoSetUint8, dvoSetInt16, dvoSetUint16, dvoSetInt32,
-    dvoSetUint32:
-      begin
-        Q := ToIntegerModulo(N, Size * 8);
-        WriteUIntAt(P, D.ByteOffset + Offset, Size, Q, Little);
-        Result := FHeap.Undefined;
-      end;
-    dvoSetFloat16:
-      begin
-        WriteUIntAt(P, D.ByteOffset + Offset, 2, DoubleToHalfBits(N), Little);
-        Result := FHeap.Undefined;
-      end;
-    dvoSetFloat32, dvoSetFloat64:
-      begin
-        WriteFloatAt(P, D.ByteOffset + Offset, Size, N, Little);
-        Result := FHeap.Undefined;
-      end;
-    dvoSetBigInt64, dvoSetBigUint64:
-      begin
-        S := JSBigIntAsUintN(64, S);
-        Q := 0;
-        while S <> '' do
+  D.Buffer.LockShared;
+  try
+    if D.IsOutOfBounds then
+      raise EJSThrow.Create('TypeError: DataView buffer is detached', nil, 0, 0);
+    if (Offset < 0) or (Offset > D.GetByteLength - Size) then
+      raise EJSThrow.Create('RangeError: DataView offset is out of bounds', nil,
+        0, 0);
+    P := D.Buffer.Bytes;
+    case Op of
+      dvoGetInt8:
+        Result := FHeap.NewNumber(ShortInt(ReadUIntAt(P, D.ByteOffset + Offset, 1, Little)));
+      dvoGetUint8:
+        Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 1, Little));
+      dvoGetInt16:
+        Result := FHeap.NewNumber(SmallInt(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little)));
+      dvoGetUint16:
+        Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little));
+      dvoGetInt32:
+        Result := FHeap.NewNumber(LongInt(ReadUIntAt(P, D.ByteOffset + Offset, 4, Little)));
+      dvoGetUint32:
+        Result := FHeap.NewNumber(ReadUIntAt(P, D.ByteOffset + Offset, 4, Little));
+      dvoGetFloat16:
+        Result := FHeap.NewNumber(HalfToDouble(ReadUIntAt(P, D.ByteOffset + Offset, 2, Little)));
+      dvoGetFloat32:
+        Result := FHeap.NewNumber(ReadFloatAt(P, D.ByteOffset + Offset, 4, Little));
+      dvoGetFloat64:
+        Result := FHeap.NewNumber(ReadFloatAt(P, D.ByteOffset + Offset, 8, Little));
+      dvoGetBigInt64:
         begin
-          Q := Q * 10 + QWord(Ord(S[1]) - Ord('0'));
-          Delete(S, 1, 1);
+          Q := ReadUIntAt(P, D.ByteOffset + Offset, 8, Little);
+          Result := FHeap.NewBigInt(UnicodeString(IntToStr(Int64(Q))));
         end;
-        WriteUIntAt(P, D.ByteOffset + Offset, 8, Q, Little);
-        Result := FHeap.Undefined;
-      end;
-  else
-    Result := FHeap.Undefined;
+      dvoGetBigUint64:
+        begin
+          Q := ReadUIntAt(P, D.ByteOffset + Offset, 8, Little);
+          Result := FHeap.NewBigInt(UnicodeString(UIntToStr(Q)));
+        end;
+      dvoSetInt8, dvoSetUint8, dvoSetInt16, dvoSetUint16, dvoSetInt32,
+      dvoSetUint32:
+        begin
+          Q := ToIntegerModulo(N, Size * 8);
+          WriteUIntAt(P, D.ByteOffset + Offset, Size, Q, Little);
+          Result := FHeap.Undefined;
+        end;
+      dvoSetFloat16:
+        begin
+          WriteUIntAt(P, D.ByteOffset + Offset, 2, DoubleToHalfBits(N), Little);
+          Result := FHeap.Undefined;
+        end;
+      dvoSetFloat32, dvoSetFloat64:
+        begin
+          WriteFloatAt(P, D.ByteOffset + Offset, Size, N, Little);
+          Result := FHeap.Undefined;
+        end;
+      dvoSetBigInt64, dvoSetBigUint64:
+        begin
+          S := JSBigIntAsUintN(64, S);
+          Q := 0;
+          while S <> '' do
+          begin
+            Q := Q * 10 + QWord(Ord(S[1]) - Ord('0'));
+            Delete(S, 1, 1);
+          end;
+          WriteUIntAt(P, D.ByteOffset + Offset, 8, Q, Little);
+          Result := FHeap.Undefined;
+        end;
+    else
+      Result := FHeap.Undefined;
+    end;
+  finally
+    D.Buffer.UnlockShared;
   end;
 end;
 
@@ -3569,6 +3881,44 @@ begin
   end;
 end;
 
+// Парная блокировка backing store-ов в детерминированном порядке.
+// EN: Pairwise backing-store locking in deterministic address order.
+procedure LockSharedPair(A, B: TJSArrayBuffer);
+var
+  SA, SB: TJSSharedBufferData;
+begin
+  SA := A.SharedData;
+  SB := B.SharedData;
+  if (SA <> nil) and (SB <> nil) and (PtrUInt(SA) > PtrUInt(SB)) then
+  begin
+    B.LockShared;
+    A.LockShared;
+  end
+  else
+  begin
+    A.LockShared;
+    B.LockShared;
+  end;
+end;
+
+procedure UnlockSharedPair(A, B: TJSArrayBuffer);
+var
+  SA, SB: TJSSharedBufferData;
+begin
+  SA := A.SharedData;
+  SB := B.SharedData;
+  if (SA <> nil) and (SB <> nil) and (PtrUInt(SA) > PtrUInt(SB)) then
+  begin
+    A.UnlockShared;
+    B.UnlockShared;
+  end
+  else
+  begin
+    B.UnlockShared;
+    A.UnlockShared;
+  end;
+end;
+
 function TJSTypedArrays.SharedArrayBufferGetter(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
@@ -3628,7 +3978,19 @@ begin
   Len := EndPos - StartPos;
   Result := SharedArrayBufferSpecies(B, Len);
   if Len > 0 then
-    Move(B.Bytes[StartPos], TJSArrayBuffer(Result).Bytes[0], Len);
+  begin
+    // Копируем под lock обоих store-ов (порядок по адресу исключает
+    // взаимную блокировку при slice между двумя shared-буферами).
+    // EN: Copy under both store locks (address order prevents deadlock when
+    // slicing between two shared buffers).
+    LockSharedPair(B, TJSArrayBuffer(Result));
+    try
+      if (B.Bytes <> nil) and (TJSArrayBuffer(Result).Bytes <> nil) then
+        Move(B.Bytes[StartPos], TJSArrayBuffer(Result).Bytes[0], Len);
+    finally
+      UnlockSharedPair(B, TJSArrayBuffer(Result));
+    end;
+  end;
 end;
 
 procedure TJSTypedArrays.SetupSharedArrayBuffer;
@@ -4032,16 +4394,26 @@ begin
     begin
       if T.Buffer.Detached then
         raise EJSThrow.Create('TypeError: typed array is detached', nil, 0, 0);
-      Exit(FHeap.NewString(HexEncode(T.Buffer.Bytes, T.ByteOffset,
-        T.LengthValue)));
+      T.Buffer.LockShared;
+      try
+        Exit(FHeap.NewString(HexEncode(T.Buffer.Bytes, T.ByteOffset,
+          T.LengthValue)));
+      finally
+        T.Buffer.UnlockShared;
+      end;
     end;
     // Порядок важен: getters опций выполняются до проверки detached.
     // EN: Order matters: option getters run before the detached check.
     GetBase64EncodeOptions(ArgAt(AArgs, 0, FHeap.Undefined), Url, Omit);
     if T.Buffer.Detached then
       raise EJSThrow.Create('TypeError: typed array is detached', nil, 0, 0);
-    Exit(FHeap.NewString(EncodeBase64(T.Buffer.Bytes, T.ByteOffset,
-      T.LengthValue, Url, Omit)));
+    T.Buffer.LockShared;
+    try
+      Exit(FHeap.NewString(EncodeBase64(T.Buffer.Bytes, T.ByteOffset,
+        T.LengthValue, Url, Omit)));
+    finally
+      T.Buffer.UnlockShared;
+    end;
   end;
   if (AArgs = nil) or (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsString) then
     raise EJSThrow.Create('TypeError: argument must be a string', nil, 0, 0);
@@ -4053,19 +4425,24 @@ begin
   // EN: Option getters may detach the buffer — check after them.
   if T.Buffer.Detached then
     raise EJSThrow.Create('TypeError: typed array is detached', nil, 0, 0);
-  MaxLen := T.LengthValue;
-  Dest := nil;
-  if (MaxLen > 0) and (T.Buffer.Bytes <> nil) then
-    Dest := T.Buffer.Bytes + T.ByteOffset;
-  if Op = u8SetFromBase64 then
-  begin
-    if not FromBase64Impl(S, Url, Mode, MaxLen, Dest, ReadCount, Written) then
-      raise EJSThrow.Create('SyntaxError: invalid base64 string', nil, 0, 0);
-  end
-  else
-  begin
-    if not FromHexImpl(S, MaxLen, Dest, ReadCount, Written) then
-      raise EJSThrow.Create('SyntaxError: invalid hex string', nil, 0, 0);
+  T.Buffer.LockShared;
+  try
+    MaxLen := T.LengthValue;
+    Dest := nil;
+    if (MaxLen > 0) and (T.Buffer.Bytes <> nil) then
+      Dest := T.Buffer.Bytes + T.ByteOffset;
+    if Op = u8SetFromBase64 then
+    begin
+      if not FromBase64Impl(S, Url, Mode, MaxLen, Dest, ReadCount, Written) then
+        raise EJSThrow.Create('SyntaxError: invalid base64 string', nil, 0, 0);
+    end
+    else
+    begin
+      if not FromHexImpl(S, MaxLen, Dest, ReadCount, Written) then
+        raise EJSThrow.Create('SyntaxError: invalid hex string', nil, 0, 0);
+    end;
+  finally
+    T.Buffer.UnlockShared;
   end;
   ResultObj := FHeap.NewObject(FHeap.ObjectPrototype);
   ResultObj.DefineDataProperty('read', FHeap.NewNumber(ReadCount), True, True,

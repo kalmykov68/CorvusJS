@@ -118,6 +118,34 @@ python3 bench/op_profile_report.py tmp/profile/opprof_loop.txt --top 30
 Артефакты: `tmp/profile/opprof_<cat>.txt`, анализатор
 `bench/op_profile_report.py`.
 
+### Профиль S/M batch (2026-12-23)
+
+`JScript-opprof` на `bench/bench_sm.js` (95 355 598 инструкций):
+`load_slot` 13.47%, `lt` 7.80%, `get_prop` 7.40%, `bit_or_const` 6.97%,
+`jump` 6.74%, `add` 6.58%, `pop` 5.68%, `post_inc_slot` 5.67%.
+Топ fallthrough-пар: `load_slot2 + lt` 7.01%, `pop + jump` 7.00%,
+`post_inc_slot + pop` 7.00%, `load_slot + load_const` 6.28%,
+`get_prop + add` 6.26%. Вывод: основной оставшийся hot path — слоты,
+сравнение/переходы и property lookup; inherited IC/shape epoch и
+compare+jump fusion уже сняли часть пар, но GC/allocator, shape transitions
+и оставшиеся строковые/dynamic-path остаются следующими целями.
+
+### Профиль OrderBook ES5 (2026-12-23, после P1–P4)
+
+`JScript-opprof` на `bench/orderbook_bench_es5.js` (47 492 184 инструкций;
+было 52 955 762 до оптимизаций): `load_slot` 16.06%, `get_this_prop` 8.18%,
+`load_const` 6.58%, `lt` 5.37%, `jump` 5.09%, `get_prop` 5.05%,
+`pop` 4.49%, `get_prop_dyn` 4.07%, `store_slot_pop` 3.71%,
+`reset_completion` 3.58%, `post_inc_slot` 3.47%, `get_slot_prop` 2.17%.
+Топ fallthrough-пар: `get_this_prop + load_slot` 4.75%,
+`load_slot + get_prop_dyn` 4.72%, `pop + jump` 3.94%,
+`post_inc_slot + pop` 3.94%, `load_slot + get_this_prop` 3.26%,
+`get_prop + lt` 3.26%, `get_this_prop + get_prop` 3.26%,
+`get_prop_dyn + load_slot` 3.22%. Вывод: superinstructions убрали
+`load_this + get_prop` из топа, сократили общее число инструкций примерно
+на 10%; оставшиеся цели — слоты, dynamic property lookup, сравнения/переходы
+и GC/allocator.
+
 ## Baseline benchmark
 
 `perf stat` на полном `bench/bench.js`, один запуск:
@@ -739,21 +767,25 @@ cache-misses 127.1M→27.69M (44.52%→11.50%). Это осознанный trad
   (Waves 0/1, ASY-1…ASY-4, MOD-1/MOD-2/MOD-3 закрыты; ближайший малый этап —
   BIN-1 (typed arrays), затем крупные `Proxy`/typed arrays/BigInt/
   `Intl`; блокеры — `ARCHITECTURE.md` §24.10).
-- 2026-12-20: BIN-4 (BigInt), BIN-1 (ArrayBuffer/DataView/typed arrays) и
+- 2026-12-20 (историческая запись; R-1 тогда был отложен): BIN-4 (BigInt), BIN-1 (ArrayBuffer/DataView/typed arrays) и
   BIN-6/BIN-5/BIN-2 (base64/hex, Float16, resizable buffers), ядро Proxy и
   HOST-4 (`WeakRef`/`FinalizationRegistry`), F12 (host worker runtime) и
   BIN-3 (fixed-length SAB/Atomics) и HOST-1/HOST-3 (Intl/normalize)
   реализованы; этап B закрыт, следующий трек — R-1/оптимизации; общий порядок — §24.10.
-  Известный robustness-долг RegExp: continuation-матчер рекурсивен и на
+  Известный на тот момент robustness-долг RegExp: continuation-матчер рекурсивен и на
   subject в миллионы code units (`+`/`*`) может переполнять стек; тяжёлые
   generated property-тесты Test262 (`Any`/`Assigned`/`Script_*`) поэтому не
   входят в курируемый прогон. Переработка R-1 отложена; она требует анализа
   вариантов (explicit-stack, сегментация/лимит рекурсии, bytecode-VM и др.)
   и выбора быстродействующей правки без ошибок/регрессий, и per-engine
   лимиты (`ARCHITECTURE.md` §24.5). Текущие benchmark-числа не менялись.
+  **Актуально:** R-1a/R-1b закрыты по ALG-3 (2026-12-22, `ARCHITECTURE.md`
+  §24.10.1b); эта запись сохранена как история.
 
-- 2026-12-21: W3-0 закрыт, функциональные прогоны: ES5.1 8087/8087
+- 2026-12-21 (историческая запись): W3-0 закрыт, функциональные прогоны: ES5.1 8087/8087
   (15269/15269), supported-subset 6604/6604 (13031/13031), локальные тесты
   зелёные. R-1: простые кванторы обрабатываются итеративно, сложные
-  grouped-паттерны защищены per-match RangeError; полная explicit-stack
-  переработка остаётся отдельным spike. Benchmark-числа не пересчитывались.
+  grouped-паттерны защищены per-match RangeError; на тот момент полная
+  explicit-stack переработка оставалась отдельным spike. Benchmark-числа не
+  пересчитывались. **Актуально:** R-1a/R-1b закрыты 2026-12-22 по ALG-3
+  (`ARCHITECTURE.md` §24.10.1b).

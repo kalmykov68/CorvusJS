@@ -18,7 +18,13 @@ unit jsengine;
   RegisterFunction/GetGlobal/SetGlobal и JSON helpers (ParseJSON/
   StringifyJSON/StringifyJSONValue) дают хост-доступ. Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
-  свойства GC* отдают статистику. Отладчик M14/M57 владеет TJSDebugger:
+  свойства GC* отдают статистику, HeapSnapshotJSON — агрегатный JSON-снимок
+  без внутренних указателей. W6 tooling: per-engine глобальный `console`,
+  маршрутизируемый через print (jstooling.pas), per-engine реестр Source Map
+  v3 (jssourcemap.pas; обычные/indexed `sections`, names, sourcesContent,
+  mapped-координаты кадров/ошибок, MapStackString для готовой строки стека) и
+  per-engine runtime-профилировщик (счётчики опкодов и sampling callback).
+  Отладчик M14/M57 владеет TJSDebugger:
   breakpoint-ы, шаги, кадры/переменные, call/return/throw/uncaught события,
   private-aware debug eval и синхронный OnDebugPause; Evaluate/ProcessDeferred/
   CollectGarbage запрещены во время паузы. Опциональное файловое расширение M16
@@ -34,7 +40,12 @@ unit jsengine;
   stable import.meta; JSON modules use the engine JSON parser;
   RegisterFunction/GetGlobal/SetGlobal
   provide host access. Protect/Unprotect retain host values, CollectGarbage
-  triggers manual collection, GC* properties expose stats. Debugger M14/M57 owns
+  triggers manual collection, GC* properties expose stats and HeapSnapshotJSON
+  returns aggregate JSON without internal pointers. W6 tooling adds a per-engine
+  `console` routed through print, a per-engine Source Map v3 registry (regular
+  and indexed `sections`, names, sourcesContent, mapped frame/error coordinates
+  and MapStackString for supplied stack text), and a per-engine runtime
+  profiler (opcode counters and sampling callback). Debugger M14/M57 owns
   TJSDebugger: breakpoints, stepping, frames/variables, call/return/throw/
   uncaught events, private-aware debug eval and synchronous OnDebugPause;
   Evaluate/ProcessDeferred/CollectGarbage are forbidden while paused. Optional
@@ -54,7 +65,7 @@ uses
   SysUtils, Classes, SyncObjs, Math, jscore, jslexer, jsast, jsparser, jscompiler, jsopcode,
   jsvm, jsbuiltins, jsstdlib, jscollections, jspromise, jsjson, jsdate,
   jsregex, jshost, jsdefer, jsdebug, jsfs, jsmodules, jstypedarray,
-  jsatomics, jsintl, jsproxy;
+  jsatomics, jsintl, jsproxy, jstooling, jssourcemap;
 
 type
   TJSEventHandler = class
@@ -84,6 +95,12 @@ type
   TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
   TJSDebugEvent = procedure(AEngine: TJSEngine;
     AReason: TJSDebugPauseReason) of object;
+  // Sampling-callback runtime-профилировщика; AOpcode — индекс TJSOPCode.
+  // EN: Runtime profiler sampling callback; AOpcode is a TJSOPCode index.
+  TJSProfileEvent = procedure(AEngine: TJSEngine;
+    const ASourceName: UnicodeString; ALine, AColumn: Integer;
+    const AFunctionName: UnicodeString; AOpcode: Integer;
+    ADepth: Integer) of object;
   EJSBudgetExceeded = jsvm.EJSBudgetExceeded;
   EJSValueLifetimeError = jscore.EJSValueLifetimeError;
   EJSMemoryLimitExceeded = jscore.EJSMemoryLimitExceeded;
@@ -125,6 +142,8 @@ type
     FTypedArrays: TJSTypedArrays;
     FAtomics: TJSAtomicsSupport;
     FIntl: TJSIntlSupport;
+    FConsole: TJSConsoleSupport;
+    FSourceMaps: TJSSourceMapRegistry;
     FProxy: TJSProxySupport;
     FPromise: TJSPromiseSupport;
     FJson: TJSJson;
@@ -143,6 +162,12 @@ type
     FEventCallbacks: TJSValueList;
     FEventArgs: TJSValueList;
     FLastError: UnicodeString;
+    FLastErrorSource: UnicodeString;
+    FLastErrorLine: Integer;
+    FLastErrorColumn: Integer;
+    FLastErrorMappedSource: UnicodeString;
+    FLastErrorMappedLine: Integer;
+    FLastErrorMappedColumn: Integer;
     FDebugger: TJSDebugger;
     FOnDebugPause: TJSDebugEvent;
     FFileSystem: TJSFileSystem;
@@ -153,8 +178,23 @@ type
     FOnModuleImportMeta: TJSModuleImportMetaEvent;
     FOnUnhandledRejection: TJSUnhandledRejectionEvent;
     FUnhandledRejectionCount: Int64;
+    FOnProfileSample: TJSProfileEvent;
+    procedure VMProfileSample(const ASourceName: UnicodeString;
+      ALine, AColumn: Integer; const AFunctionName: UnicodeString;
+      AOpcode: TJSOPCode; ADepth: Integer);
+    function GetProfilerEnabled: Boolean;
+    procedure SetProfilerEnabled(AValue: Boolean);
+    function GetProfilerSampleInterval: Integer;
+    procedure SetProfilerSampleInterval(AValue: Integer);
+    function GetProfilerSamples: Int64;
+    procedure SetOnProfileSample(AValue: TJSProfileEvent);
     procedure PromiseUnhandled(const AReason: TJSValue);
     procedure SetLastError(const AMessage: UnicodeString);
+    procedure SetLastErrorAt(const AMessage: UnicodeString;
+      const ASourceName: UnicodeString; ALine, AColumn: Integer);
+    function GetDebugMappedCurrentSource: UnicodeString;
+    function GetDebugMappedCurrentLine: Integer;
+    function GetDebugMappedCurrentColumn: Integer;
     procedure DebugPauseNotify(AReason: TJSDebugPauseReason);
     function GetAtomicsWaitAllowed: Boolean;
     procedure SetAtomicsWaitAllowed(AValue: Boolean);
@@ -245,6 +285,60 @@ type
       const AParams: TJSIntlLocaleParams);
     function GetIntlDefaultLocale: UnicodeString;
     procedure SetIntlDefaultLocale(const AValue: UnicodeString);
+
+    // Host-facing heap snapshot/statistics (W6): JSON-строка с агрегатными
+    // счётчиками без внутренних указателей. Не запускает GC.
+    // EN: Host-facing heap snapshot/statistics (W6): JSON aggregate counters,
+    // no internal pointers; does not trigger GC.
+    function HeapSnapshotJSON: UnicodeString;
+
+    // Source Map v3 (W6 tooling): generated line/column — 1-based, как в
+    // отладчике; original source/line/column — 1-based. При отсутствии карты
+    // MapSourceLocation/Ex возвращают False, DebugMapped*/LastErrorMapped*
+    // сохраняют исходные координаты. Поддерживаются обычные и indexed
+    // (`sections`) карты, names и sourcesContent (MapSourceLocationEx).
+    // MapStackString отображает ссылки `generated:line:col` в произвольной
+    // строке стека (движок сам Error.stack не создаёт).
+    // EN: Source Map v3 (W6 tooling): 1-based generated and original
+    // coordinates; mapped getters fall back to raw coordinates when no map.
+    // Supports regular and indexed (`sections`) maps, names and sourcesContent
+    // (MapSourceLocationEx). MapStackString rewrites `generated:line:col`
+    // references in a supplied stack text (the engine does not synthesize
+    // Error.stack itself).
+    procedure RegisterSourceMap(const AGeneratedSource,
+      ASourceMapJSON: UnicodeString);
+    procedure ClearSourceMaps;
+    function MapSourceLocation(const AGeneratedSource: UnicodeString;
+      AGeneratedLine, AGeneratedColumn: Integer;
+      out AOriginalSource: UnicodeString;
+      out AOriginalLine, AOriginalColumn: Integer): Boolean;
+    function MapSourceLocationEx(const AGeneratedSource: UnicodeString;
+      AGeneratedLine, AGeneratedColumn: Integer;
+      out AOriginalSource: UnicodeString;
+      out AOriginalLine, AOriginalColumn: Integer;
+      out AOriginalName, AOriginalContent: UnicodeString): Boolean;
+    function MapStackString(const AStack: UnicodeString): UnicodeString;
+
+    // Runtime-профилировщик (W6 tooling): per-engine счётчики опкодов и
+    // low-overhead sampling callback (интервал в инструкциях; 0 — только
+    // счётчики). Не заменяет compile-time -dJS_OP_PROFILE (jsvm), но всегда
+    // доступен host-у и не использует глобального состояния.
+    // EN: Per-engine runtime opcode counters and low-overhead sampling
+    // callback; compile-time -dJS_OP_PROFILE remains supported separately.
+    procedure StartProfiler;
+    procedure StopProfiler;
+    procedure ResetProfiler;
+    function ProfilerInstructionCount: Int64;
+    function ProfilerOpcodeCount(AOpcode: Integer): Int64;
+    function ProfilerOpcodeName(AOpcode: Integer): UnicodeString;
+    function ProfilerSnapshotJSON: UnicodeString;
+    property ProfilerEnabled: Boolean read GetProfilerEnabled
+      write SetProfilerEnabled;
+    property ProfilerSampleInterval: Integer read GetProfilerSampleInterval
+      write SetProfilerSampleInterval;
+    property ProfilerSamples: Int64 read GetProfilerSamples;
+    property OnProfileSample: TJSProfileEvent read FOnProfileSample
+      write SetOnProfileSample;
     function StringifyJSON(const AValue: TJSValue;
       ASpaces: Integer = 0): UnicodeString;
     function StringifyJSONValue(const AValue: TJSValue;
@@ -295,6 +389,10 @@ type
     property DebugPauseReason: TJSDebugPauseReason read GetDebugPauseReason;
     property DebugCurrentException: TJSValue read GetDebugCurrentException;
     property DebugReturnValue: TJSValue read GetDebugReturnValue;
+    property DebugMappedCurrentSource: UnicodeString
+      read GetDebugMappedCurrentSource;
+    property DebugMappedCurrentLine: Integer read GetDebugMappedCurrentLine;
+    property DebugMappedCurrentColumn: Integer read GetDebugMappedCurrentColumn;
     property OnDebugPause: TJSDebugEvent read FOnDebugPause write FOnDebugPause;
 
     function SetBreakpoint(const ASourceName: UnicodeString; ALine: Integer;
@@ -323,6 +421,9 @@ type
     function DebugFrameSource(AIndex: Integer): UnicodeString;
     function DebugFrameLine(AIndex: Integer): Integer;
     function DebugFrameColumn(AIndex: Integer): Integer;
+    function DebugMappedFrameSource(AIndex: Integer): UnicodeString;
+    function DebugMappedFrameLine(AIndex: Integer): Integer;
+    function DebugMappedFrameColumn(AIndex: Integer): Integer;
     function DebugFrameThis(AIndex: Integer): TJSValue;
     function DebugLocalCount(AIndex: Integer): Integer;
     function DebugLocalName(AIndex, AItem: Integer): UnicodeString;
@@ -405,6 +506,12 @@ type
     property AtomicsWaitAllowed: Boolean read GetAtomicsWaitAllowed
       write SetAtomicsWaitAllowed;
     property LastError: UnicodeString read FLastError;
+    property LastErrorSource: UnicodeString read FLastErrorSource;
+    property LastErrorLine: Integer read FLastErrorLine;
+    property LastErrorColumn: Integer read FLastErrorColumn;
+    property LastErrorMappedSource: UnicodeString read FLastErrorMappedSource;
+    property LastErrorMappedLine: Integer read FLastErrorMappedLine;
+    property LastErrorMappedColumn: Integer read FLastErrorMappedColumn;
   end;
 
 implementation
@@ -697,6 +804,48 @@ begin
   Result := FVM.DebugFrameColumn(AIndex);
 end;
 
+function TJSEngine.DebugMappedFrameSource(AIndex: Integer): UnicodeString;
+var
+  Src, OrigSource: UnicodeString;
+  Line, Col, OrigLine, OrigColumn: Integer;
+begin
+  Src := FVM.DebugFrameSource(AIndex);
+  Line := FVM.DebugFrameLine(AIndex);
+  Col := FVM.DebugFrameColumn(AIndex);
+  if FSourceMaps.Map(Src, Line, Col, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigSource
+  else
+    Result := Src;
+end;
+
+function TJSEngine.DebugMappedFrameLine(AIndex: Integer): Integer;
+var
+  Src, OrigSource: UnicodeString;
+  Line, Col, OrigLine, OrigColumn: Integer;
+begin
+  Src := FVM.DebugFrameSource(AIndex);
+  Line := FVM.DebugFrameLine(AIndex);
+  Col := FVM.DebugFrameColumn(AIndex);
+  if FSourceMaps.Map(Src, Line, Col, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigLine
+  else
+    Result := Line;
+end;
+
+function TJSEngine.DebugMappedFrameColumn(AIndex: Integer): Integer;
+var
+  Src, OrigSource: UnicodeString;
+  Line, Col, OrigLine, OrigColumn: Integer;
+begin
+  Src := FVM.DebugFrameSource(AIndex);
+  Line := FVM.DebugFrameLine(AIndex);
+  Col := FVM.DebugFrameColumn(AIndex);
+  if FSourceMaps.Map(Src, Line, Col, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigColumn
+  else
+    Result := Col;
+end;
+
 function TJSEngine.DebugFrameThis(AIndex: Integer): TJSValue;
 begin
   Result := FVM.DebugFrameThis(AIndex);
@@ -985,6 +1134,9 @@ begin
   FDate := TJSDateSupport.Create(FHeap, FGlobal);
   FDate.Setup;
   FIntl := TJSIntlSupport.Create(FHeap, FGlobal, FVM);
+  FConsole := TJSConsoleSupport.Create(FHeap, FGlobal, FVM);
+  FConsole.Setup;
+  FSourceMaps := TJSSourceMapRegistry.Create;
   FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
   FRegExp.Host := FVM;
   FRegExp.Setup;
@@ -993,6 +1145,7 @@ begin
   FOnModuleImportMeta := nil;
   FOnUnhandledRejection := nil;
   FUnhandledRejectionCount := 0;
+  FOnProfileSample := nil;
   FPromise.OnUnhandledRejection := @PromiseUnhandled;
   FModuleHost := TEngineModuleHost.Create(Self);
   FModules := TJSModuleManager.Create(FHeap, FVM, FGlobalEnv, FModuleHost);
@@ -1017,6 +1170,8 @@ begin
     TJSEventHandler(FEventHandlers[I]).Free;
   FEventHandlers.Free;
   FRegExp.Free;
+  FSourceMaps.Free;
+  FConsole.Free;
   FIntl.Free;
   FDate.Free;
   FJson.Free;
@@ -1043,6 +1198,38 @@ end;
 procedure TJSEngine.SetLastError(const AMessage: UnicodeString);
 begin
   FLastError := AMessage;
+  FLastErrorSource := '';
+  FLastErrorLine := 0;
+  FLastErrorColumn := 0;
+  FLastErrorMappedSource := '';
+  FLastErrorMappedLine := 0;
+  FLastErrorMappedColumn := 0;
+end;
+
+// Сохраняет ошибку с генеральной позицией и сразу вычисляет mapped-позицию
+// (если для исходника зарегистрирована source map).
+// EN: Stores an error with generated location and computes the mapped
+// location when a source map is registered for the source.
+procedure TJSEngine.SetLastErrorAt(const AMessage: UnicodeString;
+  const ASourceName: UnicodeString; ALine, AColumn: Integer);
+var
+  OrigSource: UnicodeString;
+  OrigLine, OrigColumn: Integer;
+begin
+  SetLastError(AMessage);
+  FLastErrorSource := ASourceName;
+  FLastErrorLine := ALine;
+  FLastErrorColumn := AColumn;
+  FLastErrorMappedSource := ASourceName;
+  FLastErrorMappedLine := ALine;
+  FLastErrorMappedColumn := AColumn;
+  if (ALine > 0) and FSourceMaps.Map(ASourceName, ALine, AColumn,
+    OrigSource, OrigLine, OrigColumn) then
+  begin
+    FLastErrorMappedSource := OrigSource;
+    FLastErrorMappedLine := OrigLine;
+    FLastErrorMappedColumn := OrigColumn;
+  end;
 end;
 
 // Синхронный callback VM: ошибка условия breakpoint-а попадает в LastError,
@@ -1108,6 +1295,42 @@ end;
 function TJSEngine.GetDebugCurrentColumn: Integer;
 begin
   Result := FDebugger.CurrentColumn;
+end;
+
+function TJSEngine.GetDebugMappedCurrentSource: UnicodeString;
+var
+  OrigSource: UnicodeString;
+  OrigLine, OrigColumn: Integer;
+begin
+  if FSourceMaps.Map(FDebugger.CurrentSource, FDebugger.CurrentLine,
+    FDebugger.CurrentColumn, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigSource
+  else
+    Result := FDebugger.CurrentSource;
+end;
+
+function TJSEngine.GetDebugMappedCurrentLine: Integer;
+var
+  OrigSource: UnicodeString;
+  OrigLine, OrigColumn: Integer;
+begin
+  if FSourceMaps.Map(FDebugger.CurrentSource, FDebugger.CurrentLine,
+    FDebugger.CurrentColumn, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigLine
+  else
+    Result := FDebugger.CurrentLine;
+end;
+
+function TJSEngine.GetDebugMappedCurrentColumn: Integer;
+var
+  OrigSource: UnicodeString;
+  OrigLine, OrigColumn: Integer;
+begin
+  if FSourceMaps.Map(FDebugger.CurrentSource, FDebugger.CurrentLine,
+    FDebugger.CurrentColumn, OrigSource, OrigLine, OrigColumn) then
+    Result := OrigColumn
+  else
+    Result := FDebugger.CurrentColumn;
 end;
 
 function TJSEngine.GetDebugBreakOnException: Boolean;
@@ -1749,7 +1972,7 @@ var
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('Evaluate: engine is paused in debugger');
-  FLastError := '';
+  SetLastError('');
   if FVM.CanCollect then
     ReleasePendingProtos;
   FDebugger.RegisterSource(ASourceName, ASource);
@@ -1775,26 +1998,29 @@ begin
     except
       on E: EJSSyntaxError do
       begin
-        SetLastError(UnicodeString(E.Message));
+        SetLastErrorAt(UnicodeString(E.Message), E.SourceName, E.Line,
+          E.Column);
         raise;
       end;
       on E: EJSCompileError do
       begin
-        SetLastError(UnicodeString(E.Message));
+        SetLastErrorAt(UnicodeString(E.Message), ASourceName, E.Line,
+          E.Column);
         raise;
       end;
       on E: EJSThrow do
       begin
         if E.Value <> nil then
-          SetLastError(E.Value.ToString)
+          SetLastErrorAt(E.Value.ToString, ASourceName, E.Line, E.Column)
         else
-          SetLastError(UnicodeString(E.Message));
+          SetLastErrorAt(UnicodeString(E.Message), ASourceName, E.Line,
+            E.Column);
         FVM.ExceptionActive := False;
         raise;
       end;
       on E: Exception do
       begin
-        SetLastError(UnicodeString(E.Message));
+        SetLastErrorAt(UnicodeString(E.Message), ASourceName, 0, 0);
         raise;
       end;
     end;
@@ -1819,7 +2045,7 @@ function TJSEngine.EvaluateModule(const ASource,
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('EvaluateModule: engine is paused in debugger');
-  FLastError := '';
+  SetLastError('');
   if FVM.CanCollect then
     ReleasePendingProtos;
   try
@@ -1834,15 +2060,16 @@ begin
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        SetLastError(E.Value.ToString)
+        SetLastErrorAt(E.Value.ToString, ASpecifier, E.Line, E.Column)
       else
-        SetLastError(UnicodeString(E.Message));
+        SetLastErrorAt(UnicodeString(E.Message), ASpecifier, E.Line,
+          E.Column);
       FVM.ExceptionActive := False;
       raise;
     end;
     on E: Exception do
     begin
-      SetLastError(UnicodeString(E.Message));
+      SetLastErrorAt(UnicodeString(E.Message), ASpecifier, 0, 0);
       raise;
     end;
   end;
@@ -1933,11 +2160,180 @@ begin
   RegisterIntlLocaleJSON(UTF8Decode(Raw));
 end;
 
+// Агрегатный JSON-снимок heap/очередей без внутренних указателей. Поля
+// читаются из публичных счётчиков TJSHeap/TJSDebugger; GC не запускается.
+// EN: Aggregate JSON heap snapshot without internal pointers; reads public
+// counters only and does not trigger GC.
+function TJSEngine.HeapSnapshotJSON: UnicodeString;
+begin
+  Result := '{"format":"corvusjs-heap-snapshot-v1"' +
+    ',"memoryUsed":' + IntToStr(FHeap.MemoryUsed) +
+    ',"peakMemory":' + IntToStr(FHeap.PeakMemory) +
+    ',"memoryLimit":' + IntToStr(FHeap.MemoryLimit) +
+    ',"liveValues":' + IntToStr(FHeap.LiveValueCount) +
+    ',"liveEnvs":' + IntToStr(FHeap.LiveEnvCount) +
+    ',"protectedValues":' + IntToStr(FHeap.ProtectedCount) +
+    ',"collections":' + IntToStr(FHeap.CollectionCount) +
+    ',"lastCollected":' + IntToStr(FHeap.LastCollectedCount) +
+    ',"gcAutoEnabled":' + LowerCase(BoolToStr(FHeap.AutoGC, True)) +
+    ',"gcThreshold":' + IntToStr(FHeap.GCThreshold) +
+    ',"deferredCount":' + IntToStr(FDeferred.Count) +
+    ',"deferredErrors":' + IntToStr(FDeferredErrors) +
+    ',"unhandledRejections":' + IntToStr(FUnhandledRejectionCount) +
+    ',"breakpoints":' + IntToStr(FDebugger.BreakpointCount) + '}';
+end;
+
+procedure TJSEngine.VMProfileSample(const ASourceName: UnicodeString;
+  ALine, AColumn: Integer; const AFunctionName: UnicodeString;
+  AOpcode: TJSOPCode; ADepth: Integer);
+begin
+  if Assigned(FOnProfileSample) then
+    FOnProfileSample(Self, ASourceName, ALine, AColumn, AFunctionName,
+      Ord(AOpcode), ADepth);
+end;
+
+function TJSEngine.GetProfilerEnabled: Boolean;
+begin
+  Result := FVM.ProfilingEnabled;
+end;
+
+procedure TJSEngine.SetProfilerEnabled(AValue: Boolean);
+begin
+  FVM.ProfilingEnabled := AValue;
+end;
+
+function TJSEngine.GetProfilerSampleInterval: Integer;
+begin
+  Result := FVM.ProfileSampleInterval;
+end;
+
+procedure TJSEngine.SetProfilerSampleInterval(AValue: Integer);
+begin
+  if AValue < 0 then
+    AValue := 0;
+  FVM.ProfileSampleInterval := AValue;
+end;
+
+function TJSEngine.GetProfilerSamples: Int64;
+begin
+  Result := FVM.ProfileSampleCount;
+end;
+
+procedure TJSEngine.SetOnProfileSample(AValue: TJSProfileEvent);
+begin
+  FOnProfileSample := AValue;
+  if Assigned(FOnProfileSample) then
+    FVM.OnProfileSample := @VMProfileSample
+  else
+    FVM.OnProfileSample := nil;
+end;
+
+procedure TJSEngine.StartProfiler;
+begin
+  FVM.ProfilingEnabled := True;
+end;
+
+procedure TJSEngine.StopProfiler;
+begin
+  FVM.ProfilingEnabled := False;
+end;
+
+procedure TJSEngine.ResetProfiler;
+begin
+  FVM.ResetProfile;
+end;
+
+function TJSEngine.ProfilerInstructionCount: Int64;
+begin
+  Result := FVM.GetProfileTotal;
+end;
+
+function TJSEngine.ProfilerOpcodeCount(AOpcode: Integer): Int64;
+begin
+  Result := FVM.GetProfileOpcodeCount(AOpcode);
+end;
+
+function TJSEngine.ProfilerOpcodeName(AOpcode: Integer): UnicodeString;
+begin
+  if (AOpcode < 0) or (AOpcode > 255) then
+    Result := ''
+  else
+    Result := UnicodeString(JSOpName(TJSOPCode(AOpcode)));
+end;
+
+function TJSEngine.ProfilerSnapshotJSON: UnicodeString;
+var
+  I: Integer;
+  N: Int64;
+  First: Boolean;
+begin
+  Result := '{"enabled":' +
+    LowerCase(BoolToStr(FVM.ProfilingEnabled, True)) +
+    ',"instructions":' + IntToStr(FVM.GetProfileTotal) +
+    ',"samples":' + IntToStr(FVM.ProfileSampleCount) +
+    ',"sampleInterval":' + IntToStr(FVM.ProfileSampleInterval) +
+    ',"opcodes":{';
+  First := True;
+  for I := 0 to 255 do
+  begin
+    N := FVM.GetProfileOpcodeCount(I);
+    if N > 0 then
+    begin
+      if not First then
+        Result := Result + ',';
+      Result := Result + '"' + UnicodeString(JSOpName(TJSOPCode(I))) +
+        '":' + IntToStr(N);
+      First := False;
+    end;
+  end;
+  Result := Result + '}}';
+end;
+
+procedure TJSEngine.RegisterSourceMap(const AGeneratedSource,
+  ASourceMapJSON: UnicodeString);
+begin
+  if FDebugger.Paused then
+    raise EInvalidOp.Create('RegisterSourceMap: engine is paused in debugger');
+  if FVM.ExceptionActive then
+    raise EInvalidOp.Create('RegisterSourceMap: engine has an active exception');
+  FSourceMaps.RegisterMapJSON(AGeneratedSource, ASourceMapJSON, FJson);
+end;
+
+procedure TJSEngine.ClearSourceMaps;
+begin
+  FSourceMaps.Clear;
+end;
+
+function TJSEngine.MapSourceLocation(const AGeneratedSource: UnicodeString;
+  AGeneratedLine, AGeneratedColumn: Integer;
+  out AOriginalSource: UnicodeString; out AOriginalLine,
+  AOriginalColumn: Integer): Boolean;
+begin
+  Result := FSourceMaps.Map(AGeneratedSource, AGeneratedLine,
+    AGeneratedColumn, AOriginalSource, AOriginalLine, AOriginalColumn);
+end;
+
+function TJSEngine.MapSourceLocationEx(const AGeneratedSource: UnicodeString;
+  AGeneratedLine, AGeneratedColumn: Integer;
+  out AOriginalSource: UnicodeString; out AOriginalLine,
+  AOriginalColumn: Integer; out AOriginalName,
+  AOriginalContent: UnicodeString): Boolean;
+begin
+  Result := FSourceMaps.MapEx(AGeneratedSource, AGeneratedLine,
+    AGeneratedColumn, AOriginalSource, AOriginalLine, AOriginalColumn,
+    AOriginalName, AOriginalContent);
+end;
+
+function TJSEngine.MapStackString(const AStack: UnicodeString): UnicodeString;
+begin
+  Result := FSourceMaps.MapStack(AStack);
+end;
+
 function TJSEngine.ParseJSON(const AJson: UnicodeString): TJSValue;
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('ParseJSON: engine is paused in debugger');
-  FLastError := '';
+  SetLastError('');
   try
     Result := FJson.ParseJSON(AJson);
   except
@@ -1967,7 +2363,7 @@ function TJSEngine.StringifyJSON(const AValue: TJSValue;
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('StringifyJSON: engine is paused in debugger');
-  FLastError := '';
+  SetLastError('');
   try
     FVM.BeginExecutionBudget;
     try

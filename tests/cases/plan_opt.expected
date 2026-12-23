@@ -1,0 +1,9 @@
+shift 1 2,3
+unshift 4 8,9,2,3
+pop 3 8,9,2
+holes 3 false true 3 2
+protoidx 10 2 20
+tomb 50 k150 k199 199 undefined
+re ab a b 1 zab a 0,1,2,index,input,groups
+d 0-2 undefined 0,1,2,index,input,groups,indices
+ctx 15

@@ -48,6 +48,10 @@ begin
     DeleteFile(ARoot + PathDelim + 'c.txt');
   if FileExists(ARoot + PathDelim + 'async.txt') then
     DeleteFile(ARoot + PathDelim + 'async.txt');
+  if FileExists(ARoot + PathDelim + 'bin.dat') then
+    DeleteFile(ARoot + PathDelim + 'bin.dat');
+  if FileExists(ARoot + PathDelim + 'bin2.dat') then
+    DeleteFile(ARoot + PathDelim + 'bin2.dat');
   if FileExists(ARoot + PathDelim + 'link') then
     DeleteFile(ARoot + PathDelim + 'link');
   if FileExists(ARoot + PathDelim + 'sub' + PathDelim + 'b.txt') then
@@ -147,6 +151,41 @@ begin
     E.ProcessDeferred;
     Check(E.Evaluate('asyncSize;', 'async-stat-after').NumberValue = 1,
       'async stat result');
+
+    E.Evaluate('fs.writeFileBinary("bin.dat",' +
+      'new Uint8Array([0,1,2,255,128])); 1;', 'binary-write');
+    V := E.Evaluate('var ab=fs.readFileBinary("bin.dat");' +
+      'var u=new Uint8Array(ab);' +
+      'ab.byteLength+":"+u[0]+":"+u[3]+":"+u[4];', 'binary-read');
+    Check(V.ToString = '5:0:255:128', 'binary read/write bytes');
+    E.Evaluate('fs.appendFileBinary("bin.dat",' +
+      'new DataView(new Uint8Array([9,10]).buffer)); 1;', 'binary-append');
+    V := E.Evaluate('new Uint8Array(fs.readFileBinary("bin.dat"))' +
+      '.join(",");', 'binary-append-read');
+    Check(V.ToString = '0,1,2,255,128,9,10', 'binary append');
+    E.Evaluate('fs.writeFile("bin2.dat", new Uint8Array([65,66])); 1;',
+      'binary-writeFile');
+    V := E.Evaluate('fs.readFile("bin2.dat");', 'binary-writeFile-read');
+    Check(V.ToString = 'AB', 'writeFile accepts binary view');
+    E.Evaluate('fs.appendFile("bin2.dat", new Uint8Array([67])); 1;',
+      'binary-appendFile');
+    V := E.Evaluate('fs.readFile("bin2.dat");', 'binary-appendFile-read');
+    Check(V.ToString = 'ABC', 'appendFile accepts binary view');
+    E.Evaluate('var asyncBin=-1;' +
+      'fs.readFileBinary("bin.dat", function(err,ab){' +
+      ' asyncBin=(err===null)?ab.byteLength:-2; }); 1;', 'binary-async');
+    Check(E.DeferredCount = 1, 'binary async queued');
+    E.ProcessDeferred;
+    V := E.Evaluate('asyncBin;', 'binary-async-after');
+    Check(V.NumberValue = 7, 'binary async result');
+    E.Evaluate('var asyncBinErr=false;' +
+      'fs.readFileBinary("missing.bin", function(err){' +
+      ' asyncBinErr=(err!==null); }); 1;', 'binary-async-error');
+    E.ProcessDeferred;
+    Check(E.Evaluate('asyncBinErr;', 'binary-async-error-after').ToBoolean,
+      'binary async error callback');
+    CheckRaises(E, 'fs.readFileBinary("../outside.bin");',
+      'binary dotdot escape');
 
     E2 := TJSEngine.Create;
     try

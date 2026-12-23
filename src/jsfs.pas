@@ -8,7 +8,15 @@ unit jsfs;
   все пути нормализуются и проверяются на выход за root, absolute/`..`/symlink.
   Синхронное ядро и async callback-формы: операция выполняется сразу, результат
   ставится в engine deferred-очередь через PostCallback. Текст на границе —
-  UTF-8. Класс не использует глобального состояния и не зависит от jsengine.
+  UTF-8. Бинарный API (`readFileBinary`/`writeFileBinary`/`appendFileBinary`)
+  работает с ArrayBuffer/typed array/DataView без UTF-8-декодирования;
+  `writeFile`/`appendFile` также принимают эти бинарные значения. Класс не
+  использует глобального состояния и не зависит от jsengine.
+  Принятый долг: async-формы не создают потоков и не выполняют параллельный
+  OS I/O; истинный backend остаётся ответственностью host-а (без изменения
+  JS-контракта). На Windows symlink/junction-компоненты отклоняются через
+  FILE_ATTRIBUTE_REPARSE_POINT (ветка собрана для win64; runtime на Windows
+  не проверялся).
   Связи: используется jsengine; значения создаются через TJSHeap.
   EN: Purpose: per-engine sandbox root and `fs.*` for explicitly enabled host file access.
   EN: Design: owns `fs` object/permissions/root; normalizes paths and blocks escapes/absolute/.. /symlink.
@@ -62,6 +70,9 @@ type
     procedure QueueAsync(const ACallback: TJSValue; const AErr: TJSValue;
       const AData: TJSValue; AHasData: Boolean);
     function ErrorValue(E: Exception): TJSValue;
+    function IsBinaryValue(const AValue: TJSValue): Boolean;
+    function ExtractBinary(const AValue: TJSValue): AnsiString;
+    function NewArrayBufferFromBytes(const AData: AnsiString): TJSValue;
     function ResolvePath(const APath: UnicodeString): UnicodeString;
     function HasSymlink(const ARelativePath: UnicodeString): Boolean;
     function ReadBytes(const APath: UnicodeString): AnsiString;
@@ -72,6 +83,12 @@ type
     function WriteFileCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function AppendFileCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ReadFileBinaryCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function WriteFileBinaryCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function AppendFileBinaryCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ExistsCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -104,10 +121,10 @@ type
 
 implementation
 
-{$IFDEF UNIX}
 uses
-  BaseUnix;
-{$ENDIF}
+  jstypedarray
+  {$IFDEF UNIX}, BaseUnix{$ENDIF}
+  {$IFDEF WINDOWS}, Windows{$ENDIF};
 
 function IsAbsolutePath(const APath: UnicodeString): Boolean;
 begin
@@ -175,6 +192,9 @@ begin
   AddMethod('readFile', 1, @ReadFileCallback);
   AddMethod('writeFile', 2, @WriteFileCallback);
   AddMethod('appendFile', 2, @AppendFileCallback);
+  AddMethod('readFileBinary', 1, @ReadFileBinaryCallback);
+  AddMethod('writeFileBinary', 2, @WriteFileBinaryCallback);
+  AddMethod('appendFileBinary', 2, @AppendFileBinaryCallback);
   AddMethod('exists', 1, @ExistsCallback);
   AddMethod('stat', 1, @StatCallback);
   AddMethod('remove', 1, @RemoveCallback);
@@ -342,6 +362,10 @@ begin
     Fail('empty path');
   if Pos(#0, APath) > 0 then
     Fail('path contains NUL');
+  {$IFDEF WINDOWS}
+  if Pos(':', APath) > 0 then
+    Fail('drive and stream paths are not allowed');
+  {$ENDIF}
   if IsAbsolutePath(APath) then
     Fail('absolute paths are not allowed');
   Abs := ExpandFileName(FRootPrefix + APath);
@@ -354,9 +378,9 @@ begin
 end;
 
 // На Unix проверяет каждый существующий компонент относительного пути через
-// fpReadLink; на других платформах symlink-проверка пока не реализована.
-// EN: On Unix checks each existing relative-path component via
-// EN: fpReadLink; on other platforms symlink check is not implemented yet.
+// fpReadLink; на Windows — через FILE_ATTRIBUTE_REPARSE_POINT (symlink/junction).
+// EN: On Unix checks each existing relative-path component via fpReadLink;
+// on Windows via FILE_ATTRIBUTE_REPARSE_POINT (symlink/junction).
 function TJSFileSystem.HasSymlink(const ARelativePath: UnicodeString): Boolean;
 {$IFDEF UNIX}
 var
@@ -387,9 +411,45 @@ begin
   end;
 end;
 {$ELSE}
+{$IFDEF WINDOWS}
+const
+  InvalidFileAttributes = DWORD($FFFFFFFF);
+  ReparsePointAttribute = DWORD($400);
+var
+  Rest, Part, Cur: UnicodeString;
+  P: Integer;
+  Attr: DWORD;
+begin
+  Result := False;
+  Rest := ARelativePath;
+  Cur := FRootPrefix;
+  while Rest <> '' do
+  begin
+    P := Pos(PathDelim, Rest);
+    if P = 0 then
+    begin
+      Part := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Part := Copy(Rest, 1, P - 1);
+      Rest := Copy(Rest, P + 1, Length(Rest));
+    end;
+    if (Part = '') or (Part = '.') then
+      Continue;
+    Cur := IncludeTrailingPathDelimiter(Cur) + Part;
+    Attr := GetFileAttributesW(PWideChar(Cur));
+    if (Attr <> InvalidFileAttributes) and
+      ((Attr and ReparsePointAttribute) <> 0) then
+      Exit(True);
+  end;
+end;
+{$ELSE}
 begin
   Result := False;
 end;
+{$ENDIF}
 {$ENDIF}
 
 function TJSFileSystem.ReadBytes(const APath: UnicodeString): AnsiString;
@@ -447,6 +507,101 @@ begin
       Stream.Free;
     end;
   end;
+end;
+
+function TJSFileSystem.IsBinaryValue(const AValue: TJSValue): Boolean;
+begin
+  Result := (AValue is TJSArrayBuffer) or (AValue is TJSTypedArray) or
+    (AValue is TJSDataView);
+end;
+
+// Копирует сырые байты ArrayBuffer/typed array/DataView в AnsiString.
+// Shared backing store читается под его lock, чтобы не пересечься с grow.
+// EN: Copies raw bytes of ArrayBuffer/typed array/DataView into AnsiString.
+// Shared backing store is read under its lock so grow cannot race the copy.
+function TJSFileSystem.ExtractBinary(const AValue: TJSValue): AnsiString;
+var
+  B: TJSArrayBuffer;
+  T: TJSTypedArray;
+  D: TJSDataView;
+  Off, Len: Int64;
+  P: PByte;
+begin
+  Result := '';
+  B := nil;
+  T := nil;
+  D := nil;
+  Off := 0;
+  Len := 0;
+  if AValue is TJSArrayBuffer then
+    B := TJSArrayBuffer(AValue)
+  else if AValue is TJSTypedArray then
+  begin
+    T := TJSTypedArray(AValue);
+    B := T.Buffer;
+  end
+  else if AValue is TJSDataView then
+  begin
+    D := TJSDataView(AValue);
+    B := D.Buffer;
+  end
+  else
+    Fail('binary data must be an ArrayBuffer or view');
+  if B = nil then
+    Fail('buffer is detached');
+  B.LockShared;
+  try
+    if B.Detached then
+      Fail('buffer is detached');
+    if T <> nil then
+    begin
+      if T.IsOutOfBounds then
+        Fail('typed array is out of bounds');
+      Off := T.ByteOffset;
+      Len := T.ByteLength;
+    end
+    else if D <> nil then
+    begin
+      if D.IsOutOfBounds then
+        Fail('DataView is out of bounds');
+      Off := D.ByteOffset;
+      Len := D.ByteLength;
+    end
+    else
+      Len := B.ByteLength;
+    if Len < 0 then
+      Fail('invalid binary length');
+    SetLength(Result, Len);
+    if Len > 0 then
+    begin
+      P := B.Bytes;
+      if P = nil then
+        Fail('buffer has no data');
+      Move((P + Off)^, Result[1], Len);
+    end;
+  finally
+    B.UnlockShared;
+  end;
+end;
+
+// Создаёт ArrayBuffer в heap движка и копирует в него байты; память
+// учитывается через Register/NoteMemory.
+// EN: Creates an engine-heap ArrayBuffer and copies bytes into it; memory is
+// accounted through Register/NoteMemory.
+function TJSFileSystem.NewArrayBufferFromBytes(
+  const AData: AnsiString): TJSValue;
+var
+  B: TJSArrayBuffer;
+  Proto: TJSObject;
+begin
+  Proto := FHeap.ArrayBufferPrototype;
+  if Proto = nil then
+    Proto := FHeap.ObjectPrototype;
+  B := TJSArrayBuffer.Create(FHeap, Proto, Length(AData));
+  FHeap.Register(B);
+  if Length(AData) > 0 then
+    Move(AData[1], B.Bytes^, Length(AData));
+  Result := B;
 end;
 
 function TJSFileSystem.ReadFileCallback(const AThis: TJSValue;
@@ -512,7 +667,10 @@ begin
   end;
   Path := ResolvePath(ArgValue(AArgs, 0).ToString);
   CheckEncoding(ArgValue(AArgs, 2));
-  WriteBytes(Path, UTF8Encode(ArgValue(AArgs, 1).ToString), False);
+  if IsBinaryValue(ArgValue(AArgs, 1)) then
+    WriteBytes(Path, ExtractBinary(ArgValue(AArgs, 1)), False)
+  else
+    WriteBytes(Path, UTF8Encode(ArgValue(AArgs, 1).ToString), False);
   Result := FHeap.Undefined;
 end;
 
@@ -543,7 +701,105 @@ begin
   end;
   Path := ResolvePath(ArgValue(AArgs, 0).ToString);
   CheckEncoding(ArgValue(AArgs, 2));
-  WriteBytes(Path, UTF8Encode(ArgValue(AArgs, 1).ToString), True);
+  if IsBinaryValue(ArgValue(AArgs, 1)) then
+    WriteBytes(Path, ExtractBinary(ArgValue(AArgs, 1)), True)
+  else
+    WriteBytes(Path, UTF8Encode(ArgValue(AArgs, 1).ToString), True);
+  Result := FHeap.Undefined;
+end;
+
+function TJSFileSystem.ReadFileBinaryCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Path: UnicodeString;
+  Data: AnsiString;
+  Cb: TJSFunction;
+  SyncArgs: TJSValueList;
+  AsyncData: TJSValue;
+begin
+  Cb := AsyncCallback(AArgs, 2);
+  if Cb <> nil then
+  begin
+    SyncArgs := CopyPrefix(AArgs, AArgs.Count - 1);
+    try
+      try
+        AsyncData := ReadFileBinaryCallback(AThis, SyncArgs, AUserData);
+        QueueAsync(Cb, FHeap.Null, AsyncData, True);
+      except
+        on E: Exception do
+          QueueAsync(Cb, ErrorValue(E), FHeap.Undefined, True);
+      end;
+    finally
+      SyncArgs.Free;
+    end;
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  RequireOption(fsoRead);
+  Path := ResolvePath(ArgValue(AArgs, 0).ToString);
+  if not FileExists(UTF8Encode(Path)) then
+    Fail('cannot open file for reading');
+  Data := ReadBytes(Path);
+  Result := NewArrayBufferFromBytes(Data);
+end;
+
+function TJSFileSystem.WriteFileBinaryCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Path: UnicodeString;
+  Cb: TJSFunction;
+  SyncArgs: TJSValueList;
+begin
+  Cb := AsyncCallback(AArgs, 3);
+  if Cb <> nil then
+  begin
+    SyncArgs := CopyPrefix(AArgs, AArgs.Count - 1);
+    try
+      try
+        WriteFileBinaryCallback(AThis, SyncArgs, AUserData);
+        QueueAsync(Cb, FHeap.Null, FHeap.Undefined, False);
+      except
+        on E: Exception do
+          QueueAsync(Cb, ErrorValue(E), FHeap.Undefined, False);
+      end;
+    finally
+      SyncArgs.Free;
+    end;
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  Path := ResolvePath(ArgValue(AArgs, 0).ToString);
+  WriteBytes(Path, ExtractBinary(ArgValue(AArgs, 1)), False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSFileSystem.AppendFileBinaryCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Path: UnicodeString;
+  Cb: TJSFunction;
+  SyncArgs: TJSValueList;
+begin
+  Cb := AsyncCallback(AArgs, 3);
+  if Cb <> nil then
+  begin
+    SyncArgs := CopyPrefix(AArgs, AArgs.Count - 1);
+    try
+      try
+        AppendFileBinaryCallback(AThis, SyncArgs, AUserData);
+        QueueAsync(Cb, FHeap.Null, FHeap.Undefined, False);
+      except
+        on E: Exception do
+          QueueAsync(Cb, ErrorValue(E), FHeap.Undefined, False);
+      end;
+    finally
+      SyncArgs.Free;
+    end;
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  Path := ResolvePath(ArgValue(AArgs, 0).ToString);
+  WriteBytes(Path, ExtractBinary(ArgValue(AArgs, 1)), True);
   Result := FHeap.Undefined;
 end;
 
@@ -651,7 +907,7 @@ begin
   Path := ResolvePath(ArgValue(AArgs, 0).ToString);
   if not FileExists(Path) then
     Fail('no such file');
-  if not DeleteFile(UTF8Encode(Path)) then
+  if not SysUtils.DeleteFile(UTF8Encode(Path)) then
     Fail('cannot remove file');
   Result := FHeap.Undefined;
 end;
@@ -686,7 +942,7 @@ begin
   NewPath := ResolvePath(ArgValue(AArgs, 1).ToString);
   if not FileExists(OldPath) then
     Fail('no such file');
-  if not RenameFile(UTF8Encode(OldPath), UTF8Encode(NewPath)) then
+  if not SysUtils.RenameFile(UTF8Encode(OldPath), UTF8Encode(NewPath)) then
     Fail('cannot rename file');
   Result := FHeap.Undefined;
 end;
@@ -718,7 +974,7 @@ begin
   end;
   RequireOption(fsoCreate);
   Path := ResolvePath(ArgValue(AArgs, 0).ToString);
-  if not CreateDir(UTF8Encode(Path)) then
+  if not SysUtils.CreateDir(UTF8Encode(Path)) then
     Fail('cannot create directory');
   Result := FHeap.Undefined;
 end;
@@ -752,7 +1008,7 @@ begin
   Path := ResolvePath(ArgValue(AArgs, 0).ToString);
   if not DirectoryExists(Path) then
     Fail('no such directory');
-  if not RemoveDir(UTF8Encode(Path)) then
+  if not SysUtils.RemoveDir(UTF8Encode(Path)) then
     Fail('cannot remove directory (not empty?)');
   Result := FHeap.Undefined;
 end;
@@ -793,7 +1049,7 @@ begin
   Arr := FHeap.NewArray(FHeap.ArrayPrototype);
   Count := 0;
   Mask := IncludeTrailingPathDelimiter(Path) + '*';
-  if FindFirst(UTF8Encode(Mask), faAnyFile, Rec) = 0 then
+  if SysUtils.FindFirst(UTF8Encode(Mask), faAnyFile, Rec) = 0 then
   begin
     try
       repeat
@@ -802,9 +1058,9 @@ begin
           Arr.Put(IntToStr(Count), FHeap.NewString(UTF8Decode(Rec.Name)), False);
           Inc(Count);
         end;
-      until FindNext(Rec) <> 0;
+      until SysUtils.FindNext(Rec) <> 0;
     finally
-      FindClose(Rec);
+      SysUtils.FindClose(Rec);
     end;
   end
   else

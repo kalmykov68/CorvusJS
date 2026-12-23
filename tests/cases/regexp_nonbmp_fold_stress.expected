@@ -1,0 +1,14 @@
+foldLiterals true true true true false true true true true true true
+foldSurrogates true true false false
+foldClasses true true true true true true false true true
+foldProperties true true true true false false true true true true true true
+foldPropertyNeg true true true false true
+foldBackrefs true true true false true true false
+foldLookaround true true true false true
+foldVStrings true true true true true false
+stressProperties true true true false true true true
+stressClasses true true true
+stressBackref true true false
+stressLookaround true true false
+stressVStrings true true true false
+stressGeneratedStyle true true true true true true

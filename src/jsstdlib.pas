@@ -7,8 +7,10 @@ unit jsstdlib;
   locale-методы, Reflect, ES2015–ES2017 statics (Number/Math/String/Array/
   Object/Symbol/RegExp-флаги), глобальные parseInt/parseFloat/isNaN/isFinite/
   encodeURI, URI-кодирование, escape/unescape, Function constructor,
-  WeakRef/FinalizationRegistry; M58 wrappers, ES5 this-value checks и точный
-  toFixed.
+  WeakRef/FinalizationRegistry, DisposableStack/AsyncDisposableStack
+  (use/adopt/defer/dispose/disposeAsync/move, SuppressedError-цепочки и
+  async-await disposal), Array.fromAsync (async iterator/array-like с await
+  элементов и mapFn); M58 wrappers, ES5 this-value checks и точный toFixed.
   Устройство: нативные колбэки с кодами операций в UserData; доступ к прототипам
   через heap; для вызова пользовательских функций (callbacks, getters) и eval
   используется TJSVM; bound-функции — обычные TJSFunction с трассируемыми
@@ -149,6 +151,79 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
+  // Состояние Array.fromAsync: асинхронный итератор/array-like, результат-
+  // массив, mapFn и текущий awaited элемент; поля трассируются GC.
+  // EN: Array.fromAsync state: async iterator/array-like, result array,
+  // mapFn, and current awaited element; fields are traced by GC.
+  TJSArrayFromAsyncState = class(TJSObject)
+  public
+    Source: TJSValue;
+    Iterator: TJSValue;
+    MapFn: TJSValue;
+    ThisArg: TJSValue;
+    ResultArray: TJSObject;
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    Current: TJSValue;
+    Index: Int64;
+    Length: Int64;
+    Stage: Integer;
+    IsArrayLike: Boolean;
+    Done: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSDisposableEntry = class
+  public
+    Value: TJSValue;
+    Method: TJSValue;
+    AdoptArg: Boolean;
+    constructor Create(const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+  end;
+
+  TJSDisposableEntryList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): TJSDisposableEntry;
+    procedure AddEntry(AEntry: TJSDisposableEntry);
+    procedure FreeEntries;
+    destructor Destroy; override;
+  end;
+
+  TJSDisposableStackBase = class(TJSObject)
+  public
+    Entries: TJSDisposableEntryList;
+    Disposed: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AClassName: UnicodeString);
+    destructor Destroy; override;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+    procedure ClearEntries;
+  end;
+
+  TJSDisposableStack = class(TJSDisposableStackBase)
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+  end;
+
+  TJSAsyncDisposableStack = class(TJSDisposableStackBase)
+  public
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+  end;
+
+  TJSAsyncDisposableStackState = class(TJSObject)
+  public
+    Stack: TJSAsyncDisposableStack;
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    PendingError: TJSValue;
+    HasPending: Boolean;
+    Index: Integer;
+    constructor Create(AHeap: TJSHeap; AStack: TJSAsyncDisposableStack;
+      const APromise: TJSValue);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
   TJSStdlib = class
   private
     FHeap: TJSHeap;
@@ -162,6 +237,8 @@ type
     FGlobal: TJSObject;
     FVM: TJSVM;
     FSeed: Cardinal;
+    FDisposableStackPrototype: TJSObject;
+    FAsyncDisposableStackPrototype: TJSObject;
     function MathCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function SymbolFunction(const AThis: TJSValue; AArgs: TJSValueList;
@@ -186,6 +263,21 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArrayStaticCallback(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ArrayFromAsyncCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ArrayFromAsyncFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ArrayFromAsyncRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure ArrayFromAsyncAttach(AState: TJSArrayFromAsyncState;
+      const APromise: TJSValue; AStage: Integer);
+    procedure StartArrayFromAsync(AState: TJSArrayFromAsyncState);
+    procedure SettleArrayFromAsync(AState: TJSArrayFromAsyncState;
+      const AValue: TJSValue; ARejected: Boolean);
+    procedure FailArrayFromAsync(AState: TJSArrayFromAsyncState;
+      const AError: TJSValue);
+    procedure StoreArrayFromAsync(AObject: TJSObject; AIndex: Int64;
+      const AValue: TJSValue);
     function ArrayKeysMethod(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ArrayValuesMethod(const AThis: TJSValue;
@@ -359,6 +451,51 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function FinalizationRegistryCallback(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackDisposedGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackUse(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackAdopt(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackDefer(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackDispose(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisposableStackMove(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackConstructor(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackDisposedGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackUse(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackAdopt(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackDefer(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackDisposeAsync(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStackMove(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStepFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncDisposableStepRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function FirstDisposeMethod(const AValue: TJSValue;
+      const AName: UnicodeString): TJSValue;
+    function ResolveDisposableMethod(const AValue: TJSValue;
+      AAsync: Boolean): TJSValue;
+    function InvokeDisposableEntry(AEntry: TJSDisposableEntry): TJSValue;
+    procedure AddStackEntry(AStack: TJSDisposableStackBase;
+      const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+    function MakeSuppressedErrorValue(const AError,
+      ASuppressed: TJSValue): TJSValue;
+    procedure CombinePendingDisposeError(var APending: TJSValue;
+      var AHasPending: Boolean; const AError: TJSValue);
+    procedure ContinueAsyncDisposable(AState: TJSAsyncDisposableStackState);
+    procedure SetupDisposableStacks;
     procedure SetupLifetimeObjects;
     procedure DefineNative(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer; AUserData: Pointer);
@@ -386,6 +523,111 @@ implementation
 
 type
   TJSBigInt = array[0..7] of UInt32;
+
+constructor TJSDisposableEntry.Create(const AValue, AMethod: TJSValue;
+  AAdoptArg: Boolean);
+begin
+  inherited Create;
+  Value := AValue;
+  Method := AMethod;
+  AdoptArg := AAdoptArg;
+end;
+
+function TJSDisposableEntryList.EntryAt(AIndex: Integer): TJSDisposableEntry;
+begin
+  Result := TJSDisposableEntry(Items[AIndex]);
+end;
+
+procedure TJSDisposableEntryList.AddEntry(AEntry: TJSDisposableEntry);
+begin
+  Add(Pointer(AEntry));
+end;
+
+procedure TJSDisposableEntryList.FreeEntries;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    TJSDisposableEntry(Items[I]).Free;
+  Clear;
+end;
+
+destructor TJSDisposableEntryList.Destroy;
+begin
+  FreeEntries;
+  inherited Destroy;
+end;
+
+constructor TJSDisposableStackBase.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; const AClassName: UnicodeString);
+begin
+  inherited Create(AHeap, APrototype, AClassName);
+  Entries := TJSDisposableEntryList.Create;
+  Disposed := False;
+end;
+
+destructor TJSDisposableStackBase.Destroy;
+begin
+  Entries.Free;
+  inherited Destroy;
+end;
+
+procedure TJSDisposableStackBase.TraceChildren(AHeap: TJSHeap);
+var
+  I: Integer;
+  E: TJSDisposableEntry;
+begin
+  inherited TraceChildren(AHeap);
+  for I := 0 to Entries.Count - 1 do
+  begin
+    E := Entries.EntryAt(I);
+    if E.Value <> nil then
+      AHeap.MarkValue(E.Value);
+    if E.Method <> nil then
+      AHeap.MarkValue(E.Method);
+  end;
+end;
+
+procedure TJSDisposableStackBase.ClearEntries;
+begin
+  Entries.FreeEntries;
+end;
+
+constructor TJSDisposableStack.Create(AHeap: TJSHeap; APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'DisposableStack');
+end;
+
+constructor TJSAsyncDisposableStack.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'AsyncDisposableStack');
+end;
+
+constructor TJSAsyncDisposableStackState.Create(AHeap: TJSHeap;
+  AStack: TJSAsyncDisposableStack; const APromise: TJSValue);
+begin
+  inherited Create(AHeap, AHeap.ObjectPrototype, 'Async Disposable Stack State');
+  Stack := AStack;
+  ResultPromise := APromise;
+  AwaitPromise := nil;
+  PendingError := nil;
+  HasPending := False;
+  Index := -1;
+end;
+
+procedure TJSAsyncDisposableStackState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Stack <> nil then
+    AHeap.MarkValue(Stack);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+  if PendingError <> nil then
+    AHeap.MarkValue(PendingError);
+end;
 
 constructor TJSIteratorHelper.Create(AHeap: TJSHeap; APrototype: TJSObject);
 begin
@@ -490,6 +732,46 @@ begin
     AHeap.MarkValue(Values);
   if Acc <> nil then
     AHeap.MarkValue(Acc);
+  if Current <> nil then
+    AHeap.MarkValue(Current);
+end;
+
+constructor TJSArrayFromAsyncState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'Array.fromAsync State');
+  Source := nil;
+  Iterator := nil;
+  MapFn := nil;
+  ThisArg := nil;
+  ResultArray := nil;
+  ResultPromise := nil;
+  AwaitPromise := nil;
+  Current := nil;
+  Index := 0;
+  Length := 0;
+  Stage := 0;
+  IsArrayLike := False;
+  Done := False;
+end;
+
+procedure TJSArrayFromAsyncState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Source <> nil then
+    AHeap.MarkValue(Source);
+  if Iterator <> nil then
+    AHeap.MarkValue(Iterator);
+  if MapFn <> nil then
+    AHeap.MarkValue(MapFn);
+  if ThisArg <> nil then
+    AHeap.MarkValue(ThisArg);
+  if ResultArray <> nil then
+    AHeap.MarkValue(ResultArray);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
   if Current <> nil then
     AHeap.MarkValue(Current);
 end;
@@ -1498,6 +1780,60 @@ begin
   end;
 end;
 
+// Создаёт per-heap интринсики DisposableStack/AsyncDisposableStack:
+// прототипы, методы, @@dispose/@@asyncDispose aliases и конструкторы.
+// EN: Creates the per-heap DisposableStack/AsyncDisposableStack intrinsics:
+// prototypes, methods, @@dispose/@@asyncDispose aliases, and constructors.
+procedure TJSStdlib.SetupDisposableStacks;
+var
+  DSProto, ADSProto: TJSObject;
+  DSCtor, ADSCtor, DisposeFn, DisposeAsyncFn: TJSFunction;
+begin
+  DSProto := FHeap.NewObject(FHeap.ObjectPrototype);
+  FDisposableStackPrototype := DSProto;
+  DSProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('DisposableStack'), False, False, True);
+  DSProto.DefineAccessorProperty('disposed',
+    FHeap.NewNativeFunction('get disposed', 0,
+      @DisposableStackDisposedGetter, nil), nil, False, True);
+  DefineNative(DSProto, 'use', @DisposableStackUse, 1, nil);
+  DefineNative(DSProto, 'adopt', @DisposableStackAdopt, 2, nil);
+  DefineNative(DSProto, 'defer', @DisposableStackDefer, 1, nil);
+  DisposeFn := FHeap.NewNativeFunction('dispose', 0,
+    @DisposableStackDispose, nil);
+  DSProto.DefineDataProperty('dispose', DisposeFn, True, False, True);
+  DSProto.DefineDataProperty(FHeap.SymbolDispose.StringValue, DisposeFn,
+    True, False, True);
+  DefineNative(DSProto, 'move', @DisposableStackMove, 0, nil);
+  DSCtor := NewConstructor('DisposableStack', @DisposableStackConstructor,
+    DSProto, 0);
+  DSCtor.DeferPrototypeLookup := True;
+  FGlobal.DefineDataProperty('DisposableStack', DSCtor, True, False, True);
+
+  ADSProto := FHeap.NewObject(FHeap.ObjectPrototype);
+  FAsyncDisposableStackPrototype := ADSProto;
+  ADSProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('AsyncDisposableStack'), False, False, True);
+  ADSProto.DefineAccessorProperty('disposed',
+    FHeap.NewNativeFunction('get disposed', 0,
+      @AsyncDisposableStackDisposedGetter, nil), nil, False, True);
+  DefineNative(ADSProto, 'use', @AsyncDisposableStackUse, 1, nil);
+  DefineNative(ADSProto, 'adopt', @AsyncDisposableStackAdopt, 2, nil);
+  DefineNative(ADSProto, 'defer', @AsyncDisposableStackDefer, 1, nil);
+  DisposeAsyncFn := FHeap.NewNativeFunction('disposeAsync', 0,
+    @AsyncDisposableStackDisposeAsync, nil);
+  ADSProto.DefineDataProperty('disposeAsync', DisposeAsyncFn, True, False,
+    True);
+  ADSProto.DefineDataProperty(FHeap.SymbolAsyncDispose.StringValue,
+    DisposeAsyncFn, True, False, True);
+  DefineNative(ADSProto, 'move', @AsyncDisposableStackMove, 0, nil);
+  ADSCtor := NewConstructor('AsyncDisposableStack',
+    @AsyncDisposableStackConstructor, ADSProto, 0);
+  ADSCtor.DeferPrototypeLookup := True;
+  FGlobal.DefineDataProperty('AsyncDisposableStack', ADSCtor, True, False,
+    True);
+end;
+
 // Создаёт per-heap интринсики WeakRef/FinalizationRegistry: прототипы,
 // методы, toStringTag и глобальные конструкторы с DeferPrototypeLookup.
 // EN: Creates the per-heap WeakRef/FinalizationRegistry intrinsics: prototypes,
@@ -2087,6 +2423,7 @@ begin
     nil, False, True);
   DefineNative(ArrCtor, 'from', @ArrayStaticCallback, 1,
     Pointer(PtrInt(Ord(asoFrom))));
+  DefineNative(ArrCtor, 'fromAsync', @ArrayFromAsyncCallback, 1, nil);
   DefineNative(ArrCtor, 'of', @ArrayStaticCallback, 0,
     Pointer(PtrInt(Ord(asoOf))));
 
@@ -2186,6 +2523,7 @@ begin
   DefineGlobal('Reflect', ReflectObj);
 
   SetupLifetimeObjects;
+  SetupDisposableStacks;
 end;
 
 // Floor/Ceil из RTL возвращают 32-битный Integer и ломаются на больших
@@ -4261,6 +4599,309 @@ begin
   end;
 end;
 
+procedure TJSStdlib.ArrayFromAsyncAttach(AState: TJSArrayFromAsyncState;
+  const APromise: TJSValue; AStage: Integer);
+var
+  OnFulfilled, OnRejected: TJSFunction;
+begin
+  AState.Stage := AStage;
+  AState.AwaitPromise := APromise;
+  OnFulfilled := FHeap.NewNativeFunction('', 1, @ArrayFromAsyncFulfilled,
+    AState);
+  OnFulfilled.DefineDataProperty('@@async', AState, False, False, False);
+  OnRejected := FHeap.NewNativeFunction('', 1, @ArrayFromAsyncRejected,
+    AState);
+  OnRejected.DefineDataProperty('@@async', AState, False, False, False);
+  FVM.AsyncHost.AsyncThen(APromise, OnFulfilled, OnRejected);
+end;
+
+procedure TJSStdlib.StoreArrayFromAsync(AObject: TJSObject;
+  AIndex: Int64; const AValue: TJSValue);
+var
+  Existing: TJSProperty;
+  Key: UnicodeString;
+begin
+  Key := IntToStr(AIndex);
+  Existing := AObject.GetOwnProperty(Key);
+  if (Existing <> nil) and (not Existing.Configurable) then
+    raise EJSThrow.Create('TypeError: cannot define array element', nil, 0, 0);
+  if not AObject.DefineDataProperty(Key, AValue, True, True, True) then
+    raise EJSThrow.Create('TypeError: cannot define array element', nil, 0, 0);
+  if (AObject is TJSArray) and AObject.IsArrayObject and
+    (AIndex >= TJSArray(AObject).LengthValue) then
+    TJSArray(AObject).SetLengthValue(FHeap.NewNumber(AIndex + 1));
+end;
+
+procedure TJSStdlib.SettleArrayFromAsync(AState: TJSArrayFromAsyncState;
+  const AValue: TJSValue; ARejected: Boolean);
+begin
+  if AState.Done then
+    Exit;
+  AState.Done := True;
+  AState.AwaitPromise := nil;
+  if (not ARejected) and (AState.ResultArray <> nil) then
+  begin
+    if (AState.ResultArray is TJSArray) and
+      AState.ResultArray.IsArrayObject then
+      TJSArray(AState.ResultArray).SetLengthValue(
+        FHeap.NewNumber(AState.Index))
+    else
+      AState.ResultArray.Put('length', FHeap.NewNumber(AState.Index), True);
+  end;
+  FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, ARejected);
+end;
+
+procedure TJSStdlib.FailArrayFromAsync(AState: TJSArrayFromAsyncState;
+  const AError: TJSValue);
+var
+  M: TJSValue;
+  Args: TJSValueList;
+begin
+  if AState.Done then
+    Exit;
+  if (AState.Iterator <> nil) and AState.Iterator.IsObject then
+  begin
+    try
+      M := TJSObject(AState.Iterator).Get('return');
+      if M is TJSFunction then
+      begin
+        Args := TJSValueList.Create;
+        try
+          Args.AddValue(FHeap.Undefined);
+          FVM.CallScript(TJSFunction(M), AState.Iterator, Args);
+        finally
+          Args.Free;
+        end;
+      end;
+    except
+      on EJSThrow do ;
+    end;
+  end;
+  SettleArrayFromAsync(AState, AError, True);
+end;
+
+procedure TJSStdlib.StartArrayFromAsync(AState: TJSArrayFromAsyncState);
+var
+  V, P: TJSValue;
+begin
+  if AState.Done then
+    Exit;
+  if AState.IsArrayLike then
+  begin
+    if AState.Index >= AState.Length then
+    begin
+      SettleArrayFromAsync(AState, AState.ResultArray, False);
+      Exit;
+    end;
+    try
+      V := TJSObject(AState.Source).Get(IntToStr(AState.Index));
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          FailArrayFromAsync(AState, E.Value)
+        else
+          FailArrayFromAsync(AState, FVM.MakeErrorValue(E.Message));
+        Exit;
+      end;
+    end;
+    AState.Current := V;
+    P := FVM.AsyncHost.AsyncResolveValue(V);
+    ArrayFromAsyncAttach(AState, P, 1);
+    Exit;
+  end;
+  CallAsyncIteratorMethod(AState.Iterator, 'next', FHeap.Undefined, P);
+  ArrayFromAsyncAttach(AState, P, 0);
+end;
+
+function TJSStdlib.ArrayFromAsyncFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSArrayFromAsyncState;
+  V, P, Mapped: TJSValue;
+  Done: Boolean;
+  Args: TJSValueList;
+begin
+  State := TJSArrayFromAsyncState(AUserData);
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  Result := FHeap.Undefined;
+  case State.Stage of
+    0:
+      begin
+        try
+          if not V.IsObject then
+            raise EJSThrow.Create(
+              'TypeError: async iterator result is not an object', nil, 0, 0);
+          Done := TJSObject(V).Get('done').ToBoolean;
+          State.Current := TJSObject(V).Get('value');
+        except
+          on E: EJSThrow do
+          begin
+            if E.Value <> nil then
+              FailArrayFromAsync(State, E.Value)
+            else
+              FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+            Exit;
+          end;
+        end;
+        if Done then
+        begin
+          SettleArrayFromAsync(State, State.ResultArray, False);
+          Exit;
+        end;
+        P := FVM.AsyncHost.AsyncResolveValue(State.Current);
+        ArrayFromAsyncAttach(State, P, 1);
+      end;
+    1:
+      begin
+        State.Current := V;
+        if not State.MapFn.IsUndefined then
+        begin
+          Args := TJSValueList.Create;
+          try
+            Args.AddValue(V);
+            Args.AddValue(FHeap.NewNumber(State.Index));
+            try
+              Mapped := FVM.CallScript(TJSFunction(State.MapFn),
+                State.ThisArg, Args);
+            except
+              on E: EJSThrow do
+              begin
+                if E.Value <> nil then
+                  FailArrayFromAsync(State, E.Value)
+                else
+                  FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+                Exit;
+              end;
+            end;
+          finally
+            Args.Free;
+          end;
+          P := FVM.AsyncHost.AsyncResolveValue(Mapped);
+          ArrayFromAsyncAttach(State, P, 2);
+        end
+        else
+        begin
+          try
+            StoreArrayFromAsync(State.ResultArray, State.Index, V);
+          except
+            on E: EJSThrow do
+            begin
+              if E.Value <> nil then
+                FailArrayFromAsync(State, E.Value)
+              else
+                FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+              Exit;
+            end;
+          end;
+          Inc(State.Index);
+          StartArrayFromAsync(State);
+        end;
+      end;
+    2:
+      begin
+        try
+          StoreArrayFromAsync(State.ResultArray, State.Index, V);
+        except
+          on E: EJSThrow do
+          begin
+            if E.Value <> nil then
+              FailArrayFromAsync(State, E.Value)
+            else
+              FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+            Exit;
+          end;
+        end;
+        Inc(State.Index);
+        StartArrayFromAsync(State);
+      end;
+  end;
+end;
+
+function TJSStdlib.ArrayFromAsyncRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  FailArrayFromAsync(TJSArrayFromAsyncState(AUserData),
+    ArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.ArrayFromAsyncCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Items, MapFn, ThisArg, V: TJSValue;
+  State: TJSArrayFromAsyncState;
+  IsCtor, HasIter: Boolean;
+  CtorArgs: TJSValueList;
+  Obj: TJSObject;
+begin
+  Result := FVM.AsyncHost.AsyncNewPromise;
+  State := TJSArrayFromAsyncState.Create(FHeap, FHeap.ObjectPrototype);
+  State.ResultPromise := Result;
+  FHeap.Register(State);
+  try
+    Items := ArgAt(AArgs, 0, FHeap.Undefined);
+    if Items.IsUndefined or Items.IsNull then
+      raise EJSThrow.Create(
+        'TypeError: Array.fromAsync requires an array-like or iterable',
+        nil, 0, 0);
+    MapFn := ArgAt(AArgs, 1, FHeap.Undefined);
+    if (not MapFn.IsUndefined) and (not (MapFn is TJSFunction)) then
+      raise EJSThrow.Create(
+        'TypeError: Array.fromAsync mapFn is not a function', nil, 0, 0);
+    ThisArg := ArgAt(AArgs, 2, FHeap.Undefined);
+    IsCtor := (AThis is TJSFunction) and TJSFunction(AThis).IsConstructor and
+      (not TJSFunction(AThis).IsArrow) and (not TJSFunction(AThis).IsMethod);
+    if IsCtor then
+    begin
+      CtorArgs := TJSValueList.Create;
+      try
+        State.ResultArray := TJSObject(FVM.ConstructScriptFunction(
+          TJSFunction(AThis), CtorArgs));
+      finally
+        CtorArgs.Free;
+      end;
+    end
+    else
+      State.ResultArray := FHeap.NewArray(FHeap.ArrayPrototype);
+
+    HasIter := False;
+    if Items.IsString then
+      HasIter := True
+    else if Items.IsObject then
+    begin
+      V := TJSObject(Items).Get(FHeap.SymbolAsyncIterator.StringValue);
+      if V is TJSFunction then
+        HasIter := True
+      else
+      begin
+        V := TJSObject(Items).Get(FHeap.SymbolIterator.StringValue);
+        HasIter := V is TJSFunction;
+      end;
+    end;
+    State.MapFn := MapFn;
+    State.ThisArg := ThisArg;
+    State.IsArrayLike := not HasIter;
+    if HasIter then
+      State.Iterator := FVM.GetAsyncIteratorValue(Items)
+    else
+    begin
+      Obj := ToObjectValue(Items);
+      State.Source := Obj;
+      State.Length := ArrayLikeLength(Obj);
+    end;
+    StartArrayFromAsync(State);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FailArrayFromAsync(State, E.Value)
+      else
+        FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+    end;
+  end;
+end;
+
 function TJSStdlib.ArrayKeysMethod(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
@@ -5815,6 +6456,509 @@ begin
   Result := Obj;
 end;
 
+// GetMethod для disposal-протокола: null/undefined превращаются в undefined,
+// не-callable значение — TypeError.
+// EN: GetMethod for the disposal protocol: null/undefined become undefined,
+// a non-callable value throws TypeError.
+function TJSStdlib.FirstDisposeMethod(const AValue: TJSValue;
+  const AName: UnicodeString): TJSValue;
+begin
+  if AValue.IsNull or AValue.IsUndefined then
+    Exit(FHeap.Undefined);
+  Result := TJSObject(AValue).Get(AName);
+  if Result.IsNull or Result.IsUndefined then
+    Exit(FHeap.Undefined);
+  if not (Result is TJSFunction) then
+    raise EJSThrow.Create('TypeError: dispose method is not callable', nil,
+      0, 0);
+end;
+
+// Разрешает sync/async dispose-метод по hint: для async сначала
+// @@asyncDispose, затем fallback на @@dispose.
+// EN: Resolves the sync/async dispose method by hint: for async, @@asyncDispose
+// first, then fallback to @@dispose.
+function TJSStdlib.ResolveDisposableMethod(const AValue: TJSValue;
+  AAsync: Boolean): TJSValue;
+begin
+  if AAsync then
+  begin
+    Result := FirstDisposeMethod(AValue,
+      FHeap.SymbolAsyncDispose.StringValue);
+    if Result.IsUndefined then
+      Result := FirstDisposeMethod(AValue, FHeap.SymbolDispose.StringValue);
+  end
+  else
+    Result := FirstDisposeMethod(AValue, FHeap.SymbolDispose.StringValue);
+end;
+
+// Вызывает disposer записи стека: use передаёт resource как this, adopt
+// передаёт захваченное value единственным аргументом при this=undefined.
+// EN: Invokes a stack entry disposer: use passes the resource as `this`,
+// adopt passes the captured value as the sole argument with `this=undefined`.
+function TJSStdlib.InvokeDisposableEntry(
+  AEntry: TJSDisposableEntry): TJSValue;
+var
+  Args: TJSValueList;
+begin
+  Args := TJSValueList.Create;
+  try
+    if AEntry.AdoptArg then
+    begin
+      Args.AddValue(AEntry.Value);
+      Result := FVM.CallScript(TJSFunction(AEntry.Method),
+        FHeap.Undefined, Args);
+    end
+    else
+      Result := FVM.CallScript(TJSFunction(AEntry.Method),
+        AEntry.Value, Args);
+  finally
+    Args.Free;
+  end;
+end;
+
+procedure TJSStdlib.AddStackEntry(AStack: TJSDisposableStackBase;
+  const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+begin
+  AStack.Entries.AddEntry(TJSDisposableEntry.Create(AValue, AMethod,
+    AAdoptArg));
+end;
+
+function TJSStdlib.MakeSuppressedErrorValue(const AError,
+  ASuppressed: TJSValue): TJSValue;
+var
+  Ctor: TJSValue;
+  Args: TJSValueList;
+begin
+  Ctor := FGlobal.Get('SuppressedError');
+  if Ctor is TJSFunction then
+  begin
+    Args := TJSValueList.Create;
+    try
+      Args.AddValue(AError);
+      Args.AddValue(ASuppressed);
+      Result := FVM.CallScript(TJSFunction(Ctor), FHeap.Undefined, Args);
+    finally
+      Args.Free;
+    end;
+  end
+  else
+    Result := FVM.MakeErrorValue('Error: suppressed error');
+end;
+
+// Комбинирует ошибки disposal в порядке SuppressedError(new, previous).
+// EN: Combines disposal errors as SuppressedError(new, previous).
+procedure TJSStdlib.CombinePendingDisposeError(var APending: TJSValue;
+  var AHasPending: Boolean; const AError: TJSValue);
+begin
+  if AHasPending then
+    APending := MakeSuppressedErrorValue(AError, APending)
+  else
+  begin
+    APending := AError;
+    AHasPending := True;
+  end;
+end;
+
+function TJSStdlib.DisposableStackConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSDisposableStack;
+begin
+  if not FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: DisposableStack requires new', nil, 0,
+      0);
+  Obj := TJSDisposableStack.Create(FHeap,
+    LifetimePrototype(FDisposableStackPrototype));
+  FHeap.Register(Obj);
+  Result := Obj;
+end;
+
+function TJSStdlib.DisposableStackDisposedGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Result := FHeap.NewBoolean(TJSDisposableStack(AThis).Disposed);
+end;
+
+function TJSStdlib.DisposableStackUse(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSDisposableStack;
+  Value, Method: TJSValue;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Stack := TJSDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: DisposableStack is disposed', nil,
+      0, 0);
+  Value := ArgAt(AArgs, 0, FHeap.Undefined);
+  if Value.IsNull or Value.IsUndefined then
+    Exit(Value);
+  if not Value.IsObject then
+    raise EJSThrow.Create('TypeError: DisposableStack.use value is not an object',
+      nil, 0, 0);
+  Method := ResolveDisposableMethod(Value, False);
+  if Method.IsUndefined then
+    raise EJSThrow.Create(
+      'TypeError: value has no Symbol.dispose method', nil, 0, 0);
+  AddStackEntry(Stack, Value, Method, False);
+  Result := Value;
+end;
+
+function TJSStdlib.DisposableStackAdopt(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSDisposableStack;
+  Value, OnDispose: TJSValue;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Stack := TJSDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: DisposableStack is disposed', nil,
+      0, 0);
+  Value := ArgAt(AArgs, 0, FHeap.Undefined);
+  OnDispose := ArgAt(AArgs, 1, FHeap.Undefined);
+  if not (OnDispose is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack.adopt onDispose is not callable', nil, 0, 0);
+  AddStackEntry(Stack, Value, OnDispose, True);
+  Result := Value;
+end;
+
+function TJSStdlib.DisposableStackDefer(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSDisposableStack;
+  OnDispose: TJSValue;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Stack := TJSDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: DisposableStack is disposed', nil,
+      0, 0);
+  OnDispose := ArgAt(AArgs, 0, FHeap.Undefined);
+  if not (OnDispose is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack.defer onDispose is not callable', nil, 0, 0);
+  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.DisposableStackDispose(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSDisposableStack;
+  I: Integer;
+  Entry: TJSDisposableEntry;
+  Pending, Err: TJSValue;
+  HasPending: Boolean;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Stack := TJSDisposableStack(AThis);
+  if Stack.Disposed then
+    Exit(FHeap.Undefined);
+  Stack.Disposed := True;
+  Pending := nil;
+  HasPending := False;
+  for I := Stack.Entries.Count - 1 downto 0 do
+  begin
+    Entry := Stack.Entries.EntryAt(I);
+    if (Entry.Method = nil) or Entry.Method.IsUndefined then
+      Continue;
+    try
+      InvokeDisposableEntry(Entry);
+    except
+      on Ex: EJSThrow do
+      begin
+        if Ex.Value <> nil then
+          Err := Ex.Value
+        else
+          Err := FVM.MakeErrorValue(Ex.Message);
+        CombinePendingDisposeError(Pending, HasPending, Err);
+      end;
+    end;
+  end;
+  Stack.ClearEntries;
+  if HasPending then
+    raise EJSThrow.Create('uncaught exception', Pending, 0, 0);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.DisposableStackMove(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack, NewStack: TJSDisposableStack;
+  Temp: TJSDisposableEntryList;
+begin
+  if not (AThis is TJSDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: DisposableStack method on incompatible receiver', nil, 0, 0);
+  Stack := TJSDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: DisposableStack is disposed', nil,
+      0, 0);
+  NewStack := TJSDisposableStack.Create(FHeap, FDisposableStackPrototype);
+  FHeap.Register(NewStack);
+  Temp := Stack.Entries;
+  Stack.Entries := NewStack.Entries;
+  NewStack.Entries := Temp;
+  Stack.Disposed := True;
+  Result := NewStack;
+end;
+
+function TJSStdlib.AsyncDisposableStackConstructor(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSAsyncDisposableStack;
+begin
+  if not FHeap.NativeConstructing then
+    raise EJSThrow.Create('TypeError: AsyncDisposableStack requires new',
+      nil, 0, 0);
+  Obj := TJSAsyncDisposableStack.Create(FHeap,
+    LifetimePrototype(FAsyncDisposableStackPrototype));
+  FHeap.Register(Obj);
+  Result := Obj;
+end;
+
+function TJSStdlib.AsyncDisposableStackDisposedGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSAsyncDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack method on incompatible receiver',
+      nil, 0, 0);
+  Result := FHeap.NewBoolean(TJSAsyncDisposableStack(AThis).Disposed);
+end;
+
+function TJSStdlib.AsyncDisposableStackUse(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSAsyncDisposableStack;
+  Value, Method: TJSValue;
+begin
+  if not (AThis is TJSAsyncDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack method on incompatible receiver',
+      nil, 0, 0);
+  Stack := TJSAsyncDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: AsyncDisposableStack is disposed',
+      nil, 0, 0);
+  Value := ArgAt(AArgs, 0, FHeap.Undefined);
+  if Value.IsNull or Value.IsUndefined then
+  begin
+    // Для async-dispose null/undefined всё равно создаёт ресурс, чтобы
+    // disposeAsync выполнил хотя бы один Await.
+    // EN: For async-dispose null/undefined still creates a resource so
+    // disposeAsync performs at least one Await.
+    AddStackEntry(Stack, FHeap.Undefined, FHeap.Undefined, False);
+    Exit(Value);
+  end;
+  if not Value.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack.use value is not an object', nil, 0, 0);
+  Method := ResolveDisposableMethod(Value, True);
+  if Method.IsUndefined then
+    raise EJSThrow.Create(
+      'TypeError: value has no Symbol.asyncDispose or Symbol.dispose method',
+      nil, 0, 0);
+  AddStackEntry(Stack, Value, Method, False);
+  Result := Value;
+end;
+
+function TJSStdlib.AsyncDisposableStackAdopt(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSAsyncDisposableStack;
+  Value, OnDispose: TJSValue;
+begin
+  if not (AThis is TJSAsyncDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack method on incompatible receiver',
+      nil, 0, 0);
+  Stack := TJSAsyncDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: AsyncDisposableStack is disposed',
+      nil, 0, 0);
+  Value := ArgAt(AArgs, 0, FHeap.Undefined);
+  OnDispose := ArgAt(AArgs, 1, FHeap.Undefined);
+  if not (OnDispose is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack.adopt onDispose is not callable',
+      nil, 0, 0);
+  AddStackEntry(Stack, Value, OnDispose, True);
+  Result := Value;
+end;
+
+function TJSStdlib.AsyncDisposableStackDefer(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack: TJSAsyncDisposableStack;
+  OnDispose: TJSValue;
+begin
+  if not (AThis is TJSAsyncDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack method on incompatible receiver',
+      nil, 0, 0);
+  Stack := TJSAsyncDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: AsyncDisposableStack is disposed',
+      nil, 0, 0);
+  OnDispose := ArgAt(AArgs, 0, FHeap.Undefined);
+  if not (OnDispose is TJSFunction) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack.defer onDispose is not callable',
+      nil, 0, 0);
+  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False);
+  Result := FHeap.Undefined;
+end;
+
+procedure TJSStdlib.ContinueAsyncDisposable(
+  AState: TJSAsyncDisposableStackState);
+var
+  Stack: TJSAsyncDisposableStack;
+  Entry: TJSDisposableEntry;
+  R, P, Err: TJSValue;
+  OnF, OnR: TJSFunction;
+begin
+  Stack := AState.Stack;
+  while True do
+  begin
+    if AState.Index < 0 then
+    begin
+      Stack.ClearEntries;
+      AState.AwaitPromise := nil;
+      if AState.HasPending then
+        FVM.AsyncHost.AsyncSettle(AState.ResultPromise,
+          AState.PendingError, True)
+      else
+        FVM.AsyncHost.AsyncSettle(AState.ResultPromise, FHeap.Undefined,
+          False);
+      Exit;
+    end;
+    Entry := Stack.Entries.EntryAt(AState.Index);
+    Dec(AState.Index);
+    if (Entry.Method = nil) or Entry.Method.IsUndefined then
+      R := FHeap.Undefined
+    else
+    begin
+      try
+        R := InvokeDisposableEntry(Entry);
+      except
+        on Ex: EJSThrow do
+        begin
+          if Ex.Value <> nil then
+            Err := Ex.Value
+          else
+            Err := FVM.MakeErrorValue(Ex.Message);
+          CombinePendingDisposeError(AState.PendingError,
+            AState.HasPending, Err);
+          Continue;
+        end;
+      end;
+    end;
+    P := FVM.AsyncHost.AsyncResolveValue(R);
+    AState.AwaitPromise := P;
+    OnF := FHeap.NewNativeFunction('', 1, @AsyncDisposableStepFulfilled,
+      AState);
+    OnF.DefineDataProperty('@@async', AState, False, False, False);
+    OnR := FHeap.NewNativeFunction('', 1, @AsyncDisposableStepRejected,
+      AState);
+    OnR.DefineDataProperty('@@async', AState, False, False, False);
+    FVM.AsyncHost.AsyncThen(P, OnF, OnR);
+    Exit;
+  end;
+end;
+
+function TJSStdlib.AsyncDisposableStepFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncDisposableStackState;
+begin
+  State := TJSAsyncDisposableStackState(AUserData);
+  State.AwaitPromise := nil;
+  ContinueAsyncDisposable(State);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.AsyncDisposableStepRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncDisposableStackState;
+  Err: TJSValue;
+begin
+  State := TJSAsyncDisposableStackState(AUserData);
+  State.AwaitPromise := nil;
+  Err := ArgAt(AArgs, 0, FHeap.Undefined);
+  CombinePendingDisposeError(State.PendingError, State.HasPending, Err);
+  ContinueAsyncDisposable(State);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.AsyncDisposableStackDisposeAsync(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  P: TJSValue;
+  Stack: TJSAsyncDisposableStack;
+  State: TJSAsyncDisposableStackState;
+begin
+  P := FVM.AsyncHost.AsyncNewPromise;
+  if not (AThis is TJSAsyncDisposableStack) then
+  begin
+    FVM.AsyncHost.AsyncSettle(P,
+      FVM.MakeErrorValue(
+        'TypeError: AsyncDisposableStack method on incompatible receiver'),
+      True);
+    Exit(P);
+  end;
+  Stack := TJSAsyncDisposableStack(AThis);
+  if Stack.Disposed then
+  begin
+    FVM.AsyncHost.AsyncSettle(P, FHeap.Undefined, False);
+    Exit(P);
+  end;
+  Stack.Disposed := True;
+  State := TJSAsyncDisposableStackState.Create(FHeap, Stack, P);
+  FHeap.Register(State);
+  State.Index := Stack.Entries.Count - 1;
+  ContinueAsyncDisposable(State);
+  Result := P;
+end;
+
+function TJSStdlib.AsyncDisposableStackMove(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Stack, NewStack: TJSAsyncDisposableStack;
+  Temp: TJSDisposableEntryList;
+begin
+  if not (AThis is TJSAsyncDisposableStack) then
+    raise EJSThrow.Create(
+      'TypeError: AsyncDisposableStack method on incompatible receiver',
+      nil, 0, 0);
+  Stack := TJSAsyncDisposableStack(AThis);
+  if Stack.Disposed then
+    raise EJSThrow.Create('ReferenceError: AsyncDisposableStack is disposed',
+      nil, 0, 0);
+  NewStack := TJSAsyncDisposableStack.Create(FHeap,
+    FAsyncDisposableStackPrototype);
+  FHeap.Register(NewStack);
+  Temp := Stack.Entries;
+  Stack.Entries := NewStack.Entries;
+  NewStack.Entries := Temp;
+  Stack.Disposed := True;
+  Result := NewStack;
+end;
+
 // Function.prototype.call: thisArg + остальные аргументы; вызов идёт через
 // FVM, поэтому script-функции получают нормальный кадр.
 // EN: Function.prototype.call: thisArg + remaining args; call goes through
@@ -6132,8 +7276,11 @@ begin
           end
           else
           begin
-            Result := Result + C;
-            Inc(I);
+            // Нет named captures или нет закрывающего '>': '$<' остаётся
+            // литералом; '<' будет обработан на следующей итерации.
+            // EN: No named captures or no closing '>': '$<' stays literal;
+            // '<' is handled on the next iteration.
+            Result := Result + '$';
           end;
         end;
       '`': begin Result := Result + Copy(S, 1, MStart); Inc(I); end;
@@ -7782,6 +8929,13 @@ begin
       end;
     aoShift:
       begin
+        if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
+          TJSArray(Obj).CanUseDenseFastPath and
+          TJSArray(Obj).DenseShift(V) then
+        begin
+          Result := V;
+          Exit;
+        end;
         if Len = 0 then
         begin
           Obj.Put('length', FHeap.NewNumber(0), False);
@@ -7798,6 +8952,13 @@ begin
       end;
     aoUnshift:
       begin
+        if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
+          TJSArray(Obj).CanUseDenseFastPath and
+          TJSArray(Obj).DenseUnshift(AArgs, NewLen) then
+        begin
+          Result := FHeap.NewNumber(NewLen);
+          Exit;
+        end;
         for I := Len - 1 downto 0 do
           if Obj.HasProperty(IntToStr(I)) then
             Obj.Put(IntToStr(I + AArgs.Count), Obj.Get(IntToStr(I)), False)

@@ -1,0 +1,11 @@
+union true true true false
+longest true true false
+intersect true false false
+subtract false true false
+strSet true false false true
+nested true false true false
+negQ false true true SyntaxError no SyntaxError
+escQ true true false
+fold true false false true false true true
+foldNeg false true false true
+emojiDebt SyntaxError SyntaxError true
