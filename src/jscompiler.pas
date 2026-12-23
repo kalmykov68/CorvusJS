@@ -5039,8 +5039,18 @@ var
   Ctx: TLoopContext;
   AllStatements: TJSNodeList;
   UsedScope: Boolean;
+  DiscName: UnicodeString;
 begin
+  // discriminant хранится в скрытой переменной, а не на стеке операндов:
+  // return/throw внутри case не должны оставлять мусор на стеке VM.
+  // EN: Keep discriminant in a hidden variable rather than on the operand
+  // stack so return/throw inside a case cannot leak stack entries.
+  Inc(FTempCounter);
+  DiscName := UnicodeString('$sw') + UnicodeString(IntToStr(FTempCounter));
+  Emit(opDeclareVar, AddName(DiscName));
   Self.CompileExpression(ANode.Discriminant);
+  Emit(opStoreName, AddName(DiscName));
+  Emit(opPop);
   AllStatements := TJSNodeList.Create;
   for I := 0 to ANode.Cases.Count - 1 do
   begin
@@ -5059,7 +5069,7 @@ begin
       CaseNode := TJSSwitchCase(ANode.Cases.NodeAt(I));
       if CaseNode.Test <> nil then
       begin
-        Emit(opDup);
+        Emit(opLoadName, AddName(DiscName));
         Self.CompileExpression(CaseNode.Test);
         Emit(opStrictEq);
         JF := Self.EmitJump(opJumpIfFalse);
@@ -5089,7 +5099,6 @@ begin
     BodiesEnd := Here;
     if DefaultIndex < 0 then
       Patch(NoMatch, BodiesEnd);
-    Emit(opPop);
     if UsedScope then
     begin
       Emit(opPopScope);
