@@ -1,0 +1,8 @@
+array-custom 10,20
+object-iter v1,v2
+string-codepoint 2 1f600 a
+noniterable TypeError
+noncallable TypeError
+call-spread 1:2
+call-array-custom 6
+call-string 1f600:a

@@ -1,0 +1,18 @@
+regexp-match-nonobj TypeError
+regexp-match-undef null
+regexp-search-undef -1
+regexp-split-undef undefined
+regexp-replace-undef undefined
+json-stringify-delete {"a":1}
+json-reviver-proxy other
+helper-reentrant TypeError 1
+tco-eval-shadow 1
+has-instance-lexical false
+for-of-close finally,return,outer:42
+finally-outer-catch caught:2
+finally-own-catch-skip outer:3
+proxy-to-primitive 7:true
+array-to-string-join n=0
+recursion-range RangeError
+let-closures 0,1,2
+nested-let 190

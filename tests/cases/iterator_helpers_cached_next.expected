@@ -1,0 +1,10 @@
+map-take 2,4,6 1:3
+filter 3,4 1:5
+drop 2,3,4 1:5
+flatMap 1,1,2,2,3,3,4,4 1:5
+flatMap-exhaust 1:5
+reduce 10 1:5
+every true 1:5
+noncallable-create ok
+noncallable-next TypeError
+noncallable-toArray TypeError

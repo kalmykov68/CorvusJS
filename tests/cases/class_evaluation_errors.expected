@@ -1,0 +1,28 @@
+order heritage,field1,field2,method
+computed-at-class-definition true
+toprimitive-noncallable TypeError
+toprimitive-nonobject TypeError
+heritage-arrow TypeError false
+heritage-generator TypeError
+heritage-proxy TypeError false
+static-computed-prototype TypeError
+class-prototype-writable false
+private-cross-field TypeError
+private-cross-getter TypeError
+private-cross-setter TypeError
+private-own 1 1
+private-method-set TypeError
+private-accessor-no-getter TypeError
+private-accessor-no-setter TypeError
+proxy-private-field TypeError
+proxy-private-static TypeError
+shadow-inner-getter TypeError
+shadow-outer-getter outer
+shadow-cross-inner TypeError
+private-field-before-init TypeError
+private-field-duplicate TypeError
+private-method-duplicate TypeError
+private-forof-put TypeError
+private-forin-put TypeError
+private-array-destruct-put TypeError
+private-object-destruct-put TypeError

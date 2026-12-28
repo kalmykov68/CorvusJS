@@ -1,0 +1,10 @@
+values 10 20 5 30
+symbol true global-lexical
+global-object undefined undefined undefined function
+reassign 21
+const-assign TypeError
+eval-direct 31
+eval-local-var 3
+strict-eval-leak undefined
+eval-global-var-conflict SyntaxError
+after-conflict 10

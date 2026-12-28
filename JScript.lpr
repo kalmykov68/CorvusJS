@@ -3,21 +3,32 @@ program JScript;
 
 { CorvusJS — CLI-обёртка над TJSEngine.
   Назначение: запуск файла сценария, ES-модуля (--module или расширение .mjs),
-  кода из -e, help и интерактивный REPL. Module mode ставит локальный
-  file-loader, разрешает относительные/абсолютные specifier-ы, file:// URL и
-  bare-пакеты (node_modules/package.json main/module/index.js, scoped/subpath)
-  от referrer-а и крутит per-engine deferred/microtask очередь до settle
-  completion Promise (TLA).
+  кода из -e, help, Test262-режимов (--test262-harness harness.js test.js
+  [referrer] и --test262-harness-module harness.js test.js) и интерактивный
+  REPL. Module mode ставит локальный file-loader, разрешает
+  относительные/абсолютные specifier-ы, file:// URL и bare-пакеты
+  (node_modules/package.json main/module/index.js, scoped/subpath) от
+  referrer-а и крутит per-engine deferred/microtask очередь до settle
+  completion Promise (TLA). Non-module Test262-режим также ставит file-loader
+  и разрешает dynamic import от referrer-а (исходного пути теста), а harness
+  и тест исполняет отдельно в одном realm-е, даёт native-hook для `$262.gc`
+  и прокручивает deferred очередь до пустой или завершения async-теста.
   Устройство: создаёт отдельный TJSEngine на запуск; REPL держит один движок на
   сессию, печатает completion value, поддерживает многострочный ввод по
   пробному парсингу и команды .help/.exit/.quit/.clear. Ошибки REPL не
   завершают сессию; prompts печатаются только для TTY.
   Связи: использует публичный jsengine и парсер для проверки незавершённого
   ввода.
-  EN: Purpose: run script file, -e code, help and interactive REPL.
+  EN: Purpose: run script file, -e code, help, Test262 mode
+  EN: (--test262-harness harness.js test.js [referrer],
+  EN: --test262-harness-module harness.js test.js) and interactive REPL.
   EN: Design: separate TJSEngine per run; REPL keeps one engine per session,
   EN: prints completion value, supports multiline input via trial parsing and
-  EN: .help/.exit/.quit/.clear. REPL errors do not terminate session; prompts only for TTY.
+  EN: .help/.exit/.quit/.clear. Non-module Test262 mode also installs the local
+  EN: file loader and resolves dynamic imports from the original test referrer;
+  EN: harness and test evaluate separately in one realm, provides a native hook
+  EN: for `$262.gc` and pumps the deferred queue until idle or async completion. REPL errors do not
+  EN: terminate session; prompts only for TTY.
   EN: Links: uses public jsengine and parser to detect incomplete input.
 
   EN: CorvusJS — CLI wrapper over TJSEngine.
@@ -52,6 +63,27 @@ begin
   else
     WriteLn(StdErr, 'Error: ', E.Message);
   Flush(StdErr);
+end;
+
+type
+  // Host-хук для Test262 `$262.gc`: вызывает ручную сборку; внутри native
+  // callback-а она откладывается до следующей безопасной точки VM.
+  // EN: Host hook for Test262 `$262.gc`: invokes manual collection; inside a
+  // native callback it is deferred to the next VM safe point.
+  TTest262Host = class
+  public
+    function GCFunction(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+  end;
+
+function TTest262Host.GCFunction(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Engine: TJSEngine;
+begin
+  Engine := TJSEngine(AUserData);
+  Engine.CollectGarbage;
+  Result := Engine.UndefinedValue;
 end;
 
 procedure RunFile(const AFileName: string);
@@ -907,6 +939,267 @@ begin
   end;
 end;
 
+// Test262-режим: отдельно исполняет harness (в глобальном realm-е, без
+// строгого режима теста), затем сам тест и прокручивает per-engine
+// deferred/таймеры до пустой очереди или завершения async-теста. Native-hook
+// `__corvus_test262_gc__` удаляется из глобального объекта preamble-ом
+// harness262.js и доступен только как `$262.gc`. Local file-loader
+// устанавливается и для non-module harness: относительные dynamic import
+// разрешаются от AModuleReferrer (исходного пути теста в Test262), даже если
+// ATestFile — временная копия со strict-префиксом.
+// EN: Test262 mode: evaluates the harness separately (global realm, without
+// the test's strict mode), then the test itself, and pumps per-engine
+// deferred/timers until the queue is empty or the async test completes. The
+// native hook `__corvus_test262_gc__` is deleted by the harness262.js preamble
+// and exposed only as `$262.gc`. The local file loader is installed for the
+// non-module harness too: relative dynamic imports resolve from
+// AModuleReferrer (the original Test262 test path), even when ATestFile is a
+// temporary copy with a strict prefix.
+procedure RunTest262File(const AHarnessFile, ATestFile,
+  AModuleReferrer: string);
+var
+  Engine: TJSEngine;
+  Host: TTest262Host;
+  Loader: TCLIModuleLoader;
+  Source, Referrer: UnicodeString;
+  Processed: Integer;
+  Due, NowMs, WaitMs: Int64;
+  Flag: TJSValue;
+begin
+  Engine := TJSEngine.Create;
+  Host := TTest262Host.Create;
+  Loader := TCLIModuleLoader.Create(Engine);
+  try
+    Engine.RegisterFunction('__corvus_test262_gc__', @Host.GCFunction,
+      Pointer(Engine));
+    Engine.SetGlobal('__corvus_test262_ishtmldda__',
+      Engine.Global.Heap.NewIsHTMLDDAFunction);
+    try
+      if AHarnessFile <> '' then
+        Engine.ExecuteFile(UTF8String(AHarnessFile));
+      Engine.OnModuleResolve := @Loader.Resolve;
+      Engine.OnModuleLoad := @Loader.Load;
+      Engine.OnModuleImportMeta := @Loader.ImportMeta;
+      if AModuleReferrer <> '' then
+        Referrer := ResolveModuleSpecifier(UTF8Decode(AModuleReferrer), '')
+      else
+        Referrer := ResolveModuleSpecifier(UTF8Decode(ATestFile), '');
+      if Referrer = '' then
+        Referrer := UTF8Decode(ATestFile);
+      if not ReadModuleFile(UTF8Decode(ATestFile), Source) then
+      begin
+        WriteLn(StdErr, 'Error: cannot open test file: ', ATestFile);
+        ExitCode := 1;
+        Exit;
+      end;
+      Engine.Evaluate(Source, Referrer);
+      while True do
+      begin
+        Flag := Engine.GetGlobal('__corvus_test262_async_done__');
+        if (Flag <> nil) and Flag.IsBoolean and Flag.BoolValue then
+          Break;
+        if Engine.DeferredCount = 0 then
+          Break;
+        Processed := Engine.ProcessDeferred;
+        if Engine.DeferredErrorCount > 0 then
+          Break;
+        if Processed = 0 then
+        begin
+          Due := Engine.NextDeferredDueMs;
+          if Due < 0 then
+            Break;
+          NowMs := Int64(GetTickCount64);
+          if Due > NowMs then
+          begin
+            WaitMs := Due - NowMs;
+            if WaitMs > 50 then
+              WaitMs := 50;
+            Sleep(WaitMs);
+          end;
+        end;
+      end;
+      if Engine.DeferredErrorCount > 0 then
+      begin
+        WriteLn(StdErr, 'Uncaught: ', UTF8Encode(Engine.LastError));
+        Flush(StdErr);
+        ExitCode := 1;
+      end;
+    except
+      on E: Exception do
+      begin
+        PrintException(E);
+        ExitCode := 1;
+      end;
+    end;
+  finally
+    Engine.OnModuleResolve := nil;
+    Engine.OnModuleLoad := nil;
+    Engine.OnModuleImportMeta := nil;
+    Loader.Free;
+    Engine.Free;
+    Host.Free;
+  end;
+end;
+
+// Test262 module-режим: исполняет harness как classic script в глобальном
+// realm-е, затем тест как ES-модуль с локальным file-loader-ом (относительные
+// импорты и `_FIXTURE.js`/JSON разрешаются от каталога теста), ждёт settle
+// completion Promise и прокручивает deferred/async-очередь. Ошибки печатаются
+// в stderr и дают ненулевой ExitCode.
+// EN: Test262 module mode: evaluates the harness as a classic script in the
+// global realm, then the test as an ES module via the local file loader
+// (relative imports and `_FIXTURE.js`/JSON resolve from the test directory),
+// waits for the completion Promise to settle and pumps the deferred/async
+// queue. Errors go to stderr and set a non-zero ExitCode.
+procedure RunTest262ModuleFile(const AHarnessFile, ATestFile: string);
+var
+  Engine: TJSEngine;
+  Host: TTest262Host;
+  Loader: TCLIModuleLoader;
+  RootSpec, Source: UnicodeString;
+  Promise, ThenValue, OkFn, FailFn, Flag: TJSValue;
+  Args: TJSValueList;
+  Token, Processed, Due, NowMs, WaitMs: Int64;
+begin
+  Engine := TJSEngine.Create;
+  Host := TTest262Host.Create;
+  Loader := TCLIModuleLoader.Create(Engine);
+  Token := 0;
+  try
+    Engine.RegisterFunction('__corvus_test262_gc__', @Host.GCFunction,
+      Pointer(Engine));
+    Engine.SetGlobal('__corvus_test262_ishtmldda__',
+      Engine.Global.Heap.NewIsHTMLDDAFunction);
+    try
+      if AHarnessFile <> '' then
+        Engine.ExecuteFile(UTF8String(AHarnessFile));
+      Engine.OnModuleResolve := @Loader.Resolve;
+      Engine.OnModuleLoad := @Loader.Load;
+      Engine.OnModuleImportMeta := @Loader.ImportMeta;
+      RootSpec := ResolveModuleSpecifier(UTF8Decode(ATestFile), '');
+      if not ReadModuleFile(RootSpec, Source) then
+      begin
+        WriteLn(StdErr, 'Error: cannot open module file: ',
+          UTF8Encode(RootSpec));
+        ExitCode := 1;
+        Exit;
+      end;
+      Promise := Engine.EvaluateModule(Source, RootSpec);
+      if not (Promise is TJSObject) then
+      begin
+        WriteLn(StdErr, 'Error: module evaluation did not return a Promise');
+        ExitCode := 1;
+        Exit;
+      end;
+      Token := Engine.Protect(Promise);
+      Engine.RegisterFunction('__corvus_cli_module_ok__',
+        @Loader.OnFulfilled, Loader);
+      Engine.RegisterFunction('__corvus_cli_module_fail__',
+        @Loader.OnRejected, Loader);
+      OkFn := Engine.GetGlobal('__corvus_cli_module_ok__');
+      FailFn := Engine.GetGlobal('__corvus_cli_module_fail__');
+      ThenValue := TJSObject(Promise).Get('then');
+      if not (ThenValue is TJSFunction) then
+      begin
+        WriteLn(StdErr, 'Error: module completion value is not thenable');
+        ExitCode := 1;
+        Exit;
+      end;
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(OkFn);
+        Args.AddValue(FailFn);
+        TJSFunction(ThenValue).Call(Promise, Args);
+      finally
+        Args.Free;
+      end;
+      Engine.SetGlobal('__corvus_cli_module_ok__', Engine.UndefinedValue);
+      Engine.SetGlobal('__corvus_cli_module_fail__', Engine.UndefinedValue);
+    except
+      on E: Exception do
+      begin
+        PrintException(E);
+        ExitCode := 1;
+        Exit;
+      end;
+    end;
+
+    while not Loader.Settled do
+    begin
+      Processed := Engine.ProcessDeferred;
+      if Loader.Settled then
+        Break;
+      if Processed = 0 then
+      begin
+        Due := Engine.NextDeferredDueMs;
+        if Due < 0 then
+          Break;
+        NowMs := Int64(GetTickCount64);
+        if Due > NowMs then
+        begin
+          WaitMs := Due - NowMs;
+          if WaitMs > 1000 then
+            WaitMs := 1000;
+          Sleep(WaitMs);
+        end;
+      end;
+    end;
+
+    if not Loader.Settled then
+    begin
+      WriteLn(StdErr, 'Error: module evaluation did not settle');
+      ExitCode := 1;
+      Exit;
+    end;
+    if Loader.Rejected then
+    begin
+      WriteLn(StdErr, 'Uncaught: ', UTF8Encode(Loader.ErrorText));
+      ExitCode := 1;
+      Exit;
+    end;
+    while True do
+    begin
+      Flag := Engine.GetGlobal('__corvus_test262_async_done__');
+      if (Flag <> nil) and Flag.IsBoolean and Flag.BoolValue then
+        Break;
+      if Engine.DeferredCount = 0 then
+        Break;
+      Processed := Engine.ProcessDeferred;
+      if Engine.DeferredErrorCount > 0 then
+        Break;
+      if Processed = 0 then
+      begin
+        Due := Engine.NextDeferredDueMs;
+        if Due < 0 then
+          Break;
+        NowMs := Int64(GetTickCount64);
+        if Due > NowMs then
+        begin
+          WaitMs := Due - NowMs;
+          if WaitMs > 50 then
+            WaitMs := 50;
+          Sleep(WaitMs);
+        end;
+      end;
+    end;
+    if Engine.DeferredErrorCount > 0 then
+    begin
+      WriteLn(StdErr, 'Uncaught: ', UTF8Encode(Engine.LastError));
+      Flush(StdErr);
+      ExitCode := 1;
+    end;
+  finally
+    if Token <> 0 then
+      Engine.Unprotect(Token);
+    Engine.OnModuleResolve := nil;
+    Engine.OnModuleLoad := nil;
+    Engine.OnModuleImportMeta := nil;
+    Loader.Free;
+    Engine.Free;
+    Host.Free;
+  end;
+end;
+
 procedure RunModuleFile(const AFileName: string);
 begin
   if not RunModuleFileChecked(AFileName) then
@@ -920,6 +1213,8 @@ begin
   WriteLn('       JScript --module file.mjs');
   WriteLn('       JScript -e "code"');
   WriteLn('       JScript --debug file.js');
+  WriteLn('       JScript --test262-harness harness.js test.js [referrer]');
+  WriteLn('       JScript --test262-harness-module harness.js test.js');
   WriteLn('       JScript              (REPL)');
   WriteLn('       JScript -h|--help');
 end;
@@ -1485,6 +1780,26 @@ begin
       Halt(2);
     end;
     RunDebugFile(ParamStr(2));
+  end
+  else if ParamStr(1) = '--test262-harness' then
+  begin
+    if ParamCount < 3 then
+    begin
+      WriteLn(StdErr, 'usage: JScript --test262-harness harness.js test.js [referrer]');
+      ExitCode := 2;
+      Halt(2);
+    end;
+    RunTest262File(ParamStr(2), ParamStr(3), ParamStr(4));
+  end
+  else if ParamStr(1) = '--test262-harness-module' then
+  begin
+    if ParamCount < 3 then
+    begin
+      WriteLn(StdErr, 'usage: JScript --test262-harness-module harness.js test.js');
+      ExitCode := 2;
+      Halt(2);
+    end;
+    RunTest262ModuleFile(ParamStr(2), ParamStr(3));
   end
   else if ParamStr(1) = '-e' then
   begin

@@ -16,8 +16,10 @@ unit jsopcode;
   кэширует PPointerList и проверяет соседние записи перед бинарным поиском.
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
-  SlotNames для frame-slot locals и params, а ModuleSpecifier — для динамического
-  import/import.meta. Опкоды opDestruct* обслуживают iterator-деструктуризацию
+  SlotNames для frame-slot locals и params, ModuleSpecifier — для динамического
+  import/import.meta, InClassFieldInitializer — для direct-eval ContainsArguments.
+  opIsNullish реализует строгую проверку null/undefined для `??`/`?.`/`??=`
+  (не Abstract Equality, чтобы [[IsHTMLDDA]] не считался nullish). Опкоды opDestruct* обслуживают iterator-деструктуризацию
   (GetIterator/Step/Rest/Close/ToPropertyKey) и RequireCoercible. TJSChunk
   хранит TJSPropCacheEntry для monomorphic inline cache opGetProp/opPutProp.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
@@ -54,15 +56,19 @@ type
   TJSOPCode = (
     opNop,
     opLoadUndefined, opLoadNull, opLoadTrue, opLoadFalse,
-    opLoadConst, opLoadName, opStoreName, opLoadSlot, opStoreSlot,
+    opLoadConst, opLoadName, opLoadNameStrict, opStoreName,
+    opStoreNameStrict, opLoadSlot, opStoreSlot,
     opLoadSlot2, opStoreSlotPop, opStoreSlotConstPop, opStoreSlotCompletion,
     opAddSlot, opAddSlot2, opBitAndConstSlot, opBitOrConstSlot,
-    opResolveRefName, opGetRefValue,
-    opPutRefName, opPutRefKeepOld, opDeclareVar, opDeclareBodyVar,
+    opResolveRefName, opGetRefValue, opGetRefValueStrict,
+    opPutRefName, opPutRefNameStrict, opPutRefKeepOld,
+    opPutRefKeepOldStrict, opPutVarEnvName, opDeclareVar, opDeclareBodyVar,
     opDeclareEvalVar, opDeleteName,
     opPushLexScope, opPushVarEnv, opRenewLexScope, opDeclareLet, opDeclareConst,
     opInitializeName,
-    opLoadSuperProp, opLoadSuperPropDyn, opPutSuperProp, opPutSuperPropDyn,
+    opLoadSuperProp, opLoadSuperPropDyn, opPutSuperProp,
+    opPutSuperPropStrict, opPutSuperPropDyn, opPutSuperPropDynStrict,
+    opThrowSuperDelete,
     opLoadNewTarget, opLoadThis, opLoadArgument, opLoadRest,
     opPop, opDup, opDup2, opSwap, opSwapUnder, opRot4,
     opNewObject, opNewArray, opNewClosure, opInitClass, opSetClassFields,
@@ -70,9 +76,16 @@ type
     opSetFunctionNameConst, opSetFunctionNameUnder,
     opPushScope, opPopScope,
     opGetProp, opGetThisProp, opGetSlotProp, opGetSlotPropDyn,
-    opGetPropDyn, opPutProp, opPutPropDyn, opInitPropDyn,
-    opPrivateGet, opPrivatePut, opPrivateBrand, opPrivateIn,
-    opDeleteProp, opDeletePropDyn, opPutGetter, opPutSetter,
+    opGetPropDyn, opPutProp, opPutPropStrict, opPutPropDyn,
+    opPutPropDynStrict, opInitPropDyn, opDefineField, opDefineFieldDyn,
+    opNewPrivatePrefix,
+    opPrivateFieldGet, opPrivateMethodGet, opPrivateAccessorGet,
+    opPrivateFieldPut, opPrivateMethodPut, opPrivateAccessorPut,
+    opPrivateFieldAdd, opPrivateMethodDefine,
+    opPrivateGetterDefine, opPrivateSetterDefine,
+    opPrivateBrand, opPrivateIn,
+    opDeleteProp, opDeletePropStrict, opDeletePropDyn,
+    opDeletePropDynStrict, opPutGetter, opPutSetter,
     opDefineMethod, opDefineGetter, opDefineSetter,
     opDefineMethodDyn, opDefineGetterDyn, opDefineSetterDyn,
     opArrayAppend, opArrayHole, opArraySpread, opSpreadObject,
@@ -82,8 +95,10 @@ type
     opDestructToPropertyKey, opRequireCoercible,
     opAdd, opSub, opMul, opDiv, opMod, opPow,
     opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr,
-    opNeg, opPos, opBitNot, opNot, opTypeOf, opTypeOfName, opToString, opVoid, opInc, opDec,
+    opNeg, opPos, opBitNot, opNot, opIsNullish, opTypeOf, opTypeOfName, opToString, opVoid, opInc, opDec,
     opPreIncName, opPreDecName, opPostIncName, opPostDecName,
+    opPreIncNameStrict, opPreDecNameStrict, opPostIncNameStrict,
+    opPostDecNameStrict,
     opPreIncSlot, opPreDecSlot, opPostIncSlot, opPostDecSlot,
     opBitAndConst, opBitOrConst,
     opEq, opNe, opStrictEq, opStrictNe, opLt, opGt, opLe, opGe,
@@ -91,8 +106,10 @@ type
     opForInInit, opForInNext, opForOfInit, opForOfNext, opForOfClose,
     opGetAsyncIterator, opAsyncIteratorClose, opRequireObject,
     opJump, opJumpIfFalse, opJumpIfTrue,
-    opCall, opCallEval, opCallSuper, opCallSuperSpread, opCallSpread, opTailCall, opConstruct,
-    opConstructSpread, opSaveTryDepth, opSetCompletion, opResetCompletion,
+    opCall, opCallEval, opCallEvalStrict, opCallSuper, opCallSuperSpread,
+    opCallSpread, opCallSpreadStrict, opTailCall, opConstruct,
+    opConstructSpread, opSetObjectProto, opSaveTryDepth, opPushTrySuppress, opPushLoopSuppress,
+    opSetSuppressHigh, opPopSuppress, opSetCompletion, opResetCompletion,
     opClearCompletion,
     opLoadCompletion,
     opGeneratorStart, opYield, opYieldStar, opAsyncYieldStar,
@@ -151,9 +168,10 @@ type
     ScopeDepth: Integer;
     CatchName: UnicodeString;
     TryId: Integer;
+    LoopDepth: Integer;
     constructor Create(AKind: TJSHandlerKind; ATryStart, ATryEnd,
       AHandlerPC: Integer; const ACatchName: UnicodeString;
-      AScopeDepth, ATryId: Integer);
+      AScopeDepth, ATryId: Integer; ALoopDepth: Integer = 0);
   end;
 
   TJSHandlerList = class(TList)
@@ -252,7 +270,13 @@ type
     SlotNameIds: TList;
     PrivateSources: TJSStringList;
     PrivateTargets: TJSStringList;
+    PrivateKinds: TJSStringList;
     IsModule: Boolean;
+    // Прототип вычисляется внутри class field/static initializer: direct eval
+    // в нём (и в лексически вложенных стрелках) применяет ContainsArguments.
+    // EN: This prototype evaluates inside a class field/static initializer:
+    // direct eval there (and in lexically nested arrows) applies ContainsArguments.
+    InClassFieldInitializer: Boolean;
     // Specifier модуля, которому принадлежит proto; пусто для script/eval.
     // Используется dynamic import (referrer) и import.meta.
     // EN: Specifier of the module owning this proto; empty for script/eval.
@@ -287,7 +311,9 @@ begin
     opLoadFalse: Result := 'load_false';
     opLoadConst: Result := 'load_const';
     opLoadName: Result := 'load_name';
+    opLoadNameStrict: Result := 'load_name_strict';
     opStoreName: Result := 'store_name';
+    opStoreNameStrict: Result := 'store_name_strict';
     opLoadSlot: Result := 'load_slot';
     opStoreSlot: Result := 'store_slot';
     opLoadSlot2: Result := 'load_slot2';
@@ -298,8 +324,12 @@ begin
     opAddSlot2: Result := 'add_slot2';
     opResolveRefName: Result := 'resolve_ref_name';
     opGetRefValue: Result := 'get_ref_value';
+    opGetRefValueStrict: Result := 'get_ref_value_strict';
     opPutRefName: Result := 'put_ref_name';
+    opPutRefNameStrict: Result := 'put_ref_name_strict';
     opPutRefKeepOld: Result := 'put_ref_keep_old';
+    opPutRefKeepOldStrict: Result := 'put_ref_keep_old_strict';
+    opPutVarEnvName: Result := 'put_var_env_name';
     opDeclareVar: Result := 'declare_var';
     opDeclareBodyVar: Result := 'declare_body_var';
     opDeclareEvalVar: Result := 'declare_eval_var';
@@ -313,7 +343,10 @@ begin
     opLoadSuperProp: Result := 'load_super_prop';
     opLoadSuperPropDyn: Result := 'load_super_prop_dyn';
     opPutSuperProp: Result := 'put_super_prop';
+    opPutSuperPropStrict: Result := 'put_super_prop_strict';
     opPutSuperPropDyn: Result := 'put_super_prop_dyn';
+    opPutSuperPropDynStrict: Result := 'put_super_prop_dyn_strict';
+    opThrowSuperDelete: Result := 'throw_super_delete';
     opLoadNewTarget: Result := 'load_new_target';
     opLoadThis: Result := 'load_this';
     opLoadArgument: Result := 'load_argument';
@@ -342,14 +375,29 @@ begin
     opGetSlotPropDyn: Result := 'get_slot_prop_dyn';
     opGetPropDyn: Result := 'get_prop_dyn';
     opPutProp: Result := 'put_prop';
+    opPutPropStrict: Result := 'put_prop_strict';
     opPutPropDyn: Result := 'put_prop_dyn';
+    opPutPropDynStrict: Result := 'put_prop_dyn_strict';
     opInitPropDyn: Result := 'init_prop_dyn';
-    opPrivateGet: Result := 'private_get';
-    opPrivatePut: Result := 'private_put';
+    opDefineField: Result := 'define_field';
+    opDefineFieldDyn: Result := 'define_field_dyn';
+    opNewPrivatePrefix: Result := 'new_private_prefix';
+    opPrivateFieldGet: Result := 'private_field_get';
+    opPrivateMethodGet: Result := 'private_method_get';
+    opPrivateAccessorGet: Result := 'private_accessor_get';
+    opPrivateFieldPut: Result := 'private_field_put';
+    opPrivateMethodPut: Result := 'private_method_put';
+    opPrivateAccessorPut: Result := 'private_accessor_put';
+    opPrivateFieldAdd: Result := 'private_field_add';
+    opPrivateMethodDefine: Result := 'private_method_define';
+    opPrivateGetterDefine: Result := 'private_getter_define';
+    opPrivateSetterDefine: Result := 'private_setter_define';
     opPrivateBrand: Result := 'private_brand';
     opPrivateIn: Result := 'private_in';
     opDeleteProp: Result := 'delete_prop';
+    opDeletePropStrict: Result := 'delete_prop_strict';
     opDeletePropDyn: Result := 'delete_prop_dyn';
+    opDeletePropDynStrict: Result := 'delete_prop_dyn_strict';
     opPutGetter: Result := 'put_getter';
     opPutSetter: Result := 'put_setter';
     opDefineMethod: Result := 'define_method';
@@ -388,6 +436,7 @@ begin
     opPos: Result := 'pos';
     opBitNot: Result := 'bit_not';
     opNot: Result := 'not';
+    opIsNullish: Result := 'is_nullish';
     opTypeOf: Result := 'typeof';
     opTypeOfName: Result := 'typeof_name';
     opToString: Result := 'to_string';
@@ -398,6 +447,10 @@ begin
     opPreDecName: Result := 'pre_dec_name';
     opPostIncName: Result := 'post_inc_name';
     opPostDecName: Result := 'post_dec_name';
+    opPreIncNameStrict: Result := 'pre_inc_name_strict';
+    opPreDecNameStrict: Result := 'pre_dec_name_strict';
+    opPostIncNameStrict: Result := 'post_inc_name_strict';
+    opPostDecNameStrict: Result := 'post_dec_name_strict';
     opPreIncSlot: Result := 'pre_inc_slot';
     opPreDecSlot: Result := 'pre_dec_slot';
     opPostIncSlot: Result := 'post_inc_slot';
@@ -429,13 +482,20 @@ begin
     opJumpIfTrue: Result := 'jump_if_true';
     opCall: Result := 'call';
     opCallEval: Result := 'call_eval';
+    opCallEvalStrict: Result := 'call_eval_strict';
     opCallSuper: Result := 'call_super';
     opCallSuperSpread: Result := 'call_super_spread';
     opCallSpread: Result := 'call_spread';
+    opCallSpreadStrict: Result := 'call_spread_strict';
     opTailCall: Result := 'tail_call';
     opConstruct: Result := 'construct';
     opConstructSpread: Result := 'construct_spread';
+    opSetObjectProto: Result := 'set_object_proto';
     opSaveTryDepth: Result := 'save_try_depth';
+    opPushTrySuppress: Result := 'push_try_suppress';
+    opPushLoopSuppress: Result := 'push_loop_suppress';
+    opSetSuppressHigh: Result := 'set_suppress_high';
+    opPopSuppress: Result := 'pop_suppress';
     opSetCompletion: Result := 'set_completion';
     opResetCompletion: Result := 'reset_completion';
     opClearCompletion: Result := 'clear_completion';
@@ -495,7 +555,7 @@ end;
 
 constructor TJSHandler.Create(AKind: TJSHandlerKind; ATryStart, ATryEnd,
   AHandlerPC: Integer; const ACatchName: UnicodeString; AScopeDepth,
-  ATryId: Integer);
+  ATryId: Integer; ALoopDepth: Integer);
 begin
   inherited Create;
   Kind := AKind;
@@ -505,6 +565,7 @@ begin
   CatchName := ACatchName;
   ScopeDepth := AScopeDepth;
   TryId := ATryId;
+  LoopDepth := ALoopDepth;
 end;
 
 function TJSHandlerList.HandlerAt(AIndex: Integer): TJSHandler;
@@ -880,7 +941,9 @@ begin
   SlotNameIds := TList.Create;
   PrivateSources := TJSStringList.Create;
   PrivateTargets := TJSStringList.Create;
+  PrivateKinds := TJSStringList.Create;
   IsModule := False;
+  InClassFieldInitializer := False;
   ModuleSpecifier := '';
   ModuleFunctionInits := TJSModuleFunctionInitList.Create;
 end;

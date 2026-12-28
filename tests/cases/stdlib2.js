@@ -8,4 +8,4 @@ var d = Object.getOwnPropertyDescriptor(o, "x");
 print(d.value, d.writable, d.enumerable, d.configurable);
 Object.defineProperties(o, {y: {value: 2, enumerable: true}, z: {value: 3, enumerable: true}});
 print(o.y, o.z, Object.keys(o).join(","));
-print((function(a){}).toString().indexOf("native") >= 0);
+print((function(a){}).toString() === "function(a){}");

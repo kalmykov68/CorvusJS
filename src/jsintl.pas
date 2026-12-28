@@ -11,7 +11,9 @@ unit jsintl;
   collation-алфавит/дефолты; currencyDisplay:"name" использует
   display-name таблицу jsintldata (one/few/many/other для семи валют и шести
   локалей), видимые дробные разряды, plural-метаданные локали и en-US
-  fallback по коду валюты.
+  fallback по коду валюты. Языковые теги и enum-опции Intl валидируются с
+  RangeError (BCP47-подобная структура, запрет NUL/не-ASCII); пустые options
+  DateTimeFormat для de/be дают дефолтный паттерн d.M.y без ведущих нулей.
   EN: Intl for en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY (HOST-1/C4b):
   getCanonicalLocales, NumberFormat, DateTimeFormat, Collator, PluralRules,
   supportedLocalesOf, programmatic locale parameters and per-engine default
@@ -19,8 +21,25 @@ unit jsintl;
   global state. W6 adds plural/collation metadata for JSON/programmatic locales
   (n/i/v/w/f/t/c/e operands, in/within) and currencyDisplay:"name" with
   one/few/many/other forms, visible fraction digits and locale plural metadata.
+  Language tags and Intl enum options are validated with RangeError
+  (BCP47-like structure, NUL/non-ASCII rejected); empty DateTimeFormat options
+  for de/be use the d.M.y default pattern without leading zeros.
+  Полный Intl API (INT-CORE): Locale, RelativeTimeFormat, ListFormat,
+  DisplayNames, Segmenter (с итератором Segments), DurationFormat,
+  supportedValuesOf/__corvusStub, selectRange, расширения NumberFormat
+  (notation/compact/unit/currencySign/significant digits/formatRange) и
+  DateTimeFormat (dateStyle/timeStyle/fractionalSecondDigits/weekday/era/
+  2-digit year/formatRange). Форматтеры новых классов используют английские
+  данные jsintldata; set локалей остаётся 6 встроенных.
   Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate/
   jsintldata.
+  EN: Full Intl API (INT-CORE): Locale, RelativeTimeFormat, ListFormat,
+  DisplayNames, Segmenter (with Segments iterator), DurationFormat,
+  supportedValuesOf/__corvusStub, selectRange, NumberFormat extensions
+  (notation/compact/unit/currencySign/significant digits/formatRange) and
+  DateTimeFormat extensions (dateStyle/timeStyle/fractionalSecondDigits/
+  weekday/era/2-digit year/formatRange). New formatters use English
+  jsintldata tables; the supported locale set stays at six built-ins.
   EN: Used by jsengine after jsdate; depends on jscore/jsvm/jsdate/
   EN: jsintldata. }
 
@@ -90,7 +109,7 @@ type
   end;
 
   TJSIntlBoundKind = (ibkNumberFormat, ibkDateFormat, ibkCollatorCompare);
-  TJSIntlNumberStyle = (insDecimal, insPercent, insCurrency);
+  TJSIntlNumberStyle = (insDecimal, insPercent, insCurrency, insUnit);
 
   TJSIntlNumberFormat = class(TJSObject)
   public
@@ -104,10 +123,19 @@ type
     Currency: UnicodeString;
     CurrencyDisplay: UnicodeString;
     SignDisplay: UnicodeString;
+    Notation: UnicodeString;
+    CompactDisplay: UnicodeString;
+    UnitCode: UnicodeString;
+    UnitDisplay: UnicodeString;
+    CurrencySign: UnicodeString;
+    MinimumSignificantDigits: Integer;
+    MaximumSignificantDigits: Integer;
     Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function FormatValue(const AValue: TJSValue): UnicodeString;
     function FormatParts(const AValue: TJSValue): TJSArray;
+    function FormatRange(const AStart, AEnd: TJSValue): UnicodeString;
+    function FormatRangeParts(const AStart, AEnd: TJSValue): TJSArray;
   end;
 
   TJSIntlDateTimeFormat = class(TJSObject)
@@ -119,10 +147,23 @@ type
     ShowYear, ShowMonth, ShowDay: Boolean;
     ShowHour, ShowMinute, ShowSecond: Boolean;
     Hour12: Boolean;
+    DateStyle: UnicodeString;
+    TimeStyle: UnicodeString;
+    FractionalSecondDigits: Integer;
+    WeekdayStyle: UnicodeString;
+    EraStyle: UnicodeString;
+    Year2Digit: Boolean;
+    // True, когда год/месяц/день включены fallback-путём (пустые options):
+    // для de/be CLDR-дефолт использует d.M.y без ведущих нулей.
+    // EN: True when year/month/day were enabled by the empty-options
+    // fallback; de/be default CLDR date pattern is d.M.y without padding.
+    DefaultDatePattern: Boolean;
     Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function FormatValue(const AValue: TJSValue): UnicodeString;
     function FormatParts(const AValue: TJSValue): TJSArray;
+    function FormatRange(const AStart, AEnd: TJSValue): UnicodeString;
+    function FormatRangeParts(const AStart, AEnd: TJSValue): TJSArray;
   end;
 
   TJSIntlCollator = class(TJSObject)
@@ -149,6 +190,79 @@ type
     Owner: TJSIntlSupport;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     function SelectValue(const AValue: TJSValue): UnicodeString;
+    function SelectRangeValue(const AStart, AEnd: TJSValue): UnicodeString;
+  end;
+
+  // Intl.Locale: канонизированный BCP47-тег с опциями и Unicode-расширением.
+  // EN: Intl.Locale: canonicalized BCP47 tag with options/Unicode extension.
+  TJSIntlLocale = class(TJSObject)
+  public
+    Tag: UnicodeString;
+    Language: UnicodeString;
+    Script: UnicodeString;
+    Region: UnicodeString;
+    BaseName: UnicodeString;
+    Calendar: UnicodeString;
+    Collation: UnicodeString;
+    NumberingSystem: UnicodeString;
+    HourCycle: UnicodeString;
+    CaseFirst: UnicodeString;
+    Numeric: Boolean;
+  end;
+
+  TJSIntlRelativeTimeFormat = class(TJSObject)
+  public
+    Locale: UnicodeString;
+    Numeric: UnicodeString;
+    Style: UnicodeString;
+    Owner: TJSIntlSupport;
+  end;
+
+  TJSIntlListFormat = class(TJSObject)
+  public
+    Locale: UnicodeString;
+    ListType: UnicodeString;
+    Style: UnicodeString;
+    Owner: TJSIntlSupport;
+  end;
+
+  TJSIntlDisplayNames = class(TJSObject)
+  public
+    Locale: UnicodeString;
+    DisplayType: UnicodeString;
+    Style: UnicodeString;
+    Fallback: UnicodeString;
+    LanguageDisplay: UnicodeString;
+    Owner: TJSIntlSupport;
+  end;
+
+  TJSIntlSegmenter = class(TJSObject)
+  public
+    Locale: UnicodeString;
+    Granularity: UnicodeString;
+    Owner: TJSIntlSupport;
+  end;
+
+  // Результат Intl.Segmenter.segment: итерируемая коллекция сегментов с
+  // containing(index). Items — сегменты в порядке следования в Input.
+  // EN: Intl.Segmenter.segment result: iterable segment collection with
+  // containing(index). Items holds segments in Input order.
+  TJSIntlSegments = class(TJSObject)
+  public
+    Input: UnicodeString;
+    Granularity: UnicodeString;
+    Items: TStringList;
+    Index: Integer;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    destructor Destroy; override;
+  end;
+
+  TJSIntlDurationFormat = class(TJSObject)
+  public
+    Locale: UnicodeString;
+    Style: UnicodeString;
+    NumberingSystem: UnicodeString;
+    Owner: TJSIntlSupport;
   end;
 
   // Bound-функция хранит owner как traced TJSValue, поэтому извлечённый
@@ -174,6 +288,13 @@ type
     FDateTimeFormatPrototype: TJSObject;
     FCollatorPrototype: TJSObject;
     FPluralRulesPrototype: TJSObject;
+    FLocalePrototype: TJSObject;
+    FRelativeTimeFormatPrototype: TJSObject;
+    FListFormatPrototype: TJSObject;
+    FDisplayNamesPrototype: TJSObject;
+    FSegmenterPrototype: TJSObject;
+    FSegmentsPrototype: TJSObject;
+    FDurationFormatPrototype: TJSObject;
     FLocales: TList;
     FDefaultLocale: UnicodeString;
     procedure AddBuiltinLocales;
@@ -190,13 +311,67 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function PluralRulesCallback(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function LocaleCallback(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function RelativeTimeFormatCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ListFormatCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisplayNamesCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SegmenterCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DurationFormatCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function FormatGetter(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function CompareGetter(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function FormatToParts(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function NumberFormatFormatRange(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function NumberFormatFormatRangeToParts(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DateTimeFormatFormatRange(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DateTimeFormatFormatRangeToParts(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function Select(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function SelectRange(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function LocaleGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function LocaleToString(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function LocaleSelfMethod(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function RelativeTimeFormatMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function RelativeTimeFormatParts(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ListFormatMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function ListFormatParts(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DisplayNamesOf(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function SegmenterGranularityGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SegmenterSegment(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SegmentsNext(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function SegmentsIteratorSelf(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SegmentsContaining(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DurationFormatMethod(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function DurationFormatParts(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function SupportedValuesOf(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ResolveOptions(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -221,6 +396,11 @@ type
       const AParams: TJSIntlLocaleParams);
     procedure SetDefaultLocale(const AName: UnicodeString);
     function GetDefaultLocale: UnicodeString;
+    // GC-корни Intl-прототипов, используемых support-ом при создании
+    // NumberFormat/DateTimeFormat/Collator/PluralRules.
+    // EN: GC roots for Intl prototypes used by support when creating
+    // NumberFormat/DateTimeFormat/Collator/PluralRules instances.
+    procedure MarkRoots(AHeap: TJSHeap);
   end;
 
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
@@ -330,45 +510,240 @@ begin
     Result := ADefault;
 end;
 
+function IntlIsAsciiAlpha(C: WideChar): Boolean;
+begin
+  Result := ((C >= 'A') and (C <= 'Z')) or ((C >= 'a') and (C <= 'z'));
+end;
+
+function IntlIsAsciiDigit(C: WideChar): Boolean;
+begin
+  Result := (C >= '0') and (C <= '9');
+end;
+
+function IntlIsAsciiAlnum(C: WideChar): Boolean;
+begin
+  Result := IntlIsAsciiAlpha(C) or IntlIsAsciiDigit(C);
+end;
+
+// Canonical case для script-подтега BCP47: первая буква заглавная.
+// EN: Canonical case for a BCP47 script subtag (TitleCase).
+function IntlTitleCaseAscii(const S: UnicodeString): UnicodeString;
+begin
+  Result := LowerCase(S);
+  if (Length(Result) > 0) and (Result[1] >= 'a') and (Result[1] <= 'z') then
+    Result[1] := WideChar(Ord(Result[1]) - 32);
+end;
+
+// Проверка синтаксиса Unicode extension type: сегменты 3..8 alnum через '-'.
+// Используется для calendar/numberingSystem/collation, чтобы NUL и мусор
+// давали RangeError, а не молчаливый fallback.
+// EN: Validates a Unicode extension type (3..8 alnum segments separated by
+// '-') used by calendar/numberingSystem/collation.
+function IntlIsUnicodeType(const S: UnicodeString): Boolean;
+var
+  I, SegLen: Integer;
+begin
+  Result := False;
+  if S = '' then
+    Exit;
+  SegLen := 0;
+  for I := 1 to Length(S) do
+  begin
+    if S[I] = '-' then
+    begin
+      if (SegLen < 3) or (SegLen > 8) then
+        Exit;
+      SegLen := 0;
+    end
+    else if IntlIsAsciiAlnum(S[I]) then
+      Inc(SegLen)
+    else
+      Exit;
+  end;
+  if (SegLen < 3) or (SegLen > 8) then
+    Exit;
+  Result := True;
+end;
+
+// Строгий BCP47-подобный разбор/канонизация: допустимы только ASCII
+// alnum/'-' (NUL, пробелы, не-ASCII и пустые подтеги → RangeError),
+// '_' сохранён как исторический разделитель проекта (en_US → en-US).
+// EN: Strict BCP47-like parse/canonicalization; only ASCII alnum/'-' are
+// allowed (NUL, spaces, non-ASCII and empty subtags raise RangeError), while
+// '_' remains accepted as the project's historical separator.
 function IntlCanonicalLocale(const S: UnicodeString): UnicodeString;
 var
-  T, Lang, Region: UnicodeString;
-  I, P: Integer;
+  T, Lower, Sub, Canon: UnicodeString;
+  I, SegStart, SegLen, SegIndex, ExtState: Integer;
+  HaveScript, HaveRegion: Boolean;
+
+  procedure Fail;
+  begin
+    raise EJSThrow.Create('RangeError: invalid language tag', nil, 0, 0);
+  end;
+
+  procedure AppendSub(const ASub: UnicodeString);
+  begin
+    if Canon <> '' then
+      Canon := Canon + '-';
+    Canon := Canon + ASub;
+  end;
+
+  function AllAlpha(const X: UnicodeString): Boolean;
+  var
+    K: Integer;
+  begin
+    Result := X <> '';
+    for K := 1 to Length(X) do
+      if not IntlIsAsciiAlpha(X[K]) then
+        Exit(False);
+  end;
+
+  function AllDigit(const X: UnicodeString): Boolean;
+  var
+    K: Integer;
+  begin
+    Result := X <> '';
+    for K := 1 to Length(X) do
+      if not IntlIsAsciiDigit(X[K]) then
+        Exit(False);
+  end;
+
+  function AllAlnum(const X: UnicodeString): Boolean;
+  var
+    K: Integer;
+  begin
+    Result := X <> '';
+    for K := 1 to Length(X) do
+      if not IntlIsAsciiAlnum(X[K]) then
+        Exit(False);
+  end;
+
 begin
   T := StringReplace(S, '_', '-', [rfReplaceAll]);
   if T = '' then
     T := 'en-US';
   for I := 1 to Length(T) do
-    if (T[I] >= 'A') and (T[I] <= 'Z') then
-      T[I] := WideChar(Ord(T[I]) + 32);
-  if (T = 'en') or (T = 'root') or (T = 'en-us') then
+    if not (IntlIsAsciiAlnum(T[I]) or (T[I] = '-')) then
+      Fail;
+  Canon := '';
+  // ExtState: 0 — обычные подтеги, 1 — после singleton нужен первый
+  // подтег расширения, 2 — внутри расширения, 3 — внутри private use,
+  // 4 — после 'x' нужен хотя бы один private-подтег.
+  ExtState := 0;
+  HaveScript := False;
+  HaveRegion := False;
+  SegIndex := 0;
+  SegStart := 1;
+  for I := 1 to Length(T) + 1 do
+  begin
+    if (I > Length(T)) or (T[I] = '-') then
+    begin
+      SegLen := I - SegStart;
+      if SegLen <= 0 then
+        Fail;
+      Sub := Copy(T, SegStart, SegLen);
+      Lower := LowerCase(Sub);
+      if SegIndex = 0 then
+      begin
+        if Lower = 'root' then
+        begin
+          if I <= Length(T) then
+            Fail;
+          Canon := 'root';
+        end
+        else
+        begin
+          if (SegLen < 2) or (SegLen > 8) or not AllAlpha(Sub) then
+            Fail;
+          Canon := Lower;
+        end;
+      end
+      else if Lower = 'root' then
+        Fail
+      else if ExtState = 4 then
+      begin
+        if (SegLen < 1) or (SegLen > 8) or not AllAlnum(Sub) then
+          Fail;
+        AppendSub(Lower);
+        ExtState := 3;
+      end
+      else if ExtState = 3 then
+      begin
+        if (SegLen < 1) or (SegLen > 8) or not AllAlnum(Sub) then
+          Fail;
+        AppendSub(Lower);
+      end
+      else if SegLen = 1 then
+      begin
+        if not IntlIsAsciiAlnum(Sub[1]) then
+          Fail;
+        if ExtState = 1 then
+          Fail;
+        if Lower = 'x' then
+          ExtState := 4
+        else
+          ExtState := 1;
+        AppendSub(Lower);
+      end
+      else if ExtState = 1 then
+      begin
+        if (SegLen < 2) or (SegLen > 8) or not AllAlnum(Sub) then
+          Fail;
+        AppendSub(Lower);
+        ExtState := 2;
+      end
+      else if ExtState = 2 then
+      begin
+        if (SegLen < 2) or (SegLen > 8) or not AllAlnum(Sub) then
+          Fail;
+        AppendSub(Lower);
+      end
+      else
+      begin
+        if (not HaveScript) and (SegLen = 4) and AllAlpha(Sub) then
+        begin
+          AppendSub(IntlTitleCaseAscii(Sub));
+          HaveScript := True;
+        end
+        else if (not HaveRegion) and
+          (((SegLen = 2) and AllAlpha(Sub)) or
+           ((SegLen = 3) and AllDigit(Sub))) then
+        begin
+          if AllAlpha(Sub) then
+            AppendSub(UpperCase(Sub))
+          else
+            AppendSub(Sub);
+          HaveRegion := True;
+        end
+        else if (((SegLen >= 5) and (SegLen <= 8)) and AllAlnum(Sub)) or
+          ((SegLen = 4) and IntlIsAsciiDigit(Sub[1]) and AllAlnum(Sub)) then
+          AppendSub(Lower)
+        else
+          Fail;
+      end;
+      Inc(SegIndex);
+      SegStart := I + 1;
+    end;
+  end;
+  if (ExtState = 1) or (ExtState = 4) then
+    Fail;
+  if LowerCase(Canon) = 'root' then
+    Exit('en-US');
+  if (LowerCase(Canon) = 'en') or (LowerCase(Canon) = 'en-us') then
     Result := 'en-US'
-  else if (T = 'ru') or (T = 'ru-ru') then
+  else if (LowerCase(Canon) = 'ru') or (LowerCase(Canon) = 'ru-ru') then
     Result := 'ru-RU'
-  else if (T = 'de') or (T = 'de-de') then
+  else if (LowerCase(Canon) = 'de') or (LowerCase(Canon) = 'de-de') then
     Result := 'de-DE'
-  else if (T = 'fr') or (T = 'fr-fr') then
+  else if (LowerCase(Canon) = 'fr') or (LowerCase(Canon) = 'fr-fr') then
     Result := 'fr-FR'
-  else if (T = 'tr') or (T = 'tr-tr') then
+  else if (LowerCase(Canon) = 'tr') or (LowerCase(Canon) = 'tr-tr') then
     Result := 'tr-TR'
-  else if (T = 'be') or (T = 'be-by') then
+  else if (LowerCase(Canon) = 'be') or (LowerCase(Canon) = 'be-by') then
     Result := 'be-BY'
   else
-  begin
-    // Для загруженных локалей сохраняем канонический регистр: язык строчный,
-    // регион — заглавный (it-it → it-IT).
-    // EN: For loaded locales keep canonical case: lowercase language and
-    // uppercase region (it-it → it-IT).
-    P := Pos('-', T);
-    if P > 0 then
-    begin
-      Lang := Copy(T, 1, P - 1);
-      Region := UpperCase(Copy(T, P + 1, MaxInt));
-      Result := Lang + '-' + Region;
-    end
-    else
-      Result := T;
-  end;
+    Result := Canon;
 end;
 
 function LocaleFromArg(const AValue: TJSValue;
@@ -500,6 +875,126 @@ begin
     Result := V.ToString;
 end;
 
+// Проверяет, входит ли значение в список допустимых через '|'.
+// EN: Checks whether AValue is one of the '|'-separated allowed values.
+function IntlAllowedValue(const AAllowed, AValue: UnicodeString): Boolean;
+var
+  I, Start: Integer;
+  Part: UnicodeString;
+begin
+  Result := False;
+  Start := 1;
+  for I := 1 to Length(AAllowed) + 1 do
+  begin
+    if (I > Length(AAllowed)) or (AAllowed[I] = '|') then
+    begin
+      Part := Copy(AAllowed, Start, I - Start);
+      if Part = AValue then
+        Exit(True);
+      Start := I + 1;
+    end;
+  end;
+end;
+
+// GetOption для enum-опций Intl: отсутствующее значение даёт default,
+// недопустимое (включая NUL-хвосты) — RangeError.
+// EN: Intl GetOption for enum options: missing yields default, an invalid
+// value (including NUL suffixes) raises RangeError.
+function OptionEnum(AOptions: TJSObject; const AName: UnicodeString;
+  const ADefault, AAllowed: UnicodeString; ALower: Boolean): UnicodeString;
+var
+  V: TJSValue;
+  S: UnicodeString;
+begin
+  Result := ADefault;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get(AName);
+  if V.IsUndefined then
+    Exit;
+  S := V.ToString;
+  if ALower then
+    S := LowerCase(S);
+  if not IntlAllowedValue(AAllowed, S) then
+    raise EJSThrow.Create('RangeError: invalid value for Intl option ' +
+      AnsiString(AName), nil, 0, 0);
+  Result := S;
+end;
+
+// GetOption для Unicode type (calendar/numberingSystem/collation):
+// недопустимый синтаксис даёт RangeError.
+// EN: Intl GetOption for a Unicode type option; malformed syntax raises
+// RangeError.
+function OptionUnicodeType(AOptions: TJSObject; const AName: UnicodeString;
+  const ADefault: UnicodeString): UnicodeString;
+var
+  V: TJSValue;
+  S: UnicodeString;
+begin
+  Result := ADefault;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get(AName);
+  if V.IsUndefined then
+    Exit;
+  S := V.ToString;
+  if not IntlIsUnicodeType(S) then
+    raise EJSThrow.Create('RangeError: invalid value for Intl option ' +
+      AnsiString(AName), nil, 0, 0);
+  Result := S;
+end;
+
+// Currency code: ровно три ASCII-буквы, результат в верхнем регистре.
+// EN: Currency code option: exactly three ASCII letters, uppercased.
+function OptionCurrencyCode(AOptions: TJSObject;
+  const ADefault: UnicodeString): UnicodeString;
+var
+  V: TJSValue;
+  S: UnicodeString;
+begin
+  Result := ADefault;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get('currency');
+  if V.IsUndefined then
+    Exit;
+  S := V.ToString;
+  if (Length(S) <> 3) or not IntlIsAsciiAlpha(S[1]) or
+    not IntlIsAsciiAlpha(S[2]) or not IntlIsAsciiAlpha(S[3]) then
+    raise EJSThrow.Create('RangeError: invalid currency code', nil, 0, 0);
+  Result := UpperCase(S);
+end;
+
+// TimeZone: непустая строка из ASCII alnum и '_+-/' (NUL и управляющие
+// символы отвергаются RangeError); 'utc' нормализуется в 'UTC'.
+// EN: TimeZone option: non-empty ASCII alnum/'_+-/' string (NUL/control
+// rejected with RangeError); 'utc' normalizes to 'UTC'.
+function OptionTimeZone(AOptions: TJSObject;
+  const ADefault: UnicodeString): UnicodeString;
+var
+  V: TJSValue;
+  S: UnicodeString;
+  I: Integer;
+begin
+  Result := ADefault;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get('timeZone');
+  if V.IsUndefined then
+    Exit;
+  S := V.ToString;
+  if S = '' then
+    raise EJSThrow.Create('RangeError: invalid timeZone option', nil, 0, 0);
+  for I := 1 to Length(S) do
+    if not (IntlIsAsciiAlnum(S[I]) or (S[I] = '_') or (S[I] = '+') or
+      (S[I] = '-') or (S[I] = '/')) then
+      raise EJSThrow.Create('RangeError: invalid timeZone option', nil, 0, 0);
+  if SameText(S, 'utc') then
+    Result := 'UTC'
+  else
+    Result := S;
+end;
+
 function OptionInt(AOptions: TJSObject; const AName: UnicodeString;
   ADefault, AMin, AMax: Integer): Integer;
 var
@@ -529,6 +1024,612 @@ begin
   AArr.DefineDataProperty(IntToStr(N), AValue, True, True, True);
   if N >= AArr.LengthValue then
     AArr.SetLengthValue(AHeap.NewNumber(N + 1), False);
+end;
+
+// --- INT-CORE helpers: validation, Locale tag parsing, units, significant
+// digits, parts and English date-name tables. ---
+
+function IntlIsAllAsciiAlpha(const S: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  Result := S <> '';
+  if not Result then
+    Exit;
+  for I := 1 to Length(S) do
+    if not IntlIsAsciiAlpha(S[I]) then
+      Exit(False);
+end;
+
+function IntlIsAllAsciiDigit(const S: UnicodeString): Boolean;
+var
+  I: Integer;
+begin
+  Result := S <> '';
+  if not Result then
+    Exit;
+  for I := 1 to Length(S) do
+    if not IntlIsAsciiDigit(S[I]) then
+      Exit(False);
+end;
+
+function OptionRawValue(AOptions: TJSObject;
+  const AName: UnicodeString): TJSValue;
+begin
+  Result := nil;
+  if AOptions = nil then
+    Exit;
+  Result := AOptions.Get(AName);
+  if Result.IsUndefined then
+    Result := nil;
+end;
+
+// Строковый enum-аргумент (например unit у RelativeTimeFormat.format):
+// значение приводится ToString и проверяется по списку; NUL/мусор → RangeError.
+// EN: String enum argument validated by exact allowed-value list; invalid/NUL
+// raises RangeError.
+function IntlEnumStringValue(const AValue, AName,
+  AAllowed: UnicodeString; ALower: Boolean): UnicodeString;
+var
+  S: UnicodeString;
+begin
+  S := AValue;
+  if ALower then
+    S := LowerCase(S);
+  if not IntlAllowedValue(AAllowed, S) then
+    raise EJSThrow.Create('RangeError: invalid value for Intl option ' +
+      AnsiString(AName), nil, 0, 0);
+  Result := S;
+end;
+
+// Unit identifier для NumberFormat: непустая строка из ASCII alnum/-/_.
+// EN: NumberFormat unit identifier: non-empty ASCII alnum/-/_ string.
+function OptionUnitIdentifier(AOptions: TJSObject): UnicodeString;
+var
+  V: TJSValue;
+  S: UnicodeString;
+  I: Integer;
+begin
+  Result := '';
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get('unit');
+  if V.IsUndefined then
+    Exit;
+  S := V.ToString;
+  if S = '' then
+    raise EJSThrow.Create('RangeError: invalid value for Intl option unit',
+      nil, 0, 0);
+  for I := 1 to Length(S) do
+    if not (IntlIsAsciiAlnum(S[I]) or (S[I] = '-') or (S[I] = '_')) then
+      raise EJSThrow.Create('RangeError: invalid value for Intl option unit',
+        nil, 0, 0);
+  Result := S;
+end;
+
+// Значимые разряды: строго 1..21, NaN/выход за диапазон → RangeError.
+// EN: Significant digits option: strictly 1..21; NaN/out-of-range raises
+// RangeError.
+function OptionSignificantDigits(AOptions: TJSObject;
+  const AName: UnicodeString; out APresent: Boolean): Integer;
+var
+  V: TJSValue;
+  N: Double;
+begin
+  Result := 0;
+  APresent := False;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get(AName);
+  if V.IsUndefined then
+    Exit;
+  N := V.ToNumber;
+  if IsNaN(N) or (N < 1) or (N > 21) then
+    raise EJSThrow.Create('RangeError: invalid value for Intl option ' +
+      AnsiString(AName), nil, 0, 0);
+  Result := Trunc(N);
+  APresent := True;
+end;
+
+// fractionalSecondDigits: число 0..3; иначе RangeError.
+// EN: fractionalSecondDigits option: number 0..3; otherwise RangeError.
+function OptionFractionalSecondDigits(AOptions: TJSObject;
+  out APresent: Boolean): Integer;
+var
+  V: TJSValue;
+  N: Double;
+begin
+  Result := -1;
+  APresent := False;
+  if AOptions = nil then
+    Exit;
+  V := AOptions.Get('fractionalSecondDigits');
+  if V.IsUndefined then
+    Exit;
+  N := V.ToNumber;
+  if IsNaN(N) or (N < 0) or (N > 3) then
+    raise EJSThrow.Create(
+      'RangeError: invalid value for Intl option fractionalSecondDigits',
+      nil, 0, 0);
+  Result := Trunc(N);
+  APresent := True;
+end;
+
+// Разбор/валидация BCP47-тега для Intl.Locale: база language/script/region и
+// простой Unicode-extension -u- (ca/co/hc/kf/nu/kn). Валидация NUL/не-ASCII
+// идёт через IntlCanonicalLocale.
+// EN: Parses/validates a BCP47 tag for Intl.Locale (base subtags and a simple
+// -u- extension for ca/co/hc/kf/nu/kn); validation uses IntlCanonicalLocale.
+procedure IntlSplitLocaleTag(const ATag: UnicodeString;
+  out ALang, AScript, ARegion, ACalendar, ACollation, AHourCycle, ACaseFirst,
+  ANumberingSystem: UnicodeString; out ANumeric: Boolean);
+var
+  T, Sub, CurKey: UnicodeString;
+  I, Start, Len, SegIndex, ExtMode: Integer;
+  HaveScript, HaveRegion: Boolean;
+
+  procedure Fail;
+  begin
+    raise EJSThrow.Create('RangeError: invalid language tag', nil, 0, 0);
+  end;
+
+begin
+  if ATag = '' then
+    Fail;
+  IntlCanonicalLocale(ATag);
+  T := StringReplace(ATag, '_', '-', [rfReplaceAll]);
+  ALang := '';
+  AScript := '';
+  ARegion := '';
+  ACalendar := '';
+  ACollation := '';
+  AHourCycle := '';
+  ACaseFirst := '';
+  ANumberingSystem := '';
+  ANumeric := False;
+  HaveScript := False;
+  HaveRegion := False;
+  CurKey := '';
+  ExtMode := 0;
+  SegIndex := 0;
+  Start := 1;
+  I := 1;
+  while I <= Length(T) + 1 do
+  begin
+    if (I > Length(T)) or (T[I] = '-') then
+    begin
+      Len := I - Start;
+      if Len <= 0 then
+        Fail;
+      Sub := Copy(T, Start, Len);
+      if SegIndex = 0 then
+      begin
+        if (Len < 2) or (Len > 8) or not IntlIsAllAsciiAlpha(Sub) then
+          Fail;
+        ALang := LowerCase(Sub);
+      end
+      else if ExtMode = 2 then
+      begin
+        // Другие расширения и private-use не сохраняются.
+      end
+      else if ExtMode = 1 then
+      begin
+        if Len = 1 then
+          ExtMode := 2
+        else if Len = 2 then
+        begin
+          CurKey := LowerCase(Sub);
+          if CurKey = 'kn' then
+            ANumeric := True;
+        end
+        else
+        begin
+          if CurKey = 'ca' then
+            ACalendar := LowerCase(Sub)
+          else if CurKey = 'co' then
+            ACollation := LowerCase(Sub)
+          else if CurKey = 'hc' then
+            AHourCycle := LowerCase(Sub)
+          else if CurKey = 'kf' then
+            ACaseFirst := LowerCase(Sub)
+          else if CurKey = 'nu' then
+            ANumberingSystem := LowerCase(Sub)
+          else if CurKey = 'kn' then
+          begin
+            if LowerCase(Sub) = 'false' then
+              ANumeric := False
+            else if LowerCase(Sub) = 'true' then
+              ANumeric := True;
+          end;
+        end;
+      end
+      else
+      begin
+        if Len = 1 then
+        begin
+          if LowerCase(Sub) = 'u' then
+            ExtMode := 1
+          else
+            ExtMode := 2;
+        end
+        else if (not HaveScript) and (Len = 4) and
+          IntlIsAllAsciiAlpha(Sub) then
+        begin
+          AScript := IntlTitleCaseAscii(Sub);
+          HaveScript := True;
+        end
+        else if (not HaveRegion) and
+          (((Len = 2) and IntlIsAllAsciiAlpha(Sub)) or
+           ((Len = 3) and IntlIsAllAsciiDigit(Sub))) then
+        begin
+          if IntlIsAllAsciiAlpha(Sub) then
+            ARegion := UpperCase(Sub)
+          else
+            ARegion := Sub;
+          HaveRegion := True;
+        end;
+      end;
+      Inc(SegIndex);
+      Start := I + 1;
+    end;
+    Inc(I);
+  end;
+  if ALang = '' then
+    Fail;
+end;
+
+// Собирает BaseName и канонический Tag объекта Locale с -u- расширением.
+// EN: Rebuilds Locale BaseName and canonical Tag with -u- extension.
+procedure IntlBuildLocaleTag(AObj: TJSIntlLocale);
+var
+  Ext: UnicodeString;
+begin
+  AObj.BaseName := AObj.Language;
+  if AObj.Script <> '' then
+    AObj.BaseName := AObj.BaseName + '-' + AObj.Script;
+  if AObj.Region <> '' then
+    AObj.BaseName := AObj.BaseName + '-' + AObj.Region;
+  Ext := '';
+  if AObj.Calendar <> '' then
+    Ext := Ext + '-ca-' + AObj.Calendar;
+  if AObj.Collation <> '' then
+    Ext := Ext + '-co-' + AObj.Collation;
+  if AObj.HourCycle <> '' then
+    Ext := Ext + '-hc-' + AObj.HourCycle;
+  if AObj.CaseFirst <> '' then
+    Ext := Ext + '-kf-' + AObj.CaseFirst;
+  if AObj.Numeric then
+    Ext := Ext + '-kn';
+  if AObj.NumberingSystem <> '' then
+    Ext := Ext + '-nu-' + AObj.NumberingSystem;
+  if Ext <> '' then
+    AObj.Tag := AObj.BaseName + '-u' + Ext
+  else
+    AObj.Tag := AObj.BaseName;
+end;
+
+// Английские display-имена единиц измерения для NumberFormat.unit.
+// EN: English unit display names for NumberFormat.unit.
+function IntlUnitDisplayName(const AUnit, ADisplay: UnicodeString;
+  AIsOne: Boolean): UnicodeString;
+var
+  U, D: UnicodeString;
+
+  function Pick(const ALongS, ALongP, AShort, ANarrow: UnicodeString): UnicodeString;
+  begin
+    if D = 'long' then
+    begin
+      if AIsOne then
+        Result := ALongS
+      else
+        Result := ALongP;
+    end
+    else if D = 'narrow' then
+      Result := ANarrow
+    else
+      Result := AShort;
+  end;
+
+begin
+  U := LowerCase(AUnit);
+  D := LowerCase(ADisplay);
+  if U = 'meter' then Result := Pick('meter', 'meters', 'm', 'm')
+  else if U = 'kilometer' then Result := Pick('kilometer', 'kilometers', 'km', 'km')
+  else if U = 'centimeter' then Result := Pick('centimeter', 'centimeters', 'cm', 'cm')
+  else if U = 'millimeter' then Result := Pick('millimeter', 'millimeters', 'mm', 'mm')
+  else if U = 'second' then Result := Pick('second', 'seconds', 'sec', 's')
+  else if U = 'minute' then Result := Pick('minute', 'minutes', 'min', 'm')
+  else if U = 'hour' then Result := Pick('hour', 'hours', 'hr', 'h')
+  else if U = 'day' then Result := Pick('day', 'days', 'd', 'd')
+  else if U = 'week' then Result := Pick('week', 'weeks', 'wk', 'w')
+  else if U = 'month' then Result := Pick('month', 'months', 'mo', 'mo')
+  else if U = 'year' then Result := Pick('year', 'years', 'yr', 'y')
+  else if U = 'percent' then Result := Pick('percent', 'percent', '%', '%')
+  else if U = 'celsius' then Result := Pick('celsius', 'celsius', #$00B0'C', #$00B0'C')
+  else if U = 'fahrenheit' then Result := Pick('fahrenheit', 'fahrenheit', #$00B0'F', #$00B0'F')
+  else if U = 'kilogram' then Result := Pick('kilogram', 'kilograms', 'kg', 'kg')
+  else if U = 'gram' then Result := Pick('gram', 'grams', 'g', 'g')
+  else if U = 'byte' then Result := Pick('byte', 'bytes', 'B', 'B')
+  else if U = 'bit' then Result := Pick('bit', 'bits', 'bit', 'bit')
+  else if U = 'liter' then Result := Pick('liter', 'liters', 'L', 'L')
+  else if U = 'milliliter' then Result := Pick('milliliter', 'milliliters', 'mL', 'mL')
+  else if U = 'mile' then Result := Pick('mile', 'miles', 'mi', 'mi')
+  else if U = 'foot' then Result := Pick('foot', 'feet', 'ft', 'ft')
+  else if U = 'inch' then Result := Pick('inch', 'inches', 'in', 'in')
+  else if U = 'yard' then Result := Pick('yard', 'yards', 'yd', 'yd')
+  else if U = 'acre' then Result := Pick('acre', 'acres', 'ac', 'ac')
+  else if U = 'hectare' then Result := Pick('hectare', 'hectares', 'ha', 'ha')
+  else if U = 'degree' then Result := Pick('degree', 'degrees', #$00B0, #$00B0)
+  else if U = 'pound' then Result := Pick('pound', 'pounds', 'lb', 'lb')
+  else if U = 'ounce' then Result := Pick('ounce', 'ounces', 'oz', 'oz')
+  else if U = 'stone' then Result := Pick('stone', 'stone', 'st', 'st')
+  else
+    Result := AUnit;
+end;
+
+// Вставляет запятые-разделители групп в целую ASCII-часть числа.
+// EN: Inserts ASCII grouping commas into an integer ASCII digit string.
+function IntlGroupAscii(const AIntPart: string): string;
+var
+  I, First: Integer;
+begin
+  Result := '';
+  if Length(AIntPart) <= 3 then
+    Exit(AIntPart);
+  First := Length(AIntPart) mod 3;
+  if First = 0 then
+    First := 3;
+  Result := Copy(AIntPart, 1, First);
+  I := First + 1;
+  while I <= Length(AIntPart) do
+  begin
+    Result := Result + ',' + Copy(AIntPart, I, 3);
+    Inc(I, 3);
+  end;
+end;
+
+// Форматирует неотрицательное конечное число с min/max significant digits,
+// возвращая ASCII-строку с '.' и опциональными групповыми ','.
+// EN: Formats a non-negative finite number with min/max significant digits,
+// returning an ASCII string using '.' and optional grouping commas.
+function IntlFormatSignificantDigits(AValue: Double; AMin, AMax: Integer;
+  AUseGrouping: Boolean): string;
+var
+  FS: TFormatSettings;
+  E, Scale, First, LastNonZero, IntLen, SigBefore, Available, Need, PadCount,
+    I: Integer;
+  S, IntPart, FracPart, Digits: string;
+  R, Pow10: Double;
+begin
+  if AValue = 0 then
+  begin
+    S := '0';
+    if AMin > 1 then
+      S := S + '.' + StringOfChar('0', AMin - 1);
+    Exit(S);
+  end;
+  E := Floor(Log10(AValue));
+  Pow10 := Power(10, E);
+  while (Pow10 > 0) and (AValue / Pow10 >= 10) do
+  begin
+    Inc(E);
+    Pow10 := Pow10 * 10;
+  end;
+  while (Pow10 > 0) and (AValue / Pow10 < 1) do
+  begin
+    Dec(E);
+    Pow10 := Pow10 / 10;
+  end;
+  Scale := AMax - 1 - E;
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  if Scale >= 0 then
+  begin
+    if Scale > 0 then
+      S := FormatFloat('0.' + StringOfChar('0', Scale), AValue, FS)
+    else
+      S := FormatFloat('0', AValue, FS);
+  end
+  else
+  begin
+    Pow10 := Power(10, -Scale);
+    R := Round(AValue / Pow10) * Pow10;
+    S := FormatFloat('0', R, FS);
+  end;
+  I := Pos('.', S);
+  if I = 0 then
+  begin
+    IntPart := S;
+    FracPart := '';
+  end
+  else
+  begin
+    IntPart := Copy(S, 1, I - 1);
+    FracPart := Copy(S, I + 1, MaxInt);
+  end;
+  while (Length(FracPart) > 0) and (FracPart[Length(FracPart)] = '0') do
+    SetLength(FracPart, Length(FracPart) - 1);
+  Digits := IntPart + FracPart;
+  First := 1;
+  while (First <= Length(Digits)) and (Digits[First] = '0') do
+    Inc(First);
+  LastNonZero := Length(Digits);
+  while (LastNonZero >= First) and (Digits[LastNonZero] = '0') do
+    Dec(LastNonZero);
+  if LastNonZero < First then
+    SigBefore := 0
+  else
+    SigBefore := LastNonZero - First + 1;
+  IntLen := Length(IntPart);
+  if LastNonZero <= IntLen then
+    Available := IntLen - LastNonZero
+  else
+    Available := 0;
+  Need := AMin - SigBefore;
+  if (Need > Available) then
+    PadCount := Need - Available
+  else
+    PadCount := 0;
+  if PadCount > 0 then
+  begin
+    if FracPart = '' then
+      S := IntPart + '.' + StringOfChar('0', PadCount)
+    else
+      S := IntPart + '.' + FracPart + StringOfChar('0', PadCount);
+  end
+  else
+  begin
+    if FracPart = '' then
+      S := IntPart
+    else
+      S := IntPart + '.' + FracPart;
+  end;
+  if AUseGrouping then
+  begin
+    I := Pos('.', S);
+    if I = 0 then
+      Result := IntlGroupAscii(S)
+    else
+      Result := IntlGroupAscii(Copy(S, 1, I - 1)) + Copy(S, I, MaxInt);
+  end
+  else
+    Result := S;
+end;
+
+// Возвращает floor(log10(AValue)) для положительного конечного числа.
+// EN: Returns floor(log10(AValue)) for a positive finite value.
+function IntlDecimalExponent(AValue: Double): Integer;
+var
+  P: Double;
+begin
+  Result := Floor(Log10(AValue));
+  P := Power(10, Result);
+  while (P > 0) and (AValue / P >= 10) do
+  begin
+    Inc(Result);
+    P := P * 10;
+  end;
+  while (P > 0) and (AValue / P < 1) do
+  begin
+    Dec(Result);
+    P := P / 10;
+  end;
+end;
+
+function IntlNewPartObject(AHeap: TJSHeap; const AType,
+  AValue: UnicodeString): TJSObject;
+begin
+  Result := AHeap.NewObject(AHeap.ObjectPrototype);
+  Result.DefineDataProperty('type', AHeap.NewString(AType), True, True, True);
+  Result.DefineDataProperty('value', AHeap.NewString(AValue), True, True, True);
+end;
+
+function IntlNewPartObjectSource(AHeap: TJSHeap; const AType, AValue,
+  ASource: UnicodeString): TJSObject;
+begin
+  Result := IntlNewPartObject(AHeap, AType, AValue);
+  Result.DefineDataProperty('source', AHeap.NewString(ASource), True, True, True);
+end;
+
+// Английские названия месяцев (long/short) для DateStyle/weekday.
+// EN: English month names (long/short) for DateStyle/weekday.
+function IntlMonthName(AMonth: Integer; ALong: Boolean): UnicodeString;
+begin
+  if ALong then
+  begin
+    case AMonth of
+      1: Result := 'January';
+      2: Result := 'February';
+      3: Result := 'March';
+      4: Result := 'April';
+      5: Result := 'May';
+      6: Result := 'June';
+      7: Result := 'July';
+      8: Result := 'August';
+      9: Result := 'September';
+      10: Result := 'October';
+      11: Result := 'November';
+      12: Result := 'December';
+    else
+      Result := '';
+    end;
+  end
+  else
+  begin
+    case AMonth of
+      1: Result := 'Jan';
+      2: Result := 'Feb';
+      3: Result := 'Mar';
+      4: Result := 'Apr';
+      5: Result := 'May';
+      6: Result := 'Jun';
+      7: Result := 'Jul';
+      8: Result := 'Aug';
+      9: Result := 'Sep';
+      10: Result := 'Oct';
+      11: Result := 'Nov';
+      12: Result := 'Dec';
+    else
+      Result := '';
+    end;
+  end;
+end;
+
+// Английское имя дня недели (narrow/short/long) для заданной даты.
+// EN: English weekday name (narrow/short/long) for a date.
+function IntlWeekdayName(AYear: Word; AMonth, ADay: Word;
+  const AStyle: UnicodeString): UnicodeString;
+var
+  W: Integer;
+  L, S: UnicodeString;
+begin
+  W := DayOfWeek(EncodeDate(AYear, AMonth, ADay));
+  case W of
+    1: begin L := 'Sunday'; S := 'Sun'; end;
+    2: begin L := 'Monday'; S := 'Mon'; end;
+    3: begin L := 'Tuesday'; S := 'Tue'; end;
+    4: begin L := 'Wednesday'; S := 'Wed'; end;
+    5: begin L := 'Thursday'; S := 'Thu'; end;
+    6: begin L := 'Friday'; S := 'Fri'; end;
+    else begin L := 'Saturday'; S := 'Sat'; end;
+  end;
+  if LowerCase(AStyle) = 'narrow' then
+    Result := Copy(L, 1, 1)
+  else if LowerCase(AStyle) = 'short' then
+    Result := S
+  else
+    Result := L;
+end;
+
+// Английские метки эры (narrow/short/long) для DateFormat.era.
+// EN: English era labels (narrow/short/long) for DateFormat.era.
+function IntlEraName(ABC: Boolean; const AStyle: UnicodeString): UnicodeString;
+var
+  S: UnicodeString;
+begin
+  S := LowerCase(AStyle);
+  if S = 'narrow' then
+  begin
+    if ABC then
+      Result := 'B'
+    else
+      Result := 'A';
+  end
+  else if S = 'short' then
+  begin
+    if ABC then
+      Result := 'BC'
+    else
+      Result := 'AD';
+  end
+  else
+  begin
+    if ABC then
+      Result := 'Before Christ'
+    else
+      Result := 'Anno Domini';
+  end;
 end;
 
 constructor TJSIntlBoundFunction.Create(AHeap: TJSHeap;
@@ -589,6 +1690,13 @@ begin
   Currency := 'USD';
   CurrencyDisplay := 'symbol';
   SignDisplay := 'auto';
+  Notation := 'standard';
+  CompactDisplay := 'short';
+  UnitCode := '';
+  UnitDisplay := 'short';
+  CurrencySign := 'standard';
+  MinimumSignificantDigits := 0;
+  MaximumSignificantDigits := 0;
 end;
 
 // Округляет число по min/max fraction digits через тот же форматный шаблон,
@@ -646,12 +1754,15 @@ var
   S, Sign, IntPart, Frac: string;
   D: TIntlLocaleData;
   Info: TIntlLocaleInfo;
-  R, US, Sym, DigitMap: UnicodeString;
-  P, I, DigitCount, AddZero, VisibleFrac: Integer;
+  R, US, Sym, DigitMap, SuffixText: UnicodeString;
+  P, I, DigitCount, AddZero, VisibleFrac, Exp, E3: Integer;
   RoundedN: Double;
-  TmpStr: string;
+  TmpStr, MantissaStr: string;
   EmptyRules: TIntlPluralRuleSet;
   FS2: TFormatSettings;
+  UseCompact, UseScientific, UseSig, NegativeAccounting: Boolean;
+  DivScale, Mantissa: Double;
+  UnitName: UnicodeString;
 begin
   for I := 0 to High(EmptyRules) do
   begin
@@ -671,76 +1782,205 @@ begin
     if N < 0 then
     begin
       if AFormat.SignDisplay = 'never' then
-        Exit('∞');
-      Exit('-∞');
+        Exit(#$221E);
+      Exit('-#$221E');
     end;
     if (AFormat.SignDisplay = 'always') or
       (AFormat.SignDisplay = 'exceptZero') then
-      Exit('+∞');
-    Exit('∞');
+      Exit('+#$221E');
+    Exit(#$221E);
   end;
   if AFormat.Style = insPercent then
     N := N * 100;
   Sign := '';
+  NegativeAccounting := False;
   if N < 0 then
   begin
     if AFormat.SignDisplay <> 'never' then
-      Sign := '-';
+    begin
+      // accounting для en-US: отрицательная валюта в скобках; для остальных
+      // локалей сохраняется ведущий минус.
+      // EN: en-US accounting renders negative currency in parentheses; other
+      // locales keep a leading minus.
+      if (AFormat.Style = insCurrency) and
+        (AFormat.CurrencySign = 'accounting') and
+        SameText(AFormat.Locale, 'en-US') then
+        NegativeAccounting := True
+      else
+        Sign := '-';
+    end;
     N := -N;
   end
   else if (AFormat.SignDisplay = 'always') or
     ((AFormat.SignDisplay = 'exceptZero') and (N <> 0)) then
     Sign := '+';
-  if AFormat.UseGrouping then
-    Pattern := '#,##0'
-  else
-    Pattern := '0';
-  if AFormat.MaximumFractionDigits > 0 then
-  begin
-    Pattern := Pattern + '.';
-    for I := 1 to AFormat.MinimumFractionDigits do
-      Pattern := Pattern + '0';
-    for I := 1 to AFormat.MaximumFractionDigits - AFormat.MinimumFractionDigits do
-      Pattern := Pattern + '#';
-  end;
+  VisibleFrac := 0;
+  RoundedN := N;
+  SuffixText := '';
   FS := DefaultFormatSettings;
   FS.DecimalSeparator := '.';
   FS.ThousandSeparator := ',';
-  try
-    S := FormatFloat(Pattern, N, FS);
-  except
-    S := FloatToStr(N, FS);
-  end;
-  P := Pos('.', S);
-  if P = 0 then
-    VisibleFrac := 0
-  else
-    VisibleFrac := Length(S) - P;
-  TmpStr := StringReplace(S, ',', '', [rfReplaceAll]);
-  FS2 := DefaultFormatSettings;
-  FS2.DecimalSeparator := '.';
-  if not TryStrToFloat(TmpStr, RoundedN, FS2) then
-    RoundedN := N;
-  // minimumIntegerDigits: дополняем целую часть нулями.
-  // EN: minimumIntegerDigits: pad the integer part with zeros.
-  P := Pos('.', S);
-  if P = 0 then
-    IntPart := S
-  else
-    IntPart := Copy(S, 1, P - 1);
-  DigitCount := 0;
-  for I := 1 to Length(IntPart) do
-    if (IntPart[I] >= '0') and (IntPart[I] <= '9') then
-      Inc(DigitCount);
-  AddZero := AFormat.MinimumIntegerDigits - DigitCount;
-  if AddZero > 0 then
+  UseCompact := (AFormat.Notation = 'compact') and (N >= 1000);
+  UseScientific := (AFormat.Notation = 'scientific') or
+    (AFormat.Notation = 'engineering');
+  UseSig := AFormat.MinimumSignificantDigits > 0;
+  if UseCompact then
   begin
-    if P = 0 then
-      S := StringOfChar('0', AddZero) + S
+    if N >= 1e12 then
+    begin
+      DivScale := 1e12;
+      if AFormat.CompactDisplay = 'long' then
+        SuffixText := ' trillion'
+      else
+        SuffixText := 'T';
+    end
+    else if N >= 1e9 then
+    begin
+      DivScale := 1e9;
+      if AFormat.CompactDisplay = 'long' then
+        SuffixText := ' billion'
+      else
+        SuffixText := 'B';
+    end
+    else if N >= 1e6 then
+    begin
+      DivScale := 1e6;
+      if AFormat.CompactDisplay = 'long' then
+        SuffixText := ' million'
+      else
+        SuffixText := 'M';
+    end
     else
     begin
-      Frac := Copy(S, P, MaxInt);
-      S := StringOfChar('0', AddZero) + IntPart + Frac;
+      DivScale := 1e3;
+      if AFormat.CompactDisplay = 'long' then
+        SuffixText := ' thousand'
+      else
+        SuffixText := 'K';
+    end;
+    S := FormatFloat('0.######', N / DivScale, FS);
+    P := Pos('.', S);
+    if P <> 0 then
+    begin
+      while (Length(S) > P) and (S[Length(S)] = '0') do
+        Delete(S, Length(S), 1);
+      if (Length(S) > 0) and (S[Length(S)] = '.') then
+        Delete(S, Length(S), 1);
+    end;
+    P := Pos('.', S);
+    if P = 0 then
+      VisibleFrac := 0
+    else
+      VisibleFrac := Length(S) - P;
+    RoundedN := N;
+  end
+  else if UseScientific then
+  begin
+    if N = 0 then
+    begin
+      Exp := 0;
+      Mantissa := 0;
+    end
+    else
+    begin
+      Exp := IntlDecimalExponent(N);
+      if AFormat.Notation = 'engineering' then
+      begin
+        E3 := Exp;
+        while (E3 mod 3) <> 0 do
+          Dec(E3);
+        Exp := E3;
+      end;
+      Mantissa := N / Power(10, Exp);
+    end;
+    if UseSig then
+      MantissaStr := IntlFormatSignificantDigits(Mantissa,
+        AFormat.MinimumSignificantDigits, AFormat.MaximumSignificantDigits,
+        False)
+    else
+    begin
+      Pattern := '0';
+      if AFormat.MaximumFractionDigits > 0 then
+      begin
+        Pattern := Pattern + '.';
+        for I := 1 to AFormat.MinimumFractionDigits do
+          Pattern := Pattern + '0';
+        for I := 1 to AFormat.MaximumFractionDigits -
+          AFormat.MinimumFractionDigits do
+          Pattern := Pattern + '#';
+      end;
+      MantissaStr := FormatFloat(Pattern, Mantissa, FS);
+    end;
+    P := Pos('.', MantissaStr);
+    if P = 0 then
+      VisibleFrac := 0
+    else
+      VisibleFrac := Length(MantissaStr) - P;
+    S := MantissaStr + 'E' + IntToStr(Exp);
+    RoundedN := N;
+  end
+  else if UseSig then
+  begin
+    S := IntlFormatSignificantDigits(N, AFormat.MinimumSignificantDigits,
+      AFormat.MaximumSignificantDigits, AFormat.UseGrouping);
+    P := Pos('.', S);
+    if P = 0 then
+      VisibleFrac := 0
+    else
+      VisibleFrac := Length(S) - P;
+    RoundedN := N;
+  end
+  else
+  begin
+    if AFormat.UseGrouping then
+      Pattern := '#,##0'
+    else
+      Pattern := '0';
+    if AFormat.MaximumFractionDigits > 0 then
+    begin
+      Pattern := Pattern + '.';
+      for I := 1 to AFormat.MinimumFractionDigits do
+        Pattern := Pattern + '0';
+      for I := 1 to AFormat.MaximumFractionDigits -
+        AFormat.MinimumFractionDigits do
+        Pattern := Pattern + '#';
+    end;
+    try
+      S := FormatFloat(Pattern, N, FS);
+    except
+      S := FloatToStr(N, FS);
+    end;
+    P := Pos('.', S);
+    if P = 0 then
+      VisibleFrac := 0
+    else
+      VisibleFrac := Length(S) - P;
+    TmpStr := StringReplace(S, ',', '', [rfReplaceAll]);
+    FS2 := DefaultFormatSettings;
+    FS2.DecimalSeparator := '.';
+    if not TryStrToFloat(TmpStr, RoundedN, FS2) then
+      RoundedN := N;
+    // minimumIntegerDigits: дополняем целую часть нулями.
+    // EN: minimumIntegerDigits: pad the integer part with zeros.
+    P := Pos('.', S);
+    if P = 0 then
+      IntPart := S
+    else
+      IntPart := Copy(S, 1, P - 1);
+    DigitCount := 0;
+    for I := 1 to Length(IntPart) do
+      if (IntPart[I] >= '0') and (IntPart[I] <= '9') then
+        Inc(DigitCount);
+    AddZero := AFormat.MinimumIntegerDigits - DigitCount;
+    if AddZero > 0 then
+    begin
+      if P = 0 then
+        S := StringOfChar('0', AddZero) + S
+      else
+      begin
+        Frac := Copy(S, P, MaxInt);
+        S := StringOfChar('0', AddZero) + IntPart + Frac;
+      end;
     end;
   end;
   Info := nil;
@@ -764,6 +2004,8 @@ begin
     else
       R := R + US[I];
   end;
+  if SuffixText <> '' then
+    R := R + SuffixText;
   if AFormat.Style = insPercent then
   begin
     if D.Number.PercentBefore then
@@ -814,7 +2056,25 @@ begin
         R := Sym + R;
     end;
   end;
-  Result := UnicodeString(Sign) + R;
+  if (AFormat.Style = insUnit) or (AFormat.UnitCode <> '') then
+  begin
+    if AFormat.UnitCode <> '' then
+    begin
+      UnitName := IntlUnitDisplayName(AFormat.UnitCode, AFormat.UnitDisplay,
+        Abs(RoundedN) = 1);
+      if UnitName <> '' then
+      begin
+        if UnitName[1] = '%' then
+          R := R + UnitName
+        else
+          R := R + ' ' + UnitName;
+      end;
+    end;
+  end;
+  if NegativeAccounting then
+    Result := '(' + R + ')'
+  else
+    Result := UnicodeString(Sign) + R;
 end;
 
 function TJSIntlNumberFormat.FormatValue(const AValue: TJSValue): UnicodeString;
@@ -927,6 +2187,43 @@ begin
   Result := ResultArr;
 end;
 
+function TJSIntlNumberFormat.FormatRange(const AStart,
+  AEnd: TJSValue): UnicodeString;
+var
+  A, B: UnicodeString;
+begin
+  A := FormatValue(AStart);
+  B := FormatValue(AEnd);
+  if A = B then
+    Result := A
+  else
+    Result := A + ' ' + #$2013 + ' ' + B;
+end;
+
+function TJSIntlNumberFormat.FormatRangeParts(const AStart,
+  AEnd: TJSValue): TJSArray;
+var
+  A, B: UnicodeString;
+  Arr: TJSArray;
+begin
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  A := FormatValue(AStart);
+  B := FormatValue(AEnd);
+  if A = B then
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', A, 'shared'))
+  else
+  begin
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', A, 'startRange'));
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'literal', ' ' + #$2013 + ' ', 'shared'));
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', B, 'endRange'));
+  end;
+  Result := Arr;
+end;
+
 constructor TJSIntlDateTimeFormat.Create(AHeap: TJSHeap;
   APrototype: TJSObject);
 begin
@@ -942,6 +2239,13 @@ begin
   ShowMinute := False;
   ShowSecond := False;
   Hour12 := True;
+  DateStyle := '';
+  TimeStyle := '';
+  FractionalSecondDigits := -1;
+  WeekdayStyle := '';
+  EraStyle := '';
+  Year2Digit := False;
+  DefaultDatePattern := False;
 end;
 
 function DateValue(const AValue: TJSValue): Double;
@@ -960,21 +2264,138 @@ begin
     Result := UnicodeString(IntToStr(AValue));
 end;
 
+// Дефолтный CLDR date pattern для de/be — d.M.y без ведущих нулей; для
+// остальных встроенных DMY-локалей числовые поля остаются двузначными.
+// EN: Default CLDR date pattern for de/be is d.M.y without leading zeros.
+function IntlDefaultDateNoPad(const ALocale: UnicodeString): Boolean;
+var
+  Lang: UnicodeString;
+begin
+  Lang := LowerCase(ALocale);
+  if Pos('-', Lang) > 0 then
+    Lang := Copy(Lang, 1, Pos('-', Lang) - 1);
+  Result := (Lang = 'de') or (Lang = 'be');
+end;
+
 function TJSIntlDateTimeFormat.FormatValue(
   const AValue: TJSValue): UnicodeString;
 var
   Ms, D: Double;
   Y, M, Da, H, Mi, Se, MsPart: Word;
-  DatePart, TimePart: UnicodeString;
+  DatePart, TimePart, CoreDate, YearText: UnicodeString;
   LD: TIntlLocaleData;
   Hour: Integer;
   Suffix: UnicodeString;
+  EraBC: Boolean;
+  EraYear: Integer;
 
   procedure AddDatePart(const APart: UnicodeString);
   begin
-    if DatePart <> '' then
-      DatePart := DatePart + LD.Date.DateSep;
-    DatePart := DatePart + APart;
+    if CoreDate <> '' then
+      CoreDate := CoreDate + LD.Date.DateSep;
+    CoreDate := CoreDate + APart;
+  end;
+
+  function HourValue: Integer;
+  begin
+    if HourCycle = 'h11' then
+      Result := H mod 12
+    else if HourCycle = 'h12' then
+    begin
+      Result := H mod 12;
+      if Result = 0 then
+        Result := 12;
+    end
+    else if HourCycle = 'h24' then
+    begin
+      if H = 0 then
+        Result := 24
+      else
+        Result := H;
+    end
+    else
+      Result := H;
+  end;
+
+  function FractionText: UnicodeString;
+  var
+    MS: UnicodeString;
+    N: Integer;
+  begin
+    if FractionalSecondDigits <= 0 then
+      Exit('');
+    if MsPart < 10 then
+      MS := '00' + IntToStr(MsPart)
+    else if MsPart < 100 then
+      MS := '0' + IntToStr(MsPart)
+    else
+      MS := IntToStr(MsPart);
+    N := FractionalSecondDigits;
+    if N > 3 then
+      N := 3;
+    Result := '.' + Copy(MS, 1, N);
+  end;
+
+  function BuildTime(AIncludeSeconds: Boolean): UnicodeString;
+  var
+    HH: Integer;
+    HP: UnicodeString;
+  begin
+    HH := HourValue;
+    if Hour12 then
+    begin
+      HP := IntToStr(HH) + ':' + IntlPad2(Mi);
+      if AIncludeSeconds then
+      begin
+        HP := HP + ':' + IntlPad2(Se);
+        HP := HP + FractionText;
+      end;
+      if H >= 12 then
+        HP := HP + ' ' + LD.Date.PM
+      else
+        HP := HP + ' ' + LD.Date.AM;
+    end
+    else
+    begin
+      if (HourCycle = 'h23') or (HourCycle = 'h24') then
+        HP := IntlPad2(HH)
+      else
+        HP := IntToStr(HH);
+      HP := HP + ':' + IntlPad2(Mi);
+      if AIncludeSeconds then
+      begin
+        HP := HP + ':' + IntlPad2(Se);
+        HP := HP + FractionText;
+      end;
+    end;
+    Result := HP;
+  end;
+
+  function BuildDateStyle: UnicodeString;
+  var
+    DayText: UnicodeString;
+  begin
+    DayText := IntToStr(Da);
+    if DateStyle = 'full' then
+      Result := IntlWeekdayName(Y, M, Da, 'long') + ', ' +
+        IntlMonthName(M, True) + ' ' + DayText + ', ' + IntToStr(EraYear)
+    else if DateStyle = 'long' then
+      Result := IntlMonthName(M, True) + ' ' + DayText + ', ' +
+        IntToStr(EraYear)
+    else if DateStyle = 'medium' then
+      Result := IntlMonthName(M, False) + ' ' + DayText + ', ' +
+        IntToStr(EraYear)
+    else if DateStyle = 'short' then
+    begin
+      if LD.Date.Order = idoMDY then
+        Result := IntToStr(M) + LD.Date.DateSep + DayText +
+          LD.Date.DateSep + IntlPad2(EraYear mod 100)
+      else
+        Result := DayText + LD.Date.DateSep + IntToStr(M) +
+          LD.Date.DateSep + IntlPad2(EraYear mod 100);
+    end
+    else
+      Result := '';
   end;
 
 begin
@@ -990,69 +2411,102 @@ begin
     LD := Owner.LocaleInfo(Locale).Data
   else
     LD := IntlLocaleDataFor(Locale);
-  DatePart := '';
-  if LD.Date.Order = idoMDY then
+  EraBC := False;
+  EraYear := Y;
+  if (EraStyle <> '') and (Y = 0) then
   begin
-    if ShowMonth then AddDatePart(UnicodeString(IntToStr(M)));
-    if ShowDay then AddDatePart(UnicodeString(IntToStr(Da)));
-    if ShowYear then AddDatePart(UnicodeString(IntToStr(Y)));
-  end
+    EraBC := True;
+    EraYear := 1;
+  end;
+  if Year2Digit then
+    YearText := IntlPad2(EraYear mod 100)
+  else
+    YearText := UnicodeString(IntToStr(EraYear));
+  DatePart := '';
+  if DateStyle <> '' then
+    DatePart := BuildDateStyle
   else
   begin
-    if ShowDay then AddDatePart(IntlPad2(Da));
-    if ShowMonth then AddDatePart(IntlPad2(M));
-    if ShowYear then AddDatePart(UnicodeString(IntToStr(Y)));
-  end;
-  TimePart := '';
-  if ShowHour then
-  begin
-    if HourCycle = 'h11' then
-      Hour := H mod 12
-    else if HourCycle = 'h12' then
+    CoreDate := '';
+    if LD.Date.Order = idoMDY then
     begin
-      Hour := H mod 12;
-      if Hour = 0 then
-        Hour := 12;
-    end
-    else if HourCycle = 'h24' then
-    begin
-      if H = 0 then
-        Hour := 24
-      else
-        Hour := H;
-    end
-    else
-      Hour := H;
-    if Hour12 then
-    begin
-      Suffix := ' ' + LD.Date.AM;
-      if H >= 12 then
-        Suffix := ' ' + LD.Date.PM;
-      TimePart := IntToStr(Hour);
+      if ShowMonth then AddDatePart(UnicodeString(IntToStr(M)));
+      if ShowDay then AddDatePart(UnicodeString(IntToStr(Da)));
+      if ShowYear then AddDatePart(YearText);
     end
     else
     begin
-      Suffix := '';
-      if (HourCycle = 'h23') or (HourCycle = 'h24') then
-        TimePart := IntlPad2(Hour)
+      if DefaultDatePattern and IntlDefaultDateNoPad(LD.Name) then
+      begin
+        if ShowDay then AddDatePart(UnicodeString(IntToStr(Da)));
+        if ShowMonth then AddDatePart(UnicodeString(IntToStr(M)));
+      end
       else
-        TimePart := IntToStr(Hour);
+      begin
+        if ShowDay then AddDatePart(IntlPad2(Da));
+        if ShowMonth then AddDatePart(IntlPad2(M));
+      end;
+      if ShowYear then AddDatePart(YearText);
+    end;
+    if WeekdayStyle <> '' then
+    begin
+      if CoreDate <> '' then
+        DatePart := IntlWeekdayName(Y, M, Da, WeekdayStyle) + ', ' + CoreDate
+      else
+        DatePart := IntlWeekdayName(Y, M, Da, WeekdayStyle);
+    end
+    else
+      DatePart := CoreDate;
+    if EraStyle <> '' then
+    begin
+      if DatePart <> '' then
+        DatePart := DatePart + ' ' + IntlEraName(EraBC, EraStyle)
+      else
+        DatePart := IntlEraName(EraBC, EraStyle);
     end;
   end;
-  if ShowMinute then
+  TimePart := '';
+  if TimeStyle <> '' then
+    TimePart := BuildTime(TimeStyle <> 'short')
+  else
   begin
-    if TimePart <> '' then TimePart := TimePart + ':';
-    if Mi < 10 then TimePart := TimePart + '0';
-    TimePart := TimePart + IntToStr(Mi);
+    Suffix := '';
+    if ShowHour then
+    begin
+      Hour := HourValue;
+      if Hour12 then
+      begin
+        Suffix := ' ' + LD.Date.AM;
+        if H >= 12 then
+          Suffix := ' ' + LD.Date.PM;
+        TimePart := UnicodeString(IntToStr(Hour));
+      end
+      else
+      begin
+        Suffix := '';
+        if (HourCycle = 'h23') or (HourCycle = 'h24') then
+          TimePart := IntlPad2(Hour)
+        else
+          TimePart := UnicodeString(IntToStr(Hour));
+      end;
+    end;
+    if ShowMinute then
+    begin
+      if TimePart <> '' then TimePart := TimePart + ':';
+      if Mi < 10 then TimePart := TimePart + '0';
+      TimePart := TimePart + UnicodeString(IntToStr(Mi));
+    end;
+    if ShowSecond then
+    begin
+      if TimePart <> '' then TimePart := TimePart + ':';
+      if Se < 10 then TimePart := TimePart + '0';
+      TimePart := TimePart + UnicodeString(IntToStr(Se));
+    end;
+    if (FractionalSecondDigits > 0) and ShowSecond then
+      TimePart := TimePart + FractionText;
+    if Hour12 and ShowHour then
+      TimePart := TimePart + Suffix;
   end;
-  if ShowSecond then
-  begin
-    if TimePart <> '' then TimePart := TimePart + ':';
-    if Se < 10 then TimePart := TimePart + '0';
-    TimePart := TimePart + IntToStr(Se);
-  end;
-  if Hour12 and ShowHour then
-    TimePart := TimePart + Suffix;
   if (DatePart <> '') and (TimePart <> '') then
     Result := DatePart + LD.Date.DateTimeSep + TimePart
   else if DatePart <> '' then
@@ -1075,6 +2529,43 @@ begin
   O.DefineDataProperty('value', Heap.NewString(S), True, True, True);
   AppendArrayValue(Heap, ResultArr, O);
   Result := ResultArr;
+end;
+
+function TJSIntlDateTimeFormat.FormatRange(const AStart,
+  AEnd: TJSValue): UnicodeString;
+var
+  A, B: UnicodeString;
+begin
+  A := FormatValue(AStart);
+  B := FormatValue(AEnd);
+  if A = B then
+    Result := A
+  else
+    Result := A + ' ' + #$2013 + ' ' + B;
+end;
+
+function TJSIntlDateTimeFormat.FormatRangeParts(const AStart,
+  AEnd: TJSValue): TJSArray;
+var
+  A, B: UnicodeString;
+  Arr: TJSArray;
+begin
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  A := FormatValue(AStart);
+  B := FormatValue(AEnd);
+  if A = B then
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', A, 'shared'))
+  else
+  begin
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', A, 'startRange'));
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'literal', ' ' + #$2013 + ' ', 'shared'));
+    AppendArrayValue(Heap, Arr,
+      IntlNewPartObjectSource(Heap, 'element', B, 'endRange'));
+  end;
+  Result := Arr;
 end;
 
 constructor TJSIntlCollator.Create(AHeap: TJSHeap; APrototype: TJSObject);
@@ -1314,6 +2805,22 @@ begin
       RuleType = 'ordinal', Visible);
 end;
 
+// selectRange(start, end): равные значения дают select(start), иначе 'other'.
+// EN: selectRange(start, end): equal values delegate to select(start),
+// otherwise 'other'.
+function TJSIntlPluralRules.SelectRangeValue(const AStart,
+  AEnd: TJSValue): UnicodeString;
+var
+  S, E: Double;
+begin
+  S := AStart.ToNumber;
+  E := AEnd.ToNumber;
+  if S = E then
+    Result := SelectValue(AStart)
+  else
+    Result := 'other';
+end;
+
 function TJSIntlSupport.NewConstructor(const AName: AnsiString;
   ACallback: TJSFunctionCallback; APrototype: TJSObject;
   ALength: Integer): TJSFunction;
@@ -1377,6 +2884,7 @@ var
   Opt: TJSObject;
   LocaleArg, OptionsArg: TJSValue;
   S: UnicodeString;
+  HasMin, HasMax: Boolean;
 begin
   LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
   OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
@@ -1390,11 +2898,15 @@ begin
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
-  S := OptionString(Opt, 'style', 'decimal');
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  S := OptionEnum(Opt, 'style', 'decimal',
+    'decimal|percent|currency|unit', True);
   if S = 'percent' then Obj.Style := insPercent
-  else if S = 'currency' then Obj.Style := insCurrency;
-  Obj.Currency := UpperCase(OptionString(Opt, 'currency', 'USD'));
-  Obj.CurrencyDisplay := LowerCase(OptionString(Opt, 'currencyDisplay', 'symbol'));
+  else if S = 'currency' then Obj.Style := insCurrency
+  else if S = 'unit' then Obj.Style := insUnit;
+  Obj.Currency := OptionCurrencyCode(Opt, 'USD');
+  Obj.CurrencyDisplay := OptionEnum(Opt, 'currencyDisplay', 'symbol',
+    'code|symbol|narrowsymbol|name', True);
   if Obj.CurrencyDisplay = 'code' then
     Obj.CurrencyDisplay := 'code'
   else if Obj.CurrencyDisplay = 'narrowsymbol' then
@@ -1403,14 +2915,46 @@ begin
     Obj.CurrencyDisplay := 'name'
   else
     Obj.CurrencyDisplay := 'symbol';
-  S := LowerCase(OptionString(Opt, 'signDisplay', 'auto'));
+  S := OptionEnum(Opt, 'signDisplay', 'auto',
+    'auto|always|never|exceptzero', True);
   if S = 'always' then Obj.SignDisplay := 'always'
   else if S = 'never' then Obj.SignDisplay := 'never'
   else if S = 'exceptzero' then Obj.SignDisplay := 'exceptZero'
   else Obj.SignDisplay := 'auto';
   Obj.NumberingSystem := IntlNormalizeNumberingSystem(
-    OptionString(Opt, 'numberingSystem',
+    OptionUnicodeType(Opt, 'numberingSystem',
       LocaleInfo(Obj.Locale).NumberingSystem));
+  Obj.Notation := OptionEnum(Opt, 'notation', 'standard',
+    'standard|scientific|engineering|compact', True);
+  Obj.CompactDisplay := OptionEnum(Opt, 'compactDisplay', 'short',
+    'short|long', True);
+  Obj.UnitCode := OptionUnitIdentifier(Opt);
+  Obj.UnitDisplay := OptionEnum(Opt, 'unitDisplay', 'short',
+    'long|short|narrow', True);
+  Obj.CurrencySign := OptionEnum(Opt, 'currencySign', 'standard',
+    'standard|accounting', True);
+  HasMin := False;
+  HasMax := False;
+  Obj.MinimumSignificantDigits := OptionSignificantDigits(Opt,
+    'minimumSignificantDigits', HasMin);
+  Obj.MaximumSignificantDigits := OptionSignificantDigits(Opt,
+    'maximumSignificantDigits', HasMax);
+  if HasMin or HasMax then
+  begin
+    if not HasMin then
+      Obj.MinimumSignificantDigits := 1;
+    if not HasMax then
+      Obj.MaximumSignificantDigits := 21;
+    if Obj.MaximumSignificantDigits < Obj.MinimumSignificantDigits then
+      raise EJSThrow.Create(
+        'RangeError: maximumSignificantDigits must be >= minimumSignificantDigits',
+        nil, 0, 0);
+  end
+  else
+  begin
+    Obj.MinimumSignificantDigits := 0;
+    Obj.MaximumSignificantDigits := 0;
+  end;
   Obj.MinimumIntegerDigits := OptionInt(Opt, 'minimumIntegerDigits', 1, 1, 21);
   if Obj.Style = insCurrency then
   begin
@@ -1435,7 +2979,7 @@ var
   Opt: TJSObject;
   LocaleArg, OptionsArg: TJSValue;
   S: UnicodeString;
-  HasDate: Boolean;
+  HasDate, HadComponent, HasFrac: Boolean;
 begin
   LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
   OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
@@ -1449,33 +2993,63 @@ begin
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
-  Obj.TimeZone := OptionString(Opt, 'timeZone', 'local');
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.TimeZone := OptionTimeZone(Opt, 'local');
   if SameText(Obj.TimeZone, 'utc') then
     Obj.TimeZone := 'UTC';
   Obj.Calendar := IntlNormalizeCalendar(
-    OptionString(Opt, 'calendar', LocaleInfo(Obj.Locale).Calendar));
+    OptionUnicodeType(Opt, 'calendar', LocaleInfo(Obj.Locale).Calendar));
+  S := OptionEnum(Opt, 'hourCycle', '', 'h11|h12|h23|h24', True);
   if (Opt <> nil) and (not Opt.Get('hour12').IsUndefined) then
     Obj.HourCycle := IntlNormalizeHourCycle('',
       OptionBool(Opt, 'hour12', True))
+  else if S <> '' then
+    Obj.HourCycle := IntlNormalizeHourCycle(S,
+      LocaleInfo(Obj.Locale).Data.Date.Hour12)
   else
     Obj.HourCycle := IntlNormalizeHourCycle(
-      OptionString(Opt, 'hourCycle', LocaleInfo(Obj.Locale).HourCycle),
+      LocaleInfo(Obj.Locale).HourCycle,
       LocaleInfo(Obj.Locale).Data.Date.Hour12);
   Obj.Hour12 := (Obj.HourCycle = 'h11') or (Obj.HourCycle = 'h12');
-  Obj.ShowYear := OptionBool(Opt, 'year', False);
-  Obj.ShowMonth := OptionBool(Opt, 'month', False);
-  Obj.ShowDay := OptionBool(Opt, 'day', False);
-  Obj.ShowHour := OptionBool(Opt, 'hour', False);
-  Obj.ShowMinute := OptionBool(Opt, 'minute', False);
-  Obj.ShowSecond := OptionBool(Opt, 'second', False);
+  Obj.DateStyle := OptionEnum(Opt, 'dateStyle', '',
+    'full|long|medium|short', True);
+  Obj.TimeStyle := OptionEnum(Opt, 'timeStyle', '',
+    'full|long|medium|short', True);
+  HasFrac := False;
+  Obj.FractionalSecondDigits := OptionFractionalSecondDigits(Opt, HasFrac);
+  Obj.WeekdayStyle := OptionEnum(Opt, 'weekday', '',
+    'narrow|short|long', True);
+  Obj.EraStyle := OptionEnum(Opt, 'era', '', 'narrow|short|long', True);
+  S := OptionEnum(Opt, 'year', '', '2-digit|numeric', True);
+  Obj.ShowYear := S <> '';
+  Obj.Year2Digit := S = '2-digit';
+  S := OptionEnum(Opt, 'month', '', '2-digit|numeric|narrow|short|long', True);
+  Obj.ShowMonth := S <> '';
+  S := OptionEnum(Opt, 'day', '', '2-digit|numeric', True);
+  Obj.ShowDay := S <> '';
+  S := OptionEnum(Opt, 'hour', '', '2-digit|numeric', True);
+  Obj.ShowHour := S <> '';
+  S := OptionEnum(Opt, 'minute', '', '2-digit|numeric', True);
+  Obj.ShowMinute := S <> '';
+  S := OptionEnum(Opt, 'second', '', '2-digit|numeric', True);
+  Obj.ShowSecond := S <> '';
+  OptionEnum(Opt, 'formatMatcher', '', 'basic|best fit', True);
+  HadComponent := Obj.ShowYear or Obj.ShowMonth or Obj.ShowDay or
+    Obj.ShowHour or Obj.ShowMinute or Obj.ShowSecond;
   HasDate := Obj.ShowYear or Obj.ShowMonth or Obj.ShowDay;
-  if not HasDate and not Obj.ShowHour and not Obj.ShowMinute and
-    not Obj.ShowSecond then
+  if (Obj.DateStyle = '') and (Obj.TimeStyle = '') then
   begin
-    Obj.ShowYear := True;
-    Obj.ShowMonth := True;
-    Obj.ShowDay := True;
-  end;
+    if not HasDate and not Obj.ShowHour and not Obj.ShowMinute and
+      not Obj.ShowSecond then
+    begin
+      Obj.ShowYear := True;
+      Obj.ShowMonth := True;
+      Obj.ShowDay := True;
+      Obj.DefaultDatePattern := not HadComponent;
+    end;
+  end
+  else
+    Obj.DefaultDatePattern := False;
   Result := Obj;
 end;
 
@@ -1500,8 +3074,9 @@ begin
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
   Info := LocaleInfo(Obj.Locale);
-  S := LowerCase(OptionString(Opt, 'sensitivity', 'variant'));
+  S := OptionEnum(Opt, 'sensitivity', 'variant', 'base|accent|variant', True);
   if (S = 'base') or (S = 'accent') then
     Obj.Sensitivity := S
   else
@@ -1510,16 +3085,17 @@ begin
     Obj.Numeric := Info.CollationNumeric
   else
     Obj.Numeric := OptionBool(Opt, 'numeric', False);
-  S := LowerCase(OptionString(Opt, 'usage', 'sort'));
+  S := OptionEnum(Opt, 'usage', 'sort', 'sort|search', True);
   if S = 'search' then Obj.Usage := 'search' else Obj.Usage := 'sort';
   if (Opt = nil) or Opt.Get('caseFirst').IsUndefined then
     S := LowerCase(Info.CollationCaseFirst)
   else
-    S := LowerCase(OptionString(Opt, 'caseFirst', 'false'));
+    S := OptionEnum(Opt, 'caseFirst', 'false', 'upper|lower|false', True);
   if S = 'upper' then Obj.CaseFirst := 'upper'
   else if S = 'lower' then Obj.CaseFirst := 'lower'
   else Obj.CaseFirst := 'false';
-  Obj.Collation := LowerCase(OptionString(Opt, 'collation', 'default'));
+  Obj.Collation := LowerCase(
+    OptionUnicodeType(Opt, 'collation', 'default'));
   if Obj.Collation = '' then Obj.Collation := 'default';
   Obj.CollationOrder := Info.CollationOrder;
   Result := Obj;
@@ -1545,7 +3121,8 @@ begin
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
-  S := LowerCase(OptionString(Opt, 'type', 'cardinal'));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  S := OptionEnum(Opt, 'type', 'cardinal', 'cardinal|ordinal', True);
   if S = 'ordinal' then Obj.RuleType := 'ordinal'
   else Obj.RuleType := 'cardinal';
   Obj.MinimumIntegerDigits := OptionInt(Opt, 'minimumIntegerDigits', 1, 1, 21);
@@ -1553,6 +3130,673 @@ begin
   Obj.MaximumFractionDigits := OptionInt(Opt, 'maximumFractionDigits', 3,
     Obj.MinimumFractionDigits, 20);
   Result := Obj;
+end;
+
+// --- INT-CORE: Locale ---
+
+function TJSIntlSupport.LocaleCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlLocale;
+  TagArg, OptionsArg, V: TJSValue;
+  Opt: TJSObject;
+  Tag, Lang, Script, Region, Calendar, Collation, HourCycle, CaseFirst,
+    NumberingSystem: UnicodeString;
+  Numeric: Boolean;
+
+  procedure FailOpt(const AName: AnsiString);
+  begin
+    raise EJSThrow.Create('RangeError: invalid value for Intl.Locale option ' +
+      AName, nil, 0, 0);
+  end;
+
+begin
+  TagArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  Tag := TagArg.ToString;
+  Opt := OptionsObject(OptionsArg);
+  IntlSplitLocaleTag(Tag, Lang, Script, Region, Calendar, Collation,
+    HourCycle, CaseFirst, NumberingSystem, Numeric);
+  V := OptionRawValue(Opt, 'language');
+  if V <> nil then
+  begin
+    Lang := LowerCase(V.ToString);
+    if (Length(Lang) < 2) or (Length(Lang) > 8) or
+      not IntlIsAllAsciiAlpha(Lang) then
+      FailOpt('language');
+  end;
+  V := OptionRawValue(Opt, 'script');
+  if V <> nil then
+  begin
+    Script := V.ToString;
+    if (Length(Script) <> 4) or not IntlIsAllAsciiAlpha(Script) then
+      FailOpt('script');
+    Script := IntlTitleCaseAscii(Script);
+  end;
+  V := OptionRawValue(Opt, 'region');
+  if V <> nil then
+  begin
+    Region := V.ToString;
+    if (Length(Region) = 2) and IntlIsAllAsciiAlpha(Region) then
+      Region := UpperCase(Region)
+    else if (Length(Region) = 3) and IntlIsAllAsciiDigit(Region) then
+      // цифровой регион сохраняется как есть
+    else
+      FailOpt('region');
+  end;
+  V := OptionRawValue(Opt, 'calendar');
+  if V <> nil then
+  begin
+    Calendar := V.ToString;
+    if not IntlIsUnicodeType(Calendar) then
+      FailOpt('calendar');
+    Calendar := LowerCase(Calendar);
+  end;
+  V := OptionRawValue(Opt, 'collation');
+  if V <> nil then
+  begin
+    Collation := V.ToString;
+    if not IntlIsUnicodeType(Collation) then
+      FailOpt('collation');
+    Collation := LowerCase(Collation);
+  end;
+  V := OptionRawValue(Opt, 'numberingSystem');
+  if V <> nil then
+  begin
+    NumberingSystem := V.ToString;
+    if not IntlIsUnicodeType(NumberingSystem) then
+      FailOpt('numberingSystem');
+    NumberingSystem := LowerCase(NumberingSystem);
+  end;
+  V := OptionRawValue(Opt, 'hourCycle');
+  if V <> nil then
+  begin
+    HourCycle := LowerCase(V.ToString);
+    if not IntlAllowedValue('h11|h12|h23|h24', HourCycle) then
+      FailOpt('hourCycle');
+  end;
+  V := OptionRawValue(Opt, 'caseFirst');
+  if V <> nil then
+  begin
+    CaseFirst := LowerCase(V.ToString);
+    if not IntlAllowedValue('upper|lower|false', CaseFirst) then
+      FailOpt('caseFirst');
+  end;
+  V := OptionRawValue(Opt, 'numeric');
+  if V <> nil then
+    Numeric := V.ToBoolean;
+  Obj := TJSIntlLocale.Create(FHeap, FLocalePrototype, 'Intl.Locale');
+  Heap.Register(Obj);
+  Obj.Language := Lang;
+  Obj.Script := Script;
+  Obj.Region := Region;
+  Obj.Calendar := Calendar;
+  Obj.Collation := Collation;
+  Obj.HourCycle := HourCycle;
+  Obj.CaseFirst := CaseFirst;
+  Obj.NumberingSystem := NumberingSystem;
+  Obj.Numeric := Numeric;
+  IntlBuildLocaleTag(Obj);
+  Result := Obj;
+end;
+
+function TJSIntlSupport.LocaleGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlLocale;
+begin
+  if not (AThis is TJSIntlLocale) then
+    raise EJSThrow.Create(
+      'TypeError: Intl.Locale getter on incompatible receiver', nil, 0, 0);
+  Obj := TJSIntlLocale(AThis);
+  case PtrInt(AUserData) of
+    0: Result := Heap.NewString(Obj.Language);
+    1: if Obj.Script = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.Script);
+    2: if Obj.Region = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.Region);
+    3: Result := Heap.NewString(Obj.BaseName);
+    4: if Obj.Calendar = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.Calendar);
+    5: if Obj.CaseFirst = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.CaseFirst);
+    6: if Obj.Collation = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.Collation);
+    7: if Obj.HourCycle = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.HourCycle);
+    8: if Obj.NumberingSystem = '' then Result := Heap.Undefined
+       else Result := Heap.NewString(Obj.NumberingSystem);
+    9: Result := Heap.NewBoolean(Obj.Numeric);
+  else
+    Result := Heap.Undefined;
+  end;
+end;
+
+function TJSIntlSupport.LocaleToString(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlLocale) then
+    raise EJSThrow.Create(
+      'TypeError: Intl.Locale.toString on incompatible receiver', nil, 0, 0);
+  Result := Heap.NewString(TJSIntlLocale(AThis).Tag);
+end;
+
+function TJSIntlSupport.LocaleSelfMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlLocale) then
+    raise EJSThrow.Create(
+      'TypeError: Intl.Locale method on incompatible receiver', nil, 0, 0);
+  Result := AThis;
+end;
+
+// --- INT-CORE: RelativeTimeFormat ---
+
+function TJSIntlSupport.RelativeTimeFormatCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlRelativeTimeFormat;
+  Opt: TJSObject;
+  LocaleArg, OptionsArg: TJSValue;
+begin
+  LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  if LocaleArg.IsObject and OptionsArg.IsUndefined then
+  begin
+    OptionsArg := LocaleArg;
+    LocaleArg := Heap.Undefined;
+  end;
+  Opt := OptionsObject(OptionsArg);
+  Obj := TJSIntlRelativeTimeFormat.Create(FHeap,
+    FRelativeTimeFormatPrototype, 'Intl.RelativeTimeFormat');
+  Heap.Register(Obj);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.Numeric := OptionEnum(Opt, 'numeric', 'always', 'always|auto', True);
+  Obj.Style := OptionEnum(Opt, 'style', 'long', 'long|short|narrow', True);
+  Result := Obj;
+end;
+
+function TJSIntlSupport.RelativeTimeFormatMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlRelativeTimeFormat;
+  N: Double;
+  UnitStr: UnicodeString;
+begin
+  if not (AThis is TJSIntlRelativeTimeFormat) then
+    raise EJSThrow.Create(
+      'TypeError: RelativeTimeFormat.format on incompatible receiver',
+      nil, 0, 0);
+  Obj := TJSIntlRelativeTimeFormat(AThis);
+  N := ArgAt(AArgs, 0, Heap.Undefined).ToNumber;
+  UnitStr := IntlEnumStringValue(
+    ArgAt(AArgs, 1, Heap.Undefined).ToString, 'unit',
+    'year|quarter|month|week|day|hour|minute|second', True);
+  Result := Heap.NewString(IntlRelativeTimePattern(N, UnitStr, Obj.Numeric,
+    Obj.Locale));
+end;
+
+function TJSIntlSupport.RelativeTimeFormatParts(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlRelativeTimeFormat;
+  N: Double;
+  UnitStr: UnicodeString;
+  S: UnicodeString;
+  Arr: TJSArray;
+begin
+  if not (AThis is TJSIntlRelativeTimeFormat) then
+    raise EJSThrow.Create(
+      'TypeError: RelativeTimeFormat.formatToParts on incompatible receiver',
+      nil, 0, 0);
+  Obj := TJSIntlRelativeTimeFormat(AThis);
+  N := ArgAt(AArgs, 0, Heap.Undefined).ToNumber;
+  UnitStr := IntlEnumStringValue(
+    ArgAt(AArgs, 1, Heap.Undefined).ToString, 'unit',
+    'year|quarter|month|week|day|hour|minute|second', True);
+  S := IntlRelativeTimePattern(N, UnitStr, Obj.Numeric, Obj.Locale);
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  AppendArrayValue(Heap, Arr, IntlNewPartObject(Heap, 'literal', S));
+  Result := Arr;
+end;
+
+// --- INT-CORE: ListFormat ---
+
+function TJSIntlSupport.ListFormatCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlListFormat;
+  Opt: TJSObject;
+  LocaleArg, OptionsArg: TJSValue;
+begin
+  LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  if LocaleArg.IsObject and OptionsArg.IsUndefined then
+  begin
+    OptionsArg := LocaleArg;
+    LocaleArg := Heap.Undefined;
+  end;
+  Opt := OptionsObject(OptionsArg);
+  Obj := TJSIntlListFormat.Create(FHeap, FListFormatPrototype,
+    'Intl.ListFormat');
+  Heap.Register(Obj);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.ListType := OptionEnum(Opt, 'type', 'conjunction',
+    'conjunction|disjunction|unit', True);
+  Obj.Style := OptionEnum(Opt, 'style', 'long', 'long|short|narrow', True);
+  Result := Obj;
+end;
+
+function TJSIntlSupport.ListFormatMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlListFormat;
+  V, LV: TJSValue;
+  Items: TStringList;
+  I, Count: Integer;
+  LenN: Double;
+  S: UnicodeString;
+begin
+  if not (AThis is TJSIntlListFormat) then
+    raise EJSThrow.Create(
+      'TypeError: ListFormat.format on incompatible receiver', nil, 0, 0);
+  Obj := TJSIntlListFormat(AThis);
+  V := ArgAt(AArgs, 0, Heap.Undefined);
+  Items := TStringList.Create;
+  try
+    if V.IsObject then
+    begin
+      LV := TJSObject(V).Get('length');
+      Count := 0;
+      if not LV.IsUndefined then
+      begin
+        LenN := LV.ToNumber;
+        if not IsNaN(LenN) and (LenN > 0) then
+        begin
+          if LenN > 1000000 then
+            Count := 1000000
+          else
+            Count := Trunc(LenN);
+        end;
+      end;
+      for I := 0 to Count - 1 do
+        Items.Add(TJSObject(V).Get(UnicodeString(IntToStr(I))).ToString);
+    end
+    else if V.IsString then
+    begin
+      S := V.StringValue;
+      for I := 1 to Length(S) do
+        Items.Add(Copy(S, I, 1));
+    end
+    else
+      raise EJSThrow.Create(
+        'TypeError: Intl.ListFormat list is not iterable', nil, 0, 0);
+    Result := Heap.NewString(IntlListFormatPattern(Items, Obj.ListType,
+      Obj.Style, Obj.Locale));
+  finally
+    Items.Free;
+  end;
+end;
+
+function TJSIntlSupport.ListFormatParts(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Text: TJSValue;
+  Arr: TJSArray;
+begin
+  Text := ListFormatMethod(AThis, AArgs, nil);
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  AppendArrayValue(Heap, Arr,
+    IntlNewPartObject(Heap, 'literal', Text.ToString));
+  Result := Arr;
+end;
+
+// --- INT-CORE: DisplayNames ---
+
+function TJSIntlSupport.DisplayNamesCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlDisplayNames;
+  Opt: TJSObject;
+  LocaleArg, OptionsArg: TJSValue;
+begin
+  LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  if LocaleArg.IsObject and OptionsArg.IsUndefined then
+  begin
+    OptionsArg := LocaleArg;
+    LocaleArg := Heap.Undefined;
+  end;
+  Opt := OptionsObject(OptionsArg);
+  if (Opt = nil) or Opt.Get('type').IsUndefined then
+    raise EJSThrow.Create(
+      'TypeError: Intl.DisplayNames requires options.type', nil, 0, 0);
+  Obj := TJSIntlDisplayNames.Create(FHeap, FDisplayNamesPrototype,
+    'Intl.DisplayNames');
+  Heap.Register(Obj);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.DisplayType := OptionEnum(Opt, 'type', '',
+    'language|region|script|currency', True);
+  Obj.Style := OptionEnum(Opt, 'style', 'long', 'long|short|narrow', True);
+  Obj.Fallback := OptionEnum(Opt, 'fallback', 'code', 'code|none', True);
+  Obj.LanguageDisplay := OptionEnum(Opt, 'languageDisplay', 'dialect',
+    'dialect|standard', True);
+  Result := Obj;
+end;
+
+function TJSIntlSupport.DisplayNamesOf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlDisplayNames;
+  Code, R: UnicodeString;
+begin
+  if not (AThis is TJSIntlDisplayNames) then
+    raise EJSThrow.Create(
+      'TypeError: DisplayNames.of on incompatible receiver', nil, 0, 0);
+  Obj := TJSIntlDisplayNames(AThis);
+  Code := ArgAt(AArgs, 0, Heap.Undefined).ToString;
+  if Obj.DisplayType = 'language' then
+    R := IntlDisplayNameLanguage(Code)
+  else if Obj.DisplayType = 'region' then
+    R := IntlDisplayNameRegion(Code)
+  else if Obj.DisplayType = 'currency' then
+    R := IntlDisplayNameCurrency(Code)
+  else
+    R := IntlDisplayNameScript(Code);
+  if (Obj.Fallback = 'none') and (R = Code) then
+    Result := Heap.Undefined
+  else
+    Result := Heap.NewString(R);
+end;
+
+// --- INT-CORE: Segmenter / Segments ---
+
+constructor TJSIntlSegments.Create(AHeap: TJSHeap; APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'Intl.Segments');
+  Items := TStringList.Create;
+  Index := 0;
+end;
+
+destructor TJSIntlSegments.Destroy;
+begin
+  Items.Free;
+  inherited Destroy;
+end;
+
+function TJSIntlSupport.SegmenterCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlSegmenter;
+  Opt: TJSObject;
+  LocaleArg, OptionsArg: TJSValue;
+begin
+  LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  if LocaleArg.IsObject and OptionsArg.IsUndefined then
+  begin
+    OptionsArg := LocaleArg;
+    LocaleArg := Heap.Undefined;
+  end;
+  Opt := OptionsObject(OptionsArg);
+  Obj := TJSIntlSegmenter.Create(FHeap, FSegmenterPrototype,
+    'Intl.Segmenter');
+  Heap.Register(Obj);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.Granularity := OptionEnum(Opt, 'granularity', 'grapheme',
+    'grapheme|word|sentence', True);
+  Result := Obj;
+end;
+
+function TJSIntlSupport.SegmenterGranularityGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlSegmenter) then
+    raise EJSThrow.Create(
+      'TypeError: Segmenter.granularity on incompatible receiver', nil, 0, 0);
+  Result := Heap.NewString(TJSIntlSegmenter(AThis).Granularity);
+end;
+
+function TJSIntlSupport.SegmenterSegment(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlSegmenter;
+  Seg: TJSIntlSegments;
+  Text: UnicodeString;
+  Temp: TStringList;
+begin
+  if not (AThis is TJSIntlSegmenter) then
+    raise EJSThrow.Create(
+      'TypeError: Segmenter.segment on incompatible receiver', nil, 0, 0);
+  Obj := TJSIntlSegmenter(AThis);
+  Text := ArgAt(AArgs, 0, Heap.Undefined).ToString;
+  Seg := TJSIntlSegments.Create(FHeap, FSegmentsPrototype);
+  Heap.Register(Seg);
+  Seg.Input := Text;
+  Seg.Granularity := Obj.Granularity;
+  Seg.Index := 0;
+  if Obj.Granularity = 'word' then
+    Temp := IntlSegmentWord(Text)
+  else if Obj.Granularity = 'sentence' then
+    Temp := IntlSegmentSentence(Text)
+  else
+    Temp := IntlSegmentGrapheme(Text);
+  Seg.Items.Free;
+  Seg.Items := Temp;
+  Result := Seg;
+end;
+
+function TJSIntlSupport.SegmentsNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Seg: TJSIntlSegments;
+  Res, Val: TJSObject;
+  Offset, I: Integer;
+begin
+  if not (AThis is TJSIntlSegments) then
+    raise EJSThrow.Create(
+      'TypeError: Segments.next on incompatible receiver', nil, 0, 0);
+  Seg := TJSIntlSegments(AThis);
+  Res := Heap.NewObject(Heap.ObjectPrototype);
+  if Seg.Index >= Seg.Items.Count then
+  begin
+    Res.DefineDataProperty('value', Heap.Undefined, True, True, True);
+    Res.DefineDataProperty('done', Heap.NewBoolean(True), True, True, True);
+    Exit(Res);
+  end;
+  Offset := 0;
+  for I := 0 to Seg.Index - 1 do
+    Inc(Offset, Length(Seg.Items[I]));
+  Val := Heap.NewObject(Heap.ObjectPrototype);
+  Val.DefineDataProperty('segment',
+    Heap.NewString(Seg.Items[Seg.Index]), True, True, True);
+  Val.DefineDataProperty('index', Heap.NewNumber(Offset), True, True, True);
+  Val.DefineDataProperty('input', Heap.NewString(Seg.Input), True, True, True);
+  Inc(Seg.Index);
+  Res.DefineDataProperty('value', Val, True, True, True);
+  Res.DefineDataProperty('done', Heap.NewBoolean(False), True, True, True);
+  Result := Res;
+end;
+
+function TJSIntlSupport.SegmentsIteratorSelf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlSegments) then
+    raise EJSThrow.Create(
+      'TypeError: Segments iterator on incompatible receiver', nil, 0, 0);
+  TJSIntlSegments(AThis).Index := 0;
+  Result := AThis;
+end;
+
+function TJSIntlSupport.SegmentsContaining(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Seg: TJSIntlSegments;
+  N: Double;
+  Idx, Offset, I, Len: Integer;
+  Val: TJSObject;
+begin
+  if not (AThis is TJSIntlSegments) then
+    raise EJSThrow.Create(
+      'TypeError: Segments.containing on incompatible receiver', nil, 0, 0);
+  Seg := TJSIntlSegments(AThis);
+  N := ArgAt(AArgs, 0, Heap.Undefined).ToNumber;
+  if IsNaN(N) or IsInfinite(N) or (N < 0) or
+    (N >= Length(Seg.Input)) then
+    Exit(Heap.Undefined);
+  Idx := Trunc(N);
+  Offset := 0;
+  for I := 0 to Seg.Items.Count - 1 do
+  begin
+    Len := Length(Seg.Items[I]);
+    if (Idx >= Offset) and (Idx < Offset + Len) then
+    begin
+      Val := Heap.NewObject(Heap.ObjectPrototype);
+      Val.DefineDataProperty('segment', Heap.NewString(Seg.Items[I]),
+        True, True, True);
+      Val.DefineDataProperty('index', Heap.NewNumber(Offset), True, True, True);
+      Val.DefineDataProperty('input', Heap.NewString(Seg.Input), True, True,
+        True);
+      Exit(Val);
+    end;
+    Inc(Offset, Len);
+  end;
+  Result := Heap.Undefined;
+end;
+
+// --- INT-CORE: DurationFormat ---
+
+procedure IntlReadDurationValue(const AValue: TJSValue;
+  out ADur: TIntlDurationValue);
+var
+  O: TJSObject;
+  V: TJSValue;
+
+  procedure ReadField(const AName: UnicodeString; out AHas: Boolean;
+    out AVal: Double);
+  begin
+    AHas := False;
+    AVal := 0;
+    V := O.Get(AName);
+    if not V.IsUndefined then
+    begin
+      AHas := True;
+      AVal := V.ToNumber;
+    end;
+  end;
+
+begin
+  FillChar(ADur, SizeOf(ADur), 0);
+  if not AValue.IsObject then
+    raise EJSThrow.Create(
+      'TypeError: Intl.DurationFormat duration must be an object', nil, 0, 0);
+  O := TJSObject(AValue);
+  ReadField('years', ADur.HasYears, ADur.Years);
+  ReadField('months', ADur.HasMonths, ADur.Months);
+  ReadField('weeks', ADur.HasWeeks, ADur.Weeks);
+  ReadField('days', ADur.HasDays, ADur.Days);
+  ReadField('hours', ADur.HasHours, ADur.Hours);
+  ReadField('minutes', ADur.HasMinutes, ADur.Minutes);
+  ReadField('seconds', ADur.HasSeconds, ADur.Seconds);
+  ReadField('milliseconds', ADur.HasMilliseconds, ADur.Milliseconds);
+end;
+
+function TJSIntlSupport.DurationFormatCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlDurationFormat;
+  Opt: TJSObject;
+  LocaleArg, OptionsArg: TJSValue;
+begin
+  LocaleArg := ArgAt(AArgs, 0, Heap.Undefined);
+  OptionsArg := ArgAt(AArgs, 1, Heap.Undefined);
+  if LocaleArg.IsObject and OptionsArg.IsUndefined then
+  begin
+    OptionsArg := LocaleArg;
+    LocaleArg := Heap.Undefined;
+  end;
+  Opt := OptionsObject(OptionsArg);
+  Obj := TJSIntlDurationFormat.Create(FHeap, FDurationFormatPrototype,
+    'Intl.DurationFormat');
+  Heap.Register(Obj);
+  Obj.Owner := Self;
+  Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
+  OptionEnum(Opt, 'localeMatcher', 'best fit', 'lookup|best fit', True);
+  Obj.Style := OptionEnum(Opt, 'style', 'short',
+    'long|short|narrow|digital', True);
+  Obj.NumberingSystem := IntlNormalizeNumberingSystem(
+    OptionUnicodeType(Opt, 'numberingSystem',
+      LocaleInfo(Obj.Locale).NumberingSystem));
+  Result := Obj;
+end;
+
+function TJSIntlSupport.DurationFormatMethod(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlDurationFormat;
+  Dur: TIntlDurationValue;
+begin
+  if not (AThis is TJSIntlDurationFormat) then
+    raise EJSThrow.Create(
+      'TypeError: DurationFormat.format on incompatible receiver', nil, 0, 0);
+  Obj := TJSIntlDurationFormat(AThis);
+  IntlReadDurationValue(ArgAt(AArgs, 0, Heap.Undefined), Dur);
+  Result := Heap.NewString(IntlDurationFormatPattern(Dur, Obj.Style,
+    Obj.Locale));
+end;
+
+function TJSIntlSupport.DurationFormatParts(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSIntlDurationFormat;
+  Dur: TIntlDurationValue;
+  S: UnicodeString;
+  Arr: TJSArray;
+begin
+  if not (AThis is TJSIntlDurationFormat) then
+    raise EJSThrow.Create(
+      'TypeError: DurationFormat.formatToParts on incompatible receiver',
+      nil, 0, 0);
+  Obj := TJSIntlDurationFormat(AThis);
+  IntlReadDurationValue(ArgAt(AArgs, 0, Heap.Undefined), Dur);
+  S := IntlDurationFormatPattern(Dur, Obj.Style, Obj.Locale);
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  AppendArrayValue(Heap, Arr, IntlNewPartObject(Heap, 'literal', S));
+  Result := Arr;
+end;
+
+// --- INT-CORE-2: Intl.supportedValuesOf ---
+
+function TJSIntlSupport.SupportedValuesOf(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Kind: UnicodeString;
+  L: TStringList;
+  Arr: TJSArray;
+  I: Integer;
+begin
+  Kind := ArgAt(AArgs, 0, Heap.Undefined).ToString;
+  if not IntlAllowedValue(
+    'calendar|collation|currency|numberingSystem|timeZone|unit', Kind) then
+    raise EJSThrow.Create(
+      'RangeError: invalid kind for Intl.supportedValuesOf', nil, 0, 0);
+  Arr := Heap.NewArray(Heap.ArrayPrototype);
+  L := IntlSupportedValuesOf(Kind);
+  try
+    for I := 0 to L.Count - 1 do
+      AppendArrayValue(FHeap, Arr, Heap.NewString(L[I]));
+  finally
+    L.Free;
+  end;
+  Result := Arr;
 end;
 
 function TJSIntlSupport.FormatGetter(const AThis: TJSValue;
@@ -1593,6 +3837,50 @@ begin
       nil, 0, 0);
 end;
 
+function TJSIntlSupport.NumberFormatFormatRange(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlNumberFormat) then
+    raise EJSThrow.Create(
+      'TypeError: NumberFormat.formatRange on incompatible receiver',
+      nil, 0, 0);
+  Result := Heap.NewString(TJSIntlNumberFormat(AThis).FormatRange(
+    ArgAt(AArgs, 0, Heap.Undefined), ArgAt(AArgs, 1, Heap.Undefined)));
+end;
+
+function TJSIntlSupport.NumberFormatFormatRangeToParts(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlNumberFormat) then
+    raise EJSThrow.Create(
+      'TypeError: NumberFormat.formatRangeToParts on incompatible receiver',
+      nil, 0, 0);
+  Result := TJSIntlNumberFormat(AThis).FormatRangeParts(
+    ArgAt(AArgs, 0, Heap.Undefined), ArgAt(AArgs, 1, Heap.Undefined));
+end;
+
+function TJSIntlSupport.DateTimeFormatFormatRange(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlDateTimeFormat) then
+    raise EJSThrow.Create(
+      'TypeError: DateTimeFormat.formatRange on incompatible receiver',
+      nil, 0, 0);
+  Result := Heap.NewString(TJSIntlDateTimeFormat(AThis).FormatRange(
+    ArgAt(AArgs, 0, Heap.Undefined), ArgAt(AArgs, 1, Heap.Undefined)));
+end;
+
+function TJSIntlSupport.DateTimeFormatFormatRangeToParts(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if not (AThis is TJSIntlDateTimeFormat) then
+    raise EJSThrow.Create(
+      'TypeError: DateTimeFormat.formatRangeToParts on incompatible receiver',
+      nil, 0, 0);
+  Result := TJSIntlDateTimeFormat(AThis).FormatRangeParts(
+    ArgAt(AArgs, 0, Heap.Undefined), ArgAt(AArgs, 1, Heap.Undefined));
+end;
+
 function TJSIntlSupport.Select(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
@@ -1601,6 +3889,18 @@ begin
       ArgAt(AArgs, 0, Heap.Undefined)))
   else
     raise EJSThrow.Create('TypeError: PluralRules.select on incompatible receiver',
+      nil, 0, 0);
+end;
+
+function TJSIntlSupport.SelectRange(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if AThis is TJSIntlPluralRules then
+    Result := Heap.NewString(TJSIntlPluralRules(AThis).SelectRangeValue(
+      ArgAt(AArgs, 0, Heap.Undefined), ArgAt(AArgs, 1, Heap.Undefined)))
+  else
+    raise EJSThrow.Create(
+      'TypeError: PluralRules.selectRange on incompatible receiver',
       nil, 0, 0);
 end;
 
@@ -1624,6 +3924,11 @@ begin
       TJSIntlNumberFormat(AThis).MinimumFractionDigits), True, True, True);
     O.DefineDataProperty('maximumFractionDigits', Heap.NewNumber(
       TJSIntlNumberFormat(AThis).MaximumFractionDigits), True, True, True);
+    O.DefineDataProperty('notation', Heap.NewString(
+      TJSIntlNumberFormat(AThis).Notation), True, True, True);
+    if TJSIntlNumberFormat(AThis).Notation = 'compact' then
+      O.DefineDataProperty('compactDisplay', Heap.NewString(
+        TJSIntlNumberFormat(AThis).CompactDisplay), True, True, True);
     if TJSIntlNumberFormat(AThis).Style = insPercent then
       O.DefineDataProperty('style', Heap.NewString('percent'), True, True, True)
     else if TJSIntlNumberFormat(AThis).Style = insCurrency then
@@ -1633,9 +3938,28 @@ begin
         TJSIntlNumberFormat(AThis).Currency), True, True, True);
       O.DefineDataProperty('currencyDisplay', Heap.NewString(
         TJSIntlNumberFormat(AThis).CurrencyDisplay), True, True, True);
+      O.DefineDataProperty('currencySign', Heap.NewString(
+        TJSIntlNumberFormat(AThis).CurrencySign), True, True, True);
     end
+    else if TJSIntlNumberFormat(AThis).Style = insUnit then
+      O.DefineDataProperty('style', Heap.NewString('unit'), True, True, True)
     else
       O.DefineDataProperty('style', Heap.NewString('decimal'), True, True, True);
+    if (TJSIntlNumberFormat(AThis).Style = insUnit) or
+      (TJSIntlNumberFormat(AThis).UnitCode <> '') then
+    begin
+      O.DefineDataProperty('unit', Heap.NewString(
+        TJSIntlNumberFormat(AThis).UnitCode), True, True, True);
+      O.DefineDataProperty('unitDisplay', Heap.NewString(
+        TJSIntlNumberFormat(AThis).UnitDisplay), True, True, True);
+    end;
+    if TJSIntlNumberFormat(AThis).MinimumSignificantDigits > 0 then
+    begin
+      O.DefineDataProperty('minimumSignificantDigits', Heap.NewNumber(
+        TJSIntlNumberFormat(AThis).MinimumSignificantDigits), True, True, True);
+      O.DefineDataProperty('maximumSignificantDigits', Heap.NewNumber(
+        TJSIntlNumberFormat(AThis).MaximumSignificantDigits), True, True, True);
+    end;
     O.DefineDataProperty('signDisplay', Heap.NewString(
       TJSIntlNumberFormat(AThis).SignDisplay), True, True, True);
   end
@@ -1651,6 +3975,21 @@ begin
       TJSIntlDateTimeFormat(AThis).HourCycle), True, True, True);
     O.DefineDataProperty('hour12', Heap.NewBoolean(TJSIntlDateTimeFormat(AThis).Hour12),
       True, True, True);
+    if TJSIntlDateTimeFormat(AThis).DateStyle <> '' then
+      O.DefineDataProperty('dateStyle', Heap.NewString(
+        TJSIntlDateTimeFormat(AThis).DateStyle), True, True, True);
+    if TJSIntlDateTimeFormat(AThis).TimeStyle <> '' then
+      O.DefineDataProperty('timeStyle', Heap.NewString(
+        TJSIntlDateTimeFormat(AThis).TimeStyle), True, True, True);
+    if TJSIntlDateTimeFormat(AThis).FractionalSecondDigits >= 0 then
+      O.DefineDataProperty('fractionalSecondDigits', Heap.NewNumber(
+        TJSIntlDateTimeFormat(AThis).FractionalSecondDigits), True, True, True);
+    if TJSIntlDateTimeFormat(AThis).WeekdayStyle <> '' then
+      O.DefineDataProperty('weekday', Heap.NewString(
+        TJSIntlDateTimeFormat(AThis).WeekdayStyle), True, True, True);
+    if TJSIntlDateTimeFormat(AThis).EraStyle <> '' then
+      O.DefineDataProperty('era', Heap.NewString(
+        TJSIntlDateTimeFormat(AThis).EraStyle), True, True, True);
   end
   else if AThis is TJSIntlCollator then
   begin
@@ -1679,6 +4018,55 @@ begin
       TJSIntlPluralRules(AThis).MinimumFractionDigits), True, True, True);
     O.DefineDataProperty('maximumFractionDigits', Heap.NewNumber(
       TJSIntlPluralRules(AThis).MaximumFractionDigits), True, True, True);
+  end
+  else if AThis is TJSIntlRelativeTimeFormat then
+  begin
+    O.DefineDataProperty('locale', Heap.NewString(
+      TJSIntlRelativeTimeFormat(AThis).Locale), True, True, True);
+    O.DefineDataProperty('style', Heap.NewString(
+      TJSIntlRelativeTimeFormat(AThis).Style), True, True, True);
+    O.DefineDataProperty('numeric', Heap.NewString(
+      TJSIntlRelativeTimeFormat(AThis).Numeric), True, True, True);
+    O.DefineDataProperty('numberingSystem', Heap.NewString('latn'),
+      True, True, True);
+  end
+  else if AThis is TJSIntlListFormat then
+  begin
+    O.DefineDataProperty('locale', Heap.NewString(
+      TJSIntlListFormat(AThis).Locale), True, True, True);
+    O.DefineDataProperty('type', Heap.NewString(
+      TJSIntlListFormat(AThis).ListType), True, True, True);
+    O.DefineDataProperty('style', Heap.NewString(
+      TJSIntlListFormat(AThis).Style), True, True, True);
+  end
+  else if AThis is TJSIntlDisplayNames then
+  begin
+    O.DefineDataProperty('locale', Heap.NewString(
+      TJSIntlDisplayNames(AThis).Locale), True, True, True);
+    O.DefineDataProperty('type', Heap.NewString(
+      TJSIntlDisplayNames(AThis).DisplayType), True, True, True);
+    O.DefineDataProperty('style', Heap.NewString(
+      TJSIntlDisplayNames(AThis).Style), True, True, True);
+    O.DefineDataProperty('fallback', Heap.NewString(
+      TJSIntlDisplayNames(AThis).Fallback), True, True, True);
+    O.DefineDataProperty('languageDisplay', Heap.NewString(
+      TJSIntlDisplayNames(AThis).LanguageDisplay), True, True, True);
+  end
+  else if AThis is TJSIntlSegmenter then
+  begin
+    O.DefineDataProperty('locale', Heap.NewString(
+      TJSIntlSegmenter(AThis).Locale), True, True, True);
+    O.DefineDataProperty('granularity', Heap.NewString(
+      TJSIntlSegmenter(AThis).Granularity), True, True, True);
+  end
+  else if AThis is TJSIntlDurationFormat then
+  begin
+    O.DefineDataProperty('locale', Heap.NewString(
+      TJSIntlDurationFormat(AThis).Locale), True, True, True);
+    O.DefineDataProperty('style', Heap.NewString(
+      TJSIntlDurationFormat(AThis).Style), True, True, True);
+    O.DefineDataProperty('numberingSystem', Heap.NewString(
+      TJSIntlDurationFormat(AThis).NumberingSystem), True, True, True);
   end
   else
     raise EJSThrow.Create('TypeError: resolvedOptions on incompatible receiver',
@@ -2073,6 +4461,8 @@ var
   I: Integer;
   C: UnicodeString;
 begin
+  OptionEnum(OptionsObject(ArgAt(AArgs, 1, Heap.Undefined)),
+    'localeMatcher', 'best fit', 'lookup|best fit', True);
   Arr := Heap.NewArray(Heap.ArrayPrototype);
   V := ArgAt(AArgs, 0, Heap.Undefined);
   if V.IsObject then
@@ -2118,16 +4508,35 @@ begin
   Result := Arr;
 end;
 
+procedure TJSIntlSupport.MarkRoots(AHeap: TJSHeap);
+begin
+  AHeap.MarkValue(FNumberFormatPrototype);
+  AHeap.MarkValue(FDateTimeFormatPrototype);
+  AHeap.MarkValue(FCollatorPrototype);
+  AHeap.MarkValue(FPluralRulesPrototype);
+  AHeap.MarkValue(FLocalePrototype);
+  AHeap.MarkValue(FRelativeTimeFormatPrototype);
+  AHeap.MarkValue(FListFormatPrototype);
+  AHeap.MarkValue(FDisplayNamesPrototype);
+  AHeap.MarkValue(FSegmenterPrototype);
+  AHeap.MarkValue(FSegmentsPrototype);
+  AHeap.MarkValue(FDurationFormatPrototype);
+end;
+
 procedure TJSIntlSupport.Setup;
 var
   IntlObj: TJSObject;
   Ctor, Fn: TJSFunction;
   NFProto, DTProto, ColProto, PRProto: TJSObject;
+  LProto, RProto, LFProto, DNProto, SegProto, SegsProto, DProto: TJSObject;
 begin
   IntlObj := Heap.NewObjectWithClass(Heap.ObjectPrototype, 'Intl');
   IntlObj.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl'), False, False, True);
   DefineNative(IntlObj, 'getCanonicalLocales', @CanonicalLocales, 1, nil);
+  DefineNative(IntlObj, 'supportedValuesOf', @SupportedValuesOf, 1, nil);
+  IntlObj.DefineDataProperty('__corvusStub', Heap.NewBoolean(True),
+    True, True, True);
 
   NFProto := Heap.NewObject(Heap.ObjectPrototype);
   FNumberFormatPrototype := NFProto;
@@ -2136,6 +4545,9 @@ begin
   Fn := Heap.NewNativeFunction('get format', 0, @FormatGetter, nil);
   NFProto.DefineAccessorProperty('format', Fn, nil, False, True);
   DefineNative(NFProto, 'formatToParts', @FormatToParts, 1, nil);
+  DefineNative(NFProto, 'formatRange', @NumberFormatFormatRange, 2, nil);
+  DefineNative(NFProto, 'formatRangeToParts',
+    @NumberFormatFormatRangeToParts, 2, nil);
   DefineNative(NFProto, 'resolvedOptions', @ResolveOptions, 0, nil);
   Ctor := NewConstructor('NumberFormat', @ConstructorCallback, NFProto, 0);
   Ctor.UserData := Pointer(PtrInt(0));
@@ -2151,6 +4563,9 @@ begin
   Fn := Heap.NewNativeFunction('get format', 0, @FormatGetter, nil);
   DTProto.DefineAccessorProperty('format', Fn, nil, False, True);
   DefineNative(DTProto, 'formatToParts', @FormatToParts, 1, nil);
+  DefineNative(DTProto, 'formatRange', @DateTimeFormatFormatRange, 2, nil);
+  DefineNative(DTProto, 'formatRangeToParts',
+    @DateTimeFormatFormatRangeToParts, 2, nil);
   DefineNative(DTProto, 'resolvedOptions', @ResolveOptions, 0, nil);
   Ctor := NewConstructor('DateTimeFormat', @ConstructorCallback, DTProto, 0);
   Ctor.UserData := Pointer(PtrInt(1));
@@ -2178,7 +4593,7 @@ begin
   PRProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.PluralRules'), False, False, True);
   DefineNative(PRProto, 'select', @Select, 1, nil);
-  DefineNative(PRProto, 'selectRange', @Select, 2, nil);
+  DefineNative(PRProto, 'selectRange', @SelectRange, 2, nil);
   DefineNative(PRProto, 'resolvedOptions', @ResolveOptions, 0, nil);
   Ctor := NewConstructor('PluralRules', @ConstructorCallback, PRProto, 0);
   Ctor.UserData := Pointer(PtrInt(3));
@@ -2187,9 +4602,134 @@ begin
     True, False, True);
   IntlObj.DefineDataProperty('PluralRules', Ctor, True, False, True);
 
+  // Intl.Locale
+  LProto := Heap.NewObject(Heap.ObjectPrototype);
+  FLocalePrototype := LProto;
+  LProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.Locale'), False, False, True);
+  DefineNative(LProto, 'toString', @LocaleToString, 0, nil);
+  DefineNative(LProto, 'maximize', @LocaleSelfMethod, 0, nil);
+  DefineNative(LProto, 'minimize', @LocaleSelfMethod, 0, nil);
+  Fn := Heap.NewNativeFunction('get language', 0, @LocaleGetter,
+    Pointer(PtrInt(0)));
+  LProto.DefineAccessorProperty('language', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get script', 0, @LocaleGetter,
+    Pointer(PtrInt(1)));
+  LProto.DefineAccessorProperty('script', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get region', 0, @LocaleGetter,
+    Pointer(PtrInt(2)));
+  LProto.DefineAccessorProperty('region', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get baseName', 0, @LocaleGetter,
+    Pointer(PtrInt(3)));
+  LProto.DefineAccessorProperty('baseName', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get calendar', 0, @LocaleGetter,
+    Pointer(PtrInt(4)));
+  LProto.DefineAccessorProperty('calendar', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get caseFirst', 0, @LocaleGetter,
+    Pointer(PtrInt(5)));
+  LProto.DefineAccessorProperty('caseFirst', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get collation', 0, @LocaleGetter,
+    Pointer(PtrInt(6)));
+  LProto.DefineAccessorProperty('collation', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get hourCycle', 0, @LocaleGetter,
+    Pointer(PtrInt(7)));
+  LProto.DefineAccessorProperty('hourCycle', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get numberingSystem', 0, @LocaleGetter,
+    Pointer(PtrInt(8)));
+  LProto.DefineAccessorProperty('numberingSystem', Fn, nil, False, True);
+  Fn := Heap.NewNativeFunction('get numeric', 0, @LocaleGetter,
+    Pointer(PtrInt(9)));
+  LProto.DefineAccessorProperty('numeric', Fn, nil, False, True);
+  Ctor := NewConstructor('Locale', @LocaleCallback, LProto, 1);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('Locale', Ctor, True, False, True);
+
+  // Intl.RelativeTimeFormat
+  RProto := Heap.NewObject(Heap.ObjectPrototype);
+  FRelativeTimeFormatPrototype := RProto;
+  RProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.RelativeTimeFormat'), False, False, True);
+  DefineNative(RProto, 'format', @RelativeTimeFormatMethod, 2, nil);
+  DefineNative(RProto, 'formatToParts', @RelativeTimeFormatParts, 2, nil);
+  DefineNative(RProto, 'resolvedOptions', @ResolveOptions, 0, nil);
+  Ctor := NewConstructor('RelativeTimeFormat',
+    @RelativeTimeFormatCallback, RProto, 0);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('RelativeTimeFormat', Ctor, True, False, True);
+
+  // Intl.ListFormat
+  LFProto := Heap.NewObject(Heap.ObjectPrototype);
+  FListFormatPrototype := LFProto;
+  LFProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.ListFormat'), False, False, True);
+  DefineNative(LFProto, 'format', @ListFormatMethod, 1, nil);
+  DefineNative(LFProto, 'formatToParts', @ListFormatParts, 1, nil);
+  DefineNative(LFProto, 'resolvedOptions', @ResolveOptions, 0, nil);
+  Ctor := NewConstructor('ListFormat', @ListFormatCallback, LFProto, 0);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('ListFormat', Ctor, True, False, True);
+
+  // Intl.DisplayNames
+  DNProto := Heap.NewObject(Heap.ObjectPrototype);
+  FDisplayNamesPrototype := DNProto;
+  DNProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.DisplayNames'), False, False, True);
+  DefineNative(DNProto, 'of', @DisplayNamesOf, 1, nil);
+  DefineNative(DNProto, 'resolvedOptions', @ResolveOptions, 0, nil);
+  Ctor := NewConstructor('DisplayNames', @DisplayNamesCallback, DNProto, 2);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('DisplayNames', Ctor, True, False, True);
+
+  // Intl.Segmenter + Intl.Segments
+  SegProto := Heap.NewObject(Heap.ObjectPrototype);
+  FSegmenterPrototype := SegProto;
+  SegProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.Segmenter'), False, False, True);
+  Fn := Heap.NewNativeFunction('get granularity', 0,
+    @SegmenterGranularityGetter, nil);
+  SegProto.DefineAccessorProperty('granularity', Fn, nil, False, True);
+  DefineNative(SegProto, 'segment', @SegmenterSegment, 1, nil);
+  DefineNative(SegProto, 'resolvedOptions', @ResolveOptions, 0, nil);
+  Ctor := NewConstructor('Segmenter', @SegmenterCallback, SegProto, 0);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('Segmenter', Ctor, True, False, True);
+
+  SegsProto := Heap.NewObject(Heap.ObjectPrototype);
+  FSegmentsPrototype := SegsProto;
+  SegsProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.Segments'), False, False, True);
+  DefineNative(SegsProto, 'next', @SegmentsNext, 0, nil);
+  DefineNative(SegsProto, 'containing', @SegmentsContaining, 1, nil);
+  SegsProto.DefineDataProperty(Heap.SymbolIterator.StringValue,
+    Heap.NewNativeFunction('[Symbol.iterator]', 0, @SegmentsIteratorSelf, nil),
+    True, False, True);
+
+  // Intl.DurationFormat
+  DProto := Heap.NewObject(Heap.ObjectPrototype);
+  FDurationFormatPrototype := DProto;
+  DProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
+    Heap.NewString('Intl.DurationFormat'), False, False, True);
+  DefineNative(DProto, 'format', @DurationFormatMethod, 1, nil);
+  DefineNative(DProto, 'formatToParts', @DurationFormatParts, 1, nil);
+  DefineNative(DProto, 'resolvedOptions', @ResolveOptions, 0, nil);
+  Ctor := NewConstructor('DurationFormat', @DurationFormatCallback, DProto, 0);
+  Ctor.DefineDataProperty('supportedLocalesOf',
+    Heap.NewNativeFunction('supportedLocalesOf', 1, @SupportedLocalesOf, nil),
+    True, False, True);
+  IntlObj.DefineDataProperty('DurationFormat', Ctor, True, False, True);
+
   FGlobal.DefineDataProperty('Intl', IntlObj, True, False, True);
 end;
-
 function IntlNumberFormatValue(const AFormat: TJSIntlNumberFormat;
   const AValue: TJSValue): UnicodeString;
 begin

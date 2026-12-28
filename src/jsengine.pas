@@ -16,7 +16,12 @@ unit jsengine;
   OnModuleImportMeta наполняет стабильный import.meta модуля; JSON-модули
   парсятся через engine JSON parser;
   RegisterFunction/GetGlobal/SetGlobal и JSON helpers (ParseJSON/
-  StringifyJSON/StringifyJSONValue) дают хост-доступ. Protect/Unprotect
+  StringifyJSON/StringifyJSONValue) дают хост-доступ. OnResolveUnknownIdentifier —
+  публичный host-хук ленивого разрешения неизвестных идентификаторов (DOM/
+  Pascal-объекты): вызывается только при чтении неразрешённого имени, получает
+  (AEngine, AName), возвращает Boolean + out TJSValue; успех материализует
+  значение как глобальное свойство, реентрантность защищена флагом heap-а.
+  Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
   свойства GC* отдают статистику, HeapSnapshotJSON — агрегатный JSON-снимок
   без внутренних указателей. W6 tooling: per-engine глобальный `console`,
@@ -39,7 +44,11 @@ unit jsengine;
   (top-level await is supported); OnModuleImportMeta populates the module's
   stable import.meta; JSON modules use the engine JSON parser;
   RegisterFunction/GetGlobal/SetGlobal
-  provide host access. Protect/Unprotect retain host values, CollectGarbage
+  provide host access. OnResolveUnknownIdentifier is the public lazy
+  unknown-identifier host hook (DOM/Pascal objects): invoked only when reading
+  an unresolved name, receives (AEngine, AName), returns Boolean + out TJSValue;
+  success materializes the value as a global property, and a heap reentrancy
+  flag guards recursion. Protect/Unprotect retain host values, CollectGarbage
   triggers manual collection, GC* properties expose stats and HeapSnapshotJSON
   returns aggregate JSON without internal pointers. W6 tooling adds a per-engine
   `console` routed through print, a per-engine Source Map v3 registry (regular
@@ -92,6 +101,16 @@ type
     const ASpecifier: UnicodeString; AMeta: TJSValue) of object;
   TJSUnhandledRejectionEvent = procedure(AEngine: TJSEngine;
     const AReason: TJSValue) of object;
+  // Ленивое разрешение неизвестного идентификатора: AEngine — контекст,
+  // AName — имя из JS; True и заполненный AValue (значение этого движка)
+  // материализуют глобальное свойство, False даёт обычную семантику
+  // отсутствующего имени. Контракт callback-а — USER_API_MANUAL §13.
+  // EN: Lazy unknown-identifier resolution: AEngine is the context, AName is
+  // the JS name; True with AValue (a value of this engine) materializes the
+  // global property, False applies ordinary missing-name semantics. Callback
+  // contract — USER_API_MANUAL §13.
+  TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine;
+    const AName: UnicodeString; out AValue: TJSValue): Boolean of object;
   TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
   TJSDebugEvent = procedure(AEngine: TJSEngine;
     AReason: TJSDebugPauseReason) of object;
@@ -179,6 +198,13 @@ type
     FOnUnhandledRejection: TJSUnhandledRejectionEvent;
     FUnhandledRejectionCount: Int64;
     FOnProfileSample: TJSProfileEvent;
+    FOnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent;
+    // Трамплин между TJSHeap-хуком (без зависимости от jsengine) и публичным
+    // событием; инициализирует AValue := nil перед вызовом.
+    // EN: Trampoline between the TJSHeap hook (independent of jsengine) and
+    // the public event; initializes AValue := nil before the call.
+    function ResolveUnknownIdentifierHook(const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
     procedure VMProfileSample(const ASourceName: UnicodeString;
       ALine, AColumn: Integer; const AFunctionName: UnicodeString;
       AOpcode: TJSOPCode; ADepth: Integer);
@@ -452,6 +478,8 @@ type
     property OnUnhandledRejection: TJSUnhandledRejectionEvent
       read FOnUnhandledRejection write FOnUnhandledRejection;
     property UnhandledRejectionCount: Int64 read FUnhandledRejectionCount;
+    property OnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent
+      read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
 
     function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
       AArgs: TJSValueList): Int64;
@@ -680,15 +708,22 @@ begin
 end;
 
 // Ручная сборка разрешена только вне нативного вызова/активного исключения
-// и вне паузы отладчика.
-// EN: Manual collection is allowed only outside a native call/active exception and outside
-// EN: debugger pause.
+// и вне паузы отладчика. Если сборка сейчас невозможна (нативный callback),
+// запрос откладывается до следующей безопасной точки VM (нужно для
+// `$262.gc`), а немедленная сборка возвращает 0.
+// EN: Manual collection is allowed only outside a native call/active exception
+// and outside debugger pause. If collection is currently impossible (native
+// callback), the request is deferred to the next VM safe point (needed by
+// `$262.gc`), and the immediate call returns 0.
 function TJSEngine.CollectGarbage: Int64;
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('CollectGarbage: engine is paused in debugger');
   if not FVM.CanCollect then
+  begin
+    FHeap.RequestGC;
     Exit(0);
+  end;
   ReleasePendingProtos;
   Result := FHeap.CollectGarbage;
   // Cleanup callbacks не выполняются внутри CollectGarbage; ручная сборка —
@@ -1110,7 +1145,9 @@ begin
   FDebugger.OnPause := @DebugPauseNotify;
   FOnDebugPause := nil;
   FFileSystem := nil;
+  FOnResolveUnknownIdentifier := nil;
   FHeap := TJSHeap.Create;
+  FHeap.OnResolveUnknownIdentifier := @ResolveUnknownIdentifierHook;
   FGlobal := FHeap.NewObject(nil);
   FGlobalEnv := TJSEnv.CreateGlobal(FHeap, FGlobal);
   FHeap.RegisterEnv(FGlobalEnv);
@@ -1159,6 +1196,7 @@ var
   I: Integer;
 begin
   FHeap.OnMarkRoots := nil;
+  FHeap.OnResolveUnknownIdentifier := nil;
   while FDeferred.Count > 0 do
   begin
     FDeferred.EntryAt(FDeferred.Count - 1).Free;
@@ -1193,6 +1231,21 @@ begin
   FProtos.Free;
   FHeap.Free;
   inherited Destroy;
+end;
+
+// Трамплин к публичному событию OnResolveUnknownIdentifier. AValue
+// обнуляется до вызова, чтобы отсутствие записи/исключение callback-а не
+// оставляло мусорное значение. Контракт callback-а — USER_API_MANUAL §13.
+// EN: Trampoline to the public OnResolveUnknownIdentifier event. AValue is
+// cleared before the call so an unwritten value/exception leaves no garbage.
+// Callback contract — USER_API_MANUAL §13.
+function TJSEngine.ResolveUnknownIdentifierHook(const AName: UnicodeString;
+  out AValue: TJSValue): Boolean;
+begin
+  AValue := nil;
+  Result := False;
+  if Assigned(FOnResolveUnknownIdentifier) then
+    Result := FOnResolveUnknownIdentifier(Self, AName, AValue);
 end;
 
 procedure TJSEngine.SetLastError(const AMessage: UnicodeString);
@@ -1424,6 +1477,14 @@ begin
   AHeap.MarkEnv(FGlobalEnv);
   for I := 0 to FProtos.Count - 1 do
     TJSFunctionProto(FProtos[I]).Trace(AHeap);
+  if FStdlib <> nil then
+    FStdlib.MarkRoots(AHeap);
+  if FCollections <> nil then
+    FCollections.MarkRoots(AHeap);
+  if FIntl <> nil then
+    FIntl.MarkRoots(AHeap);
+  if FTypedArrays <> nil then
+    FTypedArrays.MarkRoots(AHeap);
   if FVM <> nil then
     FVM.MarkRoots;
   if FModules <> nil then

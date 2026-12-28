@@ -8,9 +8,13 @@ unit jsast;
   `JSHasOptionalChain`), generator-выражений (`TJSYieldExpression`,
   `TJSFunctionNode.IsGenerator`), `await` (`TJSAwaitExpression`,
   `TJSFunctionNode.IsAsync`), dynamic `import()`/`import.meta`
-  (`TJSImportExpression`/`TJSImportMetaExpression`, options/attributes) и module items
+  `TJSImportExpression`/`TJSImportMetaExpression`, options/attributes) и module items
   (`TJSImportDeclaration`/`TJSExportDeclaration`, `TJSProgram.IsModule`),
-  синтетический `TJSDestructCloseNode` и `TrailingComma` у array/object literal.
+  `JSHasArguments` для ContainsArguments class early errors,
+  строковые ModuleExportName, `export * as` (`StarExportName`) и
+  namespace-импорты (`IsNamespace`), синтетический `TJSDestructCloseNode` и
+  `TrailingComma` у array/object literal; `TJSStringPart.IsUndefined` представляет
+  cooked=undefined для части tagged template с invalid escape.
   Устройство: каждый узел — класс с Kind, позицией в исходнике и флагами;
   списки детей — TJSNodeList (наследник TList); TJSProgram владеет ареной узлов
   и освобождает всё дерево в Destroy, не полагаясь на рекурсивное владение.
@@ -19,7 +23,8 @@ unit jsast;
   EN: arrays, classes, spread, binding patterns and optional chaining
   EN: (`TJSMemberExpression.Optional`/`TJSCallExpression.Optional`,
   EN: `JSHasOptionalChain`), dynamic `import()`/`import.meta` with attributes/
-  EN: options, plus import/export module items and `TJSProgram.IsModule`.
+  EN: options, `JSHasArguments` for ContainsArguments class early errors, plus import/export module items (`IsModule`, string
+  ModuleExportName, `export * as`, namespace import flag) and `TJSProgram.IsModule`.
   EN: Design: each node is a class with Kind/source position/flags; child lists are
   EN: TJSNodeList; TJSProgram owns node arena and frees whole tree in Destroy.
   EN: Links: created by jsparser, traversed by jscompiler; AST is not executed.
@@ -77,12 +82,17 @@ type
   TJSStringPart = class
   public
     Text: UnicodeString;
+    // True для cooked-части tagged template с invalid escape (TV = undefined).
+    // EN: True for a cooked part of a tagged template with an invalid escape
+    // (TV = undefined).
+    IsUndefined: Boolean;
   end;
 
   TJSStringPartList = class(TList)
   public
     function PartAt(AIndex: Integer): TJSStringPart;
     procedure AddPart(const AText: UnicodeString);
+    procedure AddUndefinedPart;
     destructor Destroy; override;
   end;
 
@@ -353,6 +363,7 @@ type
     ObjKind: TJSObjectPropertyKind;
     Value: TJSNode;
     IsMethod: Boolean;
+    IsProtoSetter: Boolean;
     constructor Create(ALine, AColumn: Integer; const AKeyName: UnicodeString;
       AObjKind: TJSObjectPropertyKind; AValue: TJSNode;
       AKeyExpr: TJSNode = nil; AIsMethod: Boolean = False);
@@ -362,6 +373,7 @@ type
   public
     ImportedName: UnicodeString;
     LocalName: UnicodeString;
+    IsNamespace: Boolean;
     constructor Create(ALine, AColumn: Integer; const AImportedName,
       ALocalName: UnicodeString);
   end;
@@ -379,6 +391,7 @@ type
   public
     LocalName: UnicodeString;
     ExportedName: UnicodeString;
+    LocalIsString: Boolean;
     constructor Create(ALine, AColumn: Integer; const ALocalName,
       AExportedName: UnicodeString);
   end;
@@ -392,6 +405,9 @@ type
     DefaultExpr: TJSNode;
     IsDefault: Boolean;
     IsAll: Boolean;
+    // `export * as name from "mod"`: имя namespace-экспорта ('' для `export *`).
+    // EN: `export * as name from "mod"`: namespace export name ('' for `export *`).
+    StarExportName: UnicodeString;
     constructor Create(ALine, AColumn: Integer; AIsDefault, AIsAll: Boolean;
       const ASource: UnicodeString);
     destructor Destroy; override;
@@ -407,6 +423,14 @@ type
     IsArrow: Boolean;
     IsGenerator: Boolean;
     IsAsync: Boolean;
+    // Function node represents a method/accessor definition: property name is
+    // not a strict binding identifier (reserved words/eval/arguments allowed).
+    // EN: Method/accessor definition; property name is not a strict binding
+    // identifier (reserved words/eval/arguments allowed).
+    IsMethod: Boolean;
+    // Точный исходный срез функции/MethodDefinition (для Function.prototype.toString).
+    // EN: Exact source slice of the function/MethodDefinition (for Function.prototype.toString).
+    SourceText: UnicodeString;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString;
       AIsDeclaration: Boolean);
     destructor Destroy; override;
@@ -434,6 +458,9 @@ type
     Elements: TJSNodeList;
     IsDeclaration: Boolean;
     HasExplicitConstructor: Boolean;
+    // Точный исходный срез всего класса от `class` до закрывающей `}`.
+    // EN: Exact source slice of the whole class from `class` to the closing `}`.
+    SourceText: UnicodeString;
     constructor Create(ALine, AColumn: Integer; const AName: UnicodeString;
       AIsDeclaration: Boolean);
     destructor Destroy; override;
@@ -591,6 +618,16 @@ type
 // own Optional: `(a?.b)` still needs optional lowering.
 function JSHasOptionalChain(ANode: TJSNode): Boolean;
 
+// Static semantics ContainsArguments: true, если в выражении/теле есть
+// IdentifierReference с именем arguments. Обычные function forms — граница
+// (у них свой arguments), arrow functions и computed class keys/field
+// initializers обходятся.
+// EN: ContainsArguments static semantics: true when an IdentifierReference
+// named arguments occurs. Ordinary function forms are a boundary (they own
+// arguments); arrow functions and computed class keys/field initializers are
+// traversed.
+function JSHasArguments(ANode: TJSNode): Boolean;
+
 implementation
 
 constructor TJSNode.Create(AKind: TJSNodeKind; ALine, AColumn: Integer);
@@ -600,6 +637,252 @@ begin
   Line := ALine;
   Column := AColumn;
   Parenthesized := False;
+end;
+
+function JSNodeListHasArguments(AList: TJSNodeList): Boolean; forward;
+function JSPatternHasArguments(ANode: TJSNode): Boolean; forward;
+
+function JSNodeListHasArguments(AList: TJSNodeList): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if AList = nil then
+    Exit;
+  for I := 0 to AList.Count - 1 do
+    if JSHasArguments(AList.NodeAt(I)) then
+      Exit(True);
+end;
+
+// Binding-паттерн: имена binding-ов не являются IdentifierReference, но
+// defaults/computed keys/rest-аргументы могут содержать arguments.
+// EN: Binding pattern: binding names are not IdentifierReferences, but
+// defaults/computed keys/rest arguments may contain arguments.
+function JSPatternHasArguments(ANode: TJSNode): Boolean;
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  Result := False;
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      Exit(False);
+    nkArrayLiteral:
+      for I := 0 to TJSArrayLiteral(ANode).Elements.Count - 1 do
+        if JSPatternHasArguments(TJSArrayLiteral(ANode).Elements.NodeAt(I)) then
+          Exit(True);
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        if (P.KeyExpr <> nil) and JSHasArguments(P.KeyExpr) then
+          Exit(True);
+        if JSPatternHasArguments(P.Value) then
+          Exit(True);
+      end;
+    nkSpread:
+      Exit(JSPatternHasArguments(TJSSpreadExpression(ANode).Argument));
+    nkAssignment:
+      Exit(JSHasArguments(TJSAssignmentExpression(ANode).Right));
+  else
+    Result := JSHasArguments(ANode);
+  end;
+end;
+
+function JSHasArguments(ANode: TJSNode): Boolean;
+var
+  I: Integer;
+  P: TJSPropertyNode;
+begin
+  Result := False;
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkIdentifier:
+      Exit(TJSIdentifier(ANode).Name = 'arguments');
+    nkProgram:
+      Exit(JSNodeListHasArguments(TJSProgram(ANode).Body));
+    nkBlock:
+      Exit(JSNodeListHasArguments(TJSBlockStatement(ANode).Body));
+    nkVarStatement:
+      for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+      begin
+        if TJSVariableStatement(ANode).Declarations.NodeAt(I).Kind =
+          nkVariableDeclarator then
+        begin
+          if JSHasArguments(TJSVariableDeclarator(
+            TJSVariableStatement(ANode).Declarations.NodeAt(I)).Init) then
+            Exit(True);
+          if JSPatternHasArguments(TJSVariableDeclarator(
+            TJSVariableStatement(ANode).Declarations.NodeAt(I)).Target) then
+            Exit(True);
+        end;
+      end;
+    nkExpressionStatement:
+      Exit(JSHasArguments(TJSExpressionStatement(ANode).Expression));
+    nkIf:
+      Exit(JSHasArguments(TJSIfStatement(ANode).Test) or
+        JSHasArguments(TJSIfStatement(ANode).Consequent) or
+        JSHasArguments(TJSIfStatement(ANode).Alternate));
+    nkDoWhile:
+      Exit(JSHasArguments(TJSDoWhileStatement(ANode).Body) or
+        JSHasArguments(TJSDoWhileStatement(ANode).Test));
+    nkWhile:
+      Exit(JSHasArguments(TJSWhileStatement(ANode).Test) or
+        JSHasArguments(TJSWhileStatement(ANode).Body));
+    nkFor:
+      Exit(JSHasArguments(TJSForStatement(ANode).Init) or
+        JSHasArguments(TJSForStatement(ANode).Test) or
+        JSHasArguments(TJSForStatement(ANode).Update) or
+        JSHasArguments(TJSForStatement(ANode).Body));
+    nkForIn:
+      Exit(JSHasArguments(TJSForInStatement(ANode).Left) or
+        JSHasArguments(TJSForInStatement(ANode).Right) or
+        JSHasArguments(TJSForInStatement(ANode).Body));
+    nkReturn:
+      Exit(JSHasArguments(TJSReturnStatement(ANode).Argument));
+    nkWith:
+      Exit(JSHasArguments(TJSWithStatement(ANode).ObjectExpr) or
+        JSHasArguments(TJSWithStatement(ANode).Body));
+    nkSwitch:
+      begin
+        if JSHasArguments(TJSSwitchStatement(ANode).Discriminant) then
+          Exit(True);
+        for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+          if JSHasArguments(TJSSwitchStatement(ANode).Cases.NodeAt(I)) then
+            Exit(True);
+      end;
+    nkSwitchCase:
+      begin
+        if JSHasArguments(TJSSwitchCase(ANode).Test) then
+          Exit(True);
+        Exit(JSNodeListHasArguments(TJSSwitchCase(ANode).Statements));
+      end;
+    nkThrow:
+      Exit(JSHasArguments(TJSThrowStatement(ANode).Argument));
+    nkTry:
+      begin
+        if JSHasArguments(TJSTryStatement(ANode).Block) then
+          Exit(True);
+        if JSPatternHasArguments(TJSTryStatement(ANode).CatchTarget) then
+          Exit(True);
+        if JSHasArguments(TJSTryStatement(ANode).CatchBlock) then
+          Exit(True);
+        if JSHasArguments(TJSTryStatement(ANode).FinallyBlock) then
+          Exit(True);
+      end;
+    nkLabeled:
+      Exit(JSHasArguments(TJSLabeledStatement(ANode).Body));
+    nkClass:
+      begin
+        if JSHasArguments(TJSClassNode(ANode).SuperClass) then
+          Exit(True);
+        for I := 0 to TJSClassNode(ANode).Elements.Count - 1 do
+        begin
+          if TJSClassNode(ANode).Elements.NodeAt(I).Kind = nkClassElement then
+          begin
+            if JSHasArguments(TJSClassElement(
+              TJSClassNode(ANode).Elements.NodeAt(I)).KeyExpr) then
+              Exit(True);
+            if JSHasArguments(TJSClassElement(
+              TJSClassNode(ANode).Elements.NodeAt(I)).FieldInit) then
+              Exit(True);
+            if JSHasArguments(TJSClassElement(
+              TJSClassNode(ANode).Elements.NodeAt(I)).BodyBlock) then
+              Exit(True);
+          end;
+        end;
+      end;
+    nkFunction:
+      begin
+        // Обычные function forms имеют собственный arguments; стрелки
+        // лексически наследуют arguments и обходятся.
+        // EN: Ordinary function forms own arguments; arrows lexically inherit
+        // arguments and are traversed.
+        if not TJSFunctionNode(ANode).IsArrow then
+          Exit(False);
+        for I := 0 to TJSFunctionNode(ANode).Params.Count - 1 do
+          if JSPatternHasArguments(TJSFunctionNode(ANode).Params.NodeAt(I)) then
+            Exit(True);
+        Exit(JSHasArguments(TJSFunctionNode(ANode).Body));
+      end;
+    nkArrayLiteral:
+      Exit(JSNodeListHasArguments(TJSArrayLiteral(ANode).Elements));
+    nkObjectLiteral:
+      for I := 0 to TJSObjectLiteral(ANode).Properties.Count - 1 do
+      begin
+        P := TJSPropertyNode(TJSObjectLiteral(ANode).Properties.NodeAt(I));
+        if (P.KeyExpr <> nil) and JSHasArguments(P.KeyExpr) then
+          Exit(True);
+        if JSHasArguments(P.Value) then
+          Exit(True);
+      end;
+    nkProperty:
+      begin
+        P := TJSPropertyNode(ANode);
+        Exit(((P.KeyExpr <> nil) and JSHasArguments(P.KeyExpr)) or
+          JSHasArguments(P.Value));
+      end;
+    nkSequence:
+      Exit(JSNodeListHasArguments(TJSSequenceExpression(ANode).Expressions));
+    nkUnary:
+      Exit(JSHasArguments(TJSUnaryExpression(ANode).Argument));
+    nkUpdate:
+      Exit(JSHasArguments(TJSUpdateExpression(ANode).Argument));
+    nkYield:
+      Exit(JSHasArguments(TJSYieldExpression(ANode).Argument));
+    nkAwait:
+      Exit(JSHasArguments(TJSAwaitExpression(ANode).Argument));
+    nkBinary:
+      Exit(JSHasArguments(TJSBinaryExpression(ANode).Left) or
+        JSHasArguments(TJSBinaryExpression(ANode).Right));
+    nkLogical:
+      Exit(JSHasArguments(TJSLogicalExpression(ANode).Left) or
+        JSHasArguments(TJSLogicalExpression(ANode).Right));
+    nkAssignment:
+      Exit(JSHasArguments(TJSAssignmentExpression(ANode).Left) or
+        JSHasArguments(TJSAssignmentExpression(ANode).Right));
+    nkConditional:
+      Exit(JSHasArguments(TJSConditionalExpression(ANode).Test) or
+        JSHasArguments(TJSConditionalExpression(ANode).Consequent) or
+        JSHasArguments(TJSConditionalExpression(ANode).Alternate));
+    nkCall:
+      begin
+        if JSHasArguments(TJSCallExpression(ANode).Callee) then
+          Exit(True);
+        Exit(JSNodeListHasArguments(TJSCallExpression(ANode).Arguments));
+      end;
+    nkNew:
+      begin
+        if JSHasArguments(TJSNewExpression(ANode).Callee) then
+          Exit(True);
+        Exit(JSNodeListHasArguments(TJSNewExpression(ANode).Arguments));
+      end;
+    nkMember:
+      begin
+        if JSHasArguments(TJSMemberExpression(ANode).ObjectExpr) then
+          Exit(True);
+        if TJSMemberExpression(ANode).Computed and
+          JSHasArguments(TJSMemberExpression(ANode).PropertyExpr) then
+          Exit(True);
+      end;
+    nkSpread:
+      Exit(JSHasArguments(TJSSpreadExpression(ANode).Argument));
+    nkPrivateIn:
+      Exit(JSHasArguments(TJSPrivateInExpression(ANode).ObjectExpr));
+    nkTemplate:
+      Exit(JSNodeListHasArguments(TJSTemplateLiteral(ANode).Expressions));
+    nkTaggedTemplate:
+      Exit(JSHasArguments(TJSTaggedTemplateExpression(ANode).Tag) or
+        JSHasArguments(TJSTaggedTemplateExpression(ANode).Template));
+    nkImportExpression:
+      Exit(JSHasArguments(TJSImportExpression(ANode).Source) or
+        JSHasArguments(TJSImportExpression(ANode).Options));
+  else
+    Result := False;
+  end;
 end;
 
 function JSHasOptionalChain(ANode: TJSNode): Boolean;
@@ -952,6 +1235,7 @@ begin
   ObjKind := AObjKind;
   Value := AValue;
   IsMethod := AIsMethod;
+  IsProtoSetter := False;
 end;
 
 constructor TJSImportSpecifier.Create(ALine, AColumn: Integer;
@@ -960,6 +1244,7 @@ begin
   inherited Create(nkImportSpecifier, ALine, AColumn);
   ImportedName := AImportedName;
   LocalName := ALocalName;
+  IsNamespace := False;
 end;
 
 constructor TJSImportDeclaration.Create(ALine, AColumn: Integer;
@@ -983,6 +1268,7 @@ begin
   inherited Create(nkExportSpecifier, ALine, AColumn);
   LocalName := ALocalName;
   ExportedName := AExportedName;
+  LocalIsString := False;
 end;
 
 constructor TJSExportDeclaration.Create(ALine, AColumn: Integer;
@@ -998,6 +1284,7 @@ begin
   DefaultExpr := nil;
   IsDefault := AIsDefault;
   IsAll := AIsAll;
+  StarExportName := '';
   Source := ASource;
   ModuleType := '';
 end;
@@ -1020,6 +1307,8 @@ begin
   IsArrow := False;
   IsGenerator := False;
   IsAsync := False;
+  IsMethod := False;
+  SourceText := '';
 end;
 
 destructor TJSFunctionNode.Destroy;
@@ -1052,6 +1341,7 @@ begin
   Elements := TJSNodeList.Create;
   IsDeclaration := AIsDeclaration;
   HasExplicitConstructor := False;
+  SourceText := '';
 end;
 
 destructor TJSClassNode.Destroy;
@@ -1180,6 +1470,20 @@ var
 begin
   P := TJSStringPart.Create;
   P.Text := AText;
+  inherited Add(Pointer(P));
+end;
+
+// Добавляет часть с cooked=undefined (tagged template invalid escape);
+// Text остаётся пустым, а raw хранится в параллельном списке Raws.
+// EN: Adds a part with cooked=undefined (tagged template invalid escape);
+// Text remains empty while raw is stored in the parallel Raws list.
+procedure TJSStringPartList.AddUndefinedPart;
+var
+  P: TJSStringPart;
+begin
+  P := TJSStringPart.Create;
+  P.Text := '';
+  P.IsUndefined := True;
   inherited Add(Pointer(P));
 end;
 

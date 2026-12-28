@@ -56,6 +56,7 @@ type
       out AArray: TJSTypedArray): Boolean;
     function IndexArg(AArgs: TJSValueList; AArray: TJSTypedArray;
       AIndex: Integer): Int64;
+    procedure RevalidateAccess(AArray: TJSTypedArray; AIndex: Int64);
     function IntArg(AArgs: TJSValueList; AIndex: Integer): Int64;
     function TimeoutArg(AArgs: TJSValueList; AIndex: Integer): Cardinal;
     procedure LockArray(AArray: TJSTypedArray);
@@ -143,16 +144,19 @@ begin
     Result := (QWord(1) shl Bits) - 1;
 end;
 
-function NumberToBits(const AValue: TJSValue; AArray: TJSTypedArray): QWord;
+function DoubleToBits(N: Double; AArray: TJSTypedArray): QWord;
 var
-  N: Double;
   I: Int64;
 begin
-  N := AValue.ToNumber;
   if IsNaN(N) or IsInfinite(N) then
     Exit(0);
   I := Trunc(N);
   Result := QWord(I) and TypedArrayMask(AArray);
+end;
+
+function NumberToBits(const AValue: TJSValue; AArray: TJSTypedArray): QWord;
+begin
+  Result := DoubleToBits(AValue.ToNumber, AArray);
 end;
 
 constructor TJSAtomicsSupport.Create(AHeap: TJSHeap; AGlobal: TJSObject;
@@ -209,6 +213,12 @@ begin
     Exit;
   if (AArray.Buffer = nil) or AArray.Buffer.Detached then
     Exit;
+  // ValidateTypedArray: fixed-length view за пределами buffer.byteLength
+  // (или auto-length с offset > byteLength) даёт TypeError до coercion аргументов.
+  // EN: ValidateTypedArray: a fixed-length view beyond buffer.byteLength (or
+  // EN: auto-length with offset > byteLength) throws TypeError before coercion.
+  if AArray.IsOutOfBounds then
+    Exit;
   Result := True;
 end;
 
@@ -216,13 +226,30 @@ function TJSAtomicsSupport.IndexArg(AArgs: TJSValueList;
   AArray: TJSTypedArray; AIndex: Integer): Int64;
 var
   V: TJSValue;
+  Len: Int64;
 begin
   if (AArgs = nil) or (AIndex >= AArgs.Count) then
     V := FHeap.Undefined
   else
     V := AArgs.ValueAt(AIndex);
+  // TypedArrayLength(taRecord) снимается ДО ToIndex: valueOf индекса может
+  // вызвать resize backing store. / EN: snapshot length before index coercion.
+  Len := AArray.LengthValue;
   Result := ToIntegerNumber(V);
-  if (Result < 0) or (Result >= AArray.LengthValue) then
+  if (Result < 0) or (Result >= Len) then
+    raise EJSThrow.Create('RangeError: typed array index out of bounds', nil, 0, 0);
+end;
+
+// RevalidateAtomicAccess: после coercion индекса проверяем, что view всё ещё
+// в пределах буфера (resize мог сделать fixed-length view out-of-bounds), а
+// индекс — в текущей длине (shrink мог уменьшить auto-length view).
+// EN: RevalidateAtomicAccess after index coercion: view must still be in
+// bounds and the index within the current typed array length.
+procedure TJSAtomicsSupport.RevalidateAccess(AArray: TJSTypedArray; AIndex: Int64);
+begin
+  if AArray.IsOutOfBounds then
+    raise EJSThrow.Create('TypeError: typed array is out of bounds', nil, 0, 0);
+  if (AIndex < 0) or (AIndex >= AArray.LengthValue) then
     raise EJSThrow.Create('RangeError: typed array index out of bounds', nil, 0, 0);
 end;
 
@@ -471,8 +498,8 @@ var
   Idx: Int64;
   Old, Arg, Expected, Replacement: TJSValue;
   N: Double;
-  OldQ, V, Res, Mask: QWord;
-  OldS, ArgS, NewS: UnicodeString;
+  OldQ, V, RepQ, Res, Mask: QWord;
+  OldS, ArgRawS, ArgS, RepS, NewS: UnicodeString;
   Count, Notified: Integer;
   Data: TJSSharedBufferData;
 begin
@@ -513,6 +540,11 @@ begin
     Exit(FHeap.NewNumber(Notified));
   end;
   Idx := IndexArg(AArgs, T, 1);
+  // Снимок длины в IndexArg сделан до coercion индекса; resize во время
+  // coercion требует повторной проверки до чтения/записи элементов.
+  // EN: IndexArg snapshots length before coercion; resize during coercion
+  // requires revalidation before element access.
+  RevalidateAccess(T, Idx);
   if (Op = jaoWait) or (Op = jaoWaitAsync) then
   begin
     if (AArgs = nil) or (AArgs.Count < 3) then
@@ -544,18 +576,55 @@ begin
     Arg := FHeap.Undefined
   else
     Arg := AArgs.ValueAt(2);
+  if Op = jaoCompareExchange then
+  begin
+    if (AArgs = nil) or (AArgs.Count < 4) then
+      Replacement := FHeap.Undefined
+    else
+      Replacement := AArgs.ValueAt(3);
+  end;
+  // Coercion value-аргументов выполняется до блокировки и чтения элемента:
+  // valueOf может отсоединить/resize буфер, тогда после coercion нужна
+  // повторная проверка (TypeError для detached/out-of-bounds, RangeError для
+  // индекса вне текущей длины). / EN: value arguments are coerced before
+  // locking/reading the element: valueOf may detach/resize the buffer, so the
+  // buffer must be revalidated after coercion (TypeError when detached or out
+  // of bounds, RangeError when the index is beyond the current length).
+  if T.Kind in [takBigInt64, takBigUint64] then
+  begin
+    ArgRawS := Arg.ToBigIntString;
+    ArgS := JSBigIntAsUintN(64, ArgRawS);
+    if Op = jaoCompareExchange then
+    begin
+      if T.Kind = takBigInt64 then
+        NewS := JSBigIntAsIntN(64, ArgRawS)
+      else
+        NewS := JSBigIntAsUintN(64, ArgRawS);
+      RepS := Replacement.ToBigIntString;
+    end;
+  end
+  else
+  begin
+    N := Arg.ToNumber;
+    V := DoubleToBits(N, T);
+    if Op = jaoCompareExchange then
+    begin
+      N := Replacement.ToNumber;
+      RepQ := DoubleToBits(N, T);
+    end;
+  end;
+  RevalidateAccess(T, Idx);
   LockArray(T);
   try
     Old := T.GetElement(Idx);
     if T.Kind in [takBigInt64, takBigUint64] then
     begin
       OldS := Old.StringValue;
-      ArgS := JSBigIntAsUintN(64, Arg.ToBigIntString);
       case Op of
         jaoStore:
           begin
             T.SetElement(Idx, FHeap.NewBigInt(ArgS));
-            Result := FHeap.NewBigInt(Arg.ToBigIntString);
+            Result := FHeap.NewBigInt(ArgRawS);
           end;
         jaoAdd:
           begin
@@ -594,17 +663,8 @@ begin
           end;
         jaoCompareExchange:
           begin
-            if (AArgs = nil) or (AArgs.Count < 4) then
-              Replacement := FHeap.Undefined
-            else
-              Replacement := AArgs.ValueAt(3);
-            if T.Kind = takBigInt64 then
-              NewS := JSBigIntAsIntN(64, Arg.ToBigIntString)
-            else
-              NewS := JSBigIntAsUintN(64, Arg.ToBigIntString);
             if JSBigIntCompare(OldS, NewS) = 0 then
-              T.SetElement(Idx, FHeap.NewBigInt(JSBigIntAsUintN(64,
-                Replacement.ToBigIntString)));
+              T.SetElement(Idx, FHeap.NewBigInt(JSBigIntAsUintN(64, RepS)));
             Result := Old;
           end;
       else
@@ -614,12 +674,10 @@ begin
     else
     begin
       OldQ := NumberToBits(Old, T);
-      V := NumberToBits(Arg, T);
       Mask := TypedArrayMask(T);
       case Op of
         jaoStore:
           begin
-            N := Arg.ToNumber;
             if IsNaN(N) then
               N := 0;
             if N = 0 then
@@ -638,12 +696,8 @@ begin
         jaoExchange: Res := V;
         jaoCompareExchange:
           begin
-            if (AArgs = nil) or (AArgs.Count < 4) then
-              Replacement := FHeap.Undefined
-            else
-              Replacement := AArgs.ValueAt(3);
             if OldQ = V then
-              Res := NumberToBits(Replacement, T)
+              Res := RepQ
             else
               Res := OldQ;
           end;

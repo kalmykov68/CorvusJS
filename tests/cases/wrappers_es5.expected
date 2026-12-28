@@ -18,7 +18,7 @@ number:string:boolean
 [object Number]:[object String]:[object Boolean]
 false:false
 true:true:true
-[object Error]:[object TypeError]
+[object Error]:[object Error]
 [object Math]:[object JSON]
 5:true:true
 true

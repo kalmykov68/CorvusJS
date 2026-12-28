@@ -13,9 +13,11 @@ unit jsbigint;
   EN: is used by jscore, the parser, VM, and stdlib.
   Устройство: сложение/вычитание/умножение — школьные алгоритмы; деление —
   длинное деление; битовые операции — через двоичное two's-complement
-  представление; `asIntN/asUintN` — через усечение к заданной ширине.
+  представление; `asIntN/asUintN` — через усечение к заданной ширине;
+  `JSBigIntToDouble` — по двоичным битам с round-to-nearest-even.
   EN: Design: schoolbook add/sub/mul, long division, two's-complement binary
-  EN: bit operations, and width truncation for asIntN/asUintN.
+  EN: bit operations, width truncation for asIntN/asUintN, and bit-based
+  EN: round-to-nearest-even conversion in JSBigIntToDouble.
   Связи: используется jscore (конверсии), jslexer/parser (литералы),
   jscompiler (константы), jsvm (операторы), jsstdlib (BigInt API). }
 
@@ -690,14 +692,25 @@ begin
       begin
         S := JSBigIntNormalize(B);
         if JSBigIntIsNegative(S) then
-          raise EJSBigIntError.Create(biekRange,
-            'BigInt shift must be non-negative');
-        if not TryStrToInt64(UTF8Encode(S), Shift) then
-          raise EJSBigIntError.Create(biekRange, 'BigInt shift is too large');
-        if AOp = jbShl then
-          Result := JSBigIntShl(A, Shift)
+        begin
+          // Отрицательный сдвиг меняет направление операции (BigInt::leftShift/rightShift).
+          // EN: A negative shift reverses the operation direction.
+          if not TryStrToInt64(UTF8Encode(AbsDigits(S)), Shift) then
+            raise EJSBigIntError.Create(biekRange, 'BigInt shift is too large');
+          if AOp = jbShl then
+            Result := JSBigIntShr(A, Shift)
+          else
+            Result := JSBigIntShl(A, Shift);
+        end
         else
-          Result := JSBigIntShr(A, Shift);
+        begin
+          if not TryStrToInt64(UTF8Encode(S), Shift) then
+            raise EJSBigIntError.Create(biekRange, 'BigInt shift is too large');
+          if AOp = jbShl then
+            Result := JSBigIntShl(A, Shift)
+          else
+            Result := JSBigIntShr(A, Shift);
+        end;
       end;
   else
     raise EJSBigIntError.Create(biekType, 'Unsupported BigInt operation');
@@ -841,23 +854,91 @@ begin
     Result := '-' + Result;
 end;
 
+// Преобразует двоичную строку (не более 53 бит) в целое без знака.
+// EN: Converts a binary string of at most 53 bits to an unsigned integer.
+function BinToUInt53(const ABits: UnicodeString): Int64;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 1 to Length(ABits) do
+    Result := (Result shl 1) or Int64(Ord(ABits[I]) - Ord('0'));
+end;
+
+// Точная конверсия BigInt→Double: берём значащие биты, округляем top-53
+// бита к ближайшему чётному, переполнение даёт ±Infinity.
+// EN: Exact BigInt→Double conversion with round-to-nearest-even of the top 53
+// bits and overflow to ±Infinity.
 function JSBigIntToDouble(const AValue: UnicodeString): Double;
 var
-  FS: TFormatSettings;
-  S: UnicodeString;
+  S, Bits: UnicodeString;
   Neg: Boolean;
+  L, Shift, I: Integer;
+  M: Int64;
+  RoundUp, Sticky: Boolean;
 begin
-  FS := DefaultFormatSettings;
-  FS.DecimalSeparator := '.';
-  FS.ThousandSeparator := #0;
   S := JSBigIntNormalize(AValue);
+  if S = '0' then
+    Exit(0.0);
   Neg := JSBigIntIsNegative(S);
-  if TryStrToFloat(UTF8Encode(S), Result, FS) then
-    Exit;
-  if Neg then
-    Result := NegInfinity
+  S := AbsDigits(S);
+  // 310 и более десятичных цифр заведомо больше 2^1024.
+  // EN: 310+ decimal digits are certainly greater than 2^1024.
+  if Length(S) > 309 then
+  begin
+    if Neg then
+      Exit(NegInfinity)
+    else
+      Exit(Infinity);
+  end;
+  Bits := DecToBinAbs(S);
+  L := Length(Bits);
+  if L > 1024 then
+  begin
+    if Neg then
+      Exit(NegInfinity)
+    else
+      Exit(Infinity);
+  end;
+  if L <= 53 then
+  begin
+    M := BinToUInt53(Bits);
+    Result := Ldexp(Double(M), 0);
+  end
   else
-    Result := Infinity;
+  begin
+    Shift := L - 53;
+    M := BinToUInt53(Copy(Bits, 1, 53));
+    RoundUp := Bits[54] = '1';
+    Sticky := False;
+    for I := 55 to L do
+      if Bits[I] = '1' then
+      begin
+        Sticky := True;
+        Break;
+      end;
+    if RoundUp and (Sticky or Odd(M)) then
+      Inc(M);
+    // Округление могло перенести мантиссу в следующий разряд.
+    // EN: Rounding may carry the mantissa into the next exponent.
+    if M = (Int64(1) shl 53) then
+    begin
+      M := M shr 1;
+      Inc(Shift);
+    end;
+    // Максимальная конечная экспонента — 1023, то есть shift <= 971.
+    // EN: The maximum finite exponent is 1023, i.e. shift <= 971.
+    if Shift > 971 then
+    begin
+      if Neg then
+        Exit(NegInfinity)
+      else
+        Exit(Infinity);
+    end;
+    Result := Ldexp(Double(M), Shift);
+  end;
+  if Neg then
+    Result := -Result;
 end;
 
 function JSBigIntToStringRadix(const AValue: UnicodeString;

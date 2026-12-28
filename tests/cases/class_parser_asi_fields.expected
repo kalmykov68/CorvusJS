@@ -1,0 +1,15 @@
+escaped-fields 1 2 3 4 5 6 7 8
+escaped-get-field ok
+escaped-set-field ok
+escaped-static-field ok
+escaped-async-field ok
+escaped-get-asi ok
+escaped-static-asi ok
+asi-fields 1 2 undefined [object Generator] [object Generator] undefined [object Generator] [object Generator]
+asi-get-field-own true false
+same-line-field-method SyntaxError
+same-line-field-init-method SyntaxError
+same-line-escaped-get-method SyntaxError
+same-line-escaped-get2-method SyntaxError
+same-line-escaped-async-method SyntaxError
+same-line-escaped-static-method SyntaxError

@@ -37,7 +37,9 @@ var tag = {};
 tag[Symbol.toStringTag] = "Custom";
 print("tostrtag", Object.prototype.toString.call(tag));
 function T() {}
-T[Symbol.hasInstance] = function (v) { return v === 42; };
+Object.defineProperty(T, Symbol.hasInstance, {
+  value: function (v) { return v === 42; }
+});
 print("hasinstance", 42 instanceof T, 41 instanceof T);
 var prim = {};
 prim[Symbol.toPrimitive] = function (hint) {

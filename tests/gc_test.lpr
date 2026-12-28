@@ -247,6 +247,30 @@ begin
     E.Evaluate('agJunk=null;', 'async-gen-drop');
     E.CollectGarbage;
 
+    // Состояние Async-from-Sync обязано удерживать awaited value-Promise через
+    // GC; иначе await значения sync-итератора в for-await теряется.
+    // EN: Async-from-Sync state must retain the awaited value Promise through
+    // GC; otherwise for-await over a sync iterator loses the awaited value.
+    E.Evaluate('var afsResolve, afsResult; ' +
+      'var afsSource = { [Symbol.iterator]: function(){ return this; }, ' +
+      'next: (function(){ var done = false; ' +
+      'return function(){ if (done) return {done:true, value:undefined}; ' +
+      'done = true; return {done:false, ' +
+      'value:new Promise(function(r){ afsResolve=r; })}; }; })() }; ' +
+      'async function afsG(){ for await (var v of afsSource) afsResult = v.x; } ' +
+      'afsG(); 1;', 'async-from-sync-suspend');
+    E.Evaluate(
+      'var afsJunk=[]; for (var afi=0; afi<3000; afi++){ afsJunk.push({k:afi}); } 1;',
+      'async-from-sync-junk');
+    E.CollectGarbage;
+    E.Evaluate('afsResolve({x:42}); 1;', 'async-from-sync-resolve');
+    V := E.Evaluate('afsResult;', 'async-from-sync-result');
+    Check(V.IsNumber and (V.NumberValue = 42),
+      'async-from-sync await state survived GC');
+    E.Evaluate('afsResolve=null; afsSource=null; afsJunk=null; 1;',
+      'async-from-sync-drop');
+    E.CollectGarbage;
+
     // WeakMap не удерживает ключи: после потери внешних ссылок GC должен
     // удалить записи и освободить ключевые объекты.
     // EN: WeakMap does not retain keys: after external references are dropped
@@ -540,6 +564,28 @@ begin
     E.CollectGarbage;
     V := E.Evaluate('w5FinTokHit2;', 'w5-finalize-dead-token-check');
     Check(V.NumberValue = 66, 'target finalized after dead token cleanup');
+
+    // GC roots for collection/Intl/typed-array prototypes: deleting globals
+    // must not make support-held prototypes collectable. Map.groupBy is
+    // called after GC without any live Map constructor/instance.
+    E.Evaluate(
+      'var gcGroupBy = Map.groupBy; ' +
+      'var gcNF = Intl.NumberFormat; var gcDT = Intl.DateTimeFormat; ' +
+      'var gcCol = Intl.Collator; var gcPR = Intl.PluralRules; ' +
+      'var gcSAB = SharedArrayBuffer; ' +
+      'Map = undefined; Set = undefined; WeakMap = undefined; ' +
+      'WeakSet = undefined; Intl = undefined; SharedArrayBuffer = undefined; ' +
+      '1;', 'prototype-roots-drop');
+    E.CollectGarbage;
+    V := E.Evaluate(
+      'var gcM = gcGroupBy([1,2,3,4], function(v){ return v % 2; }); ' +
+      'gcM.get(1).length === 2 && gcM.get(0).length === 2 && ' +
+      'typeof new gcNF("en-US").format(12) === "string" && ' +
+      'typeof new gcDT("en-US").format(0) === "string" && ' +
+      'typeof new gcCol("en-US").compare("a", "b") === "number" && ' +
+      'typeof new gcPR("en-US").select(1) === "string" && ' +
+      'new gcSAB(16).byteLength === 16;', 'prototype-roots-check');
+    Check(V.ToBoolean, 'collection/Intl/SAB prototypes survive GC');
 
     Before := E.GCLiveValueCount;
     for I := 1 to 20 do

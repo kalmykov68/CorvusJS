@@ -1,0 +1,7 @@
+longest-astral true
+longest-prefix true
+mixed-astral true
+mixed-bmp true
+empty-string true
+single-codepoint true
+fold-astral true

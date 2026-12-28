@@ -1,4 +1,4 @@
-**Последнее обновление:** 2026-12-23
+**Последнее обновление:** 2026-12-28
 
 > Русская версия. English version: [README.md](README.md).
 
@@ -23,8 +23,28 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY` + программные параметры/JSON/
   default locale и практические JS-опции; immutable buffers и полный
   CLDR/Intl исключены/вне плана и перечислены в `docs/ARCHITECTURE.md` §22.2).
+- Полный Test262 с `$262`-harness (`run_full.py --include-all`, Test262 commit
+  `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28):
+  **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
+  crash 0, parse-error 581; исключено 294 fixture (0 non-fixture). Это
+  измерение всего корпуса, а не заявление о 100% ES2026-конформансе;
+  `$262.createRealm` (446 runs / 284 файла) остаётся `manual_review`
+  (multi-realm refactor, отдельная сессия), остальные out-of-scope пункты
+  перечислены в `docs/ARCHITECTURE.md` §24.10.
 - Сборка, `tests/run_tests.sh` и differential-фаззинг против Node зелёные;
   команда фаззера — в разделе **Проверка**.
+- Исправления и полная верификация (2026-12-28, rep50–rep51): закрыты 9
+  in-scope багов (`Function.prototype.toString` CR/CRLF — 4 runs; early
+  SyntaxError для logical assignment с call-expression LHS — 5 runs) и
+  `$262.IsHTMLDDA` (42 файла / 84 runs; 54 ранее failed runs). Полный
+  Test262 подтвердил `86 165 passed / 17 587 failed`, 0 timeout/crash и
+  0 регрессий относительно baseline rep48; отчёт —
+  `bugs/rep51.txt`, артефакты — `tmp/repro/full_after_scope.*`.
+- Синхронизация классификатора Test262 (2026-12-28, rep53):
+  `tests/test262/run_full.py` больше не исключает `$262.IsHTMLDDA` как
+  `host-required` в обычном режиме (без `--include-all`); точечный прогон
+  `--feature IsHTMLDDA` — 42 файла / 84 runs, **84/84 passed**, 0 failed,
+  0 excluded. Полный baseline rep51 не менялся.
 - Последние добавления (2026-12-23): post-C closeout Волн 1–3 — раздельные
   parameter/body environments, early errors `super`, name inference, named
   function expression binding, `extends null`; iterator destructuring с
@@ -180,10 +200,15 @@ Step Into/Over/Out, Stop и переключения breakpoint-а. `F5` — з�
 Кросс-сборка под Windows x86_64 (проверена):
 
 ```sh
-lazbuild --build-mode=Windows_x64 JScript.lpi
+./compile_windows.sh
 ```
 
-Результат: `JScript_win64.exe` (PE32+ console executable).
+Результат — `JScript_win64.exe` (PE32+ console executable). Эквивалент через
+Lazarus build mode:
+
+```sh
+lazbuild --build-mode=Windows_x64 JScript.lpi
+```
 
 UI-пример также имеет Windows build mode:
 
@@ -273,6 +298,35 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 `tests/test262/report-es2015.json` и явно исключает неподдерживаемые
 возможности, не считая их ошибками.
 
+Полный Test262 с явным `$262`-harness (только как milestone, не после каждой
+правки; `--timeout 300` нужен для медленных Date/Unicode-тестов):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
+  --jobs 16 --timeout 300 --include-all \
+  --out tmp/repro/full_after_scope.json \
+  --results-out tmp/repro/full_after_scope.jsonl \
+  --excluded-out tmp/repro/full_after_scope.excluded.csv \
+  --failures-out tmp/repro/full_after_scope.failures.csv \
+  --log-out tmp/repro/full_after_scope.log
+```
+
+Актуальный baseline rep51 (2026-12-28): **86 165 passed / 17 587 failed /
+103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581, исключено 294
+fixture. Это полный корпус с `--include-all` (включая out-of-scope), а не
+100% ES2026; `$262.createRealm` остаётся `manual_review` (446 runs).
+Артефакты — `tmp/repro/full_after_scope.*`, отчёт — `bugs/rep51.txt`.
+
+Точечная проверка `$262.IsHTMLDDA` в обычном режиме (без `--include-all`):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
+  --feature IsHTMLDDA --jobs 8 --timeout 60
+```
+
+Ожидается 42 файла / 84 runs (sloppy + strict), **84/84 passed**, 0 excluded,
+0 failed. Это feature-срез, не полный Test262.
+
 Differential-фаззинг против Node (пропускается при отсутствии `node`):
 
 ```sh
@@ -357,6 +411,9 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.md` — публичный API и интеграция.
 - `docs/ARCHITECTURE.md` — архитектура, решения, текущее состояние и план.
+- `docs/TEST262_REMEDIATION_PLAN.md` — исторический план remediation
+  (актуальный статус — `docs/ARCHITECTURE.md` §24.10 и `bugs/rep51.txt`).
+- `bugs/rep51.txt` — последний полный прогон Test262 и итоги rep51.
 - `docs/BINDING_LOOKUP_PERFORMANCE.md` — исследование производительности
   bindings и актуальные ограничения lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.

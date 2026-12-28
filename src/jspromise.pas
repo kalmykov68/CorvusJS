@@ -8,6 +8,13 @@ unit jspromise;
   Устройство: TJSPromiseObject хранит состояние/значение/список реакций;
   TJSPromiseReaction — TJSObject (GC-трассируется); TJSPromiseClosure держит
   payload нативного callback (promise/реакция/агрегатор) в traced StateObj.
+  Resolving functions разделяют [[AlreadyResolved]]; ассимиляция thenable идёт
+  через microtask NewPromiseResolveThenableJob (Get(then) синхронно, вызов then
+  в очереди), а PromiseResolve(C,x) читает constructor только у Promise и
+  переиспользует x при SameValue конструктора. SpeciesConstructor общий для
+  then/finally; finally наблюдаемо вызывает then с Then/Catch Finally
+  функциями и valueThunk/thrower, а all/allSettled/any пишут индексы через
+  CreateDataProperty (без prototype setter-ов) с guard-ом AlreadyCalled.
   `all`/`race` вызывают constructor.resolve и then с прототипа/конструктора,
   а при ошибке закрывают итератор и отклоняют result promise.
   Дополнительно реализует TJSAsyncHost для async/await (реакции без species).
@@ -18,10 +25,18 @@ unit jspromise;
   EN: queue drained by the engine at idle boundaries.
   EN: Design: TJSPromiseObject holds state/value/reactions; TJSPromiseReaction
   EN: is a traced TJSObject; TJSPromiseClosure keeps native callback payload in
-  EN: traced StateObj. `all`/`race` invoke constructor.resolve and then,
-  EN: closing the iterator and rejecting the result promise on abrupt
-  EN: completion. Links: created by jsengine after jsstdlib; uses jscore/jsvm;
-  EN: no background threads and no global state. }
+  EN: traced StateObj. Resolving functions share [[AlreadyResolved]]; thenable
+  EN: assimilation uses a microtask NewPromiseResolveThenableJob (Get(then) is
+  EN: synchronous, the then call is queued), and PromiseResolve(C,x) reads
+  EN: constructor only for a Promise and reuses x when the constructor is
+  EN: SameValue. SpeciesConstructor is shared by then/finally; finally
+  EN: observably invokes then with Then/Catch Finally functions and a
+  EN: valueThunk/thrower, while all/allSettled/any create result elements via
+  EN: CreateDataProperty (bypassing prototype setters) with AlreadyCalled
+  EN: guards. `all`/`race` invoke constructor.resolve and then, closing the
+  EN: iterator and rejecting the result promise on abrupt completion.
+  EN: Links: created by jsengine after jsstdlib; uses jscore/jsvm; no
+  EN: background threads and no global state. }
 
 interface
 
@@ -95,11 +110,14 @@ type
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
-  // Состояние for finally(): onFinally и/или исходное value/reason.
-  // EN: finally() state: onFinally and/or the original value/reason.
+  // Состояние for finally(): onFinally, SpeciesConstructor C и/или исходное
+  // value/reason для thunk-функции.
+  // EN: finally() state: onFinally, SpeciesConstructor C and/or the original
+  // value/reason for the thunk function.
   TJSPromiseFinallyState = class(TJSObject)
   public
     OnFinally: TJSValue;
+    Ctor: TJSValue;
     Value: TJSValue;
     Rejected: Boolean;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
@@ -113,6 +131,30 @@ type
     Index: Integer;
     ClosureKind: Integer;
     AlreadyCalled: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Состояние resolving functions promise: общий [[AlreadyResolved]] для
+  // resolve/reject, создаваемых CreateResolvingFunctions.
+  // EN: Promise resolving-functions state: shared [[AlreadyResolved]] for
+  // EN: resolve/reject created by CreateResolvingFunctions.
+  TJSPromiseResolvingState = class(TJSObject)
+  public
+    Promise: TJSValue;
+    AlreadyResolved: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // NewPromiseResolveThenableJob: promise, ассимилируемый thenable и его then.
+  // EN: NewPromiseResolveThenableJob: promise, thenable being assimilated and
+  // EN: its then method.
+  TJSPromiseThenableState = class(TJSObject)
+  public
+    Promise: TJSValue;
+    Thenable: TJSValue;
+    ThenFn: TJSValue;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
@@ -152,6 +194,8 @@ type
     function CapabilityExecutor(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ReactionTask(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ThenableJobTask(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function AllFulfilled(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
@@ -200,11 +244,20 @@ type
     procedure RunReaction(AReaction: TJSPromiseReaction);
     procedure TrackUnhandled(APromise: TJSPromiseObject);
     procedure MarkHandled(APromise: TJSPromiseObject);
-    procedure Settle(APromise: TJSPromiseObject; AState: TJSPromiseState;
+    procedure FulfillPromise(APromise: TJSPromiseObject;
       const AValue: TJSValue);
+    procedure RejectPromise(APromise: TJSPromiseObject;
+      const AReason: TJSValue);
+    procedure ResolvePromise(APromise: TJSPromiseObject;
+      const AResolution: TJSValue);
+    procedure CreateResolvingFunctions(APromise: TJSPromiseObject;
+      out AResolve, AReject: TJSValue);
+    procedure EnqueueThenableJob(APromise: TJSPromiseObject;
+      const AThenable, AThenFn: TJSValue);
     function ThenInternal(APromise: TJSPromiseObject;
       const AOnFulfilled, AOnRejected: TJSValue): TJSValue;
-    function ResolveValue(const AValue: TJSValue): TJSPromiseObject;
+    function SpeciesConstructor(AObject: TJSObject): TJSValue;
+    function PromiseResolveValue(const ACtor, AValue: TJSValue): TJSValue;
     // NewPromiseCapability(C) по ES2015 25.4.1.5.
     // EN: ES2015 25.4.1.5 NewPromiseCapability(C).
     function NewCapability(const ACtor: TJSValue;
@@ -212,6 +265,8 @@ type
     function CallCapability(const AFn, AValue: TJSValue): TJSValue;
     function CallCapability2(const AFn, AFirst, ASecond: TJSValue): TJSValue;
     function MakeAggregateError(const AErrors: TJSValue): TJSValue;
+    procedure SetResultElement(AArray: TJSArray; AIndex: Integer;
+      const AValue: TJSValue);
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
     destructor Destroy; override;
@@ -361,6 +416,7 @@ constructor TJSPromiseFinallyState.Create(AHeap: TJSHeap;
 begin
   inherited Create(AHeap, APrototype, 'PromiseFinallyState');
   OnFinally := nil;
+  Ctor := nil;
   Value := nil;
   Rejected := False;
 end;
@@ -370,6 +426,8 @@ begin
   inherited TraceChildren(AHeap);
   if OnFinally <> nil then
     AHeap.MarkValue(OnFinally);
+  if Ctor <> nil then
+    AHeap.MarkValue(Ctor);
   if Value <> nil then
     AHeap.MarkValue(Value);
 end;
@@ -390,6 +448,41 @@ begin
   inherited TraceChildren(AHeap);
   if StateObj <> nil then
     AHeap.MarkValue(StateObj);
+end;
+
+constructor TJSPromiseResolvingState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'PromiseResolvingState');
+  Promise := nil;
+  AlreadyResolved := False;
+end;
+
+procedure TJSPromiseResolvingState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Promise <> nil then
+    AHeap.MarkValue(Promise);
+end;
+
+constructor TJSPromiseThenableState.Create(AHeap: TJSHeap;
+  APrototype: TJSObject);
+begin
+  inherited Create(AHeap, APrototype, 'PromiseThenableState');
+  Promise := nil;
+  Thenable := nil;
+  ThenFn := nil;
+end;
+
+procedure TJSPromiseThenableState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Promise <> nil then
+    AHeap.MarkValue(Promise);
+  if Thenable <> nil then
+    AHeap.MarkValue(Thenable);
+  if ThenFn <> nil then
+    AHeap.MarkValue(ThenFn);
 end;
 
 constructor TJSPromiseSupport.Create(AHeap: TJSHeap; AGlobal: TJSObject;
@@ -526,9 +619,9 @@ begin
       CallCapability(AReaction.ResultResolve, V);
   end
   else if Failed then
-    Settle(TJSPromiseObject(AReaction.ResultPromise), jpsRejected, V)
+    RejectPromise(TJSPromiseObject(AReaction.ResultPromise), V)
   else
-    Settle(TJSPromiseObject(AReaction.ResultPromise), jpsFulfilled, V);
+    FulfillPromise(TJSPromiseObject(AReaction.ResultPromise), V);
 end;
 
 // Rejected Promise без реакций сохраняется как корень до checkpoint; после
@@ -558,100 +651,156 @@ begin
     end;
 end;
 
-// Разрешение promise. Если value — другой promise, target принимает его
-// состояние (adoption); иначе состояние фиксируется и ставятся реакции.
-// EN: Promise settlement. If value is another promise, target adopts its
-// EN: state; otherwise state is fixed and reactions are queued.
-procedure TJSPromiseSupport.Settle(APromise: TJSPromiseObject;
-  AState: TJSPromiseState; const AValue: TJSValue);
+// Прямое завершение pending Promise значением (FulfillPromise): без Get(then)
+// и без ассимиляции. Реакции переводятся в очередь микрозадач.
+// EN: Direct completion of a pending Promise with a value (FulfillPromise):
+// EN: no Get(then) and no assimilation. Reactions are queued as microtasks.
+procedure TJSPromiseSupport.FulfillPromise(APromise: TJSPromiseObject;
+  const AValue: TJSValue);
 var
   I: Integer;
-  R: TJSPromiseReaction;
-  ThenFn: TJSValue;
-  TempPromise: TJSPromiseObject;
-  ResolveFn, RejectFn: TJSValue;
-  Args: TJSValueList;
 begin
   if APromise.State <> jpsPending then
     Exit;
-  if (AState = jpsFulfilled) and (AValue is TJSPromiseObject) then
-  begin
-    if AValue = APromise then
-    begin
-      Settle(APromise, jpsRejected,
-        FVM.MakeErrorValue('TypeError: chaining cycle detected for promise'));
-      Exit;
-    end;
-    R := NewReaction(TJSPromiseObject(AValue), nil, nil, APromise);
-    MarkHandled(TJSPromiseObject(AValue));
-    if TJSPromiseObject(AValue).State = jpsPending then
-      TJSPromiseObject(AValue).Reactions.AddReaction(R)
-    else
-      EnqueueReaction(R);
-    Exit;
-  end;
-  // Assimilation чужого thenable: вызываем его then(resolve,reject) и
-  // принимаем состояние временного promise.
-  // EN: Foreign thenable assimilation: call its then(resolve,reject) and adopt
-  // EN: the temporary promise's state.
-  if (AState = jpsFulfilled) and AValue.IsObject then
-  begin
-    // Get(then) может выбросить (getter): по спецификации это отклоняет
-    // target promise, а не выходит наружу синхронно.
-    // EN: Get(then) may throw (getter): per spec this rejects the target
-    // EN: promise instead of propagating synchronously.
-    try
-      ThenFn := TJSObject(AValue).Get('then');
-    except
-      on E: EJSThrow do
-      begin
-        if E.Value <> nil then
-          Settle(APromise, jpsRejected, E.Value)
-        else
-          Settle(APromise, jpsRejected, FVM.MakeErrorValue(E.Message));
-        Exit;
-      end;
-    end;
-    if ThenFn is TJSFunction then
-    begin
-      TempPromise := NewPromise;
-      ResolveFn := MakeClosure(0, 0, TempPromise, @ExecutorResolve);
-      RejectFn := MakeClosure(1, 0, TempPromise, @ExecutorReject);
-      Args := TJSValueList.Create;
-      try
-        Args.AddValue(ResolveFn);
-        Args.AddValue(RejectFn);
-        try
-          FVM.CallScript(TJSFunction(ThenFn), AValue, Args);
-        except
-          on E: EJSThrow do
-          begin
-            if E.Value <> nil then
-              Settle(TempPromise, jpsRejected, E.Value)
-            else
-              Settle(TempPromise, jpsRejected, FVM.MakeErrorValue(E.Message));
-          end;
-        end;
-      finally
-        Args.Free;
-      end;
-      Settle(APromise, jpsFulfilled, TempPromise);
-      Exit;
-    end;
-  end;
-  APromise.State := AState;
+  APromise.State := jpsFulfilled;
   APromise.Value := AValue;
-  if (AState = jpsRejected) and (APromise.Reactions.Count = 0) then
+  for I := 0 to APromise.Reactions.Count - 1 do
+    EnqueueReaction(APromise.Reactions.ReactionAt(I));
+  APromise.Reactions.Clear;
+end;
+
+// Прямое отклонение pending Promise (RejectPromise): reason не ассимилируется.
+// EN: Direct rejection of a pending Promise (RejectPromise): the reason is not
+// EN: assimilated.
+procedure TJSPromiseSupport.RejectPromise(APromise: TJSPromiseObject;
+  const AReason: TJSValue);
+var
+  I: Integer;
+begin
+  if APromise.State <> jpsPending then
+    Exit;
+  APromise.State := jpsRejected;
+  APromise.Value := AReason;
+  if APromise.Reactions.Count = 0 then
     TrackUnhandled(APromise);
   for I := 0 to APromise.Reactions.Count - 1 do
     EnqueueReaction(APromise.Reactions.ReactionAt(I));
   APromise.Reactions.Clear;
 end;
 
+// Promise Resolve Functions (27.2.1.3.2): разрешение pending Promise.
+// Эквивалентность promise отклоняется, примитивы выполняют Promise, а объект
+// проходит Get(then); callable then планирует NewPromiseResolveThenableJob, а
+// не вызывается синхронно. Ошибка Get(then) отклоняет promise исходным
+// значением.
+// EN: Promise Resolve Functions (27.2.1.3.2): resolving a pending Promise.
+// EN: Self-resolution rejects, primitives fulfill, and an object runs
+// EN: Get(then); a callable then schedules NewPromiseResolveThenableJob rather
+// EN: than being called synchronously. A Get(then) throw rejects the promise
+// EN: with the original thrown value.
+procedure TJSPromiseSupport.ResolvePromise(APromise: TJSPromiseObject;
+  const AResolution: TJSValue);
+var
+  Res, ThenFn: TJSValue;
+begin
+  if APromise.State <> jpsPending then
+    Exit;
+  Res := AResolution;
+  if Res = nil then
+    Res := FHeap.Undefined;
+  if Res = APromise then
+  begin
+    RejectPromise(APromise, FVM.MakeErrorValue(
+      'TypeError: chaining cycle detected for promise'));
+    Exit;
+  end;
+  if not Res.IsObject then
+  begin
+    FulfillPromise(APromise, Res);
+    Exit;
+  end;
+  try
+    ThenFn := TJSObject(Res).Get('then');
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        RejectPromise(APromise, E.Value)
+      else
+        RejectPromise(APromise, FVM.MakeErrorValue(E.Message));
+      Exit;
+    end;
+  end;
+  if ThenFn is TJSFunction then
+    EnqueueThenableJob(APromise, Res, ThenFn)
+  else
+    FulfillPromise(APromise, Res);
+end;
+
+// CreateResolvingFunctions: resolve/reject с общим [[AlreadyResolved]].
+// EN: CreateResolvingFunctions: resolve/reject sharing [[AlreadyResolved]].
+procedure TJSPromiseSupport.CreateResolvingFunctions(
+  APromise: TJSPromiseObject; out AResolve, AReject: TJSValue);
+var
+  S: TJSPromiseResolvingState;
+begin
+  S := TJSPromiseResolvingState.Create(FHeap, FHeap.ObjectPrototype);
+  S.Promise := APromise;
+  FHeap.Register(S);
+  AResolve := MakeClosure(0, 0, S, @ExecutorResolve, 1);
+  AReject := MakeClosure(1, 0, S, @ExecutorReject, 1);
+end;
+
+// Ставит NewPromiseResolveThenableJob в FIFO-очередь микрозадач.
+// EN: Enqueues NewPromiseResolveThenableJob on the FIFO microtask queue.
+procedure TJSPromiseSupport.EnqueueThenableJob(APromise: TJSPromiseObject;
+  const AThenable, AThenFn: TJSValue);
+var
+  S: TJSPromiseThenableState;
+  Fn: TJSFunction;
+begin
+  S := TJSPromiseThenableState.Create(FHeap, FHeap.ObjectPrototype);
+  S.Promise := APromise;
+  S.Thenable := AThenable;
+  S.ThenFn := AThenFn;
+  FHeap.Register(S);
+  Fn := MakeClosure(3, 0, S, @ThenableJobTask, 0);
+  FHeap.EnqueueMicrotask(Fn, FHeap.Undefined, nil);
+end;
+
+// SpeciesConstructor(O, %Promise%) (7.3.20): Get(constructor) -> Get(@@species);
+// отсутствующий/равный null species даёт %Promise%, не-object constructor
+// или не-конструктор species — TypeError.
+// EN: SpeciesConstructor(O, %Promise%) (7.3.20): Get(constructor) ->
+// Get(@@species); a missing/null species falls back to %Promise%, a
+// non-object constructor or non-constructor species throws TypeError.
+function TJSPromiseSupport.SpeciesConstructor(AObject: TJSObject): TJSValue;
+var
+  Ctor, Species: TJSValue;
+begin
+  Ctor := AObject.Get('constructor');
+  if Ctor.IsUndefined then
+    Exit(FCtor);
+  if (not Ctor.IsObject) or Ctor.IsNull then
+    raise EJSThrow.Create('TypeError: promise constructor is not an object',
+      nil, 0, 0);
+  Species := TJSObject(Ctor).Get(FHeap.SymbolSpecies.StringValue);
+  if Species.IsUndefined or Species.IsNull then
+    Result := FCtor
+  else
+    Result := Species;
+  if not (Result is TJSFunction) then
+    raise EJSThrow.Create('TypeError: promise constructor is not a constructor',
+      nil, 0, 0);
+  if not TJSFunction(Result).IsConstructor then
+    raise EJSThrow.Create('TypeError: promise constructor is not a constructor',
+      nil, 0, 0);
+end;
+
 function TJSPromiseSupport.ThenInternal(APromise: TJSPromiseObject;
   const AOnFulfilled, AOnRejected: TJSValue): TJSValue;
 var
-  Ctor, Species, ResultPromise: TJSValue;
+  Ctor, ResultPromise: TJSValue;
   R: TJSPromiseReaction;
   Cap: TJSPromiseCapability;
 begin
@@ -659,21 +808,7 @@ begin
   // capability результата then().
   // EN: SpeciesConstructor(promise, %Promise%): constructor/species select the
   // EN: capability of the then() result.
-  Ctor := TJSObject(APromise).Get('constructor');
-  if Ctor.IsUndefined then
-    Ctor := FCtor
-  else if (not Ctor.IsObject) or Ctor.IsNull then
-    raise EJSThrow.Create('TypeError: promise constructor is not an object',
-      nil, 0, 0);
-  if Ctor.IsObject then
-  begin
-    Species := TJSObject(Ctor).Get(FHeap.SymbolSpecies.StringValue);
-    if (not Species.IsUndefined) and (not Species.IsNull) then
-      Ctor := Species;
-  end;
-  if not (Ctor is TJSFunction) then
-    raise EJSThrow.Create('TypeError: promise constructor is not a function',
-      nil, 0, 0);
+  Ctor := SpeciesConstructor(TJSObject(APromise));
   ResultPromise := NewCapability(Ctor, Cap);
   MarkHandled(APromise);
   R := NewReaction(APromise, AOnFulfilled, AOnRejected, ResultPromise);
@@ -686,13 +821,22 @@ begin
   Result := ResultPromise;
 end;
 
-function TJSPromiseSupport.ResolveValue(const AValue: TJSValue):
-  TJSPromiseObject;
+// PromiseResolve(C, x) (27.2.4.7.1): если x — Promise с конструктором C,
+// возвращает x как есть; иначе создаёт capability(C) и вызывает resolve(x).
+// Get(x, "constructor") выполняется только для Promise и может бросить.
+// EN: PromiseResolve(C, x) (27.2.4.7.1): if x is a Promise whose constructor
+// EN: is C, returns x; otherwise creates capability(C) and calls resolve(x).
+// EN: Get(x, "constructor") runs only for a Promise and may throw.
+function TJSPromiseSupport.PromiseResolveValue(const ACtor,
+  AValue: TJSValue): TJSValue;
+var
+  Cap: TJSPromiseCapability;
 begin
   if AValue is TJSPromiseObject then
-    Exit(TJSPromiseObject(AValue));
-  Result := NewPromise;
-  Settle(Result, jpsFulfilled, AValue);
+    if TJSObject(AValue).Get('constructor') = ACtor then
+      Exit(AValue);
+  Result := NewCapability(ACtor, Cap);
+  CallCapability(Cap.Resolve, AValue);
 end;
 
 function TJSPromiseSupport.NewCapability(const ACtor: TJSValue;
@@ -776,6 +920,22 @@ begin
   end;
 end;
 
+// CreateDataProperty для индексного элемента результата агрегатора: не
+// вызывает inherited setter-ы Array.prototype (TJSArray.DefineDataProperty
+// materialize-ит dense-массив и пишет own data-property) и обновляет length.
+// EN: CreateDataProperty for an aggregator result element: bypasses inherited
+// Array.prototype setters (TJSArray.DefineDataProperty materializes dense
+// storage and writes an own data property) and grows the array length.
+procedure TJSPromiseSupport.SetResultElement(AArray: TJSArray;
+  AIndex: Integer; const AValue: TJSValue);
+begin
+  if not AArray.DefineDataProperty(UnicodeString(IntToStr(AIndex)), AValue,
+    True, True, True) then
+    raise EJSThrow.Create('TypeError: cannot create array element', nil, 0, 0);
+  if AIndex >= AArray.LengthValue then
+    AArray.SetLengthValue(FHeap.NewNumber(AIndex + 1));
+end;
+
 function TJSPromiseSupport.PromiseConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -802,8 +962,7 @@ begin
   P := TJSPromiseObject.Create(FHeap, Proto);
   P.Owner := Self;
   FHeap.Register(P);
-  ResolveFn := MakeClosure(0, 0, P, @ExecutorResolve);
-  RejectFn := MakeClosure(1, 0, P, @ExecutorReject);
+  CreateResolvingFunctions(P, ResolveFn, RejectFn);
   Args := TJSValueList.Create;
   try
     Args.AddValue(ResolveFn);
@@ -814,9 +973,9 @@ begin
       on E: EJSThrow do
       begin
         if E.Value <> nil then
-          Settle(P, jpsRejected, E.Value)
+          CallCapability(RejectFn, E.Value)
         else
-          Settle(P, jpsRejected, FVM.MakeErrorValue(E.Message));
+          CallCapability(RejectFn, FVM.MakeErrorValue(E.Message));
       end;
     end;
   finally
@@ -878,14 +1037,16 @@ begin
   end;
 end;
 
-// ES2018 Promise.prototype.finally: вызывает onFinally и сохраняет исходный
-// value/reason (для callable-handler через промежуточный promise).
-// EN: ES2018 Promise.prototype.finally: calls onFinally and preserves the
-// original value/reason (for a callable handler via an intermediate promise).
+// ES2018 Promise.prototype.finally: SpeciesConstructor(C) и Invoke(promise,
+// "then", «thenFinally, catchFinally»); для не-callable onFinally оба
+// аргумента равны onFinally.
+// EN: ES2018 Promise.prototype.finally: SpeciesConstructor(C) and
+// Invoke(promise, "then", «thenFinally, catchFinally»); for a non-callable
+// onFinally both arguments are onFinally.
 function TJSPromiseSupport.FinallyCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  OnFinally, ThenFn: TJSValue;
+  OnFinally, ThenFn, Ctor: TJSValue;
   Recv: TJSObject;
   Args: TJSValueList;
   SF, SR: TJSPromiseFinallyState;
@@ -895,7 +1056,25 @@ begin
     raise EJSThrow.Create('TypeError: Promise.prototype.finally on non-object',
       nil, 0, 0);
   Recv := TJSObject(AThis);
+  // SpeciesConstructor выполняется до Get("then") и создания обработчиков.
+  // EN: SpeciesConstructor runs before Get("then") and handler creation.
+  Ctor := SpeciesConstructor(Recv);
   OnFinally := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  if OnFinally is TJSFunction then
+  begin
+    SF := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
+    SF.OnFinally := OnFinally;
+    SF.Ctor := Ctor;
+    SF.Rejected := False;
+    FHeap.Register(SF);
+    SR := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
+    SR.OnFinally := OnFinally;
+    SR.Ctor := Ctor;
+    SR.Rejected := True;
+    FHeap.Register(SR);
+    FnF := MakeClosure(8, 0, SF, @FinallyHandler, 1);
+    FnR := MakeClosure(9, 1, SR, @FinallyHandler, 1);
+  end;
   ThenFn := Recv.Get('then');
   if not (ThenFn is TJSFunction) then
     raise EJSThrow.Create('TypeError: then is not a function', nil, 0, 0);
@@ -908,14 +1087,6 @@ begin
     end
     else
     begin
-      SF := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
-      SF.OnFinally := OnFinally;
-      FHeap.Register(SF);
-      SR := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
-      SR.OnFinally := OnFinally;
-      FHeap.Register(SR);
-      FnF := MakeClosure(8, 0, SF, @FinallyHandler, 1);
-      FnR := MakeClosure(9, 1, SR, @FinallyHandler, 1);
       Args.AddValue(FnF);
       Args.AddValue(FnR);
     end;
@@ -925,35 +1096,48 @@ begin
   end;
 end;
 
+// Then/Catch Finally Function: вызывает onFinally, получает
+// PromiseResolve(C, result) и наблюдаемо вызывает promise.then(thunk) с
+// valueThunk (length 0) или thrower (length 0).
+// EN: Then/Catch Finally Function: calls onFinally, computes
+// PromiseResolve(C, result) and observably invokes promise.then(thunk) with a
+// valueThunk (length 0) or thrower (length 0).
 function TJSPromiseSupport.FinallyHandler(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   C: TJSPromiseClosure;
   S, ReturnState: TJSPromiseFinallyState;
-  V, R, ReturnFn: TJSValue;
-  Temp: TJSPromiseObject;
-  EmptyArgs: TJSValueList;
+  R, PromiseVal, ThenFn, ThunkFn: TJSValue;
+  EmptyArgs, ThenArgs: TJSValueList;
 begin
   C := TJSPromiseClosure(AUserData);
   S := TJSPromiseFinallyState(C.StateObj);
-  V := PromiseArgAt(AArgs, 0, FHeap.Undefined);
   EmptyArgs := TJSValueList.Create;
   try
     R := FVM.CallScript(TJSFunction(S.OnFinally), FHeap.Undefined, EmptyArgs);
   finally
     EmptyArgs.Free;
   end;
-  Temp := ResolveValue(R);
+  PromiseVal := PromiseResolveValue(S.Ctor, R);
   ReturnState := TJSPromiseFinallyState.Create(FHeap, FHeap.ObjectPrototype);
-  ReturnState.Value := V;
-  ReturnState.Rejected := C.Index = 1;
+  ReturnState.Value := PromiseArgAt(AArgs, 0, FHeap.Undefined);
+  ReturnState.Rejected := S.Rejected;
   FHeap.Register(ReturnState);
-  ReturnFn := MakeClosure(10, 0, ReturnState, @FinallyReturn, 1);
-  // Если onFinally вернул rejected promise, ошибка должна пройти наружу;
-  // ReturnFn применяется только к fulfilled-результату Temp.
-  // EN: If onFinally returned a rejected promise, the error must propagate;
-  // ReturnFn applies only to Temp's fulfilled result.
-  Result := ThenInternal(Temp, ReturnFn, FHeap.Undefined);
+  ThunkFn := MakeClosure(10, 0, ReturnState, @FinallyReturn, 0);
+  // Invoke(promise, "then", « thunk ») должен наблюдаемо вызвать
+  // переопределённый then, а не внутренний ThenInternal.
+  // EN: Invoke(promise, "then", « thunk ») must observably call an overridden
+  // then instead of internal ThenInternal.
+  ThenFn := TJSObject(PromiseVal).Get('then');
+  if not (ThenFn is TJSFunction) then
+    raise EJSThrow.Create('TypeError: then is not a function', nil, 0, 0);
+  ThenArgs := TJSValueList.Create;
+  try
+    ThenArgs.AddValue(ThunkFn);
+    Result := FVM.CallScript(TJSFunction(ThenFn), PromiseVal, ThenArgs);
+  finally
+    ThenArgs.Free;
+  end;
 end;
 
 function TJSPromiseSupport.FinallyReturn(const AThis: TJSValue;
@@ -971,23 +1155,12 @@ end;
 
 function TJSPromiseSupport.ResolveCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
-var
-  V, P: TJSValue;
-  Cap: TJSPromiseCapability;
 begin
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: Promise.resolve receiver is not an object',
       nil, 0, 0);
-  V := PromiseArgAt(AArgs, 0, FHeap.Undefined);
-  // Promise.resolve(p) возвращает p, если p.constructor === C.
-  if (V is TJSPromiseObject) and
-    (TJSObject(V).Get('constructor') = AThis) then
-    Exit(V);
-  P := NewCapability(AThis, Cap);
-  // Promise.resolve не перехватывает abrupt completion от Call(resolve, ...).
-  // EN: Promise.resolve does not catch an abrupt completion from Call(resolve, ...).
-  CallCapability(Cap.Resolve, V);
-  Result := P;
+  Result := PromiseResolveValue(AThis,
+    PromiseArgAt(AArgs, 0, FHeap.Undefined));
 end;
 
 function TJSPromiseSupport.RejectCallback(const AThis: TJSValue;
@@ -1075,9 +1248,17 @@ function TJSPromiseSupport.ExecutorResolve(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   C: TJSPromiseClosure;
+  S: TJSPromiseResolvingState;
 begin
   C := TJSPromiseClosure(AUserData);
-  Settle(TJSPromiseObject(C.StateObj), jpsFulfilled,
+  S := TJSPromiseResolvingState(C.StateObj);
+  if S.AlreadyResolved then
+  begin
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  S.AlreadyResolved := True;
+  ResolvePromise(TJSPromiseObject(S.Promise),
     PromiseArgAt(AArgs, 0, FHeap.Undefined));
   Result := FHeap.Undefined;
 end;
@@ -1086,9 +1267,17 @@ function TJSPromiseSupport.ExecutorReject(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   C: TJSPromiseClosure;
+  S: TJSPromiseResolvingState;
 begin
   C := TJSPromiseClosure(AUserData);
-  Settle(TJSPromiseObject(C.StateObj), jpsRejected,
+  S := TJSPromiseResolvingState(C.StateObj);
+  if S.AlreadyResolved then
+  begin
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  S.AlreadyResolved := True;
+  RejectPromise(TJSPromiseObject(S.Promise),
     PromiseArgAt(AArgs, 0, FHeap.Undefined));
   Result := FHeap.Undefined;
 end;
@@ -1123,6 +1312,45 @@ begin
   Result := FHeap.Undefined;
 end;
 
+// NewPromiseResolveThenableJob: один раз вызывает thenable.then с новыми
+// resolving functions promise; ошибка вызова отклоняет promise через
+// reject-функцию (с учётом AlreadyResolved).
+// EN: NewPromiseResolveThenableJob: calls thenable.then once with fresh
+// resolving functions for the promise; a thrown call rejects the promise via
+// the reject function (respecting AlreadyResolved).
+function TJSPromiseSupport.ThenableJobTask(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  C: TJSPromiseClosure;
+  S: TJSPromiseThenableState;
+  ResolveFn, RejectFn, V: TJSValue;
+  Args: TJSValueList;
+begin
+  C := TJSPromiseClosure(AUserData);
+  S := TJSPromiseThenableState(C.StateObj);
+  CreateResolvingFunctions(TJSPromiseObject(S.Promise), ResolveFn, RejectFn);
+  Args := TJSValueList.Create;
+  try
+    Args.AddValue(ResolveFn);
+    Args.AddValue(RejectFn);
+    try
+      FVM.CallScript(TJSFunction(S.ThenFn), S.Thenable, Args);
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          V := E.Value
+        else
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(RejectFn, V);
+      end;
+    end;
+  finally
+    Args.Free;
+  end;
+  Result := FHeap.Undefined;
+end;
+
 function TJSPromiseSupport.QueueMicrotaskCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -1152,7 +1380,7 @@ begin
   C.AlreadyCalled := True;
   S := TJSPromiseAllState(C.StateObj);
   Arr := TJSArray(S.Values);
-  Arr.Put(IntToStr(C.Index), PromiseArgAt(AArgs, 0, FHeap.Undefined), False);
+  SetResultElement(Arr, C.Index, PromiseArgAt(AArgs, 0, FHeap.Undefined));
   Dec(S.Remaining);
   if S.Remaining = 0 then
     CallCapability(S.ResolveFn, S.Values);
@@ -1180,6 +1408,12 @@ var
   Obj: TJSObject;
 begin
   C := TJSPromiseClosure(AUserData);
+  if C.AlreadyCalled then
+  begin
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  C.AlreadyCalled := True;
   S := TJSPromiseAllState(C.StateObj);
   Arr := TJSArray(S.Values);
   Obj := FHeap.NewObject(FHeap.ObjectPrototype);
@@ -1187,7 +1421,7 @@ begin
     True, True, True);
   Obj.DefineDataProperty('value', PromiseArgAt(AArgs, 0, FHeap.Undefined),
     True, True, True);
-  Arr.Put(IntToStr(C.Index), Obj, False);
+  SetResultElement(Arr, C.Index, Obj);
   Dec(S.Remaining);
   if S.Remaining = 0 then
     CallCapability(S.ResolveFn, S.Values);
@@ -1203,6 +1437,12 @@ var
   Obj: TJSObject;
 begin
   C := TJSPromiseClosure(AUserData);
+  if C.AlreadyCalled then
+  begin
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  C.AlreadyCalled := True;
   S := TJSPromiseAllState(C.StateObj);
   Arr := TJSArray(S.Values);
   Obj := FHeap.NewObject(FHeap.ObjectPrototype);
@@ -1210,7 +1450,7 @@ begin
     True, True, True);
   Obj.DefineDataProperty('reason', PromiseArgAt(AArgs, 0, FHeap.Undefined),
     True, True, True);
-  Arr.Put(IntToStr(C.Index), Obj, False);
+  SetResultElement(Arr, C.Index, Obj);
   Dec(S.Remaining);
   if S.Remaining = 0 then
     CallCapability(S.ResolveFn, S.Values);
@@ -1237,9 +1477,15 @@ var
   Arr: TJSArray;
 begin
   C := TJSPromiseClosure(AUserData);
+  if C.AlreadyCalled then
+  begin
+    Result := FHeap.Undefined;
+    Exit;
+  end;
+  C.AlreadyCalled := True;
   S := TJSPromiseAllState(C.StateObj);
   Arr := TJSArray(S.Values);
-  Arr.Put(IntToStr(C.Index), PromiseArgAt(AArgs, 0, FHeap.Undefined), False);
+  SetResultElement(Arr, C.Index, PromiseArgAt(AArgs, 0, FHeap.Undefined));
   Dec(S.Remaining);
   if S.Remaining = 0 then
     CallCapability(S.RejectFn, MakeAggregateError(S.Values));
@@ -1841,7 +2087,7 @@ end;
 function TJSPromiseSupport.AsyncResolveValue(
   const AValue: TJSValue): TJSValue;
 begin
-  Result := ResolveValue(AValue);
+  Result := PromiseResolveValue(FCtor, AValue);
 end;
 
 // Await-реакция не должна зависеть от пользовательского species: создаём
@@ -1868,9 +2114,9 @@ procedure TJSPromiseSupport.AsyncSettle(const APromise, AValue: TJSValue;
   ARejected: Boolean);
 begin
   if ARejected then
-    Settle(TJSPromiseObject(APromise), jpsRejected, AValue)
+    RejectPromise(TJSPromiseObject(APromise), AValue)
   else
-    Settle(TJSPromiseObject(APromise), jpsFulfilled, AValue);
+    ResolvePromise(TJSPromiseObject(APromise), AValue);
 end;
 
 end.

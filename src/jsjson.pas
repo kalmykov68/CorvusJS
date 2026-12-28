@@ -6,12 +6,23 @@ unit jsjson;
   replacer (функция или массив), отступами и toJSON.
   Устройство: Parse использует собственный рекурсивный разборщик строки с
   проверкой JSON-грамматики; Stringify рекурсивно сериализует значения, следит
-  за циклами через стек объектов, экранирует строки и форматирует отступы.
+  за циклами через стек объектов, разворачивает wrapper-объекты
+  Boolean/Number/String/BigInt, зовёт toJSON (включая BigInt-примитив),
+  экранирует строки с lowercase \uXXXX и форматирует отступы. Replacer-массив
+  задаёт PropertyList с точным порядком ключей и Get (включая унаследованные);
+  reviver обходит объект в прямом порядке EnumerableOwnPropertyNames.
   Публичные helper-методы ParseJSON/StringifyJSON/StringifyJSONValue
   используются TJSEngine; reviver/replacer не поддерживаются в host-API.
+  Root/wrapper holder создаётся через CreateDataProperty. Обход
+  массивов/объектов идёт через наблюдаемые MOP-операции
+  (IsArrayObject/CollectOwnKeys/GetOwnProperty/Get/DefineDataProperty),
+  поэтому Proxy и revoked proxy обрабатываются по спеке.
   Связи: регистрируется в jsengine через TJSJson.Setup; использует jscore/jsvm.
   EN: Purpose: JSON.parse (optional reviver) and JSON.stringify (replacer/spacing/toJSON).
   EN: Design: custom recursive JSON parser with grammar checks; stringify tracks cycles and escapes/formats.
+  EN: Array/object walks use observable MOP operations (IsArrayObject/
+  EN: CollectOwnKeys/GetOwnProperty/Get/DefineDataProperty), so Proxy and
+  EN: revoked proxies follow the spec.
   EN: Links: registered via TJSJson.Setup; uses jscore/jsvm.
 
   EN: jsjson — JSON implementation for ES5.
@@ -82,6 +93,49 @@ type
     function Parse: TJSValue;
   end;
 
+// True, если значение — массив по виртуальному IsArrayObject (включая Proxy
+// над массивом); для revoked proxy вызов IsArrayObject бросает TypeError.
+// EN: True when the value is an array per virtual IsArrayObject (including a
+// EN: Proxy over an array); for a revoked proxy IsArrayObject throws TypeError.
+function JsonIsArrayValue(const AValue: TJSValue): Boolean;
+begin
+  Result := (AValue <> nil) and AValue.IsObject and
+    TJSObject(AValue).IsArrayObject;
+end;
+
+// ToLength для LengthOfArrayLike: NaN/<=0 -> 0, Infinity и значения больше
+// 2^53-1 ограничиваются максимумом безопасного целого, иначе floor.
+// EN: ToLength for LengthOfArrayLike: NaN/<=0 -> 0, Infinity and values above
+// EN: 2^53-1 are clamped to the max safe integer, otherwise floor.
+function JsonToLength(ANumber: Double): Int64;
+begin
+  if IsNaN(ANumber) or (ANumber <= 0) then
+    Exit(0);
+  if IsInfinite(ANumber) or (ANumber >= 9007199254740991.0) then
+    Exit(Int64(9007199254740991));
+  Result := Trunc(ANumber);
+end;
+
+// LengthOfArrayLike(obj): наблюдаемые Get('length') + ToNumber + ToLength;
+// используется вместо прямого чтения TJSArray.LengthValue, чтобы Proxy и
+// getter length соблюдали MOP.
+// EN: LengthOfArrayLike(obj): observable Get('length') + ToNumber + ToLength;
+// EN: used instead of reading TJSArray.LengthValue directly so Proxy and
+// EN: length getters follow the MOP.
+function LengthOfArrayLike(AObj: TJSObject): Int64;
+begin
+  Result := JsonToLength(AObj.Get('length').ToNumber);
+end;
+
+// Четырёхзначный hex в нижнем регистре для \uXXXX: JSON (и well-formed
+// JSON.stringify) требует lowercase hex.
+// EN: Four-digit lowercase hex for \uXXXX: JSON (and well-formed
+// EN: JSON.stringify) requires lowercase hex.
+function JsonHex4(ACode: Integer): UnicodeString;
+begin
+  Result := UnicodeString(LowerCase(IntToHex(ACode, 4)));
+end;
+
 constructor TJSJson.Create(AHeap: TJSHeap; AVM: TJSVM; AGlobal: TJSObject);
 begin
   inherited Create;
@@ -95,6 +149,8 @@ var
   JsonObj: TJSObject;
 begin
   JsonObj := FHeap.NewObjectWithClass(FHeap.ObjectPrototype, 'JSON');
+  JsonObj.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('JSON'), False, False, True);
   JsonObj.DefineDataProperty('parse', FHeap.NewNativeFunction('parse', 2,
     @ParseCallback, nil), True, False, True);
   JsonObj.DefineDataProperty('stringify', FHeap.NewNativeFunction('stringify', 3,
@@ -126,8 +182,10 @@ begin
   end;
 end;
 
-// JSON-строка в кавычках: обязательные escapes и \uXXXX для control-символов.
-// EN: Quoted JSON string: required escapes and \uXXXX for control characters.
+// JSON-строка в кавычках: обязательные escapes и \uXXXX (lowercase hex) для
+// control-символов и одиночных суррогатов.
+// EN: Quoted JSON string: required escapes and \uXXXX (lowercase hex) for
+// control characters and lone surrogates.
 function TJSJson.QuoteString(const S: UnicodeString): UnicodeString;
 var
   I: Integer;
@@ -152,13 +210,13 @@ begin
         Inc(I, 2);
         Continue;
       end;
-      Result := Result + '\u' + UnicodeString(IntToHex(Ord(C), 4));
+      Result := Result + '\u' + JsonHex4(Ord(C));
       Inc(I);
       Continue;
     end;
     if (Ord(C) >= $DC00) and (Ord(C) <= $DFFF) then
     begin
-      Result := Result + '\u' + UnicodeString(IntToHex(Ord(C), 4));
+      Result := Result + '\u' + JsonHex4(Ord(C));
       Inc(I);
       Continue;
     end;
@@ -174,7 +232,7 @@ begin
       if Ord(C) < $20 then
       begin
         Code := Ord(C);
-        Result := Result + '\u' + UnicodeString(IntToHex(Code, 4));
+        Result := Result + '\u' + JsonHex4(Code);
       end
       else
         Result := Result + C;
@@ -211,30 +269,59 @@ function TJSJson.Serialize(const AValue: TJSValue; const AKey: UnicodeString;
 var
   V, TV: TJSValue;
   Obj: TJSObject;
-  Arr: TJSArray;
-  I, Count: Integer;
+  I: Integer;
+  II, Count: Int64;
   P: TJSProperty;
+  Keys, FilteredKeys: TJSStringList;
   S, ChildIndent, Sep: UnicodeString;
   KeyName: UnicodeString;
   ToJsonArgs: TJSValueList;
 begin
   V := AValue;
+  // Шаг 2 SerializeJSONProperty: GetV(value, 'toJSON') для Object или BigInt;
+  // для примитивного BigInt свойство ищется в BigInt.prototype с receiver=value.
+  // EN: SerializeJSONProperty step 2: GetV(value, 'toJSON') for Object or
+  // BigInt; for primitive BigInt the property is looked up on BigInt.prototype
+  // with receiver=value.
+  TV := FHeap.Undefined;
   if V.IsObject then
+    TV := TJSObject(V).GetWithReceiver('toJSON', V)
+  else if V.IsBigInt and (FHeap.BigIntPrototype <> nil) then
+    TV := FHeap.BigIntPrototype.GetWithReceiver('toJSON', V);
+  if TV is TJSFunction then
   begin
-    TV := TJSObject(V).Get('toJSON');
-    if TV is TJSFunction then
-    begin
-      ToJsonArgs := TJSValueList.Create;
-      try
-        ToJsonArgs.AddValue(FHeap.NewString(AKey));
-        V := FVM.CallScript(TJSFunction(TV), V, ToJsonArgs);
-      finally
-        ToJsonArgs.Free;
-      end;
+    ToJsonArgs := TJSValueList.Create;
+    try
+      ToJsonArgs.AddValue(FHeap.NewString(AKey));
+      V := FVM.CallScript(TJSFunction(TV), V, ToJsonArgs);
+    finally
+      ToJsonArgs.Free;
     end;
   end;
   if AReplacer is TJSFunction then
     V := ApplyReplacer(AKey, V, AReplacer, AHolder);
+  // Шаг 4: разворачивание wrapper-объектов Boolean/Number/String/BigInt.
+  // Number/String конвертируются наблюдаемо через ToNumber/ToString, Boolean
+  // и BigInt берутся из внутреннего слота.
+  // EN: Step 4: unwrap Boolean/Number/String/BigInt wrapper objects.
+  // EN: Number/String convert observably via ToNumber/ToString, Boolean/BigInt
+  // EN: come from the internal slot.
+  if V.IsObject then
+  begin
+    if V is TJSNumberObject then
+      V := FHeap.NewNumber(V.ToNumber)
+    else if V is TJSStringObject then
+      V := FHeap.NewString(V.ToString)
+    else if V is TJSBigIntObject then
+      V := FHeap.NewBigInt(TJSBigIntObject(V).Value)
+    else if V is TJSBooleanObject then
+    begin
+      if TJSBooleanObject(V).Value then
+        V := FHeap.TrueValue
+      else
+        V := FHeap.FalseValue;
+    end;
+  end;
   if V.IsUndefined or (V is TJSFunction) then
     Exit('');
   if V.IsNull then
@@ -251,7 +338,7 @@ begin
   end;
   if V.IsString then
     Exit(QuoteString(V.StringValue));
-  if V.IsBigInt or (V is TJSBigIntObject) then
+  if V.IsBigInt then
     raise EJSThrow.Create('TypeError: Do not know how to serialize a BigInt',
       nil, 0, 0);
   if V.IsObject then
@@ -261,16 +348,16 @@ begin
     AStack.Add(Pointer(V));
     try
       ChildIndent := AIndent + AGap;
-      if V is TJSArray then
+      if JsonIsArrayValue(V) then
       begin
-        Arr := TJSArray(V);
-        Count := Integer(Arr.LengthValue);
+        Obj := TJSObject(V);
+        Count := LengthOfArrayLike(Obj);
         Result := '[';
-        for I := 0 to Count - 1 do
+        for II := 0 to Count - 1 do
         begin
-          if I > 0 then Result := Result + ',';
+          if II > 0 then Result := Result + ',';
           if AGap <> '' then Result := Result + #10 + ChildIndent;
-          S := Serialize(Arr.Get(IntToStr(I)), IntToStr(I), AReplacer, V,
+          S := Serialize(Obj.Get(IntToStr(II)), IntToStr(II), AReplacer, V,
             AStack, AGap, ChildIndent, AAllowed);
           if S = '' then S := 'null';
           Result := Result + S;
@@ -281,23 +368,75 @@ begin
       else
       begin
         Obj := TJSObject(V);
-        Count := 0;
         Result := '{';
-        for I := 0 to Obj.Properties.Count - 1 do
+        Count := 0;
+        if AAllowed <> nil then
         begin
-          P := Obj.Properties.PropAt(I);
-          if (not P.Enumerable) or JSIsSymbolKey(P.Name) then Continue;
-          KeyName := P.Name;
-          if (AAllowed <> nil) and (not AAllowed.HasName(KeyName)) then Continue;
-          S := Serialize(Obj.Get(KeyName), KeyName, AReplacer, V, AStack, AGap,
-            ChildIndent, AAllowed);
-          if S = '' then Continue;
-          if Count > 0 then Result := Result + ',';
-          if AGap <> '' then Result := Result + #10 + ChildIndent;
-          Result := Result + QuoteString(KeyName) + ':' ;
-          if AGap <> '' then Result := Result + ' ';
-          Result := Result + S;
-          Inc(Count);
+          // PropertyList из replacer-массива: ключи в точном порядке списка,
+          // Get по каждому (включая унаследованные свойства и getter'ы).
+          // EN: PropertyList from replacer array: keys in list order, Get for
+          // each (including inherited properties and getters).
+          for I := 0 to AAllowed.Count - 1 do
+          begin
+            KeyName := AAllowed.NameAt(I);
+            S := Serialize(Obj.Get(KeyName), KeyName, AReplacer, V, AStack,
+              AGap, ChildIndent, AAllowed);
+            if S = '' then Continue;
+            if Count > 0 then Result := Result + ',';
+            if AGap <> '' then Result := Result + #10 + ChildIndent;
+            Result := Result + QuoteString(KeyName) + ':';
+            if AGap <> '' then Result := Result + ' ';
+            Result := Result + S;
+            Inc(Count);
+          end;
+        end
+        else
+        begin
+          // ES SerializeJSONObject без PropertyList: снимок
+          // EnumerableOwnPropertyNames через наблюдаемые [[OwnPropertyKeys]]
+          // и [[GetOwnProperty]], чтобы getter/toJSON не менял итерацию
+          // (и не ломал карту свойств Proxy во время обхода).
+          // EN: ES SerializeJSONObject without PropertyList: snapshot
+          // EnumerableOwnPropertyNames via observable [[OwnPropertyKeys]] and
+          // [[GetOwnProperty]], so getters/toJSON cannot mutate iteration.
+          Keys := TJSStringList.Create;
+          try
+            Obj.CollectOwnKeys(Keys);
+            FilteredKeys := TJSStringList.Create;
+            try
+              for I := 0 to Keys.Count - 1 do
+              begin
+                KeyName := Keys.NameAt(I);
+                if JSIsSymbolKey(KeyName) then
+                  Continue;
+                P := Obj.GetOwnProperty(KeyName);
+                if (P = nil) or (not P.Enumerable) then
+                  Continue;
+                FilteredKeys.AddName(KeyName);
+              end;
+              for I := 0 to FilteredKeys.Count - 1 do
+              begin
+                KeyName := FilteredKeys.NameAt(I);
+                S := Serialize(Obj.Get(KeyName), KeyName, AReplacer, V, AStack,
+                  AGap, ChildIndent, AAllowed);
+                if S = '' then Continue;
+                if Count > 0 then Result := Result + ',';
+                if AGap <> '' then Result := Result + #10 + ChildIndent;
+                Result := Result + QuoteString(KeyName) + ':';
+                if AGap <> '' then Result := Result + ' ';
+                Result := Result + S;
+                Inc(Count);
+              end;
+            finally
+              for I := 0 to FilteredKeys.Count - 1 do
+                TJSStringEntry(FilteredKeys[I]).Free;
+              FilteredKeys.Free;
+            end;
+          finally
+            for I := 0 to Keys.Count - 1 do
+              TJSStringEntry(Keys[I]).Free;
+            Keys.Free;
+          end;
         end;
         if (Count > 0) and (AGap <> '') then Result := Result + #10 + AIndent;
         Result := Result + '}';
@@ -314,51 +453,81 @@ function TJSJson.StringifyCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Replacer, Holder, V: TJSValue;
-  Gap, Indent, S: UnicodeString;
+  Gap, Indent, S, Name: UnicodeString;
   Stack: TList;
   Allowed: TJSStringList;
   I: Integer;
+  II, Count: Int64;
   Space: TJSValue;
+  D: Double;
 begin
   if (AArgs.Count = 0) then
     Exit(FHeap.Undefined);
   Holder := FHeap.NewObject(FHeap.ObjectPrototype);
-  TJSObject(Holder).Put('', AArgs.ValueAt(0), False);
+  // CreateDataProperty wrapper[""]: не должен вызывать setter из прототипа.
+  // EN: CreateDataProperty on wrapper[""]: must not invoke a prototype setter.
+  TJSObject(Holder).DefineDataProperty('', AArgs.ValueAt(0), True, True, True);
   if AArgs.Count > 1 then Replacer := AArgs.ValueAt(1) else Replacer := FHeap.Undefined;
-  Allowed := nil;
-  if Replacer is TJSArray then
-  begin
-    Allowed := TJSStringList.Create;
-    for I := 0 to Integer(TJSArray(Replacer).LengthValue) - 1 do
-    begin
-      V := TJSArray(Replacer).Get(IntToStr(I));
-      if V.IsString or V.IsNumber or V.IsBigInt then
-        if not Allowed.HasName(V.ToString) then
-          Allowed.AddName(V.ToString);
-    end;
-    Replacer := FHeap.Undefined;
-  end;
-  Gap := '';
-  if AArgs.Count > 2 then
-  begin
-    Space := AArgs.ValueAt(2);
-    if Space.IsNumber then
-    begin
-      I := Integer(Trunc(Space.NumberValue));
-      if I > 10 then I := 10;
-      while I > 0 do
-      begin
-        Gap := Gap + ' ';
-        Dec(I);
-      end;
-    end
-    else if Space.IsString then
-    begin
-      Gap := Copy(Space.StringValue, 1, 10);
-    end;
-  end;
   Stack := TList.Create;
+  Allowed := nil;
   try
+    if (Replacer <> nil) and Replacer.IsObject and
+      (not (Replacer is TJSFunction)) and JsonIsArrayValue(Replacer) then
+    begin
+      Allowed := TJSStringList.Create;
+      Count := LengthOfArrayLike(TJSObject(Replacer));
+      for II := 0 to Count - 1 do
+      begin
+        V := TJSObject(Replacer).Get(IntToStr(II));
+        if V = nil then
+          Continue;
+        // Примитивы String/Number/BigInt и их wrapper-объекты дают имя через
+        // ToString (для объектов — наблюдаемо, с вызовом toString/valueOf).
+        // EN: String/Number/BigInt primitives and their wrapper objects yield
+        // a name via ToString (observable for objects, calling toString/valueOf).
+        if V.IsString or V.IsNumber or V.IsBigInt then
+          Name := V.ToString
+        else if (V is TJSStringObject) or (V is TJSNumberObject) or
+          (V is TJSBigIntObject) then
+          Name := V.ToString
+        else
+          Continue;
+        if not Allowed.HasName(Name) then
+          Allowed.AddName(Name);
+      end;
+      Replacer := FHeap.Undefined;
+    end;
+    Gap := '';
+    if AArgs.Count > 2 then
+    begin
+      Space := AArgs.ValueAt(2);
+      // Шаг 8: для space-объекта разворачиваются только Number/String wrappers
+      // (наблюдаемо через ToNumber/ToString).
+      // EN: Step 8: for a space object only Number/String wrappers are
+      // unwrapped (observably via ToNumber/ToString).
+      if Space.IsObject then
+      begin
+        if Space is TJSNumberObject then
+          Space := FHeap.NewNumber(Space.ToNumber)
+        else if Space is TJSStringObject then
+          Space := FHeap.NewString(Space.ToString);
+      end;
+      if Space.IsNumber then
+      begin
+        D := Space.NumberValue;
+        if IsNaN(D) or (D <= 0) then
+          I := 0
+        else if IsInfinite(D) or (D >= 10) then
+          I := 10
+        else
+          I := Trunc(D);
+        Gap := StringOfChar(' ', I);
+      end
+      else if Space.IsString then
+      begin
+        Gap := Copy(Space.StringValue, 1, 10);
+      end;
+    end;
     S := Serialize(AArgs.ValueAt(0), '', Replacer, Holder, Stack, Gap, Indent, Allowed);
   finally
     Stack.Free;
@@ -636,41 +805,83 @@ begin
   end;
 end;
 
-// Reviver обходит массив/объект в обратном порядке и вызывает reviver для
-// каждого ключа; undefined удаляет свойство.
-// EN: Reviver walks array/object in reverse order and calls reviver for
-// EN: each key; undefined deletes the property.
+// Reviver обходит массив (0..len-1) и объект (EnumerableOwnPropertyNames в
+// прямом порядке) и вызывает reviver для каждого ключа; undefined удаляет
+// свойство без исключения при неудаче [[Delete]].
+// EN: Reviver walks an array (0..len-1) and an object
+// (EnumerableOwnPropertyNames in forward order) and calls reviver for each
+// key; undefined deletes the property without throwing when [[Delete]] fails.
 function TJsonParser.ParseRevive(const AKey: UnicodeString;
   const AValue: TJSValue; AHolder: TJSObject): TJSValue;
 var
   Obj: TJSObject;
-  Arr: TJSArray;
-  I: Integer;
+  I, Idx: Integer;
+  II, Len: Int64;
   P: TJSProperty;
+  OwnKeys, Keys: TJSStringList;
   Child: TJSValue;
+  KeyName: UnicodeString;
   Args: TJSValueList;
 begin
-  if AValue is TJSArray then
+  if AValue.IsObject and TJSObject(AValue).IsArrayObject then
   begin
-    Arr := TJSArray(AValue);
-    for I := 0 to Integer(Arr.LengthValue) - 1 do
+    Obj := TJSObject(AValue);
+    Len := LengthOfArrayLike(Obj);
+    for II := 0 to Len - 1 do
     begin
-      Child := ParseRevive(IntToStr(I), Arr.Get(IntToStr(I)), TJSObject(AValue));
-      Arr.Put(IntToStr(I), Child, False);
+      KeyName := IntToStr(II);
+      Child := ParseRevive(KeyName, Obj.Get(KeyName), Obj);
+      if Child.IsUndefined then
+        Obj.DeleteProperty(KeyName, False)
+      else
+        Obj.DefineDataPropertyEx(KeyName, Child, True, True, True, True, True,
+          True, True);
     end;
   end
   else if AValue.IsObject then
   begin
     Obj := TJSObject(AValue);
-    for I := Obj.Properties.Count - 1 downto 0 do
-    begin
-      P := Obj.Properties.PropAt(I);
-      if (not P.Enumerable) or JSIsSymbolKey(P.Name) then Continue;
-      Child := ParseRevive(P.Name, P.Value, Obj);
-      if Child.IsUndefined then
-        Obj.DeleteProperty(P.Name, False)
-      else
-        Obj.Put(P.Name, Child, False);
+    // InternalizeJSONProperty фиксирует EnumerableOwnPropertyNames через
+    // наблюдаемые [[OwnPropertyKeys]] и [[GetOwnProperty]] до обхода:
+    // reviver может удалять/добавлять свойства (в том числе у Proxy), и
+    // повторное обращение к карте свойств во время обхода недопустимо.
+    // EN: InternalizeJSONProperty snapshots EnumerableOwnPropertyNames via
+    // observable [[OwnPropertyKeys]]/[[GetOwnProperty]] before walking;
+    // reviver may mutate properties (including Proxy target maps).
+    OwnKeys := TJSStringList.Create;
+    try
+      Keys := TJSStringList.Create;
+      try
+        Obj.CollectOwnKeys(OwnKeys);
+        for I := 0 to OwnKeys.Count - 1 do
+        begin
+          KeyName := OwnKeys.NameAt(I);
+          if JSIsSymbolKey(KeyName) then
+            Continue;
+          P := Obj.GetOwnProperty(KeyName);
+          if (P = nil) or (not P.Enumerable) then
+            Continue;
+          Keys.AddName(KeyName);
+        end;
+        for Idx := 0 to Keys.Count - 1 do
+        begin
+          KeyName := Keys.NameAt(Idx);
+          Child := ParseRevive(KeyName, Obj.Get(KeyName), Obj);
+          if Child.IsUndefined then
+            Obj.DeleteProperty(KeyName, False)
+          else
+            Obj.DefineDataPropertyEx(KeyName, Child, True, True, True, True,
+              True, True, True);
+        end;
+      finally
+        for I := 0 to Keys.Count - 1 do
+          TJSStringEntry(Keys[I]).Free;
+        Keys.Free;
+      end;
+    finally
+      for I := 0 to OwnKeys.Count - 1 do
+        TJSStringEntry(OwnKeys[I]).Free;
+      OwnKeys.Free;
     end;
   end;
   if FReviver is TJSFunction then
@@ -699,9 +910,9 @@ begin
   if not (FReviver is TJSFunction) then
     Exit;
   Holder := FHeap.NewObject(FHeap.ObjectPrototype);
-  Holder.Put('', AObject, False);
+  Holder.DefineDataProperty('', AObject, True, True, True);
   V := ParseRevive('', AObject, Holder);
-  Holder.Put('', V, False);
+  Holder.DefineDataProperty('', V, True, True, True);
   Args := TJSValueList.Create;
   try
     Args.AddValue(FHeap.NewString(''));
@@ -728,7 +939,9 @@ begin
   if FReviver is TJSFunction then
   begin
     RootObj := FHeap.NewObject(FHeap.ObjectPrototype);
-    RootObj.Put('', Result, False);
+    // CreateDataProperty root[""]: обходит возможный setter прототипа.
+    // EN: CreateDataProperty root[""]: bypasses any prototype setter.
+    RootObj.DefineDataProperty('', Result, True, True, True);
     Result := ParseRevive('', Result, RootObj);
   end;
 end;

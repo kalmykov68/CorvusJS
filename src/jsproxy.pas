@@ -101,6 +101,7 @@ type
     function IsExtensible: Boolean; override;
     function PreventExtensions: Boolean; override;
     function IsArrayObject: Boolean; override;
+    procedure CheckFunctionRealm; override;
     procedure PropertyDefined(const AName: UnicodeString;
       const AValue: TJSValue; AIsAccessor: Boolean); override;
     procedure TraceChildren(AHeap: TJSHeap); override;
@@ -150,6 +151,8 @@ type
     procedure SetPrototype(APrototype: TJSObject); override;
     function IsExtensible: Boolean; override;
     function PreventExtensions: Boolean; override;
+    function IsArrayObject: Boolean; override;
+    procedure CheckFunctionRealm; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
     property State: TJSProxyState read FState;
   end;
@@ -255,7 +258,7 @@ begin
       Args.AddValue(Target);
       Args.AddValue(KeyValueFor(AName));
       Args.AddValue(AReceiver);
-      Result := CallTrap('get', Args);
+      Result := VM.CallScript(TJSFunction(Fn), Handler, Args);
     finally
       Args.Free;
     end;
@@ -293,7 +296,7 @@ begin
       Args.AddValue(KeyValueFor(AName));
       Args.AddValue(AValue);
       Args.AddValue(AReceiver);
-      R := CallTrap('set', Args);
+      R := VM.CallScript(TJSFunction(Fn), Handler, Args);
     finally
       Args.Free;
     end;
@@ -303,7 +306,8 @@ begin
     P := TargetOwnProperty(AName);
     if Result and (P <> nil) and (not P.Configurable) then
     begin
-      if (P.Kind = jpkData) and (not P.Writable) then
+      if (P.Kind = jpkData) and (not P.Writable) and
+        (not SameValueValue(AValue, P.Value)) then
         raise EJSThrow.Create('TypeError: proxy set violates non-writable property',
           nil, 0, 0);
       if (P.Kind = jpkAccessor) and ((P.Setter = nil) or P.Setter.IsUndefined) then
@@ -390,7 +394,7 @@ begin
     try
       Args.AddValue(Target);
       Args.AddValue(KeyValueFor(AName));
-      Result := CallTrap('has', Args).ToBoolean;
+      Result := VM.CallScript(TJSFunction(Fn), Handler, Args).ToBoolean;
     finally
       Args.Free;
     end;
@@ -421,7 +425,7 @@ begin
     try
       Args.AddValue(Target);
       Args.AddValue(KeyValueFor(AName));
-      Result := CallTrap('deleteProperty', Args).ToBoolean;
+      Result := VM.CallScript(TJSFunction(Fn), Handler, Args).ToBoolean;
     finally
       Args.Free;
     end;
@@ -484,38 +488,62 @@ function DescriptorProperty(AHeap: TJSHeap; const AName: UnicodeString;
   ADesc: TJSObject): TJSProperty;
 var
   HasValue, HasWritable, HasGet, HasSet, HasEnumerable, HasConfigurable: Boolean;
+  Enumerable, Configurable, Writable: Boolean;
   V, G, S: TJSValue;
 begin
-  HasValue := ADesc.HasProperty('value');
-  HasWritable := ADesc.HasProperty('writable');
-  HasGet := ADesc.HasProperty('get');
-  HasSet := ADesc.HasProperty('set');
-  HasEnumerable := ADesc.HasProperty('enumerable');
-  HasConfigurable := ADesc.HasProperty('configurable');
+  // ToPropertyDescriptor: поля читаются в спековом порядке enumerable,
+  // configurable, value, writable, get, set; это важно для proxy-наблюдателей.
+  // EN: ToPropertyDescriptor reads fields in spec order enumerable,
+  // configurable, value, writable, get, set; this matters for proxy observers.
+  Enumerable := False;
+  Configurable := False;
+  Writable := False;
   V := AHeap.Undefined;
   G := AHeap.Undefined;
   S := AHeap.Undefined;
+  HasEnumerable := ADesc.HasProperty('enumerable');
+  if HasEnumerable then
+    Enumerable := ADesc.Get('enumerable').ToBoolean;
+  HasConfigurable := ADesc.HasProperty('configurable');
+  if HasConfigurable then
+    Configurable := ADesc.Get('configurable').ToBoolean;
+  HasValue := ADesc.HasProperty('value');
   if HasValue then
     V := ADesc.Get('value');
+  HasWritable := ADesc.HasProperty('writable');
+  if HasWritable then
+    Writable := ADesc.Get('writable').ToBoolean;
+  HasGet := ADesc.HasProperty('get');
   if HasGet then
+  begin
     G := ADesc.Get('get');
+    if (not G.IsUndefined) and (not (G is TJSFunction)) then
+      raise EJSThrow.Create('TypeError: descriptor getter is not callable', nil,
+        0, 0);
+  end;
+  HasSet := ADesc.HasProperty('set');
   if HasSet then
+  begin
     S := ADesc.Get('set');
+    if (not S.IsUndefined) and (not (S is TJSFunction)) then
+      raise EJSThrow.Create('TypeError: descriptor setter is not callable', nil,
+        0, 0);
+  end;
+  if (HasGet or HasSet) and (HasValue or HasWritable) then
+    raise EJSThrow.Create(
+      'TypeError: descriptor cannot be both accessor and data', nil, 0, 0);
   if HasGet or HasSet then
-    Result := TJSProperty.CreateAccessor(AName, G, S,
-      HasEnumerable and ADesc.Get('enumerable').ToBoolean,
-      HasConfigurable and ADesc.Get('configurable').ToBoolean)
+    Result := TJSProperty.CreateAccessor(AName, G, S, HasEnumerable and
+      Enumerable, HasConfigurable and Configurable)
   else
-    Result := TJSProperty.CreateData(AName, V,
-      HasWritable and ADesc.Get('writable').ToBoolean,
-      HasEnumerable and ADesc.Get('enumerable').ToBoolean,
-      HasConfigurable and ADesc.Get('configurable').ToBoolean);
+    Result := TJSProperty.CreateData(AName, V, HasWritable and Writable,
+      HasEnumerable and Enumerable, HasConfigurable and Configurable);
 end;
 
 function TJSProxyState.Descriptor(const AName: UnicodeString): TJSProperty;
 var
   Args: TJSValueList;
-  Fn, R: TJSValue;
+  Fn, R, G, S, RG, RS: TJSValue;
   P: TJSProperty;
 begin
   Check;
@@ -526,7 +554,7 @@ begin
   try
     Args.AddValue(Target);
     Args.AddValue(KeyValueFor(AName));
-    R := CallTrap('getOwnPropertyDescriptor', Args);
+    R := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -562,6 +590,14 @@ begin
     if Result.Configurable then
       raise EJSThrow.Create('TypeError: proxy descriptor made configurable',
         nil, 0, 0);
+    // Non-configurable target property: enumerable, kind and (for data/accessor)
+    // values must match the target descriptor.
+    if Result.Enumerable <> P.Enumerable then
+      raise EJSThrow.Create('TypeError: proxy descriptor changes enumerable',
+        nil, 0, 0);
+    if Result.Kind <> P.Kind then
+      raise EJSThrow.Create('TypeError: proxy descriptor changes property kind',
+        nil, 0, 0);
     if P.Kind = jpkData then
     begin
       if (not P.Writable) and (Result.Writable or
@@ -571,24 +607,58 @@ begin
     end
     else
     begin
-      if Result.Kind <> jpkAccessor then
-        raise EJSThrow.Create('TypeError: proxy descriptor changes accessor to data',
+      if P.Getter <> nil then
+        G := P.Getter
+      else
+        G := Heap.Undefined;
+      if P.Setter <> nil then
+        S := P.Setter
+      else
+        S := Heap.Undefined;
+      if Result.Getter <> nil then
+        RG := Result.Getter
+      else
+        RG := Heap.Undefined;
+      if Result.Setter <> nil then
+        RS := Result.Setter
+      else
+        RS := Heap.Undefined;
+      if (not SameValueValue(RG, G)) or (not SameValueValue(RS, S)) then
+        raise EJSThrow.Create('TypeError: proxy descriptor violates accessor property',
           nil, 0, 0);
     end;
   end;
 end;
 
+// ToLength для результата ownKeys-ловушки: NaN/<=0 -> 0, Infinity и значения
+// больше 2^53-1 -> 9007199254740991, иначе floor.
+// EN: ToLength for the ownKeys trap result.
+function ProxyToLength(const AValue: TJSValue): Int64;
+var
+  N: Double;
+begin
+  N := AValue.ToNumber;
+  if IsNaN(N) or (N <= 0) then
+    Exit(0);
+  if N >= 9007199254740991.0 then
+    Exit(9007199254740991);
+  Result := Trunc(N);
+end;
+
 procedure TJSProxyState.CollectOwnKeys(AList: TJSStringList);
 var
   Args: TJSValueList;
-  Keys, Key: TJSValue;
+  Fn, Keys, Key: TJSValue;
   Arr: TJSObject;
   P: TJSProperty;
-  TrapKeys: TJSStringList;
+  TrapKeys, TargetKeys: TJSStringList;
   I, Len: Int64;
+  TargetExtensible: Boolean;
+  KeyName: UnicodeString;
 begin
   Check;
-  if not (Trap('ownKeys') is TJSFunction) then
+  Fn := Trap('ownKeys');
+  if not (Fn is TJSFunction) then
   begin
     TJSObject(Target).CollectOwnKeys(AList);
     Exit;
@@ -596,7 +666,7 @@ begin
   Args := TJSValueList.Create;
   try
     Args.AddValue(Target);
-    Keys := CallTrap('ownKeys', Args);
+    Keys := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -604,11 +674,9 @@ begin
     raise EJSThrow.Create('TypeError: proxy ownKeys returned non-object', nil, 0,
       0);
   Arr := TJSObject(Keys);
-  Len := 0;
-  Key := Arr.Get('length');
-  if not Key.IsUndefined then
-    Len := Trunc(Key.ToNumber);
+  Len := ProxyToLength(Arr.Get('length'));
   TrapKeys := TJSStringList.Create;
+  TargetKeys := TJSStringList.Create;
   try
     for I := 0 to Len - 1 do
     begin
@@ -622,24 +690,31 @@ begin
       TrapKeys.AddName(Key.PropertyKey);
       AList.AddName(Key.PropertyKey);
     end;
-    if not TJSObject(Target).IsExtensible then
+    // [[OwnPropertyKeys]] цели виртуален: учитывает Array.length, typed arrays
+    // и вложенные proxy.
+    // EN: Target [[OwnPropertyKeys]] is virtual: includes Array.length, typed
+    // arrays and nested proxies.
+    TJSObject(Target).CollectOwnKeys(TargetKeys);
+    TargetExtensible := TJSObject(Target).IsExtensible;
+    if (not TargetExtensible) and (TrapKeys.Count <> TargetKeys.Count) then
+      raise EJSThrow.Create('TypeError: proxy ownKeys violates non-extensible target',
+        nil, 0, 0);
+    for I := 0 to TargetKeys.Count - 1 do
     begin
-      if TrapKeys.Count <> TJSObject(Target).Properties.Count then
-        raise EJSThrow.Create('TypeError: proxy ownKeys violates non-extensible target',
-          nil, 0, 0);
-    end;
-    for I := 0 to TJSObject(Target).Properties.Count - 1 do
-    begin
-      P := TJSObject(Target).Properties.PropAt(I);
-      if (not P.Configurable) and (not TrapKeys.HasName(P.Name)) then
-        raise EJSThrow.Create('TypeError: proxy ownKeys omits non-configurable key',
-          nil, 0, 0);
-      if (not TJSObject(Target).IsExtensible) and
-        (not TrapKeys.HasName(P.Name)) then
-        raise EJSThrow.Create('TypeError: proxy ownKeys omits key of non-extensible target',
-          nil, 0, 0);
+      KeyName := TargetKeys.NameAt(I);
+      if not TrapKeys.HasName(KeyName) then
+      begin
+        if not TargetExtensible then
+          raise EJSThrow.Create('TypeError: proxy ownKeys omits target key',
+            nil, 0, 0);
+        P := TargetOwnProperty(KeyName);
+        if (P <> nil) and (not P.Configurable) then
+          raise EJSThrow.Create('TypeError: proxy ownKeys omits non-configurable key',
+            nil, 0, 0);
+      end;
     end;
   finally
+    TargetKeys.Free;
     TrapKeys.Free;
   end;
 end;
@@ -706,7 +781,7 @@ begin
     Args.AddValue(Target);
     Args.AddValue(KeyValueFor(AName));
     Args.AddValue(D);
-    Desc := CallTrap('defineProperty', Args);
+    Desc := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -794,7 +869,7 @@ begin
     Args.AddValue(Target);
     Args.AddValue(KeyValueFor(AName));
     Args.AddValue(D);
-    Desc := CallTrap('defineProperty', Args);
+    Desc := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -864,7 +939,7 @@ begin
   Args := TJSValueList.Create;
   try
     Args.AddValue(Target);
-    R := CallTrap('getPrototypeOf', Args);
+    R := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -897,7 +972,7 @@ begin
       Args.AddValue(Heap.Null)
     else
       Args.AddValue(APrototype);
-    R := CallTrap('setPrototypeOf', Args);
+    R := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -924,7 +999,7 @@ begin
   Args := TJSValueList.Create;
   try
     Args.AddValue(Target);
-    Result := CallTrap('isExtensible', Args).ToBoolean;
+    Result := VM.CallScript(TJSFunction(Fn), Handler, Args).ToBoolean;
   finally
     Args.Free;
   end;
@@ -945,7 +1020,7 @@ begin
   Args := TJSValueList.Create;
   try
     Args.AddValue(Target);
-    Result := CallTrap('preventExtensions', Args).ToBoolean;
+    Result := VM.CallScript(TJSFunction(Fn), Handler, Args).ToBoolean;
   finally
     Args.Free;
   end;
@@ -989,7 +1064,7 @@ begin
     Args.AddValue(Target);
     Args.AddValue(AThis);
     Args.AddValue(MakeArgsArray(Heap, AArgs));
-    R := CallTrap('apply', Args);
+    R := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
     CallArgs.Free;
@@ -1019,7 +1094,7 @@ begin
     Args.AddValue(Target);
     Args.AddValue(MakeArgsArray(Heap, AArgs));
     Args.AddValue(ANewTarget);
-    R := CallTrap('construct', Args);
+    R := VM.CallScript(TJSFunction(Fn), Handler, Args);
   finally
     Args.Free;
   end;
@@ -1041,7 +1116,10 @@ end;
 constructor TJSProxy.Create(AHeap: TJSHeap; AVM: TJSVM;
   ATarget, AHandler: TJSObject);
 begin
-  inherited Create(AHeap, ATarget.Prototype, ATarget.ClassName);
+  // ClassName не наследуется от target: object.prototype.toString должен
+  // давать [object Object] (Array/Function определяются через IsArrayObject и
+  // проверку TJSFunction).
+  inherited Create(AHeap, ATarget.Prototype, 'Object');
   FObjFlags := FObjFlags or jofIsProxy;
   FState := TJSProxyState.Create(AHeap, AVM, ATarget, AHandler);
 end;
@@ -1138,7 +1216,11 @@ end;
 
 function TJSProxy.DefaultValue(AHint: TJSValueKind): TJSValue;
 begin
-  Result := TJSObject(FState.Target).DefaultValue(AHint);
+  // ToPrimitive должен вызывать @@toPrimitive с this = proxy, а Get получать
+  // свойства через прокси-ловушки; делегирование target теряло receiver.
+  // EN: ToPrimitive must call @@toPrimitive with this = proxy and perform Gets
+  // through proxy traps; delegating to target lost the receiver.
+  Result := inherited DefaultValue(AHint);
 end;
 
 function TJSProxy.VisiblePrototype: TJSObject;
@@ -1179,7 +1261,15 @@ end;
 
 function TJSProxy.IsArrayObject: Boolean;
 begin
+  FState.Check;
   Result := TJSObject(FState.Target).IsArrayObject;
+end;
+
+procedure TJSProxy.CheckFunctionRealm;
+begin
+  FState.Check;
+  if FState.Target is TJSObject then
+    TJSObject(FState.Target).CheckFunctionRealm;
 end;
 
 procedure TJSProxy.PropertyDefined(const AName: UnicodeString;
@@ -1332,7 +1422,7 @@ end;
 
 function TJSProxyFunction.DefaultValue(AHint: TJSValueKind): TJSValue;
 begin
-  Result := TJSObject(FState.Target).DefaultValue(AHint);
+  Result := inherited DefaultValue(AHint);
 end;
 
 function TJSProxyFunction.VisiblePrototype: TJSObject;
@@ -1369,6 +1459,19 @@ end;
 function TJSProxyFunction.PreventExtensions: Boolean;
 begin
   Result := FState.Prevent;
+end;
+
+function TJSProxyFunction.IsArrayObject: Boolean;
+begin
+  FState.Check;
+  Result := TJSObject(FState.Target).IsArrayObject;
+end;
+
+procedure TJSProxyFunction.CheckFunctionRealm;
+begin
+  FState.Check;
+  if FState.Target is TJSObject then
+    TJSObject(FState.Target).CheckFunctionRealm;
 end;
 
 procedure TJSProxyFunction.TraceChildren(AHeap: TJSHeap);

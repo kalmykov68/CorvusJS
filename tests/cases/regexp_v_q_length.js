@@ -1,0 +1,11 @@
+var re1 = /[\q{\u{1F600}|\u{1F600}a|\u{1F600}a\u{1F601}}]/v;
+print('longest-astral', re1.exec('\u{1F600}a\u{1F601}')[0] === '\u{1F600}a\u{1F601}');
+print('longest-prefix', re1.exec('\u{1F600}a')[0] === '\u{1F600}a');
+var re2 = /[\q{a|\u{1F600}|\u{1F600}a}]/v;
+print('mixed-astral', re2.exec('\u{1F600}a')[0] === '\u{1F600}a');
+var re3 = /[\q{ab|abc|\u{1F600}}]/v;
+print('mixed-bmp', re3.exec('abc')[0] === 'abc');
+var re4 = /[\q{|\u{1F600}}]/v;
+print('empty-string', re4.test(''));
+print('single-codepoint', /[\q{\u{1F600}}]/v.test('\u{1F600}'));
+print('fold-astral', /[\q{\u{1F600}a}]/iv.test('\u{1F600}A'));

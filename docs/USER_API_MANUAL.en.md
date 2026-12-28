@@ -815,6 +815,14 @@ string/UnicodeString, enum. Methods are not connected via RTTI: use
 `BindMethod`. Complex types (`TDateTime`, records, collections, `TObject`,
 `var/out`) should be handled with explicit bindings.
 
+### Lazy resolution of unknown identifiers
+
+If JS accesses a name absent from environments and the global object, a host
+can create a Pascal object wrapper on demand through
+`TJSEngine.OnResolveUnknownIdentifier`. The full description of the hook,
+semantics, callback contract, limitations, and commented registry examples are
+in §13.
+
 ## 7. Garbage collection
 
 ```pascal
@@ -4272,3 +4280,292 @@ var NS: TJSValue;                        // Promise<namespace>, see §2
 NS := E.EvaluateModule(JS, 'main.js');
 E.ProcessDeferred;                       // settles TLA and dynamic import()
 ```
+
+## 13. Lazy resolution of unknown identifiers (`OnResolveUnknownIdentifier`)
+
+The hook lets a host create JS wrappers for Pascal objects on demand: when JS
+reads an identifier that is absent from every lexical environment, `with`, and
+the global object (including its prototypes), the engine invokes the callback
+with the name. The host looks up the Pascal object; if found it creates or
+returns a wrapper; if not it returns `False`, and the engine applies ordinary
+missing-identifier semantics.
+
+### 13.1. Public API
+
+```pascal
+type
+  // AEngine — the same TJSEngine instance executing the JS code.
+  // AName   — identifier text (UTF-16, UnicodeString).
+  // AValue  — out value: when the result is True it must belong to this
+  //           engine's heap (nil is treated as undefined).
+  // Result True  — the name was found; the value is returned to JS.
+  // Result False — the name was not found (AValue is ignored).
+  TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine;
+    const AName: UnicodeString; out AValue: TJSValue): Boolean of object;
+
+  TJSEngine = class
+  ...
+    property OnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent
+      read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
+  end;
+```
+
+By default the property is `nil`: the engine behaves as before, and the hook
+is checked only on the unresolved-name branch (the hot path for resolved names
+is unchanged).
+
+### 13.2. Semantics
+
+| JS operation | Behavior |
+|---|---|
+| `Doc` (read of an unknown name) | Hook is invoked. `True` — the value is returned and materialized as a global property; `False` — `ReferenceError: Doc is not defined`. |
+| `typeof Doc` | Hook is invoked. `True` — the type string of the value; `False` — `'undefined'` without an exception. |
+| `Doc()`, `new Doc()`, `Doc instanceof C`, `Doc + 1` | These are identifier reads: the hook is invoked. |
+| `Doc += 1`, `++Doc`, `Doc++` | First read through the hook; after materialization the write goes to the global property. |
+| `Doc` already resolved (local/param/`let`/`var`/global/`with`) | Hook is **not** invoked, even if the value is `undefined`. |
+| TDZ (`let x; ... x` before initialization) | The original `ReferenceError`, no hook. |
+| `Doc = 1` (plain assignment) | Hook is **not** invoked: non-strict creates an ordinary global, strict throws `ReferenceError`. |
+| `delete Doc` | Hook is **not** invoked. If `Doc` was materialized, the property is deleted (`configurable = true`), and the next read invokes the hook again. |
+| `globalThis.Doc`, `this.Doc` | Hook is **not** invoked: this is property access, not identifier resolution. |
+| `for (Doc in obj)` / `for (Doc of it)` | Hook is **not** invoked: the loop target is a write, not a read. |
+| `eval("Doc")`, `Function("return Doc")()`, module code | Hook is invoked when lookup reaches the global environment (including strict/module code). |
+| `DebugGetVariable("Doc")` / `DebugVariableState` | Hook is **not** invoked. `DebugEvaluate` executes JS and may invoke the hook naturally. |
+
+After a successful callback (`True`) the engine:
+
+1. Checks whether the callback itself created a property with this name via
+   `SetGlobal`/define. If the global object already has the property, the
+   existing value is used (`AValue` does not overwrite it).
+2. Otherwise creates an own global property with `writable = true`,
+   `enumerable = true`, `configurable = true`. The value immediately becomes a
+   GC root through the global property — no separate `Protect` is needed.
+3. If the global object is non-extensible and the property could not be
+   created, the value is still returned for the current read but is not cached:
+   the next read invokes the hook again.
+
+Note: a negative result is **not** cached. Repeated reads of an already
+materialized name use the ordinary global object path and no longer invoke the
+hook; `Doc === Doc` and `globalThis.Doc === Doc` preserve identity.
+
+### 13.3. Callback contract
+
+- The callback runs **synchronously on the engine thread** during VM execution.
+- Calling `Evaluate`, `ExecuteFile`, `EvaluateModule`, `ProcessDeferred`, or
+  `CollectGarbage` from the callback is **forbidden** (reentrancy and GC inside
+  a native callback are not allowed).
+- Create values only in **this** engine's heap:
+  `AEngine.NewNumber/NewString/NewBoolean/NewObject/NewArray/WrapObject` etc.
+  Values from another `TJSEngine` are not allowed.
+- The returned `TJSValue` belongs to this engine; `nil` on `True` is treated
+  as `undefined`.
+- `EJSThrow` from the callback propagates as a JS exception; the property is
+  **not** partially materialized. Other Pascal exceptions propagate normally.
+- Recursion guard: re-entering unknown-identifier resolution during the
+  callback immediately returns `False`; the flag is reset in `finally` even on
+  an exception.
+- Manipulate Pascal objects (create/find/free) only on the engine thread.
+  Before freeing a Pascal object, ensure JS no longer references its wrapper or
+  call `DetachObject`.
+- The hook is per-`TJSEngine`: a second instance without the hook gets
+  `ReferenceError` for the same name; worker engines do not inherit the host
+  hook.
+
+### 13.4. Example: a Pascal object registry
+
+Below is a minimal registry created by the host application. It uses a `TList`
+descendant (no generics or dynamic arrays, per project rules).
+
+```pascal
+type
+  // One registered application object.
+  THostEntry = class
+  public
+    Name: UnicodeString;      // name JS uses to access the object
+    Obj: TObject;             // the Pascal object itself (owned by the app)
+    Wrapper: TJSObject;       // its JS wrapper (nil until first access)
+  end;
+
+  // Entry list — a TList descendant, as required by the project architecture.
+  THostEntryList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): THostEntry;
+    function FindByName(const AName: UnicodeString): THostEntry;
+  end;
+
+function THostEntryList.EntryAt(AIndex: Integer): THostEntry;
+begin
+  Result := THostEntry(Items[AIndex]);
+end;
+
+  THostBridge = class
+  public
+    Engine: TJSEngine;        // engine this bridge serves
+    Entries: THostEntryList;  // owned by the bridge, freed in the destructor
+    // Resolve is called by the engine when reading an unknown identifier.
+    // AName  — JS identifier name (e.g. "Document" or "Doc").
+    // AValue — out: put the wrapper value for JS here.
+    // False  — the name is not registered: the engine throws ReferenceError.
+    function Resolve(AEngine: TJSEngine; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+  end;
+
+function THostEntryList.FindByName(const AName: UnicodeString): THostEntry;
+var
+  I: Integer;
+begin
+  Result := nil;
+  // Linear search: the registry is small, O(N) is sufficient.
+  for I := 0 to Count - 1 do
+    if EntryAt(I).Name = AName then
+      Exit(EntryAt(I));
+end;
+```
+
+```pascal
+function THostBridge.Resolve(AEngine: TJSEngine;
+  const AName: UnicodeString; out AValue: TJSValue): Boolean;
+var
+  Entry: THostEntry;
+begin
+  // Default: not found; AValue is not filled.
+  AValue := nil;
+  Result := False;
+
+  // AEngine must match the bridge engine: values from another heap are invalid.
+  if AEngine <> Engine then
+    Exit;
+
+  // Look up the Pascal object by identifier name.
+  Entry := Entries.FindByName(AName);
+  if Entry = nil then
+    Exit; // False: the engine applies ordinary missing-name semantics.
+
+  // Create the wrapper once and register bindings if not created yet.
+  // Repeated reads use the global property and do not reach this callback,
+  // but the cache is also needed for delete + re-read.
+  if Entry.Wrapper = nil then
+  begin
+    Entry.Wrapper := AEngine.WrapObject(Entry.Obj);
+    // BindProperty/BindMethod register properties and methods of the Pascal
+    // object here (application adapters).
+  end;
+
+  // Return the wrapper; True materializes the Document global property
+  // (writable/enumerable/configurable = true).
+  AValue := Entry.Wrapper;
+  Result := True;
+end;
+```
+
+Wiring the hook and running JS:
+
+```pascal
+Bridge := THostBridge.Create;
+Bridge.Engine := E;
+Bridge.Entries := THostEntryList.Create;
+try
+  DocEntry := THostEntry.Create;
+  DocEntry.Name := 'Document';   // JS will read identifier Document
+  DocEntry.Obj := AppDocument;   // owned by the application
+  Bridge.Entries.Add(DocEntry);
+
+  // The hook receives the TJSEngine context and the name; returns Boolean + out TJSValue.
+  E.OnResolveUnknownIdentifier := @Bridge.Resolve;
+
+  E.Evaluate(
+    'let doc = Document;' +          // first access: hook creates the wrapper
+    'doc.title = "hello";' +         // ordinary property access on the wrapper
+    'print(doc.title);' +            // hello
+    'print(Document === doc);' +     // true: the property is materialized
+    'print(typeof MissingName);',    // undefined: hook returned False
+    'lazy.js');
+finally
+  E.OnResolveUnknownIdentifier := nil; // clear the hook before freeing objects
+  Bridge.Entries.Free;                 // free the registry and app entries
+  Bridge.Free;
+end;
+```
+
+### 13.5. Commented JS semantics examples
+
+```js
+// 1) Basic lazy read. The host registered Document -> wrapper.
+let d1 = Document;               // hook invoked once, property created
+let d2 = Document;               // hook NOT invoked: property found
+print(d1 === d2);                // true — stable identity
+print(globalThis.Document === d1); // true — materialized on the global object
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').writable); // true
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').enumerable); // true
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').configurable); // true
+
+// 2) Unknown name: the hook returns False.
+try {
+  let x = MissingName;           // ReferenceError: MissingName is not defined
+} catch (e) {
+  print(e instanceof ReferenceError); // true
+}
+print(typeof MissingName);       // 'undefined'; the hook was still invoked
+print('MissingName' in globalThis); // false — negative results are not cached
+
+// 3) Existing names take priority over the hook.
+var local = 1;
+print(local);                    // hook not invoked — var found
+with ({ local: 42 }) {
+  print(local);                  // 42; hook not invoked — found in with
+}
+{
+  try {
+    print(tdz);                  // ReferenceError before let initialization
+  } catch (e) {}
+  let tdz = 1;                   // TDZ: hook not invoked
+}
+
+// 4) Materialization and writes.
+Document.value = 5;              // writes to the wrapper property, not the hook
+Document;                        // hook not invoked again
+Document += 1;                   // read+write of the materialized property
+++Document.count;                // increment of the wrapper property
+
+// 5) Deleting a materialized property.
+print(delete Document);          // true (configurable = true)
+let again = Document;            // next read invokes the hook again
+
+// 6) Plain assignment and global property access.
+// In non-strict code Unknown = 7 creates an ordinary global WITHOUT the hook.
+// In strict code the same expression throws ReferenceError WITHOUT the hook.
+print(globalThis.Document);      // property access: hook NOT invoked
+```
+
+```js
+// 7) Hook returns True with UndefinedValue: the name exists with undefined.
+// The host registered Lazy as undefined — no ReferenceError.
+print(typeof Lazy);              // 'undefined'
+print('Lazy' in globalThis);     // true — the property was materialized
+
+// 8) Callback itself created the property via SetGlobal:
+// the hook returned True, but the engine uses the existing value.
+print(SelfMade);                 // value set by the callback
+
+// 9) Dynamic scope (eval/with): after resolution the Reference is updated to
+// the global environment, so a strict write does not throw a false ReferenceError.
+eval('"use strict"; Doc.title = "via eval";');
+print(Doc.title);                // via eval
+```
+
+### 13.6. Limitations and non-goals
+
+- The hook does not turn the global object into a Proxy: `globalThis.name`,
+  `Object.getOwnPropertyNames`, `in`, and similar checks do not create a
+  wrapper before the first identifier read.
+- Negative results are not cached; a materialized property is cached as an
+  ordinary global property.
+- `OnResolveUnknownIdentifier` is a per-engine setting; worker engines
+  (`TJSWorker`/`TJSWorkerManager`) do not inherit it.
+- Debugger `DebugGetVariable`/`DebugVariableState` do not create wrappers as a
+  side effect of inspection; `DebugEvaluate` executes JS and may invoke the
+  hook.
+- There is no automatic synchronization of Pascal object deletion/`DetachObject`
+  with the global property: deleting the property and calling `DetachObject`
+  are the host's responsibility.
+- If the global object is non-extensible, the value is not cached and the hook
+  runs on every read (until the property appears by another path).

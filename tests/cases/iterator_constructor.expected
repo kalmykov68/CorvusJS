@@ -1,0 +1,11 @@
+subclass true true true
+super true true 42
+async-subclass true true
+proto true true
+call TypeError
+new TypeError
+async-call TypeError
+async-new TypeError
+helpers 4,6
+drop 2,3
+subclass-helper true

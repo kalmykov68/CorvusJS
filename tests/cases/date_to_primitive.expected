@@ -1,0 +1,20 @@
+name [Symbol.toPrimitive]
+length 1
+desc false false true
+default S
+string S
+number 7
+fallback-default 9
+skip-noncallable 5
+date-number 0
+date-default-eq-toString true
+override-number 11
+override-string T
+override-default T
+override-string-ctor T
+own own:default
+own-toPrimitive own:string
+invalid-hint TypeError
+missing-hint TypeError
+nonstring-hint TypeError
+nonobject-receiver TypeError

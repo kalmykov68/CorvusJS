@@ -52,12 +52,14 @@ try {
 {
   using a = null;
   using b = undefined;
-  using c = {};
   print("empty", "ok");
 }
 
 try { using bad = 1; print("bad no"); }
 catch (e) { print("bad", e instanceof TypeError); }
+
+try { using missing = {}; print("missing no"); }
+catch (e) { print("missing", e instanceof TypeError); }
 
 log = [];
 for (var i = 0; i < 2; i++) {

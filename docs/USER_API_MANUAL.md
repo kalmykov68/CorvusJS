@@ -817,6 +817,13 @@ string/UnicodeString, enum. Методы через RTTI не подключаю
 `BindMethod`. Сложные типы (`TDateTime`, records, collections, `TObject`,
 `var/out`) оформляйте явными binding-ами.
 
+### Ленивое разрешение неизвестных идентификаторов
+
+Если JS обращается к имени, которого нет в окружениях и глобальном объекте,
+можно создать wrapper Pascal-объекта по требованию через
+`TJSEngine.OnResolveUnknownIdentifier`. Полное описание хука, семантики,
+контракта callback-а, ограничений и комментированные примеры реестра — §13.
+
 ## 7. Сборка мусора
 
 ```pascal
@@ -4523,3 +4530,295 @@ export const value = 3;
 specifier. Ошибки загрузки/link/evaluations dynamic import приходят rejection,
 статические — синхронными исключениями; top-level await продолжается через
 микрозадачи/`ProcessDeferred`. Подробности и полный host-код — раздел 2.
+
+## 13. Ленивое разрешение неизвестных идентификаторов (`OnResolveUnknownIdentifier`)
+
+Хук позволяет создавать JS-wrapper-ы Pascal-объектов по требованию: когда JS
+читает идентификатор, которого нет ни в одном лексическом окружении, ни в
+`with`, ни в глобальном объекте (включая его прототипы), движок вызывает
+callback и передаёт ему имя. Хост ищет Pascal-объект; если находит — создаёт
+или возвращает wrapper; если нет — возвращает `False`, и движок применяет
+обычную семантику отсутствующего имени.
+
+### 13.1. Публичный API
+
+```pascal
+type
+  // AEngine — тот же экземпляр TJSEngine, в котором исполняется JS.
+  // AName   — текст идентификатора (UTF-16, UnicodeString).
+  // AValue  — out-значение: при результате True должно принадлежать heap-у
+  //           этого движка (nil трактуется как undefined).
+  // Результат True  — имя найдено, значение возвращается JS-коду.
+  // Результат False — имя не найдено (AValue игнорируется).
+  TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine;
+    const AName: UnicodeString; out AValue: TJSValue): Boolean of object;
+
+  TJSEngine = class
+  ...
+    property OnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent
+      read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
+  end;
+```
+
+По умолчанию свойство равно `nil`: движок ведёт себя как обычно, а проверка
+хука выполняется только на ветке неразрешённого имени (горячий путь
+разрешения найденных имён не меняется).
+
+### 13.2. Семантика
+
+| Операция в JS | Поведение |
+|---|---|
+| `Doc` (чтение неизвестного имени) | Хук вызывается. `True` — значение возвращается и материализуется в глобальном свойстве; `False` — `ReferenceError: Doc is not defined`. |
+| `typeof Doc` | Хук вызывается. `True` — строка типа значения; `False` — `'undefined'` без исключения. |
+| `Doc()`, `new Doc()`, `Doc instanceof C`, `Doc + 1` | Это чтения имени: хук вызывается. |
+| `Doc += 1`, `++Doc`, `Doc++` | Сначала чтение через хук; после материализации запись идёт в глобальное свойство. |
+| `Doc` уже найден (local/param/`let`/`var`/global/`with`) | Хук **не** вызывается, даже если значение `undefined`. |
+| TDZ (`let x; ... x` до инициализации) | Прежний `ReferenceError` без хука. |
+| `Doc = 1` (чистое присваивание) | Хук **не** вызывается: в non-strict создаётся обычный глобал, в strict — `ReferenceError`. |
+| `delete Doc` | Хук **не** вызывается. Если `Doc` уже материализован, свойство удаляется (`configurable = true`), и следующее чтение снова вызывает хук. |
+| `globalThis.Doc`, `this.Doc` | Хук **не** вызывается: это доступ к свойству, а не разрешение идентификатора. |
+| `for (Doc in obj)` / `for (Doc of it)` | Хук **не** вызывается: цель цикла — запись, а не чтение. |
+| `eval("Doc")`, `Function("return Doc")()`, module-код | Хук вызывается, если поиск дошёл до глобального окружения (включая strict/модули). |
+| `DebugGetVariable("Doc")` / `DebugVariableState` | Хук **не** вызывается. `DebugEvaluate` исполняет JS и может вызвать хук естественно. |
+
+После успешного вызова (`True`) движок:
+
+1. Проверяет, не создал ли callback сам свойство с этим именем через
+   `SetGlobal`/define. Если свойство уже есть в глобальном объекте,
+   используется существующее значение (значение `AValue` не перезаписывает
+   его).
+2. Иначе создаёт собственное свойство глобального объекта с
+   `writable = true`, `enumerable = true`, `configurable = true`. Значение
+   сразу становится GC-корнем через свойство глобального объекта — отдельный
+   `Protect` не нужен.
+3. Если глобальный объект не расширяемый и свойство создать не удалось,
+   значение всё равно возвращается для текущего чтения, но не кэшируется:
+   следующее чтение снова вызовет хук.
+
+Отметим: отрицательный результат **не** кэшируется. Повторные чтения уже
+материализованного имени идут обычным путём глобального объекта и хук больше
+не вызывают; `Doc === Doc` и `globalThis.Doc === Doc` сохраняют identity.
+
+### 13.3. Контракт callback-а
+
+- Callback выполняется **синхронно в потоке движка** во время исполнения VM.
+- **Запрещено** вызывать из callback-а `Evaluate`, `ExecuteFile`,
+  `EvaluateModule`, `ProcessDeferred`, `CollectGarbage` (реентрантность и GC
+  во время нативного callback-а недопустимы).
+- Создавайте значения только в heap-е **этого** движка:
+  `AEngine.NewNumber/NewString/NewBoolean/NewObject/NewArray/WrapObject`
+  и т.п. Значения из другого `TJSEngine` недопустимы.
+- Возвращаемый `TJSValue` принадлежит этому движку; `nil` при `True`
+  трактуется как `undefined`.
+- `EJSThrow` из callback-а пробрасывается как JS-исключение; свойство при
+  этом **не** материализуется частично. Прочие Pascal-исключения
+  распространяются наружу как обычно.
+- Защита от рекурсии: повторный вход в разрешение неизвестного имени во время
+  выполнения callback-а сразу возвращает `False`; флаг сбрасывается в
+  `finally` даже при исключении.
+- Манипуляции с Pascal-объектом (создание/поиск/освобождение) выполняйте
+  только на потоке движка. Перед освобождением Pascal-объекта гарантируйте,
+  что JS больше не имеет ссылок на wrapper, или вызовите `DetachObject`.
+- Хук связан с конкретным `TJSEngine`: второй экземпляр без хука для того же
+  имени получает `ReferenceError`; worker-движки хук хоста не наследуют.
+
+### 13.4. Пример: реестр Pascal-объектов
+
+Ниже — минимальный реестр, создаваемый хост-приложением. Он использует
+наследник `TList` (без дженериков и динамических массивов — правила проекта).
+
+```pascal
+type
+  // Описание одного зарегистрированного объекта приложения.
+  THostEntry = class
+  public
+    Name: UnicodeString;      // имя, по которому к объекту обращается JS
+    Obj: TObject;             // сам Pascal-объект (владелец — приложение)
+    Wrapper: TJSObject;       // его JS-wrapper (nil до первого обращения)
+  end;
+
+  // Список записей — наследник TList, как требуется архитектурой проекта.
+  THostEntryList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): THostEntry;
+    function FindByName(const AName: UnicodeString): THostEntry;
+  end;
+
+function THostEntryList.EntryAt(AIndex: Integer): THostEntry;
+begin
+  Result := THostEntry(Items[AIndex]);
+end;
+
+  THostBridge = class
+  public
+    Engine: TJSEngine;        // движок, для которого работает мост
+    Entries: THostEntryList;  // принадлежит мосту, освобождается в деструкторе
+    // Resolve вызывается движком при чтении неизвестного идентификатора.
+    // AName  — имя идентификатора из JS (например, "Document" или "Doc").
+    // AValue — out: сюда кладём wrapper-значение для JS.
+    // False  — имя не зарегистрировано: движок выдаст ReferenceError.
+    function Resolve(AEngine: TJSEngine; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+  end;
+
+function THostEntryList.FindByName(const AName: UnicodeString): THostEntry;
+var
+  I: Integer;
+begin
+  Result := nil;
+  // Линейный поиск: реестр небольшой, O(N) достаточен.
+  for I := 0 to Count - 1 do
+    if EntryAt(I).Name = AName then
+      Exit(EntryAt(I));
+end;
+```
+
+```pascal
+function THostBridge.Resolve(AEngine: TJSEngine;
+  const AName: UnicodeString; out AValue: TJSValue): Boolean;
+var
+  Entry: THostEntry;
+begin
+  // По умолчанию — не найдено; AValue не заполняем.
+  AValue := nil;
+  Result := False;
+
+  // AEngine должен совпадать с движком моста: значения из чужого heap-а
+  // возвращать нельзя.
+  if AEngine <> Engine then
+    Exit;
+
+  // Ищем Pascal-объект по имени идентификатора.
+  Entry := Entries.FindByName(AName);
+  if Entry = nil then
+    Exit; // False: движок применит обычную семантику отсутствующего имени.
+
+  // Если wrapper ещё не создан — создаём и один раз регистрируем bindings.
+  // Повторные чтения уже пойдут по глобальному свойству и сюда не попадут,
+  // но кэш нужен и для случая delete + повторного чтения.
+  if Entry.Wrapper = nil then
+  begin
+    Entry.Wrapper := AEngine.WrapObject(Entry.Obj);
+    // BindProperty/BindMethod регистрируют свойства и методы Pascal-объекта.
+    // ... (адаптеры приложения) ...
+  end;
+
+  // Возвращаем wrapper; True приведёт к материализации свойства Document
+  // в глобальном объекте (writable/enumerable/configurable = true).
+  AValue := Entry.Wrapper;
+  Result := True;
+end;
+```
+
+Подключение хука и запуск JS:
+
+```pascal
+Bridge := THostBridge.Create;
+Bridge.Engine := E;
+Bridge.Entries := THostEntryList.Create;
+try
+  DocEntry := THostEntry.Create;
+  DocEntry.Name := 'Document';   // JS будет читать идентификатор Document
+  DocEntry.Obj := AppDocument;   // владелец — приложение
+  Bridge.Entries.Add(DocEntry);
+
+  // Хук получает контекст TJSEngine и имя; возвращает Boolean + out TJSValue.
+  E.OnResolveUnknownIdentifier := @Bridge.Resolve;
+
+  E.Evaluate(
+    'let doc = Document;' +          // первый доступ: хук создаёт wrapper
+    'doc.title = "hello";' +         // обычный доступ к свойству wrapper-а
+    'print(doc.title);' +            // hello
+    'print(Document === doc);' +     // true: свойство уже материализовано
+    'print(typeof MissingName);',    // undefined: хук вернул False
+    'lazy.js');
+finally
+  E.OnResolveUnknownIdentifier := nil; // снять хук до освобождения объектов
+  Bridge.Entries.Free;                 // освободить реестр и записи приложения
+  Bridge.Free;
+end;
+```
+
+### 13.5. Комментированные примеры JS-семантики
+
+```js
+// 1) Базовое ленивое чтение. Хост зарегистрировал Document -> wrapper.
+let d1 = Document;               // хук вызван один раз, свойство создано
+let d2 = Document;               // хук НЕ вызывается: свойство найдено
+print(d1 === d2);                // true — стабильная identity
+print(globalThis.Document === d1); // true — материализовано в глобальном объекте
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').writable); // true
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').enumerable); // true
+print(Object.getOwnPropertyDescriptor(globalThis, 'Document').configurable); // true
+
+// 2) Неизвестное имя: хук возвращает False.
+try {
+  let x = MissingName;           // ReferenceError: MissingName is not defined
+} catch (e) {
+  print(e instanceof ReferenceError); // true
+}
+print(typeof MissingName);       // 'undefined'; хук при этом вызывался
+print('MissingName' in globalThis); // false — отрицательный результат не кэширован
+
+// 3) Существующие имена имеют приоритет над хуком.
+var local = 1;
+print(local);                    // хук не вызывается — найден var
+with ({ local: 42 }) {
+  print(local);                  // 42; хук не вызывается — найдено в with
+}
+{
+  try {
+    print(tdz);                  // ReferenceError до инициализации let
+  } catch (e) {}
+  let tdz = 1;                   // TDZ: хук не вызывается
+}
+
+// 4) Материализация и запись.
+Document.value = 5;              // пишет в свойство wrapper-а, не в хук
+Document;                        // хук снова не вызывается
+Document += 1;                   // чтение+запись уже материализованного свойства
+++Document.count;                // инкремент свойства wrapper-а
+
+// 5) Удаление материализованного свойства.
+print(delete Document);          // true (configurable = true)
+let again = Document;            // следующее чтение снова вызывает хук
+
+// 6) Чистое присваивание и доступ к свойству глобального объекта.
+// В non-strict Unknown = 7 создаёт обычный глобал БЕЗ вызова хука.
+// В strict то же выражение бросает ReferenceError БЕЗ вызова хука.
+print(globalThis.Document);      // доступ к свойству: хук НЕ вызывается
+```
+
+```js
+// 7) Хук возвращает True с UndefinedValue: имя существует, значение undefined.
+// Хост зарегистрировал Lazy как undefined — ReferenceError не возникает.
+print(typeof Lazy);              // 'undefined'
+print('Lazy' in globalThis);     // true — свойство материализовано
+
+// 8) Callback сам создал свойство через SetGlobal:
+// хук вернул True, но движок берёт уже существующее значение.
+print(SelfMade);                 // значение, установленное callback-ом
+
+// 9) Dynamic scope (eval/with): после разрешения Reference обновляется
+// на глобальное окружение, поэтому strict-запись не даёт ложный ReferenceError.
+eval('"use strict"; Doc.title = "via eval";');
+print(Doc.title);                // via eval
+```
+
+### 13.6. Ограничения и не-цели
+
+- Хук не превращает глобальный объект в Proxy: `globalThis.name`,
+  `Object.getOwnPropertyNames`, `in` и подобные проверки не создают wrapper
+  до первого чтения идентификатора.
+- Отрицательные результаты не кэшируются; материализованное свойство
+  кэшируется обычным глобальным свойством.
+- `OnResolveUnknownIdentifier` — per-engine настройка; worker-движки
+  (`TJSWorker`/`TJSWorkerManager`) её не наследуют.
+- Отладочные `DebugGetVariable`/`DebugVariableState` не создают wrapper-ы
+  как побочный эффект инспекции; `DebugEvaluate` исполняет JS и может вызвать
+  хук.
+- Автоматической синхронизации удаления/`DetachObject` Pascal-объекта с
+  глобальным свойством нет: удаление свойства и вызов `DetachObject` —
+  ответственность хоста.
+- Если глобальный объект не расширяемый, значение не кэшируется и хук будет
+  вызываться при каждом чтении (пока свойство не появится другим путём).

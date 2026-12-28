@@ -38,7 +38,13 @@ type
     Key: TJSValue;
     Value: TJSValue;
     Serial: Int64;
+    Index: Integer;
     constructor Create(const AKey, AValue: TJSValue);
+  end;
+
+  TJSMapEntryBucket = class(TList)
+  public
+    function FindEntry(const AKey: TJSValue): TJSMapEntry;
   end;
 
   TJSMapEntryList = class(TList)
@@ -64,7 +70,11 @@ type
   private
     FKind: TJSCollectionKind;
     FEntries: TJSMapEntryList;
+    FBuckets: TList;
     FNextSerial: Int64;
+    function HashKey(const AKey: TJSValue): LongWord;
+    function BucketFor(const AKey: TJSValue): TJSMapEntryBucket;
+    procedure Rehash;
   public
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       AKind: TJSCollectionKind; const AClassName: UnicodeString);
@@ -122,7 +132,7 @@ type
       ACallback: TJSFunctionCallback; APrototype: TJSObject;
       ALength: Integer): TJSFunction;
     function NewCollection(AKind: TJSCollectionKind;
-      const AClassName: AnsiString): TJSCollectionObject;
+      const AClassName: AnsiString; AUseNewTarget: Boolean): TJSCollectionObject;
     function NewIterator(const ACollection: TJSValue;
       AIterKind: TJSCollectionIterKind): TJSObject;
     procedure AddIterable(ACollection: TJSCollectionObject;
@@ -130,6 +140,11 @@ type
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
     procedure Setup;
+    // GC-корни прототипов Map/Set/WeakMap/WeakSet: support использует их при
+    // создании коллекций, даже если глобальные конструкторы удалены/заменены.
+    // EN: GC roots for Map/Set/WeakMap/WeakSet prototypes: support uses them
+    // when constructing collections even if globals are deleted/replaced.
+    procedure MarkRoots(AHeap: TJSHeap);
   end;
 
 implementation
@@ -176,6 +191,7 @@ begin
   Key := AKey;
   Value := AValue;
   Serial := 0;
+  Index := -1;
 end;
 
 function TJSMapEntryList.EntryAt(AIndex: Integer): TJSMapEntry;
@@ -209,16 +225,26 @@ end;
 
 constructor TJSCollectionObject.Create(AHeap: TJSHeap; APrototype: TJSObject;
   AKind: TJSCollectionKind; const AClassName: UnicodeString);
+var
+  I: Integer;
 begin
   inherited Create(AHeap, APrototype, AClassName);
   FKind := AKind;
   FEntries := TJSMapEntryList.Create;
+  FBuckets := TList.Create;
+  for I := 0 to 15 do
+    FBuckets.Add(Pointer(TJSMapEntryBucket.Create));
   FNextSerial := 0;
 end;
 
 destructor TJSCollectionObject.Destroy;
+var
+  I: Integer;
 begin
   ClearEntries;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSMapEntryBucket(FBuckets[I]).Free;
+  FBuckets.Free;
   FEntries.Free;
   inherited Destroy;
 end;
@@ -299,14 +325,102 @@ begin
   end;
 end;
 
-function TJSCollectionObject.FindIndex(const AKey: TJSValue): Integer;
+function TJSMapEntryBucket.FindEntry(const AKey: TJSValue): TJSMapEntry;
 var
   I: Integer;
 begin
-  for I := 0 to FEntries.Count - 1 do
-    if CollectionSameValueZero(FEntries.EntryAt(I).Key, AKey) then
-      Exit(I);
-  Result := -1;
+  for I := 0 to Count - 1 do
+    if CollectionSameValueZero(TJSMapEntry(Items[I]).Key, AKey) then
+      Exit(TJSMapEntry(Items[I]));
+  Result := nil;
+end;
+
+function TJSCollectionObject.HashKey(const AKey: TJSValue): LongWord;
+var
+  I: Integer;
+  H: LongWord;
+  Bits: QWord;
+  D: Double;
+  S: UnicodeString;
+begin
+  H := $811C9DC5;
+  case AKey.Kind of
+    jvkUndefined: H := H xor 1;
+    jvkNull: H := H xor 2;
+    jvkBoolean:
+      if AKey.BoolValue then H := H xor 3 else H := H xor 4;
+    jvkNumber:
+      begin
+        D := AKey.NumberValue;
+        if IsNaN(D) or (D = 0) then
+          Bits := 0
+        else
+          Move(D, Bits, SizeOf(D));
+        H := (LongWord(Bits) xor LongWord(Bits shr 32)) * 16777619;
+      end;
+    jvkString, jvkBigInt:
+      begin
+        S := AKey.StringValue;
+        for I := 1 to Length(S) do
+          H := (H xor Ord(S[I])) * 16777619;
+      end;
+    jvkSymbol, jvkObject:
+      begin
+        Bits := PtrUInt(Pointer(AKey));
+        H := LongWord(Bits) xor LongWord(Bits shr 32);
+      end;
+  end;
+  Result := H;
+end;
+
+function TJSCollectionObject.BucketFor(const AKey: TJSValue): TJSMapEntryBucket;
+begin
+  Result := TJSMapEntryBucket(FBuckets[
+    Integer(HashKey(AKey) and $7FFFFFFF) mod FBuckets.Count]);
+end;
+
+procedure TJSCollectionObject.Rehash;
+var
+  NewBuckets: TList;
+  I: Integer;
+  E: TJSMapEntry;
+  B: TJSMapEntryBucket;
+begin
+  NewBuckets := TList.Create;
+  try
+    for I := 0 to FBuckets.Count * 2 - 1 do
+    begin
+      B := TJSMapEntryBucket.Create;
+      NewBuckets.Add(Pointer(B));
+    end;
+    for I := 0 to FEntries.Count - 1 do
+    begin
+      E := FEntries.EntryAt(I);
+      B := TJSMapEntryBucket(NewBuckets[
+        Integer(HashKey(E.Key) and $7FFFFFFF) mod NewBuckets.Count]);
+      B.Add(Pointer(E));
+    end;
+  except
+    for I := 0 to NewBuckets.Count - 1 do
+      TJSMapEntryBucket(NewBuckets[I]).Free;
+    NewBuckets.Free;
+    raise;
+  end;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSMapEntryBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  FBuckets := NewBuckets;
+end;
+
+function TJSCollectionObject.FindIndex(const AKey: TJSValue): Integer;
+var
+  E: TJSMapEntry;
+begin
+  E := BucketFor(AKey).FindEntry(AKey);
+  if E = nil then
+    Result := -1
+  else
+    Result := E.Index;
 end;
 
 function TJSCollectionObject.IndexOfSerial(ASerial: Int64): Integer;
@@ -342,15 +456,23 @@ begin
   E := TJSMapEntry.Create(K, AValue);
   Inc(FNextSerial);
   E.Serial := FNextSerial;
+  E.Index := FEntries.Count;
+  BucketFor(K).Add(Pointer(E));
   FEntries.AddEntry(E);
+  if FEntries.Count > FBuckets.Count * 2 then
+    Rehash;
 end;
 
 procedure TJSCollectionObject.RemoveAt(AIndex: Integer);
 var
   E: TJSMapEntry;
+  I: Integer;
 begin
   E := FEntries.EntryAt(AIndex);
+  BucketFor(E.Key).Remove(Pointer(E));
   FEntries.Delete(AIndex);
+  for I := AIndex to FEntries.Count - 1 do
+    FEntries.EntryAt(I).Index := I;
   E.Free;
 end;
 
@@ -361,6 +483,8 @@ begin
   for I := 0 to FEntries.Count - 1 do
     FEntries.EntryAt(I).Free;
   FEntries.Clear;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSMapEntryBucket(FBuckets[I]).Clear;
 end;
 
 constructor TJSCollections.Create(AHeap: TJSHeap; AGlobal: TJSObject;
@@ -390,12 +514,17 @@ begin
   Result := FHeap.NewNativeFunction(UnicodeString(AName), ALength, ACallback,
     Pointer(APrototype));
   Result.IsConstructor := True;
+  // Коллекции сами читают NewTarget.prototype при создании объекта, поэтому
+  // ConstructFunction не должен делать дополнительный Get(prototype).
+  // EN: Collections read NewTarget.prototype themselves when creating the
+  // object, so ConstructFunction must not perform an extra Get(prototype).
+  Result.DeferPrototypeLookup := True;
   Result.DefineDataProperty('prototype', APrototype, False, False, False);
   APrototype.DefineDataProperty('constructor', Result, True, False, True);
 end;
 
 function TJSCollections.NewCollection(AKind: TJSCollectionKind;
-  const AClassName: AnsiString): TJSCollectionObject;
+  const AClassName: AnsiString; AUseNewTarget: Boolean): TJSCollectionObject;
 var
   Proto: TJSObject;
 begin
@@ -406,6 +535,13 @@ begin
   else
     Proto := FWeakSetPrototype;
   end;
+  // OrdinaryCreateFromConstructor: subclass/Reflect.construct получает
+  // prototype из newTarget, иначе используется встроенный прототип.
+  // EN: OrdinaryCreateFromConstructor: subclass/Reflect.construct takes its
+  // prototype from newTarget, otherwise the intrinsic prototype is used.
+  if AUseNewTarget and FHeap.NativeConstructing and
+    (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget, Proto);
   Result := TJSCollectionObject.Create(FHeap, Proto, AKind,
     UnicodeString(AClassName));
   FHeap.Register(Result);
@@ -447,11 +583,12 @@ var
   Obj: TJSObject;
   Args: TJSValueList;
 begin
+  // По спецификации null/undefined iterable завершает AddEntriesFromIterable
+  // до Get(adder); GetIterator поддерживает примитивы через боксинг.
+  // EN: Per spec a null/undefined iterable returns from AddEntriesFromIterable
+  // before Get(adder); GetIterator supports primitives via boxing.
   if AValue.IsUndefined or AValue.IsNull then
     Exit;
-  if not (AValue.IsObject) or
-    (not (TJSObject(AValue).Get(FHeap.SymbolIterator.StringValue) is TJSFunction)) then
-    raise EJSThrow.Create('TypeError: value is not iterable', nil, 0, 0);
   if AIsMap then
     Adder := ACollection.Get('set')
   else
@@ -519,7 +656,7 @@ var
 begin
   if not FHeap.NativeConstructing then
     raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
-  C := NewCollection(ckMap, 'Map');
+  C := NewCollection(ckMap, 'Map', True);
   AddIterable(C, ArgAt(AArgs, 0, FHeap.Undefined), True);
   Result := C;
 end;
@@ -531,7 +668,7 @@ var
 begin
   if not FHeap.NativeConstructing then
     raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
-  C := NewCollection(ckSet, 'Set');
+  C := NewCollection(ckSet, 'Set', True);
   AddIterable(C, ArgAt(AArgs, 0, FHeap.Undefined), False);
   Result := C;
 end;
@@ -543,7 +680,7 @@ var
 begin
   if not FHeap.NativeConstructing then
     raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
-  C := NewCollection(ckWeakMap, 'WeakMap');
+  C := NewCollection(ckWeakMap, 'WeakMap', True);
   AddIterable(C, ArgAt(AArgs, 0, FHeap.Undefined), True);
   Result := C;
 end;
@@ -555,7 +692,7 @@ var
 begin
   if not FHeap.NativeConstructing then
     raise EJSThrow.Create('TypeError: constructor requires new', nil, 0, 0);
-  C := NewCollection(ckWeakSet, 'WeakSet');
+  C := NewCollection(ckWeakSet, 'WeakSet', True);
   AddIterable(C, ArgAt(AArgs, 0, FHeap.Undefined), False);
   Result := C;
 end;
@@ -719,7 +856,7 @@ begin
   Callback := ArgAt(AArgs, 1, FHeap.Undefined);
   if not (Callback is TJSFunction) then
     raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
-  MapObj := NewCollection(ckMap, 'Map');
+  MapObj := NewCollection(ckMap, 'Map', False);
   Items := ArgAt(AArgs, 0, FHeap.Undefined);
   Iter := FVM.GetIteratorValue(Items);
   Index := 0;
@@ -1039,18 +1176,22 @@ begin
       begin
         OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
         GetSetRecord(OtherValue);
+        // Сначала берём iterator/next у other (наблюдаемо до копирования this),
+        // затем копируем текущие ключи this и потоково добавляем keys other.
+        // EN: Start other's iterator/next first (observable before copying
+        // this), then copy this's current keys and stream other's keys.
+        StartOtherKeys(OtherValue, Iter, Item);
         NewSet := NewResult;
-        Keys := TJSValueList.Create;
         try
-          CollectOwnKeys(C, Keys);
-          for I := 0 to Keys.Count - 1 do
-            AddKey(NewSet, Keys.ValueAt(I));
-          Keys.Clear;
-          CollectKeys(OtherValue, Keys);
-          for I := 0 to Keys.Count - 1 do
-            AddKey(NewSet, Keys.ValueAt(I));
-        finally
-          Keys.Free;
+          AddOwnKeysTo(NewSet, C);
+          while not OtherKeysNext(Iter, Item, KeyVal) do
+            AddKey(NewSet, KeyVal);
+        except
+          on E: EJSThrow do
+          begin
+            CloseOtherKeys(Iter);
+            raise;
+          end;
         end;
         Result := NewSet;
       end;
@@ -1059,24 +1200,41 @@ begin
         OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
         GetSetRecord(OtherValue);
         NewSet := NewResult;
-        Keys := TJSValueList.Create;
-        try
-          if C.EntryCount <= OtherSizeVal then
+        if C.EntryCount <= OtherSizeVal then
+        begin
+          // Live-обход this: has() может удалять/переставлять элементы.
+          // EN: Live iteration over this: has() may delete/reinsert elements.
+          I := 0;
+          while I < C.EntryCount do
           begin
-            CollectOwnKeys(C, Keys);
-            for I := 0 to Keys.Count - 1 do
-              if OtherHas(OtherValue, Keys.ValueAt(I)) then
-                AddKey(NewSet, Keys.ValueAt(I));
-          end
-          else
-          begin
-            CollectKeys(OtherValue, Keys);
-            for I := 0 to Keys.Count - 1 do
-              if C.FindIndex(Keys.ValueAt(I)) >= 0 then
-                AddKey(NewSet, Keys.ValueAt(I));
+            E := C.EntryAt(I);
+            Serial := E.Serial;
+            KeyVal := E.Key;
+            if OtherHas(OtherValue, KeyVal) then
+              AddKey(NewSet, KeyVal);
+            Idx := C.IndexOfSerial(Serial);
+            if Idx >= 0 then
+              I := Idx + 1;
           end;
-        finally
-          Keys.Free;
+        end
+        else
+        begin
+          // Потоковый обход other.keys: мутация this во время итерации
+          // должна учитываться на каждом шаге.
+          // EN: Stream other.keys: mutation of this during iteration is
+          // reflected on every step.
+          StartOtherKeys(OtherValue, Iter, Item);
+          try
+            while not OtherKeysNext(Iter, Item, KeyVal) do
+              if C.FindIndex(KeyVal) >= 0 then
+                AddKey(NewSet, KeyVal);
+          except
+            on E: EJSThrow do
+            begin
+              CloseOtherKeys(Iter);
+              raise;
+            end;
+          end;
         end;
         Result := NewSet;
       end;
@@ -1117,14 +1275,16 @@ begin
       begin
         OtherValue := ArgAt(AArgs, 0, FHeap.Undefined);
         GetSetRecord(OtherValue);
+        // Iterator/next other берутся до копирования this; keys other
+        // обрабатываются потоково.
+        // EN: Other's iterator/next are obtained before copying this; other's
+        // keys are processed incrementally.
+        StartOtherKeys(OtherValue, Iter, Item);
         NewSet := NewResult;
-        AddOwnKeysTo(NewSet, C);
-        Keys := TJSValueList.Create;
         try
-          CollectKeys(OtherValue, Keys);
-          for I := 0 to Keys.Count - 1 do
+          AddOwnKeysTo(NewSet, C);
+          while not OtherKeysNext(Iter, Item, KeyVal) do
           begin
-            KeyVal := Keys.ValueAt(I);
             Idx := NewSet.FindIndex(KeyVal);
             if C.FindIndex(KeyVal) >= 0 then
             begin
@@ -1134,8 +1294,12 @@ begin
             else if Idx < 0 then
               AddKey(NewSet, KeyVal);
           end;
-        finally
-          Keys.Free;
+        except
+          on E: EJSThrow do
+          begin
+            CloseOtherKeys(Iter);
+            raise;
+          end;
         end;
         Result := NewSet;
       end;
@@ -1485,6 +1649,14 @@ begin
   if (PtrInt(AUserData) = 1) and (Kind <> ckSet) then
     raise EJSThrow.Create('TypeError: size on incompatible receiver', nil, 0, 0);
   Result := FHeap.NewNumber(TJSCollectionObject(AThis).EntryCount);
+end;
+
+procedure TJSCollections.MarkRoots(AHeap: TJSHeap);
+begin
+  AHeap.MarkValue(FMapPrototype);
+  AHeap.MarkValue(FSetPrototype);
+  AHeap.MarkValue(FWeakMapPrototype);
+  AHeap.MarkValue(FWeakSetPrototype);
 end;
 
 procedure TJSCollections.Setup;

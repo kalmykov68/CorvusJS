@@ -1,0 +1,15 @@
+desc [Symbol.match] 1
+generic-global 1 a 1 true|abc|0|true|abc|1
+flags-only z 0 flags|exec
+non-global-null null
+exec-nonobject TypeError
+no-exec TypeError
+builtin-fallback b
+global a|a
+global-empty 3
+unicode-empty 1
+unicode-infer null
+sticky-success-nonwritable TypeError
+sticky-failure-nonwritable TypeError
+string-dispatch custom:abc
+primitive-dispatch 1

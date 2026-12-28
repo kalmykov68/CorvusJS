@@ -1,0 +1,10 @@
+ctor-huge NaN
+utc-huge NaN
+ctor-huge-ms NaN
+setfull-year1 1 false 1
+setfull-year1-value number
+fraction-year 1
+fraction-month 1
+fraction-date 1
+big-nan NaN
+big-iso RangeError

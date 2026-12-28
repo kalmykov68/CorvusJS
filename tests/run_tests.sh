@@ -97,12 +97,30 @@ if command -v fpc >/dev/null 2>&1; then
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/lazy_identifier_test" "$ROOT/tests/lazy_identifier_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/lazy_identifier_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: lazy_identifier_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
       -o"$ROOT/tests/modules_test" "$ROOT/tests/modules_test.lpr" >/dev/null 2>&1; then
     if ! "$ROOT/tests/modules_test"; then
       FAILED=1
     fi
   else
     echo "FAIL: modules_test build"
+    FAILED=1
+  fi
+  if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \
+      -o"$ROOT/tests/global_lexical_env_test" "$ROOT/tests/global_lexical_env_test.lpr" >/dev/null 2>&1; then
+    if ! "$ROOT/tests/global_lexical_env_test"; then
+      FAILED=1
+    fi
+  else
+    echo "FAIL: global_lexical_env_test build"
     FAILED=1
   fi
   if fpc -MObjFPC -Fu"$ROOT/src" -FU"$ROOT/tests/lib" -FE"$ROOT/tests" \

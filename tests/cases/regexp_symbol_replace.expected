@@ -1,0 +1,22 @@
+desc [Symbol.replace] 2
+basic aXc
+global XXX
+captures a[b]c
+unmatched a[]c
+named a[b]c
+subst a[b|a|c|$]c
+digits a[b|b|$2|$0|$99]c
+missing-group a[$<x>]c
+named-missing a[b]
+functional ab1abcc
+functional-named "abb1abcbc"
+generic-global Xbc 1 true|abc|0|true|abc|1
+generic-nonglobal aXc
+generic-captures a[B||X||]c
+clamp-neg Xbc
+clamp-hi abcX
+exec-nonobject TypeError
+empty-global -a-b-
+unicode-empty -𝌆
+poisoned 1ab2
+canonical-flags /./giy

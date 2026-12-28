@@ -1,0 +1,3 @@
+sync-log type
+invalid TypeError,TypeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError
+thrown same,same

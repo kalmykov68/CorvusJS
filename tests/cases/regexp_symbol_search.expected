@@ -1,0 +1,11 @@
+desc [Symbol.search] 1
+basic 1
+none -1
+generic 1 5 true|abc|0
+restore-null -1 0
+index-value 2
+nonwritable-set TypeError
+nonwritable-zero 0
+string-dispatch custom:abc
+primitive 1
+this-passthrough this-ok

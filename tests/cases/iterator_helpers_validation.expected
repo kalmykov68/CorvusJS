@@ -1,0 +1,12 @@
+map-callback return:TypeError
+every-callback return:TypeError
+filter-callback return:TypeError
+drop-nan return:RangeError
+drop-max return:RangeError
+drop-negative return:RangeError
+drop-undefined return:RangeError
+take-nan return:RangeError
+take-max return:RangeError
+take-negative return:RangeError
+order ToNumber limit,get next
+order-drop ToNumber limit,get next

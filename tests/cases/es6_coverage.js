@@ -75,7 +75,9 @@ ord[Symbol.for("z")] = 1;
 ord[2] = 2;
 ord.b = 3;
 ord[1] = 4;
-print("ownkeys", Reflect.ownKeys(ord).join(","));
+print("ownkeys", Reflect.ownKeys(ord).map(function (k) {
+  return typeof k === "symbol" ? String(k) : k;
+}).join(","));
 print("arrayownkeys", Reflect.ownKeys([1, 2]).join(","));
 
 try {
