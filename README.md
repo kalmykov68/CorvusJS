@@ -23,14 +23,6 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   programmatic locale parameters/JSON/default locale and practical JS options;
   immutable buffers and full CLDR/Intl are excluded/out of plan and listed in
   `docs/ARCHITECTURE.md` §22.2).
-- Full Test262 with the explicit `$262` harness (`run_full.py --include-all`,
-  Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2,
-  2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
-  timeout 0, crash 0, parse-error 581; 294 fixtures excluded (0 non-fixture).
-  This measures the whole corpus and is not a claim of 100% ES2026 conformance;
-  `$262.createRealm` (446 runs / 284 files) remains `manual_review` (multi-realm
-  refactor, separate session), and the other out-of-scope items are listed in
-  `docs/ARCHITECTURE.md` §24.10.
 - Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
   see **Verification** for the fuzzer command.
 - Fixes and full verification (2026-12-28, rep50–rep51): 9 in-scope bugs closed
@@ -445,14 +437,10 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.en.md` — public API and integration.
 - `docs/ARCHITECTURE.en.md` — architecture, decisions, current state and plan.
-- `docs/TEST262_REMEDIATION_PLAN.md` — historical remediation plan (current
-  status: `docs/ARCHITECTURE.md` §24.10 and `bugs/rep51.txt`).
-- `bugs/rep51.txt` — latest full Test262 run and rep51 results.
 - `docs/BINDING_LOOKUP_PERFORMANCE.en.md` — performance study of
   bindings and current limits of lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.en.md` — comparison with Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.en.md` — profiling log and identified hotspots.
-- `docs/FUTURE_ES_FEATURES.md` — roadmap/backlog beyond the implemented subset.
 
 ## License
 
