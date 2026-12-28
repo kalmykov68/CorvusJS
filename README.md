@@ -1,4 +1,4 @@
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-28
 
 > English version. Russian original: [README.ru.md](README.ru.md).
 
@@ -23,8 +23,27 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   programmatic locale parameters/JSON/default locale and practical JS options;
   immutable buffers and full CLDR/Intl are excluded/out of plan and listed in
   `docs/ARCHITECTURE.md` §22.2).
+- Full Test262 with the explicit `$262` harness (`run_full.py --include-all`,
+  Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2,
+  2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
+  timeout 0, crash 0, parse-error 581; 294 fixtures excluded (0 non-fixture).
+  This measures the whole corpus and is not a claim of 100% ES2026 conformance;
+  `$262.createRealm` (446 runs / 284 files) remains `manual_review` (multi-realm
+  refactor, separate session), and the other out-of-scope items are listed in
+  `docs/ARCHITECTURE.md` §24.10.
 - Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
   see **Verification** for the fuzzer command.
+- Fixes and full verification (2026-12-28, rep50–rep51): 9 in-scope bugs closed
+  (`Function.prototype.toString` CR/CRLF — 4 runs; early SyntaxError for logical
+  assignment with a call-expression LHS — 5 runs) and `$262.IsHTMLDDA`
+  (42 files / 84 runs; 54 previously failed runs). Full Test262 confirmed
+  `86 165 passed / 17 587 failed`, 0 timeout/crash and 0 regressions against
+  the rep48 baseline; report — `bugs/rep51.txt`, artifacts —
+  `tmp/repro/full_after_scope.*`.
+- Test262 classifier sync (2026-12-28, rep53): `tests/test262/run_full.py` no
+  longer marks `$262.IsHTMLDDA` as `host-required` in normal mode (without
+  `--include-all`); the targeted `--feature IsHTMLDDA` run — 42 files / 84 runs,
+  **84/84 passed**, 0 failed, 0 excluded. The rep51 full baseline is unchanged.
 - Recent additions (2026-12-23): post-C closeout Waves 1–3 — separate
   parameter/body environments, early `super` errors, name inference, named
   function expression binding, `extends null`; iterator destructuring with
@@ -183,10 +202,15 @@ The result is the executable file `./JScript`.
 Windows x86_64 cross-build (verified):
 
 ```sh
-lazbuild --build-mode=Windows_x64 JScript.lpi
+./compile_windows.sh
 ```
 
-Result: `JScript_win64.exe` (PE32+ console executable).
+The result is `JScript_win64.exe` (PE32+ console executable). The Lazarus build
+mode is equivalent:
+
+```sh
+lazbuild --build-mode=Windows_x64 JScript.lpi
+```
 
 The UI example also has a Windows build mode:
 
@@ -276,6 +300,67 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 `tests/test262/report-es2015.json`, and explicitly excludes unsupported
 features instead of counting them as failures.
 
+Full Test262 with the explicit `$262` harness (milestone runs only, not after
+every change; `--timeout 300` is needed for slow Date/Unicode tests):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
+  --jobs 16 --timeout 300 --include-all \
+  --out tmp/repro/full_after_scope.json \
+  --results-out tmp/repro/full_after_scope.jsonl \
+  --excluded-out tmp/repro/full_after_scope.excluded.csv \
+  --failures-out tmp/repro/full_after_scope.failures.csv \
+  --log-out tmp/repro/full_after_scope.log
+```
+
+Current rep51 baseline (2026-12-28): **86 165 passed / 17 587 failed /
+103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures
+excluded. This is the whole corpus with `--include-all` (including
+out-of-scope tests), not 100% ES2026; `$262.createRealm` remains
+`manual_review` (446 runs). Artifacts — `tmp/repro/full_after_scope.*`, report —
+`bugs/rep51.txt`.
+
+Targeted `$262.IsHTMLDDA` check in normal mode (without `--include-all`):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
+  --feature IsHTMLDDA --jobs 8 --timeout 60
+```
+
+Expected: 42 files / 84 runs (sloppy + strict), **84/84 passed**, 0 excluded,
+0 failed. This is a feature slice, not a full Test262 run.
+
+RegExp inline modifiers (`(?ims-ims:...)`, including early errors, isolation
+from constructor flags and `i`-sensitive `\b`/`\B`/`\w`/`\W`) are verified on
+the dedicated Test262 subset (230 files, 460 runs, **460/460 passed**;
+Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --feature regexp-modifiers --jobs 8 --timeout 10
+```
+
+This is a feature-filtered subset, **not** a full Test262 run.
+
+Module-goal tests (`flags: [module]`) are verified on the module-goal slice
+(Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --flag module --limit 100 --jobs 8 --timeout 10
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --flag module --jobs 8 --timeout 10
+```
+
+Smoke: 100 matched files, 79 selected runs, **79/79 passed**, 0 failed
+(21 excluded: 8 `host-required`, 13 `feature-not-implemented`).
+Full `--flag module` slice: 843 matched files, 712 selected runs,
+**712/712 passed**, 0 failed, 131 excluded (11 `host-required`,
+120 `feature-not-implemented`: `import-defer`, `import-text`/`import-bytes`,
+`ShadowRealm`, `source-phase-imports`, `nonextensible-applies-to-private`).
+Implemented module features include `dynamic-import`, `import.meta`,
+`import-attributes`, `json-modules`, `top-level-await`,
+`arbitrary-module-namespace-names`, and
+`export-star-as-namespace-from-module`. This is a goal-filtered slice,
+**not** a full Test262 run.
+
 Differential fuzzing against Node (skipped if `node` is absent):
 
 ```sh
@@ -360,6 +445,9 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.en.md` — public API and integration.
 - `docs/ARCHITECTURE.en.md` — architecture, decisions, current state and plan.
+- `docs/TEST262_REMEDIATION_PLAN.md` — historical remediation plan (current
+  status: `docs/ARCHITECTURE.md` §24.10 and `bugs/rep51.txt`).
+- `bugs/rep51.txt` — latest full Test262 run and rep51 results.
 - `docs/BINDING_LOOKUP_PERFORMANCE.en.md` — performance study of
   bindings and current limits of lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.en.md` — comparison with Duktape/QuickJS/MuJS/BESEN/Node.

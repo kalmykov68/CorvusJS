@@ -1,0 +1,22 @@
+duplicate-private SyntaxError
+duplicate-getter SyntaxError
+getter-setter-pair ok
+duplicate-static-instance SyntaxError
+newtarget-eval true undefined
+private-eval 44 M 7 9
+proxy-private 12 method
+proxy-default-private TypeError
+lookup-private true
+computed-symbol 2 42 43
+static-computed-prototype TypeError
+frozen-field TypeError
+super-null-proto object TypeError
+super-this-uninit object ReferenceError
+delete-super ReferenceError
+heritage-arrow SyntaxError
+private-object-destructuring SyntaxError
+parenthesized-destructuring SyntaxError
+using-name cls
+object-subclass true true true true
+replaceAll-symbol 1 azc azc azc
+replace-pattern-dollar ($)bc

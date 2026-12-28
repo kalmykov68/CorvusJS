@@ -1,0 +1,19 @@
+desc compile 2
+same true def  0 false
+from-re true b g 0
+undefined true true true
+bad-pattern SyntaxError
+bad-quant SyntaxError
+bad-flags-duplicate SyntaxError
+bad-flags-char SyntaxError
+atomic test262 gi true
+no-props a 0
+re-flags-defined TypeError
+immutable-lastindex TypeError
+immutable-state updated gi 45
+symbol-pattern TypeError
+symbol-flags TypeError
+keep . 99
+subclass TypeError
+nonregexp-this TypeError
+recompile-split a||a

@@ -1,0 +1,11 @@
+ctor-desc function function false true undefined undefined
+ctor-get true true
+tag-desc function function false true Iterator
+set-invalid TypeError TypeError TypeError TypeError
+child 5 X
+own 2 B
+frozen-child F Iterator Iterator
+tag [object Array Iterator]
+nonstr [object Object]
+inherit [object Iterator]
+map-notag [object Object]

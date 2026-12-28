@@ -6,19 +6,19 @@ self true
 n1 {"value":1,"done":false}
 log called;start;start;
 r1 1
-finally
 t1 1
 caught X
 obj 10
 box 11
 static 12
-finally2
+finally
 d1 6
 dynamic 14
-t2 2
+finally2
 queued q1q2:true
-n2 {"value":2,"done":false}
+t2 2
 queue w:r:true
+n2 {"value":2,"done":false}
 r2 {"value":9,"done":true}
 t3 {"value":5,"done":true}
 d2 7

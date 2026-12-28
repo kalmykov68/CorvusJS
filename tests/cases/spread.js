@@ -9,4 +9,4 @@ print(p.x, p.a, p.b, p.y, Object.keys(p).join(','));
 function f() { return [...arguments].join('-'); }
 print(f(1, 2, 3));
 print([...'ab'].join(','));
-print([...{ 0: 'x', 1: 'y', length: 2 }].join(','));
+print([...{ 0: 'x', 1: 'y', length: 2, [Symbol.iterator]: Array.prototype[Symbol.iterator] }].join(','));

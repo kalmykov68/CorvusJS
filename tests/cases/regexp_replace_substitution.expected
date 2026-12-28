@@ -1,0 +1,17 @@
+normal-named a[b]c
+normal-missing-group a[$<x>]c
+normal-missing-named a[]c
+normal-functional-named "abb1abcbc"
+fallback-regexp-string-search abc
+fallback-regexp-string-found aXc
+fallback-named-literal a[$<x>]c
+fallback-subst a[b|a|c|$]c
+fallback-functional ab:1:abcc
+fallback-replaceAll XbX
+fallback-replaceAll-named [$<x>]b[$<x>]
+fallback-symbol-repl TypeError
+fallback-replaceAll-regexp-nonglobal TypeError
+normal-symbol-repl TypeError
+normal-replaceAll-regexp-nonglobal TypeError
+duplicate-replace [a]
+duplicate-replace-b [b]

@@ -1,0 +1,14 @@
+field SyntaxError
+static-field SyntaxError
+private-field SyntaxError
+arrow SyntaxError
+typeof SyntaxError
+ternary SyntaxError
+function-expr ok
+computed-key ok
+static-block SyntaxError
+static-function ok
+static-label ok
+eval-field SyntaxError false
+eval-arrow SyntaxError false
+eval-function object

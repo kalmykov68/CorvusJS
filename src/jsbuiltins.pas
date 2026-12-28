@@ -4,8 +4,11 @@ unit jsbuiltins;
 { jsbuiltins — базовые встроенные объекты и прототипы.
   Назначение: создаёт Object.prototype, Function.prototype, Array.prototype,
   конструкторы Object/Array/Function/Error и минимальные методы (toString,
-  valueOf, hasOwnProperty, generic push/pop/join, isArray, print);
-  Object.prototype.toString учитывает Symbol.toStringTag.
+  valueOf, hasOwnProperty, generic push/pop/join с ES2015 ToLength, isArray,
+  print); Object.prototype.toString учитывает Symbol.toStringTag, включая
+  примитивы через ToObject; __defineGetter__/__defineSetter__ — Annex B.
+  Function.prototype.caller/arguments: legacy non-strict функции читают null,
+  strict/bound/native/новые виды функций бросают TypeError.
   Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
   чтобы все функции наследовали call/apply/toString.
@@ -36,8 +39,11 @@ type
     FHeap: TJSHeap;
     FGlobal: TJSObject;
     FGlobalEnv: TJSEnv;
+    FObjectCtor: TJSFunction;
     function EmptyFunction(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function FunctionRestrictedProperty(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function PrintFunction(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ToObjectValue(const AValue: TJSValue): TJSObject;
@@ -57,6 +63,16 @@ type
       AUserData: Pointer): TJSValue;
     function PropertyIsEnumerable(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function ObjectProtoLookupGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectProtoLookupSetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectProtoDefineGetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function ObjectProtoDefineSetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function SetPropertyOrThrow(AObject: TJSObject; const AName: UnicodeString;
+      AValue: TJSValue): Boolean;
     function ArrayConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function ArrayPush(const AThis: TJSValue; AArgs: TJSValueList;
@@ -91,18 +107,43 @@ type
 
 implementation
 
-function BuiltinArrayLength(AObject: TJSObject): Int64;
+// ES2015 ToLength: NaN/отрицательные -> 0, Infinity/большие -> 2^53-1.
+// EN: ES2015 ToLength: NaN/negative -> 0, Infinity/large -> 2^53-1.
+function ToLengthValue(const AValue: TJSValue): Int64;
 var
-  N, D: Double;
+  N: Double;
 begin
-  N := AObject.Get('length').ToNumber;
-  if (N <> N) or IsInfinite(N) or (N = 0) then
+  N := AValue.ToNumber;
+  if IsNaN(N) or (N <= 0) then
     Exit(0);
-  D := Int(N);
-  D := D - Floor(D / 4294967296.0) * 4294967296.0;
-  if D < 0 then
-    D := D + 4294967296.0;
-  Result := Int64(Trunc(D));
+  if IsInfinite(N) or (N >= 9007199254740991.0) then
+    Exit(9007199254740991);
+  Result := Trunc(N);
+end;
+
+// Длина array-like объекта через ES2015 ToLength (generic Array-методы).
+// EN: Array-like length via ES2015 ToLength (generic Array methods).
+function BuiltinArrayLength(AObject: TJSObject): Int64;
+begin
+  Result := ToLengthValue(AObject.Get('length'));
+end;
+
+// Set(O, P, V, true) с полной семантикой OrdinarySet. Для Array.length
+// отдельно проверяем writable: jscore ArraySetLength считает запись того же
+// значения успешной даже при non-writable length, тогда как [[Set]] обязан
+// вернуть false и бросить TypeError.
+// EN: Set(O, P, V, true) with full OrdinarySet semantics. Array.length is
+// checked separately: jscore ArraySetLength treats writing the same value as
+// success even when length is non-writable, while [[Set]] must fail and throw.
+function TJSBuiltins.SetPropertyOrThrow(AObject: TJSObject;
+  const AName: UnicodeString; AValue: TJSValue): Boolean;
+begin
+  if (AObject is TJSArray) and AObject.IsArrayObject and (AName = 'length') and
+    (not TJSArray(AObject).LengthWritable) then
+    raise EJSThrow.Create('TypeError: array length is read-only', nil, 0, 0);
+  Result := AObject.SetWithReceiver(AName, AValue, AObject, True);
+  if not Result then
+    raise EJSThrow.Create('TypeError: cannot set property', nil, 0, 0);
 end;
 
 constructor TJSBuiltins.Create(AHeap: TJSHeap; AGlobalEnv: TJSEnv;
@@ -172,7 +213,7 @@ end;
 procedure TJSBuiltins.Setup;
 var
   ObjProto, ArrProto, ErrProto: TJSObject;
-  FnProto: TJSFunction;
+  FnProto, Thrower: TJSFunction;
   ObjCtor, ArrCtor, FnCtor: TJSFunction;
   ErrCtor: TJSFunction;
 begin
@@ -181,15 +222,22 @@ begin
 
   FnProto := FHeap.NewNativeFunction('', 0, @EmptyFunction, nil);
   FnProto.Prototype := ObjProto;
-  FnProto.DefineAccessorProperty('caller',
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    False, True);
-  FnProto.DefineAccessorProperty('arguments',
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    FHeap.NewNativeFunction('', 0, @FHeap.RestrictedFunctionThrower, nil),
-    False, True);
+  // FunctionPrototype должен быть установлен до создания getter/setter-
+  // функций: иначе их [[Prototype]] равен nil и ToPrimitive/toString падает.
+  // EN: FunctionPrototype must be set before creating getter/setter functions,
+  // otherwise their [[Prototype]] is nil and ToPrimitive/toString fails.
   FHeap.FunctionPrototype := FnProto;
+  // Единый accessor caller/arguments для Function.prototype. Для legacy
+  // non-strict ordinary functions возвращает null; strict/bound/native и
+  // новые виды функций бросают TypeError. jsvm при создании strict/unmapped
+  // arguments заменяет его на канонический %ThrowTypeError%.
+  // EN: One caller/arguments accessor for Function.prototype. Legacy
+  // non-strict ordinary functions return null; strict/bound/native and newer
+  // function kinds throw TypeError. jsvm replaces it with the canonical
+  // %ThrowTypeError% when strict/unmapped arguments are created.
+  Thrower := FHeap.NewNativeFunction('', 0, @FunctionRestrictedProperty, nil);
+  FnProto.DefineAccessorProperty('caller', Thrower, Thrower, False, True);
+  FnProto.DefineAccessorProperty('arguments', Thrower, Thrower, False, True);
 
   DefineMethod(ObjProto, 'toString', @ObjectToString, 0);
   DefineMethod(ObjProto, 'toLocaleString', @ObjectToString, 0);
@@ -201,6 +249,10 @@ begin
   DefineMethod(ObjProto, 'hasOwnProperty', @HasOwnProperty, 1);
   DefineMethod(ObjProto, 'isPrototypeOf', @IsPrototypeOf, 1);
   DefineMethod(ObjProto, 'propertyIsEnumerable', @PropertyIsEnumerable, 1);
+  DefineMethod(ObjProto, '__lookupGetter__', @ObjectProtoLookupGetter, 1);
+  DefineMethod(ObjProto, '__lookupSetter__', @ObjectProtoLookupSetter, 1);
+  DefineMethod(ObjProto, '__defineGetter__', @ObjectProtoDefineGetter, 2);
+  DefineMethod(ObjProto, '__defineSetter__', @ObjectProtoDefineSetter, 2);
 
   ArrProto := FHeap.NewArray(ObjProto);
   FHeap.ArrayPrototype := ArrProto;
@@ -219,6 +271,7 @@ begin
     True);
 
   ObjCtor := NewConstructor('Object', @ObjectConstructor, ObjProto, 1);
+  FObjectCtor := ObjCtor;
   DefineGlobal('Object', ObjCtor, True);
 
   ArrCtor := NewConstructor('Array', @ArrayConstructor, ArrProto, 1);
@@ -251,6 +304,31 @@ function TJSBuiltins.EmptyFunction(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
   Result := FHeap.Undefined;
+end;
+
+// Legacy Function.prototype.caller/arguments getter/setter: только
+// non-strict ordinary function (script, не arrow/method/class/async/generator)
+// читает null; остальные виды функций обязаны бросать TypeError.
+// EN: Legacy Function.prototype.caller/arguments getter/setter: only a
+// non-strict ordinary function (script, not arrow/method/class/async/generator)
+// reads null; all other function kinds must throw TypeError.
+function TJSBuiltins.FunctionRestrictedProperty(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Fn: TJSFunction;
+begin
+  if AThis.IsObject and (AThis is TJSFunction) then
+  begin
+    Fn := TJSFunction(AThis);
+    if (Fn.FunctionKind = jfkScript) and (not Fn.StrictMode) and
+      (not Fn.IsArrow) and (not Fn.IsMethod) and
+      (not Fn.IsClassConstructor) and (Fn.HomeObject = nil) and
+      ((Fn.Proto = nil) or ((not Fn.Proto.IsStrict) and
+        (not Fn.Proto.IsGenerator) and (not Fn.Proto.IsAsync) and
+        (not Fn.Proto.IsClassConstructor))) then
+      Exit(FHeap.Null);
+  end;
+  raise EJSThrow.Create('TypeError: restricted function property', nil, 0, 0);
 end;
 
 function TJSBuiltins.PrintFunction(const AThis: TJSValue;
@@ -294,7 +372,18 @@ function TJSBuiltins.ObjectConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   V: TJSValue;
+  Proto: TJSObject;
 begin
+  // Object called as a superclass/Reflect.construct with NewTarget != Object:
+  // OrdinaryCreateFromConstructor(NewTarget, "%Object.prototype%"), ignore arg.
+  // EN: Object called as a superclass/Reflect.construct with NewTarget != Object.
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) and
+    (FHeap.NativeNewTarget <> FObjectCtor) then
+  begin
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.ObjectPrototype);
+    Exit(FHeap.NewObject(Proto));
+  end;
   if AArgs.Count = 0 then
     Exit(FHeap.NewObject(FHeap.ObjectPrototype));
   V := AArgs.ValueAt(0);
@@ -317,33 +406,61 @@ function TJSBuiltins.ObjectToString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Tag: TJSValue;
+  BuiltinTag: UnicodeString;
+  C: UnicodeString;
+  IsArr: Boolean;
+  Obj: TJSObject;
 begin
+  if AThis.IsNull then
+    Exit(FHeap.NewString('[object Null]'));
+  if AThis.IsUndefined then
+    Exit(FHeap.NewString('[object Undefined]'));
+  // Все примитивы, кроме null/undefined, проходят через ToObject: так
+  // @@toStringTag читается с prototype-а соответствующей обёртки.
+  // EN: Every primitive except null/undefined goes through ToObject so that
+  // @@toStringTag is read from the wrapper's prototype.
   if AThis.IsObject then
-  begin
-    // ES2015 Symbol.toStringTag переопределяет класс объекта для тега.
-    // EN: ES2015 Symbol.toStringTag overrides the object class in the tag.
-    Tag := TJSObject(AThis).Get(FHeap.SymbolToStringTag.StringValue);
-    if Tag.IsString then
-      Result := FHeap.NewString('[object ' + Tag.StringValue + ']')
-    else
-      Result := FHeap.NewString('[object ' + TJSObject(AThis).ClassName + ']');
-  end
-  else if AThis.IsNull then
-    Result := FHeap.NewString('[object Null]')
-  else if AThis.IsUndefined then
-    Result := FHeap.NewString('[object Undefined]')
-  else if AThis.IsNumber then
-    Result := FHeap.NewString('[object Number]')
-  else if AThis.IsBigInt then
-    Result := FHeap.NewString('[object BigInt]')
-  else if AThis.IsString then
-    Result := FHeap.NewString('[object String]')
-  else if AThis.IsBoolean then
-    Result := FHeap.NewString('[object Boolean]')
-  else if AThis.IsSymbol then
-    Result := FHeap.NewString('[object Symbol]')
+    Obj := TJSObject(AThis)
   else
-    Result := FHeap.NewString('[object Object]');
+    Obj := ToObjectValue(AThis);
+  // IsArray (шаг 4) вычисляется до Get(@@toStringTag): Get-trap может
+  // ревокировать proxy, и повторный IsArrayObject уже бросил бы TypeError.
+  // EN: IsArray (step 4) is computed before Get(@@toStringTag): the Get trap
+  // may revoke the proxy, so a repeated IsArrayObject would throw TypeError.
+  IsArr := Obj.IsArrayObject;
+  // ES2015 Symbol.toStringTag переопределяет класс объекта для тега.
+  // EN: ES2015 Symbol.toStringTag overrides the object class in the tag.
+  Tag := Obj.Get(FHeap.SymbolToStringTag.StringValue);
+  if Tag.IsString then
+    Exit(FHeap.NewString('[object ' + Tag.StringValue + ']'));
+  // ES2024 Object.prototype.toString: non-string @@toStringTag игнорируется,
+  // а builtinTag определяется внутренними слотами, а не ClassName
+  // (Map/Set/итераторы без тега дают Object; Error-виды — Error). BigInt и
+  // Symbol не входят в builtinTag: их тег задаётся только @@toStringTag.
+  // EN: ES2024 Object.prototype.toString: a non-string @@toStringTag is
+  // ignored, and builtinTag comes from internal slots rather than ClassName
+  // (untagged Map/Set/iterators yield Object; error kinds yield Error).
+  // BigInt/Symbol are not builtinTag cases; their tag comes from @@toStringTag.
+  C := Obj.ClassName;
+  if IsArr then
+    BuiltinTag := 'Array'
+  else if Obj is TJSFunction then
+    BuiltinTag := 'Function'
+  else if C = 'Arguments' then
+    BuiltinTag := 'Arguments'
+  else if C = 'Date' then
+    BuiltinTag := 'Date'
+  else if C = 'RegExp' then
+    BuiltinTag := 'RegExp'
+  else if (C = 'Error') or (C = 'EvalError') or (C = 'RangeError') or
+    (C = 'ReferenceError') or (C = 'SyntaxError') or
+    (C = 'TypeError') or (C = 'URIError') then
+    BuiltinTag := 'Error'
+  else if (C = 'Number') or (C = 'String') or (C = 'Boolean') then
+    BuiltinTag := C
+  else
+    BuiltinTag := 'Object';
+  Result := FHeap.NewString('[object ' + BuiltinTag + ']');
 end;
 
 function TJSBuiltins.ObjectValueOf(const AThis: TJSValue;
@@ -361,12 +478,18 @@ function TJSBuiltins.ObjectProtoGetter(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   O: TJSObject;
+  Proto: TJSObject;
 begin
   O := ToObjectValue(AThis);
-  if O.VisiblePrototype = nil then
+  // Однократное чтение VisiblePrototype: у proxy getter может ревокировать
+  // между обращениями, а MOP требует один внутренний вызов [[GetPrototypeOf]].
+  // EN: Single VisiblePrototype read: a proxy getter may revoke between reads,
+  // and the MOP requires one [[GetPrototypeOf]] call.
+  Proto := O.VisiblePrototype;
+  if Proto = nil then
     Result := FHeap.Null
   else
-    Result := O.VisiblePrototype;
+    Result := Proto;
 end;
 
 function TJSBuiltins.ObjectProtoSetter(const AThis: TJSValue;
@@ -374,16 +497,28 @@ function TJSBuiltins.ObjectProtoSetter(const AThis: TJSValue;
 var
   O: TJSObject;
   V: TJSValue;
+  Status: Boolean;
 begin
   Result := FHeap.Undefined;
-  if not AThis.IsObject or (AArgs = nil) or (AArgs.Count = 0) then
+  // B.2.2.1.2: сначала RequireObjectCoercible(this), затем проверка proto.
+  // EN: B.2.2.1.2: RequireObjectCoercible(this) first, then proto checks.
+  if AThis.IsNull or AThis.IsUndefined then
+    raise EJSThrow.Create('TypeError: cannot convert null or undefined to object',
+      nil, 0, 0);
+  if (AArgs = nil) or (AArgs.Count = 0) then
+    Exit;
+  V := AArgs.ValueAt(0);
+  if not (V.IsNull or V.IsObject) then
+    Exit;
+  if not AThis.IsObject then
     Exit;
   O := TJSObject(AThis);
-  V := AArgs.ValueAt(0);
   if V.IsNull then
-    O.TrySetPrototype(nil)
-  else if V.IsObject then
-    O.TrySetPrototype(TJSObject(V));
+    Status := O.TrySetPrototype(nil)
+  else
+    Status := O.TrySetPrototype(TJSObject(V));
+  if not Status then
+    raise EJSThrow.Create('TypeError: cannot set prototype', nil, 0, 0);
 end;
 
 function TJSBuiltins.HasOwnProperty(const AThis: TJSValue;
@@ -392,21 +527,24 @@ var
   Obj: TJSObject;
   Key: UnicodeString;
 begin
-  Obj := ToObjectValue(AThis);
-  if AArgs.Count > 0 then
-  begin
+  // ES2017: ToPropertyKey(V) вычисляется до ToObject(this), поэтому ошибка
+  // ключа (ReferenceError/SyntaxError/RangeError) имеет приоритет над
+  // TypeError для null/undefined this.
+  // EN: ES2017: ToPropertyKey(V) runs before ToObject(this), so a key error
+  // takes priority over the TypeError for a null/undefined this.
+  if (AArgs <> nil) and (AArgs.Count > 0) then
     // PropertyKey сохраняет identity Symbol-ключей.
     // EN: PropertyKey preserves Symbol key identity.
-    Key := AArgs.ValueAt(0).PropertyKey;
-    // length массива — собственное экзотическое свойство, не хранится в карте.
-    // EN: Array length is an own exotic property, not stored in the property map.
-    if (Obj is TJSArray) and Obj.IsArrayObject and (Key = 'length') then
-      Result := FHeap.TrueValue
-    else
-      Result := FHeap.NewBoolean(Obj.GetOwnProperty(Key) <> nil);
-  end
+    Key := AArgs.ValueAt(0).PropertyKey
   else
-    Result := FHeap.FalseValue;
+    Key := 'undefined';
+  Obj := ToObjectValue(AThis);
+  // length массива — собственное экзотическое свойство, не хранится в карте.
+  // EN: Array length is an own exotic property, not stored in the property map.
+  if (Obj is TJSArray) and Obj.IsArrayObject and (Key = 'length') then
+    Result := FHeap.TrueValue
+  else
+    Result := FHeap.NewBoolean(Obj.GetOwnProperty(Key) <> nil);
 end;
 
 function TJSBuiltins.IsPrototypeOf(const AThis: TJSValue;
@@ -432,15 +570,115 @@ function TJSBuiltins.PropertyIsEnumerable(const AThis: TJSValue;
 var
   P: TJSProperty;
   Obj: TJSObject;
+  Key: UnicodeString;
 begin
-  Obj := ToObjectValue(AThis);
-  if AArgs.Count > 0 then
-  begin
-    P := Obj.GetOwnProperty(AArgs.ValueAt(0).PropertyKey);
-    Result := FHeap.NewBoolean((P <> nil) and P.Enumerable);
-  end
+  // ES2017: ToPropertyKey(V) вычисляется до ToObject(this), поэтому ошибка
+  // ключа (ReferenceError/SyntaxError/RangeError) имеет приоритет над
+  // TypeError для null/undefined this.
+  // EN: ES2017: ToPropertyKey(V) runs before ToObject(this), so a key error
+  // takes priority over the TypeError for a null/undefined this.
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    Key := AArgs.ValueAt(0).PropertyKey
   else
-    Result := FHeap.FalseValue;
+    Key := 'undefined';
+  Obj := ToObjectValue(AThis);
+  P := Obj.GetOwnProperty(Key);
+  Result := FHeap.NewBoolean((P <> nil) and P.Enumerable);
+end;
+
+function TJSBuiltins.ObjectProtoLookupGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  P: TJSProperty;
+  Key: UnicodeString;
+begin
+  Result := FHeap.Undefined;
+  Obj := ToObjectValue(AThis);
+  if AArgs.Count = 0 then
+    Exit;
+  Key := AArgs.ValueAt(0).PropertyKey;
+  while Obj <> nil do
+  begin
+    P := Obj.GetOwnProperty(Key);
+    if P <> nil then
+    begin
+      if (P.Kind = jpkAccessor) and (P.Getter is TJSFunction) then
+        Result := P.Getter;
+      Exit;
+    end;
+    Obj := Obj.GetPrototypeForTraversal;
+  end;
+end;
+
+function TJSBuiltins.ObjectProtoLookupSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  P: TJSProperty;
+  Key: UnicodeString;
+begin
+  Result := FHeap.Undefined;
+  Obj := ToObjectValue(AThis);
+  if AArgs.Count = 0 then
+    Exit;
+  Key := AArgs.ValueAt(0).PropertyKey;
+  while Obj <> nil do
+  begin
+    P := Obj.GetOwnProperty(Key);
+    if P <> nil then
+    begin
+      if (P.Kind = jpkAccessor) and (P.Setter is TJSFunction) then
+        Result := P.Setter;
+      Exit;
+    end;
+    Obj := Obj.GetPrototypeForTraversal;
+  end;
+end;
+
+// Annex B Object.prototype.__defineGetter__/__defineSetter__: ToObject(this),
+// проверка callable, ToPropertyKey и частичный accessor-дескриптор с
+// enumerable/configurable=true (вторая половина существующего accessor-а
+// сохраняется).
+// EN: Annex B __defineGetter__/__defineSetter__: ToObject(this), callable
+// check, ToPropertyKey and a partial accessor descriptor with
+// enumerable/configurable=true (the other accessor half is preserved).
+function TJSBuiltins.ObjectProtoDefineGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  Getter: TJSValue;
+  Key: UnicodeString;
+begin
+  Result := FHeap.Undefined;
+  Obj := ToObjectValue(AThis);
+  if (AArgs = nil) or (AArgs.Count < 2) or
+    (not (AArgs.ValueAt(1) is TJSFunction)) then
+    raise EJSThrow.Create('TypeError: getter is not callable', nil, 0, 0);
+  Getter := AArgs.ValueAt(1);
+  Key := AArgs.ValueAt(0).PropertyKey;
+  if not Obj.DefineAccessorPropertyEx(Key, Getter, FHeap.Undefined,
+    True, False, True, True, True, True) then
+    raise EJSThrow.Create('TypeError: cannot define getter', nil, 0, 0);
+end;
+
+function TJSBuiltins.ObjectProtoDefineSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Obj: TJSObject;
+  Setter: TJSValue;
+  Key: UnicodeString;
+begin
+  Result := FHeap.Undefined;
+  Obj := ToObjectValue(AThis);
+  if (AArgs = nil) or (AArgs.Count < 2) or
+    (not (AArgs.ValueAt(1) is TJSFunction)) then
+    raise EJSThrow.Create('TypeError: setter is not callable', nil, 0, 0);
+  Setter := AArgs.ValueAt(1);
+  Key := AArgs.ValueAt(0).PropertyKey;
+  if not Obj.DefineAccessorPropertyEx(Key, FHeap.Undefined, Setter,
+    False, True, True, True, True, True) then
+    raise EJSThrow.Create('TypeError: cannot define setter', nil, 0, 0);
 end;
 
 function TJSBuiltins.ArrayConstructor(const AThis: TJSValue;
@@ -448,19 +686,14 @@ function TJSBuiltins.ArrayConstructor(const AThis: TJSValue;
 var
   Arr: TJSArray;
   I: Integer;
-  ProtoVal: TJSValue;
   Proto: TJSObject;
 begin
   // Array subclass: NewTarget.prototype выбирает прототип создаваемого array.
   // EN: Array subclass: NewTarget.prototype selects the created array prototype.
   Proto := FHeap.ArrayPrototype;
-  if FHeap.NativeConstructing and
-    (FHeap.NativeNewTarget is TJSFunction) then
-  begin
-    ProtoVal := TJSFunction(FHeap.NativeNewTarget).Get('prototype');
-    if ProtoVal.IsObject then
-      Proto := TJSObject(ProtoVal);
-  end;
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.ArrayPrototype);
   Arr := FHeap.NewArray(Proto);
   if (AArgs.Count = 1) and AArgs.ValueAt(0).IsNumber then
     Arr.SetLengthValue(AArgs.ValueAt(0))
@@ -477,24 +710,25 @@ var
   I: Integer;
   Len: Int64;
 begin
-  if not AThis.IsObject then
-    raise EJSThrow.Create('TypeError: Array.prototype.push on non-object', nil, 0, 0);
-  Obj := TJSObject(AThis);
-  if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
-    TJSArray(Obj).CanUseDenseFastPath and
+  Obj := ToObjectValue(AThis);
+  Len := BuiltinArrayLength(Obj);
+  if (AArgs <> nil) and (Len + AArgs.Count > 9007199254740991) then
+    raise EJSThrow.Create('TypeError: invalid array length', nil, 0, 0);
+  if (AArgs <> nil) and (AArgs.Count > 0) and (Obj is TJSArray) and
+    ((Obj.Flags and jofIsArray) <> 0) and TJSArray(Obj).CanUseDenseFastPath and
     (TJSArray(Obj).LengthValue + AArgs.Count < JSDenseArrayMaxLength) then
   begin
     for I := 0 to AArgs.Count - 1 do
       TJSArray(Obj).DensePush(AArgs.ValueAt(I));
     Exit(FHeap.NewNumber(TJSArray(Obj).LengthValue));
   end;
-  Len := BuiltinArrayLength(Obj);
-  for I := 0 to AArgs.Count - 1 do
-  begin
-    Obj.Put(IntToStr(Len), AArgs.ValueAt(I), False);
-    Inc(Len);
-  end;
-  Obj.Put('length', FHeap.NewNumber(Len), False);
+  if AArgs <> nil then
+    for I := 0 to AArgs.Count - 1 do
+    begin
+      SetPropertyOrThrow(Obj, IntToStr(Len), AArgs.ValueAt(I));
+      Inc(Len);
+    end;
+  SetPropertyOrThrow(Obj, 'length', FHeap.NewNumber(Len));
   Result := FHeap.NewNumber(Len);
 end;
 
@@ -506,9 +740,7 @@ var
   Key: UnicodeString;
   V: TJSValue;
 begin
-  if not AThis.IsObject then
-    raise EJSThrow.Create('TypeError: Array.prototype.pop on non-object', nil, 0, 0);
-  Obj := TJSObject(AThis);
+  Obj := ToObjectValue(AThis);
   if (Obj is TJSArray) and ((Obj.Flags and jofIsArray) <> 0) and
     TJSArray(Obj).CanUseDenseFastPath then
   begin
@@ -518,16 +750,17 @@ begin
   Len := BuiltinArrayLength(Obj);
   if Len = 0 then
   begin
-    Obj.Put('length', FHeap.NewNumber(0), False);
+    SetPropertyOrThrow(Obj, 'length', FHeap.NewNumber(0));
     Exit(FHeap.Undefined);
   end;
   Key := IntToStr(Len - 1);
-  if Obj.HasProperty(Key) then
-    Result := Obj.Get(Key)
-  else
-    Result := FHeap.Undefined;
-  Obj.DeleteProperty(Key, False);
-  Obj.Put('length', FHeap.NewNumber(Len - 1), False);
+  // ES2024 pop: Get(O, index) без предварительного HasProperty, затем
+  // DeletePropertyOrThrow и Set(length) с Throw=true.
+  // EN: ES2024 pop: Get(O, index) without a prior HasProperty, then
+  // DeletePropertyOrThrow and Set(length) with Throw=true.
+  Result := Obj.Get(Key);
+  Obj.DeleteProperty(Key, True);
+  SetPropertyOrThrow(Obj, 'length', FHeap.NewNumber(Len - 1));
 end;
 
 function TJSBuiltins.ArrayJoin(const AThis: TJSValue;
@@ -538,9 +771,7 @@ var
   I, Len: Int64;
   V: TJSValue;
 begin
-  if not AThis.IsObject then
-    raise EJSThrow.Create('TypeError: Array.prototype.join on non-object', nil, 0, 0);
-  Obj := TJSObject(AThis);
+  Obj := ToObjectValue(AThis);
   Len := BuiltinArrayLength(Obj);
   if (AArgs <> nil) and (AArgs.Count > 0) and
     (not AArgs.ValueAt(0).IsUndefined) then
@@ -595,11 +826,19 @@ var
   Opt, Cause: TJSValue;
 begin
   Proto := TJSObject(AUserData);
+  // OrdinaryCreateFromConstructor: при newTarget (включая class X extends
+  // Error) прототип берётся из newTarget.prototype.
+  // EN: OrdinaryCreateFromConstructor: with a newTarget (including class X
+  // extends Error) the prototype comes from newTarget.prototype.
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget, Proto);
   ErrName := Proto.Get('name').ToString;
   if ErrName = '' then
     ErrName := 'Error';
   Obj := FHeap.NewObjectWithClass(Proto, ErrName);
-  if AArgs.Count > 0 then
+  // ES2015 ErrorConstructor: message определяется только для не-undefined.
+  // EN: ES2015 ErrorConstructor: message is only defined for non-undefined.
+  if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
     Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(0).ToString),
       True, False, True);
   // ES2022 Error.cause: options = ToObject(options); own/inherited 'cause'
@@ -639,24 +878,35 @@ begin
     (N = 'URIError') or (N = 'AggregateError'));
 end;
 
+// ES2015 Error.prototype.toString: non-object this -> TypeError; undefined
+// name подменяется на "Error", undefined message — на "".
+// EN: ES2015 Error.prototype.toString: non-object this -> TypeError;
+// undefined name becomes "Error", undefined message becomes "".
 function TJSBuiltins.ErrorToString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Name, Message: TJSValue;
-  S: UnicodeString;
+  S, M: UnicodeString;
 begin
   if not AThis.IsObject then
-    Exit(FHeap.NewString('Error'));
+    raise EJSThrow.Create('TypeError: Error.prototype.toString on non-object',
+      nil, 0, 0);
   Name := TJSObject(AThis).Get('name');
+  if Name.IsUndefined then
+    S := 'Error'
+  else
+    S := Name.ToString;
   Message := TJSObject(AThis).Get('message');
-  S := Name.ToString;
-  if Message.ToString <> '' then
-  begin
-    if S <> '' then
-      S := S + ': ';
-    S := S + Message.ToString;
-  end;
-  Result := FHeap.NewString(S);
+  if Message.IsUndefined then
+    M := ''
+  else
+    M := Message.ToString;
+  if S = '' then
+    Result := FHeap.NewString(M)
+  else if M = '' then
+    Result := FHeap.NewString(S)
+  else
+    Result := FHeap.NewString(S + ': ' + M);
 end;
 
 end.

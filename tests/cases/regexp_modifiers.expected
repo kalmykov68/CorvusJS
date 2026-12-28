@@ -1,0 +1,13 @@
+dupAdd SyntaxError SyntaxError SyntaxError SyntaxError
+dupRem SyntaxError SyntaxError SyntaxError SyntaxError
+overlap SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+empty SyntaxError SyntaxError SyntaxError no error no error no error
+dotAll true true true false
+ignoreCase true true false true
+multiline true true false true
+wordBoundary true true true false
+notWordBoundary true true true
+word true true true false false
+notWord false false true true
+literalDup SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError
+literalValid no error no error no error

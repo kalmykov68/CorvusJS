@@ -269,6 +269,14 @@ for lo, hi, rest in parse_ucd(UCD / 'Scripts.txt'):
     script_ranges.setdefault(short, []).append((lo, hi))
 for k in list(script_ranges):
     script_ranges[k] = merge(script_ranges[k])
+# Scripts.txt задаёт Unknown (Zzzz) через @missing, а не явными строками:
+# материализуем его как дополнение объединения всех явных скриптов.
+# EN: Scripts.txt defines Unknown (Zzzz) via @missing rather than explicit
+# ranges; materialize it as the complement of all explicit script ranges.
+all_script_ranges = []
+for rr in script_ranges.values():
+    all_script_ranges.extend(rr)
+script_ranges['Zzzz'] = complement(all_script_ranges)
 script_ext = {k: list(v) for k, v in script_ranges.items()}
 for lo, hi, rest in parse_ucd(UCD / 'ScriptExtensions.txt'):
     for name in rest[0].split():
@@ -278,13 +286,53 @@ for k in list(script_ext):
     script_ext[k] = merge(script_ext[k])
 
 # --- Binary code-point properties -----------------------------------------
+# ECMAScript допускает только фиксированный набор binary properties (Table 66
+# плюс Bidi_Mirrored и Changes_When_NFKC_Casefolded); остальные UCD-свойства
+# (Grapheme_Link, Hyphen, Other_*, ASCII_Hex_Digit, InCB и т.п.) должны
+# отвергаться как invalid property escape.
+# EN: ECMAScript allows only the fixed binary-property set (Table 66 plus
+# Bidi_Mirrored and Changes_When_NFKC_Casefolded); other UCD properties must be
+# rejected as invalid property escapes.
+ES_BINARY_PROPERTIES = {
+    'Alphabetic', 'Any', 'ASCII', 'ASCII_Hex_Digit', 'Assigned', 'Bidi_Control',
+    'Bidi_Mirrored',
+    'Case_Ignorable', 'Cased', 'Changes_When_Casefolded',
+    'Changes_When_Casemapped', 'Changes_When_Lowercased',
+    'Changes_When_NFKC_Casefolded', 'Changes_When_Titlecased',
+    'Changes_When_Uppercased', 'Dash', 'Default_Ignorable_Code_Point',
+    'Deprecated', 'Diacritic', 'Emoji', 'Emoji_Component', 'Emoji_Modifier',
+    'Emoji_Modifier_Base', 'Emoji_Presentation', 'Extended_Pictographic',
+    'Extender', 'Grapheme_Base', 'Grapheme_Extend', 'Hex_Digit',
+    'IDS_Binary_Operator', 'IDS_Trinary_Operator', 'ID_Continue', 'ID_Start',
+    'Ideographic', 'Join_Control', 'Logical_Order_Exception', 'Lowercase',
+    'Math', 'Noncharacter_Code_Point', 'Pattern_Syntax', 'Pattern_White_Space',
+    'Quotation_Mark', 'Radical', 'Regional_Indicator', 'Sentence_Terminal',
+    'Soft_Dotted', 'Terminal_Punctuation', 'Unified_Ideograph', 'Uppercase',
+    'Variation_Selector', 'White_Space', 'XID_Continue', 'XID_Start',
+}
 binary = {}
 for fn in ('PropList.txt', 'DerivedCoreProperties.txt', 'emoji/emoji-data.txt'):
     for lo, hi, rest in parse_ucd(UCD / fn):
         if not rest:
             continue
         name = rest[0]
+        if name not in ES_BINARY_PROPERTIES:
+            continue
         binary.setdefault(name, []).append((lo, hi))
+# Дополнительные ES binary properties, которые UCD выносит в отдельные файлы:
+# Bidi_Mirrored — extracted/DerivedBinaryProperties.txt, а
+# Changes_When_NFKC_Casefolded — DerivedNormalizationProps.txt (там же есть
+# не-ES свойства вроде NFC_QC, поэтому берём только разрешённые имена).
+# EN: Additional ES binary properties stored by UCD in separate files:
+# Bidi_Mirrored (extracted/DerivedBinaryProperties.txt) and
+# Changes_When_NFKC_Casefolded (DerivedNormalizationProps.txt; that file also
+# contains non-ES properties such as NFC_QC, so filter by allowed names).
+extra_binary = {'Bidi_Mirrored', 'Changes_When_NFKC_Casefolded'}
+for fn in ('extracted/DerivedBinaryProperties.txt',
+           'DerivedNormalizationProps.txt'):
+    for lo, hi, rest in parse_ucd(UCD / fn):
+        if rest and rest[0] in extra_binary and rest[0] in ES_BINARY_PROPERTIES:
+            binary.setdefault(rest[0], []).append((lo, hi))
 for k in list(binary):
     binary[k] = merge(binary[k])
 # Special ES properties.

@@ -1,4 +1,4 @@
-print(new.target);
+print((function () { return new.target; })());
 
 function F() { this.nt = new.target; }
 var f = new F();

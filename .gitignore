@@ -1,6 +1,8 @@
 /CorvusJS
 /dist/
 /lib/
+/ui/lib/
+/bugs/
 /tmp/
 /.tmp/
 /tests/lib/

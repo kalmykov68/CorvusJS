@@ -292,7 +292,7 @@ begin
       'defaults_root.js'));
     Check(V.AsObject.Get('defaults').ToString = 'fn:anon:class',
       'default function/class');
-    Check(V.AsObject.Get('defaultNames').ToString = 'named:*default*:Named',
+    Check(V.AsObject.Get('defaultNames').ToString = 'named:default:Named',
       'default declaration names');
 
     V := Bridge.Await(E.EvaluateModule(
@@ -360,7 +360,8 @@ begin
 
     Bridge.LastReferrer := 'sentinel';
     E.Evaluate('globalThis.__dynP = import("dyn.js");', 'dyn_script.js');
-    Check(Bridge.LastReferrer = '', 'dynamic import script referrer is empty');
+    Check(Bridge.LastReferrer = 'dyn_script.js',
+      'dynamic import script referrer is source name');
     P := E.GetGlobal('__dynP');
     Check(P is TJSObject, 'dynamic import returns an object Promise');
     V := Bridge.Await(P);

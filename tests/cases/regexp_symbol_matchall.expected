@@ -1,0 +1,9 @@
+global a:1,a:2
+nonglobal a:1
+done true
+empty 0,1,2
+unicode-empty 1
+species true|g 1 1
+matchAll-string a
+generic x 0 true
+constructor-get true 1

@@ -19,10 +19,16 @@ Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`),
 `Proxy`/`Proxy.revocable` (full traps and invariant matrix), ES2025 Set
 methods, Promise.try/withResolvers, explicit-resource-management (`using`/
 `await using`, `DisposableStack`/`AsyncDisposableStack`), `Array.fromAsync`,
-console/source maps/heap snapshot, `Promise`/`queueMicrotask`, `Reflect`,
-`**`, RegExp `y` и ES2015–ES2017 library statics); сборка и тесты зелёные.
+console/source maps/heap snapshot); сборка и тесты зелёные.
 Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков), полный курируемый
 ES2015–ES2026 supported-subset — 7306/7306 файлов (14419/14419 запусков).
+Полный Test262 с `$262`-harness (`run_full.py --include-all`, Test262 commit
+`e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28):
+**86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0, crash 0,
+parse-error 581, исключено 294 fixture (0 non-fixture). Это измерение всего
+корпуса, а не заявление о 100% ES2026; `$262.createRealm` (446 runs / 284
+файла) — `manual_review`, запланирован отдельной multi-realm сессией; остаток
+out-of-scope/accepted debt перечислен в §24.10.7.
 Публичный API движка — `TJSEngine` (`src/jsengine.pas`), worker host-API —
 `TJSWorker` (`src/jsworker.pas`). W3-0: Proxy/typed-array/Set/Promise-долги
 закрыты; HOST-4 (`WeakRef`/`FinalizationRegistry`) и F12 (host worker runtime)
@@ -45,7 +51,10 @@ pipe-сессии REPL/debug_cli, differential-фаззинг против Node 
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` и
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
 (курируемый ES2015–ES2026 supported-subset; отчёты — `tests/test262/report-es5.json`,
-`report-es2015.json`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
+`report-es2015.json`). Полный Test262 — только milestone:
+`python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262
+--jobs 16 --timeout 300 --include-all` (артефакты — `tmp/repro/full_after_scope.*`,
+отчёт — `bugs/rep51.txt`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
 Практический perf-ориентир — application-level сценарий и отставание от BESEN;
@@ -69,7 +78,8 @@ pipe-сессии REPL/debug_cli, differential-фаззинг против Node 
 RegExp и SAB); C4b реализовал embedded Intl-данные для
 en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY. Полный CLDR в план не входит.
 Этап D (Temporal/decorators/source phase imports/browser
-Worker/importScripts/full realm harness) — внешний блокер. Post-C closeout
+Worker/importScripts) — внешний блокер; `$262.createRealm` — отдельная
+запланированная multi-realm сессия (§24.10.7), не Stage D. Post-C closeout
 2026-12-23 закрыл Waves 1–3 (function/parser, destructuring, RegExp),
 W4–W7 (residual correctness, GC/weak+host, tooling/Intl, further perf);
 `Array.fromAsync`, `DisposableStack`/`AsyncDisposableStack`, `console`,
@@ -128,7 +138,8 @@ LICENSE                    MIT
 .gitignore                 сборочные артефакты и временные каталоги
 .github/workflows/ci.yml   GitHub Actions: сборка + run_tests + smoke benchmark
 compile.sh.orig            исходный скрипт сборки (не изменять)
-compile.sh                 сборка CorvusJS
+compile.sh                 сборка CorvusJS (Linux x86_64)
+compile_windows.sh         кросс-сборка CorvusJS (Windows x86_64, JScript_win64.exe)
 JScript.lpi / JScript.lpr  проект Lazarus + CLI
 scripts/package_release.sh release-архив с датой, checksum и составом
 scripts/gen_unicode_regex.py генератор Unicode-таблиц из UCD
@@ -769,6 +780,82 @@ published-свойств; методы всё равно регистрирую�
 - `BindPublished` работает для простых published-свойств; методы остаются
   ручными.
 - Все тесты, включая `host_test`, `gc_test`, `thread_test`, зелёные.
+
+### 15.2.1. Ленивое разрешение неизвестных идентификаторов (реализовано)
+
+Хост может назначить `TJSEngine.OnResolveUnknownIdentifier`, чтобы движок
+вызывал callback при чтении идентификатора, не найденного по всей цепочке
+окружений (лексические bindings, `with`-объекты, глобальный объект и его
+прототипы). Это позволяет лениво создавать JS-wrapper-ы Pascal-объектов (DOM и
+т.п.) без предварительного заполнения глобального объекта.
+
+```pascal
+type
+  TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine;
+    const AName: UnicodeString; out AValue: TJSValue): Boolean of object;
+
+  TJSEngine = class
+  ...
+    property OnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent
+      read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
+  end;
+```
+
+Внутри `TJSHeap` хранится не зависящий от `jsengine` callback
+`TJSUnknownIdentifierCallback` и флаг реентрантности
+`FResolvingUnknownIdentifier`; `TryResolveUnknownIdentifier` вызывает
+callback, при `True` подставляет `FUndefined` для `nil` и материализует
+значение. Порядок:
+
+1. При `OnResolveUnknownIdentifier = nil` поведение и горячий путь не
+   меняются: хук проверяется только на ветке неразрешённого имени.
+2. Если callback вернул `False`, сохраняется обычная семантика отсутствующего
+   идентификатора: чтение даёт `ReferenceError: <name> is not defined`,
+   `typeof <name>` — `'undefined'` (при этом хук для `typeof` вызывается).
+3. Если callback вернул `True`, но `AValue = nil`, значение трактуется как
+   `undefined`; имя существует как глобальное свойство.
+4. Если callback сам создал свойство с этим именем (`SetGlobal`/define),
+   используется существующее значение, а не `AValue`.
+5. Иначе значение материализуется как собственное свойство глобального
+   объекта с флагами `writable = true`, `enumerable = true`,
+   `configurable = true` (`DefineDataProperty`). Если глобальный объект не
+   расширяемый и свойство не создано, значение возвращается для текущего
+   чтения без кэширования; следующее чтение снова вызовет хук.
+6. Отрицательный результат не кэшируется. После успешной материализации
+   повторные чтения/записи идут обычным путём глобального объекта; `delete`
+   разрешён (`configurable = true`) и следующее чтение снова вызывает хук.
+
+Хук вызывается только при чтении идентификатора: обычное выражение, вызов,
+`new`, `instanceof`, унарные/бинарные операции, `typeof`, чтение в
+составном присваивании и `++/--`, direct `eval`/`Function`/module-код при
+поиске до глобального окружения. Он **не** вызывается, если имя найдено
+(даже со значением `undefined`), найдено в `with`, находится в TDZ,
+при чистом присваивании (`Foo = 1`), `delete Foo`, цели `for (Foo in/of ...)`,
+доступе к свойству `globalThis.Foo`/`this.Foo`, а также при отладочной
+инспекции `DebugGetVariable`/`DebugVariableState` (`DebugEvaluate` исполняет
+JS и может вызвать хук естественным образом).
+
+В dynamic scope (`with`/direct `eval`) `TJSNameReference` для неразрешённого
+имени хранит `RefGlobalEnv`; после успешного хука в `opGetRefValue` ссылка
+обновляется на глобальное object-окружение (`RefEnv := RefGlobalEnv`,
+`RefBinding := nil`, `RefVersion := RefEnv.Version`), поэтому последующая
+запись/инкремент пишут в материализованное свойство. В static scope
+`GetBindingValueId` материализует свойство, а `SetMutableBindingId` находит его
+как глобальное. `opPutRefName`/`opPutRefKeepOld` не вызывают хук для чистой
+записи.
+
+Контракт callback-а: выполняется синхронно в потоке движка во время VM;
+запрещено вызывать `Evaluate`/`ExecuteFile`/`EvaluateModule`/`ProcessDeferred`/
+`CollectGarbage`; значения создаются только в heap-е этого движка (допустимы
+`NewNumber/NewString/WrapObject/NewObject` и т.п.); `EJSThrow` пробрасывается
+как JS-исключение без частичной материализации; прочие Pascal-исключения
+распространяются наружу; повторный вход в `TryResolveUnknownIdentifier` во
+время callback-а возвращает `False` (защита от рекурсии, флаг сбрасывается в
+`finally`). Хук не превращает глобальный объект в Proxy: `globalThis.name` и
+`Object.getOwnPropertyNames` не вызывают его до первого чтения идентификатора.
+Worker-движки не наследуют хук хоста (per-engine настройка). Подробное
+руководство и примеры — `docs/USER_API_MANUAL.md` §13; тест —
+`tests/lazy_identifier_test.lpr`.
 
 ### 15.3. Очередь отложенных вызовов (M13/M13.4/M17, реализовано)
 
@@ -2427,7 +2514,10 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   subject/пустого совпадения и захватов (пустой subject с совпадением — `[]`,
   иначе `[""]`).
 - Symbol: well-known `Symbol.matchAll`.
-- Iterator: глобальный `Iterator`, `Iterator.from`, общий
+- Iterator: глобальный `Iterator`, `Iterator.from` (GetIteratorFlattenable с
+  primitive String handling, fallback на объект как iterator и возвратом
+  самого iterator, если он instance of `Iterator`, иначе
+  `%WrapForValidIteratorPrototype%` с `[[Iterated]]`), общий
   `%IteratorPrototype%` для Array/String/Map/Set/RegExp String итераторов и
   helper-методы `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`,
   `toArray`, `forEach`, `some`, `every`, `find`.
@@ -2485,19 +2575,37 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   (loose matching не применяется). Данные — Unicode 15.1, сгенерированы в
   `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py`.
 - **`v`-режим:** операции классов `&&` (intersection) и `--` (difference),
-  вложенные классы и `\q{...}`-альтернативы. `\q` поддержан с set-операциями
-  и negated-классами (при запрете multi-char/пустых строк в negated class по
-  `MayContainStrings`); выбор — самая длинная подходящая строка.
+  вложенные классы и `\q{...}`-альтернативы. `\q{...}` — обычный
+  ClassSetOperand: set-операции над ним валидны, negated-класс с
+  multi-char/пустой строкой из `\q` отвергается early error (`MayContainStrings`),
+  одиночный code point допустим; raw `ClassSetSyntaxCharacter` и reserved
+  double punctuators (`~~`, `@@`, `!!`, ... кроме операторов `&&`/`--`) —
+  SyntaxError, `\q` без `{` в `u/v` — SyntaxError. Выбор — самая длинная
+  подходящая строка по числу code points. В `v+i` complement `\P`/`[^\p]`
+  унифицирован как complement case-fold замыкания; в `u+i` сохранён
+  raw-complement `\P` с canonicalize-сопоставлением.
 - **Duplicate named groups:** одинаковые имена допустимы только в
   непересекающихся альтернативах; статическая проверка выполняется во всех
   режимах. `groups` получает первую совпавшую группу, а `\k<name>` при
   дубликатах выбирает сматчившуюся группу.
 - **Named backrefs и replacements:** `\k<name>` и `$<name>` используют
   именованные capture-группы; forward-reference на группу, объявленную позже,
-  разрешается; invalid/unknown имя в `u`-режиме — SyntaxError.
+  разрешается; invalid/unknown имя в `u`-режиме — SyntaxError. Pre-scan
+  `CollectNamedGroupNames` пропускает только синтаксически валидные имена;
+  fallback строкового replace использует единый `GetSubstitutionValue`
+  (старый `ExpandReplacement` удалён).
 - **Флаги:** `u` и `v` взаимоисключающие; `uv`/`vu` — SyntaxError.
 - **Inline modifiers:** `(?ims-ims:...)` с scoped-флагами; применяются к
-  non-capturing группе.
+  non-capturing группе. Ранние ошибки (дубликаты внутри add/remove,
+  пересечение add и remove, обе половины пусты, повтор `-`, посторонние
+  code points) проверяются в `jslexer.ValidateRegExpModifiers` для литералов
+  до вычисления и в `TRegParser.ParseAtom` для `RegExp(...)`. Конструктор
+  `RegExp(re, flags)` берёт `re.source`, а не `re.toString()`, поэтому
+  внешние флаги не «запекают» модификаторы группы. Динамика `i` для
+  `GetWordCharacters` (`\b`/`\B`/`\w`/`\W`, включая ſ/K при `u`, и
+  `[\W]` в `iu`) обеспечивается вычислением word-принадлежности в
+  `IsWordCodePoint` и отложенным `WordComplement` вместо запекания
+  `CaseCloseRanges` на этапе разбора.
 - **Symbol dispatch:** `String.prototype.match/search/replace/split/matchAll`
   вызывают пользовательские `Symbol.match/search/replace/split/matchAll`;
   `Array.prototype.concat` учитывает `Symbol.isConcatSpreadable`, а
@@ -2505,7 +2613,9 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **`String.fromCodePoint`** добавлен для Test262-harness.
 - **Тест:** `regexp_unicode.js`, `regexp_unicode_edges.js`,
   `regexp_wave3_named_groups.js`, `regexp_v_strings.js`, `regexp_r1_stress.js`,
-  `regexp_nonbmp_fold_stress.js`.
+  `regexp_nonbmp_fold_stress.js`, `regexp_modifiers.js`; выборочный срез
+  Test262 `--feature regexp-modifiers`: 230/230 файлов, 460/460 запусков
+  (2026-12-24, commit `e4a5a93b463b`, FPC 3.2.2).
 - **Ограничения:** Unicode-данные 15.1 (Test262 генерирует часть тестов для
   более новых версий); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …)
   требуют отсутствующего UCD-пакета и остаются accepted debt; simple case
@@ -3085,6 +3195,50 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   C4b implementation закрыты (§24.10.1d); W6 расширил JSON/программные
   plural/collation metadata и `currencyDisplay:"name"`.
 
+
+#### Intl API — stub implementation (2026-12-27)
+
+Реализован расширенный `Intl` API в режиме stub-совместимости: программы
+работают без ошибок, данные и форматирование практические (не полный CLDR).
+
+- Конструкторы: `Intl.NumberFormat`, `Intl.DateTimeFormat`, `Intl.Collator`,
+  `Intl.PluralRules`, `Intl.Locale`, `Intl.RelativeTimeFormat`,
+  `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter`,
+  `Intl.DurationFormat` (staging, TC39 Stage 3).
+- `Intl.supportedValuesOf(kind)` (calendar/collation/currency/numberingSystem/
+  timeZone/unit) и `Intl.__corvusStub = true` — нестандартное свойство только
+  на объекте `Intl` (не на прототипах).
+- Поддерживаемый набор локалей **не расширен**: 6 встроенных локалей
+  (`en-US`, `ru-RU`, `de-DE`, `fr-FR`, `tr-TR`, `be-BY`) на CLDR 44/Unicode
+  15.1. Для не-supported локалей форматирование идёт по en-US (новые
+  formatters/DurationFormat/RelativeTimeFormat/ListFormat/Segmenter — en-US).
+- `resolvedOptions().locale` сохраняет текущее правило ResolveLocale:
+  exact → by-language → default.
+- `Intl.DisplayNames`: английские имена языков/регионов/валют/скриптов из
+  `jsintldata`; неизвестные коды возвращаются как есть (fallback code).
+- `Intl.Segmenter`: базовая сегментация (grapheme — упрощённо TR29 с
+  surrogate/combining/ZWJ/regional indicators; word — по пробелам/пунктуации;
+  sentence — по `.`/`!`/`?`), не полная Unicode-сегментация.
+- `Intl.DurationFormat` — staging; en-US long/short/narrow/digital.
+- `Intl.Locale.maximize()`/`minimize()` возвращают `self` (таблица
+  likely-subtags не реализована); `toString()` — канонизированный тег с
+  учётом options/Unicode extensions.
+- `RelativeTimeFormat`/`ListFormat`/`DisplayNames`/`DurationFormat`:
+  `format`/`formatToParts`/`of`/`resolvedOptions`; `Segmenter.segment` →
+  итерируемый `Segments` с `[Symbol.iterator]` и `containing(index)`.
+- `NumberFormat`: добавлены `notation` (standard/scientific/engineering/
+  compact), `compactDisplay`, `unit`/`unitDisplay`, `currencySign`
+  (standard/accounting), `minimumSignificantDigits`/`maximumSignificantDigits`,
+  `formatRange`/`formatRangeToParts`.
+- `DateTimeFormat`: `dateStyle`/`timeStyle` (full/long/medium/short),
+  `fractionalSecondDigits` (0–3), `weekday`/`era` (narrow/short/long),
+  `year: "2-digit"`, `formatRange`/`formatRangeToParts`.
+- `PluralRules.selectRange(start,end)` — отдельный callback; равные значения
+  дают `select(start)`, иначе stub-категория `'other'`.
+- Intl-тесты из `feature-not-implemented` **не убирались**: исключения
+  остаются прежними (10007 файлов / 19210 expected runs; 9262
+  feature-not-implemented, 441 host-required, 9 harness-limitation, 295
+  fixture).
 
 ### 15.82. UI-пример: редактор и отладчик (`ui/`)
 
@@ -4128,9 +4282,909 @@ JScript -h | --help
   добавлена каноническая матрица `Closed`/`Accepted debt`/`Out of scope`
   (§24.10). Stage D не является следующим незаблокированным треком;
   незаблокированный остаток — post-C стабилизация.
+- 2026-12-24 — по результатам аудита `bugs/` (`F-01`…`F-36`, 8500 упавших
+  прогонов исторического полного прогона) принят план устранения
+  `docs/TEST262_REMEDIATION_PLAN.md`: P0 — триаж 82 крашей и 14 process-ошибок
+  даты; P1 — `regexp-modifiers`, полные артефакты/ключи отчёта, timeout,
+  parse-error и Annex B `known-failure`; P2 — module-goal harness и единая
+  терминология исключений; P3 — out-of-scope и синхронизация документации.
+  Полный Test262 с `$262`-harness **не пройден**; по завершении плана отчёт
+  формируется только с полным комплектом артефактов.
+- 2026-12-24 — закрыт `R-03` (`regexp-modifiers`, `F-01`): исправлены early
+  errors inline-модификаторов в литералах (`jslexer`) и `RegExp(...)`,
+  изоляция модификаторов от внешних флагов конструктора и динамическое
+  word-множество для `\b`/`\B`/`\w`/`\W`/`[\W]` при `i`. Срез
+  `--feature regexp-modifiers`: было 34 assertion-падения на 100 файлах,
+  стало 0 падений на 230 файлах / 460 запусков; `run_tests.sh` и ES5.1
+  Test262 (8087/8087, 15269/15269) зелёные. Добавлена регрессия
+  `tests/cases/regexp_modifiers.js`.
+- 2026-12-24 — закрыт `R-08` (module-goal harness, `F-02`/`F-03`/`F-06`–`F-08`):
+  module-goal smoke `--flag module --limit 100` — 32 падения устранены
+  (escaped-ключевые слова и `await` как binding в module, `export * as`,
+  строковые `ModuleExportName` и unpaired surrogate, `new.target`/дубликаты
+  меток, name inference anonymous default export, `import.meta`/dynamic
+  `import()` rejection вместо синхронного throw, module duplicate
+  declarations, `using` в module top-level, `class extends` call expression,
+  namespace `Symbol.toStringTag`/`defineProperty`/`delete`/`set`,
+  `Object.keys`/`for-in` live bindings, DFS/TLA ordering и CycleRoot).
+  Итог: smoke 79/79 passed, 0 failed; полный `--flag module` — 712/712
+  запусков passed, 0 failed, 131 excluded (11 `host-required`, 120
+  `feature-not-implemented`). `arbitrary-module-namespace-names` и
+  `export-star-as-namespace-from-module` добавлены в `SUPPORTED_FEATURES`.
+  `run_tests.sh`, ES5.1 (8087/8087, 15269/15269) и curated ES2015–ES2026
+  (7306/7306, 14419/14419) зелёные; `modules_test` зелёный.
 
+- 2026-12-24 — закрыты `R-01` и `R-02` (`docs/TEST262_REMEDIATION_PLAN.md`).
+  `R-01`: из `tests/test262/artifacts/failures-full.csv` извлечены все 82
+  краш-прогона (44 файла: 68 `Access violation` + 14 `exit -11`), сгруппированы
+  по подсистемам: RegExp symbol-methods (`@@match/@@replace/@@search/@@split`,
+  29 файлов), nil-`AArgs` в native/VM-контракте (2), `opInstanceOf` затирал
+  общий `Handled` (1), re-entrant iterator helper (3), TCO для shadowed `eval`
+  (4), JSON stringify/parse при мутации свойств/Proxy (2), inline finally/
+  IteratorClose suppression (1), Proxy `ToPrimitive` receiver и рекурсия (1),
+  отсутствие перехватываемого stack-limit (1). Исправления: валидация receiver
+  и undefined-аргумента в `jsregex.SymbolStringCallback`; нормализация
+  `AArgs=nil` через `FEmptyArgs` в `TJSVM.CallFunction`; отдельный флаг
+  `opInstanceOf`; `Executing` у `TJSIteratorHelper`; `opTailCall` различает
+  встроенный `%eval%` и обычный tail call (компилятор больше не запрещает
+  TCO для идентификатора `eval`); снимок ключей в JSON stringify/parse-reviver;
+  опкоды `opPushTrySuppress/opPushLoopSuppress/opSetSuppressHigh/opPopSuppress`
+  с PC-областью действия (исключение из inline-finally/IteratorClose не
+  перехватывается тем же `try`, но ловится внешним); `TJSProxy.DefaultValue`
+  использует `inherited` (receiver = proxy); предел `JSMaxCallDepth = 2000`
+  с `RangeError: Maximum call stack size exceeded` (включая fast-path `opCall`);
+  заодно исправлен `opRenewLexScope` (не перезаписывает `EnvStack` — устранены
+  квадратичная деградация и утечка цепочки окружений в вложенных `for (let)`).
+  Точечный перегон `run_full.py --only` по всем 44 crash-файлам: 0 `crash`
+  (оставшиеся 45 assertion-прогонов — семантические `known-failure`, не
+  падения процесса). `R-02`: 14 process-ошибок `Invalid date/timestamp`
+  (7 файлов) — `jsdate.pas` переведён на Double-арифметику компонентов,
+  большие/отрицательные дни не конвертируются через FPC `DateUtils` при
+  выходе за безопасный диапазон (год 0001 и huge day), `Date.UTC` проходит
+  `TimeClip`, исправлен знак локального смещения в `MsToCivilParts`; все
+  7 файлов / 14 запусков проходят. Добавлены регрессии
+  `tests/cases/r01_crash_regressions.js`, `tests/cases/r02_date_overflow.js`.
+  Проверки: `./tests/run_tests.sh` зелёный; ES5.1 Test262 8087/8087
+  (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419). Полный
+  Test262 в этой сессии **не запускался**; исторический `report-full.json`
+  не перегенерирован, финальная проверка полного прогона остаётся этапом 5
+  плана `R-04`/`R-12`.
+- 2026-12-24 — `R-07`, первый (крупнейший actionable) кластер:
+  `RangeError: regular expression too complex` в
+  `regexp-unicode-property-escapes`/generated property tests (588 runs / 294
+  файла: 582 property-escapes + 6 CharacterClassEscapes). Причина: R-1a
+  создавал `choice` + continuation-снимок + кадр на каждый повтор
+  квантификатора; на subject-ах ~1–2.2 млн UTF-16 units упирались в
+  `RegExpStackLimit = 1e6` (и лишние шаги бюджета). Исправление в общем виде:
+  в `jsregex.ExecProgram` квантификаторы над простыми атомами
+  (`rnChar/rnAny/rnClass/rnProperty`) сканируются линейно с одной точкой
+  возврата `ccSimpleQuant` и компактным списком позиций (backtracking
+  greedy/lazy без per-character choices/continuations); для шаблонов
+  `^<simple atom><quantifier>$` Pike не строится — используется линейный
+  R-1a путь. Точечный перегон всех 294 файлов (588 запусков): 0
+  `regular expression too complex`; 578/588 прошли в пределах timeout 10s,
+  оставшиеся 10 (8 файлов) прошли при timeout 25s из-за фоновой нагрузки
+  хоста (сами тесты ~5s, доминирует buildString). Регрессия:
+  `tests/cases/regexp_large_quantifier.js` (+`.expected`). `run_tests.sh`
+  зелёный; ES5.1 8087/8087 (15269/15269); curated ES2015–ES2026 7306/7306
+  (14419/14419) при `--timeout 60` (default timeout 40 на загруженном хосте
+  даёт 6 timeout на прежних тяжёлых `TypedArray/copyWithin/*detached*`,
+  не связанных с RegExp). Также синхронизирован `tests/modules_test.lpr`:
+  анонимный default export имеет `name === "default"` (R-08), ожидание
+  обновлено с `*default*` на `default`. Полный Test262 не запускался.
+- 2026-12-24 — ленивое разрешение неизвестных идентификаторов
+  (`OnResolveUnknownIdentifier`, §15.2.1): публичный тип
+  `TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine; const
+  AName: UnicodeString; out AValue: TJSValue): Boolean of object` и свойство
+  `TJSEngine.OnResolveUnknownIdentifier`. Выбранные варианты: отсутствие
+  идентификатора даёт обычный `ReferenceError` (`typeof` — `'undefined'`,
+  хук вызывается); успешный результат материализуется как собственное
+  свойство глобального объекта с `writable/enumerable/configurable = true`
+  (существующее свойство, созданное callback-ом, не перезаписывается;
+  non-extensible глобал значение не кэширует); контракт `Boolean + out
+  TJSValue` с контекстом `TJSEngine`; `nil` при `True` трактуется как
+  `undefined`; отрицательный результат и чистая запись хук не вызывают;
+  `with`/TDZ/`globalThis.name`/`delete`/debug-инспекция также не вызывают;
+  dynamic-scope `TJSNameReference` обновляется на глобальное окружение
+  (`RefGlobalEnv`). Внутри `TJSHeap` — callback без зависимости от
+  `jsengine`, флаг реентрантности и `TryResolveUnknownIdentifier`. Тест
+  `tests/lazy_identifier_test.lpr`; руководство — `docs/USER_API_MANUAL.md`
+  §13.
+- 2026-12-24 — `R-07`, actionable UCD aliases `Bidi_M`/`Bidi_Mirrored` и
+  `CWKCF`/`Changes_When_NFKC_Casefolded`: `scripts/gen_unicode_regex.py`
+  теперь читает `Bidi_Mirrored` из `extracted/DerivedBinaryProperties.txt` и
+  `Changes_When_NFKC_Casefolded` из `DerivedNormalizationProps.txt` (только
+  разрешённые ES-имена); `src/jsunicode.pas` перегенерирован (4 новых
+  set/alias: `Bidi_M`, `Bidi_Mirrored`, `CWKCF`,
+  `Changes_When_NFKC_Casefolded`). Регрессия:
+  `tests/cases/regexp_property_aliases.js`. Точечный прогон
+  `--feature regexp-unicode-property-escapes`: 681 файл / 1362 запуска —
+  588 passed, 692 known-failure, 76 parse-error, 6 timeout, 0 crash;
+  `Bidi_Mirrored.js` и `Changes_When_NFKC_Casefolded.js` больше не
+  `invalid property escape`, а падают только на assertion для новых
+  codepoint-ов Unicode v17 (documented debt); оставшиеся parse-error —
+  emoji string properties и новые `Script=*` v17 (documented). Полный
+  Test262 после этого микро-кластера не перезапускался (артефакты 17:54 —
+  до него: 76316 passed, 425 parse-error); `run_tests.sh`, ES5.1
+  8087/8087 (15269/15269), curated ES2015–ES2026 7306/7306 (14419/14419)
+  зелёные.
+- 2026-12-24 — `R-07/global-lexical-env`: top-level lexical bindings
+  (`let`/`const`/`class`) Script-goal теперь живут в постоянном global lexical
+  environment (declarative-часть `FGlobalEnv`), а не в одноразовом дочернем
+  окружении: `jscompiler.CompileProgram` для script-goal эмитит
+  `opDeclareLet/Const` напрямую (без `opPushLexScope`/`opPopScope`), eval и
+  module сохраняют прежние правила; `TJSEnv.HasOwnLexicalBinding*` и проверки
+  конфликтов global lexical/var/eval добавлены; изоляция между `TJSEngine`
+  сохранена (per-engine `FGlobalEnv`). Регрессии:
+  `tests/cases/global_lexical_env.js` и `tests/global_lexical_env_test.lpr`
+  (последовательные `Evaluate`, symbol/function bindings, eval strict/non-strict,
+  redeclaration, два engine). Точечный прогон всех 364 файлов (728 runs),
+  ранее падавших с `ReferenceError: ... is not defined` из harness-include
+  (`ctors`/`floatCtors`, `testExtendedCharacterClass`,
+  `assertToStringOrNativeFunction`, `assertNativeFunction`,
+  `ONE_MINUS_EPSILON`/`ONE_PLUS_EPSILON`, `WellKnownIntrinsicObjects`):
+  было 728 failed runtime → стало 632 passed, 96 failed (30 known-failure,
+  66 parse-error documented UCD/emoji). В разрезе кластеров:
+  `class` 654 → 652 (proxy-class 2/2 теперь pass);
+  `resizable-arraybuffer` 384 → 26 (358 из 374 бывших ReferenceError прошли,
+  16 вскрыли семантические lastIndexOf/toLocaleString/freeze/seal/
+  preventExtensions/TypedArray.set); `regexp-unicode-property-escapes`
+  known-failure 688 → 568 (из 120 ReferenceError 54 pass, 66 стали
+  documented parse-error emoji/strings); `regexp-v-flag` 320 → 170.
+  `run_tests.sh`, ES5.1 8087/8087 (15269/15269), curated ES2015–ES2026
+  7306/7306 (14419/14419) зелёные (`--timeout 60` на загруженном хосте).
+  Полный Test262 после фикса не запускался.
+- 2026-12-24 — `R-07/derived-constructor (Iterator constructible)`:
+  `FIteratorCtor` и `FAsyncIteratorCtor` в `jsstdlib.pas` теперь
+  `IsConstructor := True`; `IteratorConstructor`/`AsyncIteratorConstructor`
+  абстрактные: вызов без `new` или с `NewTarget === Iterator`/`AsyncIterator`
+  даёт `TypeError`, subclassing (`class X extends Iterator {}`) работает и
+  возвращает `this` (включая явный `super()`). Регрессия:
+  `tests/cases/iterator_constructor.js` (+ `.expected`). Точечный прогон
+  derived-constructor (200 файлов / 400 runs, `iterator-helpers` + `class
+  extends Iterator`): **208 passed**, 172 остались known-failure (другие
+  семантики iterator helpers), 20 стали timeout (10 файлов
+  `get-next-method-only-once`/`exhaustion-does-not-call-return`: helper
+  заново получает `next`/свежий генератор — отдельный баг, не constructibility).
+  `staging/sm/class/superCallOrder.js` (2 runs) — отдельный корень, не
+  трогали. `run_tests.sh`, ES5.1 8087/8087 (15269/15269), curated
+  ES2015–ES2026 7306/7306 (14419/14419) зелёные. Полный Test262 не запускался.
+- 2026-12-24 — `R-07/iterator-helpers hang (20 timeout)`: sync iterator
+  helpers и consumers (`toArray`/`forEach`/`some`/`every`/`find`/`reduce`)
+  переведены на `GetIteratorDirect`-семантику: `next` читается один раз при
+  создании helper/consumer (`TJSIteratorHelper.SourceNext`/`InnerNext`,
+  `StepCachedIterator`), а не на каждом шаге через `IteratorStepValue`;
+  `IteratorHelperMethod` больше не проверяет callable `next` заранее —
+  `TypeError` возникает на первом `next()` helper-а. Это устраняет hang на
+  итераторах с getter `next`, возвращающим новый генератор, и
+  `this-non-callable-next`. Регрессия:
+  `tests/cases/iterator_helpers_cached_next.js`. Точечный прогон 400 runs
+  derived-constructor: 248 passed, 152 known-failure, 0 timeout (было
+  208/172/20). `--feature iterator-helpers` (571 файл / 1142 запуска):
+  884 passed, 258 known-failure, 0 timeout, 0 crash (было 522 known-failure
+  в полном прогоне до derived/cache фиксов). `run_tests.sh`, ES5.1
+  8087/8087 (15269/15269), curated ES2015–ES2026 7306/7306 (14419/14419)
+  зелёные. Полный Test262 не запускался.
+- 2026-12-24 — `R-07/iterator-helpers validation order + close on validation
+  failure`: `IteratorHelperMethod` теперь валидирует callback/ToNumber(limit)
+  и RangeError (NaN, >Number.MAX_SAFE_INTEGER, negative) ДО `GetIteratorDirect`
+  и при ошибке валидации вызывает `CloseIteratorQuiet` (IteratorClose без
+  чтения `next`); `IteratorConsumeMethod` валидирует callback до чтения
+  `next`; `take/drop` limit проверяет Infinity/NaN/>MAX_SAFE/negative.
+  Дополнительно реализована семантика object-literal `__proto__: value`
+  (Annex B/ES2015: parser `IsProtoSetter`, `opSetObjectProto`, только object/
+  null) — она была нужна для 10 файлов validation-close. Также закрыты
+  Helper completed state (H.Done при abrupt, `.return()` на helper-прототипе,
+  IteratorClose на callback throw/inner step, take exhaustion close),
+  flatMap `GetIteratorFlattenable` (iterator fallback, reject primitives),
+  drop без чтения value пропускаемых результатов. Регрессии:
+  `tests/cases/iterator_helpers_validation.js`,
+  `tests/cases/iterator_helpers_cached_next.js`. Проверки: `run_tests.sh`
+  зелёный; ES5.1 8087/8087 (15269/15269); curated ES2015–ES2026 7306/7306
+  (14419/14419) при `--timeout 60`. `--feature iterator-helpers`: 920→940
+  passed (validation+proto), затем 940→1028 passed / 114 known-failure,
+  0 timeout, 0 crash (571 файл / 1142 запуска; из 114: 34 Iterator.from,
+  8 descriptor/accessor, 8 built-in @@toStringTag cross-feature, остальные —
+  IteratorClose/abrupt/proxy/drop semantics). Полный Test262 не запускался.
+- 2026-12-25 — `R-07/Iterator.from + WrapForValidIterator +
+  GetIteratorFlattenable`: реализован `GetIteratorFlattenable(obj,
+  primitiveHandling)` (primitive String разрешён только через
+  `iterate-string-primitives`; null/undefined `@@iterator` — fallback на сам
+  объект; не-callable `@@iterator` и не-объектный результат — TypeError;
+  `next` читается один раз), `GetValueProperty`/`TJSVM.GetPropertyValue`
+  передают primitive String getter-у через `GetWithReceiver` (receiver
+  остаётся string, а не boxed object), а `Array.from` проверяет
+  `@@iterator` и у примитивов. `Iterator.from` возвращает сам iterator, если
+  `OrdinaryHasInstance(%Iterator%, iterator)` (обход прототипа через
+  `GetPrototypeForTraversal`, включая Proxy trap), иначе создаёт
+  `TJSWrapForValidIterator` с `%WrapForValidIteratorPrototype%` (наследует
+  `%IteratorPrototype%`): `next` вызывает закэшированный `next` с 0 args и
+  возвращает сырой результат; `return` динамически читает
+  `GetMethod(iterator, "return")`, при отсутствии даёт
+  `{done:true, value:undefined}`, иначе возвращает сырой результат вызова
+  с 0 args. Дополнительно в том же срезе: `Error`/NativeError используют
+  `newTarget.prototype` (работает `class X extends Error`), потребители
+  `forEach`/`every`/`some`/`find`/`reduce` делают IfAbruptCloseIterator с
+  сохранением исходной ошибки, `Iterator.prototype.constructor` и
+  `@@toStringTag` реализованы accessor-свойствами через
+  `SetterThatIgnoresPrototypeProperties`, `Object.prototype.toString`
+  вычисляет builtinTag по внутренним слотам (non-string tag игнорируется;
+  Math/JSON получили `@@toStringTag`), а `ToPropertyDescriptor` читает поля
+  в спековом порядке (proxy-наблюдатели). Регрессии:
+  `tests/cases/iterator_from.js`, `iterator_helpers_close.js`,
+  `iterator_prototype_accessors.js`, `error_subclass.js`. Проверки:
+  `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
+  ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`.
+  `--feature iterator-helpers`: 1028/114 → **1142 passed / 0 failed**
+  (571 файл / 1142 запуска, 0 timeout, 0 crash;
+  `tmp/repro/iter_helpers_feature10.*`). Полный Test262 не запускался.
+- 2026-12-25 — `R-07/dynamic-import triage (537 known-failure runs / 279
+  files)`: свежий targeted-прогон `--feature dynamic-import` (FPC 3.2.2,
+  Test262 `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
+  `tmp/repro/dynamic_import_feature.*`): 593 passed, 537 known-failure,
+  46 parse-error, 0 timeout, 0 crash; 381 excluded `feature-not-implemented`.
+  Сырой top: 202 `module not found: ./mo...` (module-code_FIXTURE), 76
+  `./ev...`, 74 `./dy...`, 70 `Test262Error Expected...`, 40
+  `negative-wrong-type:SyntaxError`, далее хвост по `./em`, `./2n`, `./ge` и
+  одиночным сообщениям. Проверенный partition (сумма 537):
+  1. **483 runs / 251 файл** — non-module `--test262-harness` runner/CLI:
+     `RunTest262File` (`JScript.lpr:137`) не устанавливает
+     `OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta` (в отличие от
+     `RunTest262ModuleFile`), а `run_full.py:298-326` копирует тест в
+     `tests/.test262_tmp`; относительные `./*_FIXTURE.js` остаются в каталоге
+     Test262. Все 483 flags `async` (не `module`), fixtures существуют
+     относительно исходного теста; сюда входят 409 `module not found`, 64
+     `catch/*eval-rqstd-abrupt*`, 4 `for-await-resolution-and-error*`, 2
+     `import-errored-module`, 2 `import-fulfilled-member-of-errored-cycle`, 2
+     `top-level-await/dynamic-import-of-waiting-module`. **actionable
+     (runner/CLI), M**; после включения loader возможны остаточные
+     семантические ошибки.
+  2. **40 runs / 21 файл** — parser: `ParseNewExpression`
+     (`jsparser.pas:3744-3754`) проверяет только
+     `Callee.Kind = nkImportExpression`; в `new import('').prop` member-chain
+     даёт `nkMemberExpression`, поэтому невалидный ImportCall в new-callee
+     пропускается. **actionable, S**.
+  3. **14 runs / 7 файлов** — dynamic import options/import attributes:
+     `RunDynamicImportJob` (`jsmodules.pas:2385-2410`) обрабатывает options в
+     микрозадаче, считает `null` отсутствием options, читает только
+     `.with.type` через `Get` (вместо синхронного EvaluateImportCall +
+     EnumerableOwnPropertyNames) и не проверяет все ключи/значения;
+     `DynamicImport` (`jsmodules.pas:2512-2547`) откладывает options.
+     **actionable, M**.
+  Вне 537: **46 parse-error / 24 файла** — 44 trailing-comma-second (23
+  файла: `ParsePrimaryExpression` не принимает запятую после второго
+  аргумента import) и 2 `in` в for-init (1 файл: `FInAllowed=False`
+  протекает в import args, хотя грамматика требует `+In`). Полный Test262 не
+  запускался; фиксы не начинались.
+- 2026-12-25 — `R-07/dynamic-import runner fix + parser/parse-error
+  closeout`: non-module Test262 harness теперь ставит local file-loader
+  (`OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta`) и исполняет исходник
+  через `Evaluate` с referrer-ом исходного Test262-теста (`RunTest262File`,
+  optional 4-й CLI-аргумент referrer; `run_full.py` передаёт
+  `str(test_path)`), а `jscompiler.pas:1922` выставляет
+  `ModuleSpecifier := FSourceName` и для script-кода (иначе относительный
+  dynamic import резолвился от cwd). Parser-фиксы: `HasUnparenthesizedImportCall`
+  отклоняет `new import(...).member`; аргументы import временно получают
+  `FInAllowed := True` (грамматический `+In`) и допускают trailing comma после
+  второго аргумента. Регрессия: `tests/cases/dynamic_import_syntax.js`.
+  Минимальный репро `assignment-expression/additive-expr.js`: до —
+  `module not found: ./module-code_FIXTURE.js` (2/2 fail), после — 2/2 pass.
+  Module-goal: 712/712. `--feature dynamic-import`: 593 pass / 537 known /
+  46 parse-error → после runner fix 1070 / 60 / 46 → после parser fix
+  **1156 pass / 20 known-failure / 0 parse-error / 0 timeout / 0 crash**
+  (630 файлов / 1176 запусков, 381 excluded;
+  `tmp/repro/dynamic_import_parser.*`). Остаток 20 / 10 файлов:
+  14 options/7 (import attributes — не исправлено), 2
+  `for-await-resolution-and-error-agen-yield` (значение `yield import(...)` в
+  async generator не разворачивается/не await-ится до результата next),
+  2 `import-fulfilled-member-of-errored-cycle` (ошибка evaluation
+  cycle-root не пробрасывается при последующем импорте C), 2
+  `usage-from-eval` (direct eval компилируется с sourceName `<eval>`, поэтому
+  dynamic import резолвится от cwd). Проверки: `run_tests.sh` зелёный; ES5.1
+  8087/8087 (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419) при
+  `--timeout 60`. Полный Test262 не запускался.
+- 2026-12-25 — `R-07/dynamic-import closeout (0 known-failure)`:
+  options/import attributes перенесены из микрозадачи в синхронный
+  `DynamicImport`/`ParseDynamicImportOptions` (`jsmodules.pas`): `undefined`
+  — отсутствие options, `null` и прочие primitive отклоняют Promise
+  `TypeError`; `Get(options, "with")` и `EnumerableOwnPropertyNames`
+  (собственные enumerable string-ключи, один descriptor на ключ) выполняются
+  синхронно, все значения обязаны быть строками, ошибки getter/ownKeys
+  отклоняют Promise исходным thrown value; `TJSImportJob.ModuleType`
+  хранит вычисленный тип. Direct eval сохраняет sourceName `<eval>`, но
+  наследует `ModuleSpecifier` вызывающего скрипта/модуля (`TJSCompiler`
+  optional `AModuleReferrer`, `EvalInEnvEx`/`DirectEval`), поэтому
+  dynamic import из eval резолвится от referrer-а. Async generator yield
+  теперь await-ит значение (`TJSAsyncGenerator.AwaitingYield`,
+  `StartAsyncGeneratorYieldAwait`), rejected yield возобновляет throw в точке
+  yield. `StartEvaluation` для `jmsEvaluated`-члена errored-цикла переходит к
+  `CycleRoot` и отклоняется его `EvalErrorValue`. Регрессия:
+  `tests/cases/dynamic_import_options.js`. Проверки: `--feature
+  dynamic-import` **1176/1176 pass** (630 файлов / 1176 запусков, 0 known,
+  0 parse-error, 0 timeout, 0 crash; `tmp/repro/dynamic_import_zero.*`);
+  7 option-файлов по `--only`: 14/14 pass; module-goal 712/712;
+  `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
+  ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`. Milestone:
+  iterator-helpers 0, module-goal 0, dynamic-import 0, regexp-modifiers
+  460/460 runs. Полный Test262 не запускался.
+- 2026-12-25 — `R-07/class re-triage (fresh --feature class)`: 4842 файла /
+  9538 запусков: 8746 passed, **614 known-failure / 307 файлов**, **178
+  parse-error / 89 файлов**, 0 timeout, 0 crash, 77 excluded. Class-only
+  partition совпадает с rep7: **602 runs / 301 файл** (20 подпричин:
+  ContainsArguments 120/60, Expected TypeError 112/56, дубликаты private
+  names 56/28, прочие syntax early errors 48/24, special/static method names
+  44/22, property order/own keys 40/20, escaped keywords 32/16, Expected
+  SyntaxError 24/12, private token escapes 20/10, static private ctor 20/10,
+  invalid ident escapes 16/8, Expected Test262Error 14/7, ASI fields 12/6,
+  прочие assertion 10/5, private getter/setter 8/4, private/super access 8/4,
+  static field propname 8/4, heritage arrow/array 4/2, private field
+  destructuring 4/2, private brand/eval order 2/1). Cross-feature остаток
+  12/6: String.replaceAll 4/2, using name inference 4/2, Object subclass
+  2/1, destructuring pattern 2/1; derived-constructor 38/19 и
+  global-lexical proxy-class 2/1 ушли. `class extends Error` на class-feature
+  known-failure счётчик не изменил. Parse-error 178/89 — отдельная категория
+  (R-05/R-06): new.target context 24, private name #m undefined 24,
+  reserved word strict 32, expected property name 20 и др. Полный Test262 не
+  запускался.
+- 2026-12-25 — `R-07/class ContainsArguments` (120 field-initializer runs +
+  24 direct-eval runs = 144): добавлена `JSHasArguments` в `jsast.pas`
+  (IdentifierReference `arguments`; обычные function forms — граница, arrow
+  и computed class keys/field initializers обходятся; binding-имена не
+  считаются); `ParseClassElement` проверяет field initializer (public/
+  private/static) и static block; computed field key не проверяется
+  (`arguments` в ключе допустим). В `TJSFunctionProto`/`TJSCompiler` добавлен
+  `InClassFieldInitializer`, который наследуется только arrow-функциями;
+  `DirectEval` передаёт контекст в `EvalInEnvEx`, где direct eval в field/
+  static initializer отклоняется SyntaxError при `JSHasArguments`. Регрессия:
+  `tests/cases/class_field_arguments.js`. `--feature class`: 614 / 307
+  known-failure → **470 / 235** (`class-only 458/229`, cross 12/6),
+  parse-error 178/89 без изменений, 0 timeout/crash
+  (`tmp/repro/class_after_contains.*`). Overlap parse-error 178/89 с
+  class known-failure по файлам = 0; по областям: escaped/ASI class
+  fields/methods 84/42 (да), escaped reserved-word method names 32/16 (да),
+  private names environment 32/16 (да), new.target direct eval 24/12 (да,
+  sibling ContainsArguments в Additional Early Error Rules for Eval Inside
+  Initializer), delete super property 6/3 (да, super property/early errors).
+  Проверки: `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
+  ES2015–ES2026 7306/7306 (14419/14419). Полный Test262 не запускался.
+- 2026-12-25 — `R-07/class Expected TypeError closeout`: закрыты все 112/56
+  Expected TypeError runs; `--feature class`: 470/235 known-failure →
+  **340/170** (исправлено 130/65: 112 Expected TypeError, 14 computed-name
+  coercion, 2 private runtime, 2 assertion), parse-error 178/89 → **170/85**
+  (4 файла private names в computed properties), 0 timeout/crash, 9028
+  passed (`tmp/repro/class_after_typeerror_final.*`). Реализовано:
+  runtime-префикс private-имён на каждую оценку класса (`opNewPrivatePrefix`)
+  и скрытые lexical-переменные ключей/brand; computed property names
+  вычисляются в порядке объявления после heritage и один раз через
+  `ToPropertyKey`; private field/method/accessor определяются раздельными
+  операциями (`opPrivateFieldAdd`, `opPrivateMethodDefine`/`GetterDefine`/
+  `SetterDefine`); `EmitPrivateGet/Put` выбирают field/method/accessor
+  семантику по `PrivateKind`; private get/put/access проверяют brand,
+  отклоняют proxy, отсутствие getter/setter, запись в method и дубликаты;
+  `opInitClass` проверяет `IsConstructor(superclass)` до prototype lookup;
+  default derived constructor инициализирует поля на объекте, возвращённом
+  `super()`. Class constructor `prototype` стал non-writable
+  (`MakeConstructor(F,false)`). `TJSStdlib.MarkRoots` добавил GC-корни
+  внутренних iterator-helper/wrapper/async-helper/disposable-прототипов
+  (исправлен реальный root-дефект, проявлявшийся в `sab_w5_test`).
+  Регрессия: `tests/cases/class_evaluation_errors.js` (+ `.expected`);
+  `async_generator.expected` приведён к spec/Node-порядку после прежнего
+  await-yield фикса; `modules_test` ожидает script referrer = source name.
+  Проверки: `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
+  ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`. Полный Test262 не
+  запускался. Следующий шаг — parser early errors consolidated (~346).
+- 2026-12-25 — `R-07/parser cluster 1a (escapes)` закрыт: `--feature class`
+  340/170 → **200/138** (known-failure 140 runs / 70 файлов исправлено;
+  parse-error 32 runs / 16 файлов); 0 timeout/crash, 9200 passed
+  (`tmp/repro/class_parser1a_final.*`). `jslexer.pas`: `#` больше не
+  IdentifierStart; literal `#` обрабатывается как начало PrivateName, а
+  escaped `\u0023` и ZWJ/ZWNJ в IdentifierStart отклоняются; escapes
+  проверяются по `ID_Start`/`ID_Continue` из jsunicode (ZWNJ/ZWJ разрешены
+  только в part; unassigned в UCD 15.1 code points допускаются для
+  Unicode 16/17). `jsparser.pas`/`jsast.pas`: `TJSFunctionNode.IsMethod`
+  исключает property-name методы/аксессоры из strict-проверки имени
+  (escaped reserved-word method names разрешены); early errors:
+  non-static constructor не может быть async/generator/get/set, static
+  element не может быть `prototype`, private name не может быть
+  `#constructor`, static field не может быть `constructor`/`prototype`.
+  Побочно закрыты private whitespace/escaped `#`/static private constructor
+  и static field propname early errors. Регрессия:
+  `tests/cases/class_parser_escapes.js` (+ `.expected`). Проверки:
+  `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
+  ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`. Полный Test262
+  не запускался. P1 audit MarkRoots: см. `SESSION_STATE_R07.md` §17.
+- 2026-12-25 — `MarkRoots P1 закрыт`: добавлены `TJSCollections.MarkRoots`
+  (FMapPrototype/FSetPrototype/FWeakMapPrototype/FWeakSetPrototype),
+  `TJSIntlSupport.MarkRoots` (NumberFormat/DateTimeFormat/Collator/
+  PluralRules prototypes), `TJSTypedArrays.MarkRoots` (ArrayBuffer/
+  SharedArrayBuffer/DataView/TypedArray prototypes, TypedArray ctor и
+  FPrototypes/FConstructors); вызовы добавлены в `TJSEngine.MarkExtraRoots`.
+  Регрессия в `tests/gc_test.lpr`: удаление глобалов Map/Set/WeakMap/WeakSet/
+  Intl/SharedArrayBuffer + CollectGarbage, затем Map.groupBy/Intl/SAB.
+  `sab_w5_test` зелёный. Дальше — parser 1b.
+- 2026-12-25 — `R-07/parser cluster 1b (ASI/escaped fields)` закрыт:
+  `--feature class` 200/138 → **124/62** (known-failure 76 runs / 38 файлов,
+  parse-error 76/38; всего 152 runs / 76 файлов), 0 timeout/crash, 9352
+  passed (`tmp/repro/class_parser1b.*`). `jsparser.pas`: contextual
+  `static`/`get`/`set` не срабатывают при `HasEscape`; `get`/`set` —
+  аксессор только перед ClassElementName (иначе поле/метод, включая
+  `get\n*a(){}`); class field требует `;`, `}` или newline-before
+  (ASI-ошибки same-line). Регрессия: `tests/cases/class_parser_asi_fields.js`
+  (+ `.expected`). Проверки: `run_tests.sh` зелёный; ES5.1 8087/8087
+  (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419) при
+  `--timeout 60`. Полный Test262 не запускался. Остаток parser: 84
+  negative-wrong-type + 62 parse-error (duplicates private names 56,
+  new.target eval 24, private direct-eval visibility 24, private names/
+  object early errors 12, static field semantics 8, private/super 8,
+  super property 6, heritage array 4, private field destructuring 4).
 
-## 22. Текущее состояние реализации (обновлено 2026-12-23)
+- 2026-12-25 — `R-07/class remainder closed`: `--feature class` **124/62 →
+  0/0**, **4842/4842 файлов, 9538/9538 runs passed**, 77 excluded (62
+  feature-not-implemented + 15 host-required), 0 known/parse/timeout/crash
+  (`tmp/repro/class_closed.*`). Milestone: **class 0, iterator-helpers 0,
+  module-goal 0, dynamic-import 0, regexp-modifiers 230/230**. Закрыты:
+  duplicate private names; new.target/direct-eval и private mappings с
+  видами (field/method/accessor); private direct-eval visibility; private
+  names в object literal/binding patterns; private/super access; heritage
+  arrow; `static`/ASI class fields; public field DefineOwnProperty (включая
+  frozen/super setter/static computed `prototype`); computed Symbol keys;
+  super property null-proto/uninitialized-this и `delete super.x`
+  (ReferenceError); proxy private fields/accessors/methods через direct
+  property map; `__lookupGetter__`/`__lookupSetter__`; Object subclass
+  constructor arg; using/await-using class name inference; RegExp subclass
+  prototype и `Symbol.replace`/replaceAll flags/`$)` literal; parenthesized
+  arrow patterns vs destructuring early errors. Регрессия:
+  `tests/cases/class_remainder.js` (+ `.expected`).
+- 2026-12-25 — `timeout investigation (rep4 76 → current 56)`: rep4
+  report-full.json был перезаписан последующими точечными прогонами;
+  использован свежий полный артефакт `tests/test262/artifacts/*` (56
+  timeout = 76 rep4 − 20 iterator-helpers hang, закрытых ранее). 28 файлов
+  / 56 runs проверены при `--timeout 60`: 7 файлов / 14 runs закрыты
+  исправлениями (Array concat overflow → 4.1s; 3× RegExp
+  CharacterClassEscapes → ~11s; String/replace-math → 8.9s; TypedArray
+  sort_large_countingsort → 47.5s; WeakMap deep chain → pass); 11 файлов /
+  22 runs прошли/known-failure (<60, slow/false: copyWithin detached 3,
+  decodeURI 2, Date dst 1/8, JSON mega-array, unicode-class-braced known,
+  TypedArray element-setting/sort_modifications, regress-610026); остаются
+  10 файлов / 20 runs slow-heavy (3 property-escapes generated Unicode17 —
+  2 known-failure ~56s, Unified_Ideograph >60s; 7 Date dst exhaustive >60s;
+  не DoS-hang, задокументированы как тяжёлые). P0-исправления: Array concat
+  max-safe check; RegExp single-simple-atom fast path; ExpandReplacement
+  RangeError guard (64 MiB); TypedArray sort mergesort; hash-index поиск
+  Map/Set/WeakMap/WeakSet. Проверки: `run_tests.sh` зелёный; ES5 8087/8087
+  (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419); полный
+  Test262 не запускался. Следующий шаг — полный Test262 (~20 мин) для
+  triage хвоста и regexp-v-flag.
+
+- 2026-12-26 — `full Test262 closeout + GC async-from-sync P1 + Symbol family S + spread M`:
+  - Полный Test262 (`--timeout 40`): **79312 passed / 5282 failed** (93.76% на
+    selected, 41300/44313 файлов), timeout **31** (56 → 31 после P0-фиксов),
+    class 0. `harness-limitation: 72 → 0`: это была не регрессия раннера, а
+    артефакт параллельной пересборки `JScript` в 18:55; урок: не запускать
+    `compile.sh` параллельно с полным Test262.
+  - GC P1: `TJSAsyncFromSyncState.TraceChildren` теперь трассирует
+    `AwaitPromise` (`src/jsvm.pas`); аудит `TraceChildren` в `jsvm.pas`/
+    `jspromise.pas`/`jsstdlib.pas` других пропущенных Promise-полей не выявил.
+    Регрессия в `tests/gc_test.lpr` (async-from-sync `for await` + GC).
+    Проверки: `run_tests.sh`, `gc_test`, `sab_w5_test` зелёные; ES5.1
+    8087/8087 (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419)
+    при `--timeout 60` (при `--timeout 40` — 7303/7306 из-за 3 известных
+    медленных `TypedArray/copyWithin/*detached*`).
+  - Symbol family S: `GetMethodValue` для String `replace`/`match`/`search`/
+    `split`/`replaceAll`/`matchAll` (null/undefined → отсутствие метода,
+    non-callable → TypeError, primitive receiver через GetV);
+    `Date.prototype[@@toPrimitive]` + базовый ToPrimitive (Date больше не
+    обходит `@@toPrimitive` и пользовательские `valueOf`/`toString`), а также
+    конструктор Date (ToPrimitive(default) для объекта) и generic
+    `Date.prototype.toJSON`;
+    identity/name встроенных iterator-функций (`Array.prototype[@@iterator]
+    === Array.prototype.values`, `String.prototype[@@iterator]` name
+    `[Symbol.iterator]`, RegExp @@-методы names `[Symbol.*]`, arguments
+    @@iterator использует общий intrinsic). Регрессии:
+    `tests/cases/symbol_getmethod.js`, `date_to_primitive.js`,
+    `builtin_iterator_identity.js`. `Symbol.prototype[@@toPrimitive]`
+    оставлен spec-correct: hint игнорируется и возвращается symbol
+    (Test262 `staging/sm/Symbol/toPrimitive.js`); предложенная в rep21
+    ветка `hint="string"` → SymbolDescriptiveString не применялась.
+  - Spread M: `opArraySpread`/`ExpandArgs` используют iterator protocol для
+    всех значений, кроме настоящего Array с неизменённым встроенным
+    `@@iterator` (новый `TJSHeap.ArrayIteratorFunction`); string spread идёт
+    через String iterator (code points); array-like fallback удалён.
+    Регрессия `tests/cases/spread_iterator_protocol.js`; `spread.js` обновлён
+    на iterable object.
+  - Точечные Symbol* (15 фич) сохранены в `tmp/repro/symbol_features/*`;
+    после Date constructor/toJSON `--feature Symbol.toPrimitive` — 412/434
+    passed (22 known-failure, Date-тесты зелёные).
+    Карта следующих сессий: RegExp @@ delegation L (~324 runs) — отдельной
+    сессией после S/M; async/generators L-корни (rep22: Promise assimilation,
+    async iterator record/cached next, IteratorClose в async, yield* throw) —
+    после Symbol family. Полный Test262 в этой сессии не запускался.
+- 2026-12-26 — `R-07 Symbol family L: RegExp @@ delegation closed`:
+  - В `jsregex.pas` реализованы по спеке `RegExp.prototype[@@match/@@replace/
+    @@matchAll/@@split/@@search]` через общие `RegExpExecValue`,
+    `GetSubstitution`, `SpeciesConstructor`, `AdvanceStringIndex` и
+    `RegExp String Iterator`; удалён delete/restore-хак
+    `SymbolStringCallback`/`InternalReplace`. `RegExp` constructor использует
+    `IsRegExp`/internal source/flags и возвращает входной RegExp только при
+    совпадении `constructor`; `RegExp.prototype.toString` читает source/flags
+    через Get; `RegExpExecArray` строит элементы через CreateDataProperty без
+    Array.prototype setter-ов; Annex B `compile` перекомпилирует объект
+    атомарно. Unicode-поиск не стартует внутри суррогатной пары, `{`/`}` и
+    невалидные десятичные backreference в Unicode-режиме — SyntaxError.
+  - В `jsstdlib.pas` String `match/search/matchAll/replace/replaceAll/split`
+    ищут @@-метод только у Object до ToString(this), передают исходный
+    thisValue и при отсутствии метода создают RegExp и вызывают его
+    @@-метод; flags/ToString проверяются с Symbol-check.
+  - Точечные `--feature`: `Symbol.match` 172/172, `Symbol.replace` 188/188,
+    `Symbol.matchAll` 122/122, `Symbol.split` 108/108, `Symbol.search` 70/70
+    runs (0 failed); каталог `annexB/.../compile` 23/23 файлов. Регрессии:
+    `regexp_symbol_match.js`, `regexp_symbol_replace.js`,
+    `regexp_symbol_matchall.js`, `regexp_symbol_split.js`,
+    `regexp_symbol_search.js`, `regexp_compile.js`.
+  - Проверки: `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269);
+    curated ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`.
+    Полный Test262 не запускался — milestone после Symbol family.
+    `Symbol.prototype[@@toPrimitive]` остаётся spec-correct (hint
+    игнорируется); следующий трек — async/generators L-корни из rep22.
+
+- 2026-12-26 — `R-07 named/v S/M fixes + full Test262 13:39`:
+  - Полный Test262 (26 дек, 13:19→13:39, ручной запуск): **79873 passed /
+    4721 failed** (94.4% на selected, 41582/44313 файлов = 93.8%), с 08:45
+    +561 passed. Symbol family: `Symbol` 122→90, `species` 128→82,
+    `iterator` 78→62; `replace`/`match`/`matchAll`/`split`/`toPrimitive`
+    вне top-20 (были 98/92/68/56/60). RegExp @@ delegation закрыт.
+  - `v`-syntax: `ParseClassVSet` проверяет `ClassSetReservedDoublePunctuator`
+    (по ES2024, кроме операторов `&&`/`--`), raw `ClassSetSyntaxCharacter`
+    и невалидные `\q`-символы; `ParseEscape` отвергает `\q` без `{` в `u/v`;
+    `ParseQString`/`ReadClassChar` не пропускают raw `]`, `[`, `{`, `}`,
+    `/`, `|`, `-`, `(`. `\q{...}` остаётся обычным ClassSetOperand; negated
+    multi-char/empty `\q` по-прежнему early error. Регрессии:
+    `regexp_v_double_punctuators.js`, `regexp_q_without_brace.js`.
+  - `v`-folding: выбор самой длинной строки в `MatchClass` считается по
+    code points (`StringCodePointCount`), не по UTF-16 units. Регрессия
+    `regexp_v_q_length.js`.
+  - Named groups: pre-scan `CollectNamedGroupNames` добавляет только
+    валидные `RegExpIdentifierName`; `\k`-fallback Annex B (`\k<a>` без
+    named-групп — литерал) сохранён, invalid/unknown при наличии named-групп
+    и в `u` — SyntaxError. Регрессия `regexp_named_group_edges.js`.
+  - Replace: fallback `String.prototype.replace` при отсутствии
+    `@@replace` выполняет spec-строковый поиск (RegExp ToString), а не
+    regex-fallback; `ExpandReplacement`/`MakeReplacement` заменены единым
+    `GetSubstitutionValue` (плюс functional replacer без `groups` для строки,
+    Symbol-check результата и ToString(replaceValue) до поиска). Регрессия
+    `regexp_replace_substitution.js`.
+  - `\P`+`i`: standalone `PropertyMatch` для `v` использует complement
+    case-fold замыкания (согласовано с `[^\p]`/`\P` в v-классе), для `u`
+    сохранён raw-complement/canonicalize. Регрессия
+    `regexp_property_negated_fold.js`. Также `RegExp.prototype.unicodeSets`
+    getter возвращает TypeError для объектов без `[[OriginalFlags]]`.
+  - Проверки: `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269);
+    curated ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`.
+    Точечный `--feature regexp-v-flag`: 190/380 runs passed; остаток —
+    emoji string properties (accepted debt) и negative-parse regex-literal
+    тесты (ранняя валидация v-паттернов в lexer/parser). Полный Test262
+    после этих фиксов не запускался.
+  - Карта rep25 (`tmp/repro/regexp_named_v_analysis.md`) принята; v-lexer
+    `InClass` proper model и async/generators (rep22) — отдельные сессии.
+
+- 2026-12-27 — `R-07/Proxy cluster (JSJSON, Array-like, with-env, invariants)`:
+  - `--feature Proxy` точечный срез: **782/810 → 810/810 runs**, 0 failed
+    (417/417 файлов; 62 excluded: 38 host-required, 24
+    feature-not-implemented; `tmp/repro/proxy_final_orch.*`).
+  - `src/jsjson.pas`: proxy-aware `IsArray` (через виртуальный
+    `IsArrayObject` с revoked-check и рекурсией), `LengthOfArrayLike`
+    (`ToLength(Get(obj,"length"))`), observable `Get`/`CollectOwnKeys`/
+    `GetOwnProperty`/`DefineDataPropertyEx`/`DeleteProperty`; array-ветки
+    Serialize/StringifyCallback/ParseRevive переведены с `TJSArray` на
+    generic `TJSObject`.
+  - `src/jsstdlib.pas`: `EffectiveArrayLikeLength` не применяется к proxy;
+    proxy-вызовы Array-методов используют `ArrayLikeToLength` (map/slice/
+    reverse); flat/flatMap проверяют `IsArrayObject` на proxy/вложенных;
+    `Array.from` читает `@@iterator` один раз и кэширует `next`;
+    `DefineOneProperty` читает ToPropertyDescriptor в спековом порядке и не
+    делает лишний `GetOwnProperty` до proxy/exotic `[[DefineOwnProperty]]`;
+    `ObjectGetOwnPropertyNames` и `getPrototypeOf`/Reflect getPrototypeOf
+    используют MOP без двойного observable-чтения; reverse соблюдает Has/Get
+    и Delete/Set порядок.
+  - `src/jscore.pas`: Object Environment Record выполняет обязательный
+    `HasProperty` в `GetBindingValue`/`SetMutableBinding` (sloppy false
+    продолжает Set, strict — ReferenceError; global fast path сохранён);
+    `ArrayIteratorNext` для generic object использует `Get` без
+    `HasProperty`; у strict-функций убраны собственные poison
+    caller/arguments (остаются на `Function.prototype`);
+    `CheckFunctionRealm`/`GetPrototypeFromConstructor` helper-ы.
+  - `src/jsproxy.pas`: `IsArrayObject`/`CheckFunctionRealm` с `State.Check` и
+    рекурсией (включая `TJSProxyFunction`), ClassName proxy = `Object`,
+    Descriptor-инварианты enumerable/kind/accessor SameValue, ownKeys через
+    `CollectOwnKeys` target и ToLength длины результата, Set допускает
+    SameValue для non-configurable non-writable data.
+  - `src/jsbuiltins.pas`: Object/Array/Error используют
+    `GetPrototypeFromConstructor`; `Object.prototype.toString` вычисляет
+    IsArray до `Get(@@toStringTag)` (revoked-during-get возвращает строку);
+    `__proto__` getter читает VisiblePrototype один раз.
+  - `src/jsvm.pas`: `ConstructFunction` использует
+    `GetPrototypeFromConstructor`/CheckFunctionRealm для non-defer и
+    проверяет realm после defer-конструкторов; `opInitClass` валидирует
+    `protoParent` (Object/Null, иначе TypeError) для `class extends Proxy`.
+  - Смежные proxy-файлы (11): было 21 failed run, осталось 2
+    (`staging/sm/Proxy/revoked-get-function-realm-typeerror.js`): все
+    реализованные конструкторы проходят, тест упирается в отсутствующий
+    `Intl.RelativeTimeFormat` (вне практического Intl-подмножества,
+    out-of-scope full Intl). Остальные 10 файлов/19 runs зелёные.
+  - Проверки: `./tests/run_tests.sh` зелёный; полный Test262/ES5/curated не
+    запускался (только точечный `--feature Proxy` и adjacent `--only`).
+
+- 2026-12-27 — `R-07/resizable-arraybuffer cluster`:
+  - `--feature resizable-arraybuffer`: **912/954 → 954/954 runs** (477/477
+    файлов; 3 excluded feature-not-implemented; `tmp/repro/resizable_final_orch.*`);
+    анализ — `tmp/repro/resizable_analysis.md`.
+  - `src/jsstdlib.pas`: `Array.prototype.lastIndexOf` обрабатывает
+    отрицательный `fromIndex` (`len + fromIndex`); `toLocaleString` получает
+    метод через `GetValueProperty` для примитивных receiver-ов (Number/BigInt
+    и др.).
+  - `src/jsatomics.pas`: `CallIntegerArray` проверяет `IsOutOfBounds`
+    (ValidateTypedArray); `IndexArg` снимает длину до coercion индекса
+    (ValidateAtomicAccess); добавлен `RevalidateAccess` после coercion для
+    load/store/RMW/wait (OOB fixed-length → TypeError, индекс вне текущей
+    длины → RangeError); `notify` использует снимок длины без revalidate
+    (non-shared shrink-to-zero возвращает 0).
+  - `src/jstypedarray.pas`: `TJSTypedArray.PreventExtensions` запрещает
+    preventExtensions для всех view на resizable ArrayBuffer и для
+    length-tracking view на growable SharedArrayBuffer; `MaterializeIndex`
+    использует `DefineDataPropertyDirect`, чтобы внутренний кэш индексов
+    работал после `PreventExtensions` (иначе Object.seal/freeze на fixed
+    GSAB не видели индексы).
+  - Смежные срезы: SharedArrayBuffer **674 → 680/680**, ArrayBuffer
+    **528 → 552/552**, TypedArray **4689/31 → 4719 passed / 1 known-failure**
+    (остаток — ранее падавший вне кластера
+    `with/set-mutable-binding-binding-deleted-with-typed-array-in-proto-chain-strict-mode.js`).
+  - Проверки: `./tests/run_tests.sh` зелёный; полный Test262 не запускался.
+
+- 2026-12-27 — `R-07/explicit-resource-management cluster`:
+  - `--feature explicit-resource-management`: **903/941 → 941/941 runs**
+    (480/480 файлов; 8 excluded host-required;
+    `tmp/repro/erm_baseline_orch.*`, `tmp/repro/erm_final_orch.*`);
+    анализ — `tmp/repro/erm_analysis.md`.
+  - `src/jsstdlib.pas`: добавлен `%IteratorPrototype%[@@dispose]`
+    (`IteratorDispose`: `GetMethod(this,"return")`, вызов с `this=iterator`,
+    результат игнорируется; name `"[Symbol.dispose]"`, length 0, writable/
+    configurable); `SuppressedErrorConstructor` использует
+    `GetPrototypeFromConstructor(NativeNewTarget, ...)`; `TJSDisposableEntry`
+    получил `AwaitResult`, `ResolveDisposableMethod` различает
+    `@@asyncDispose` и sync-fallback `@@dispose`, `ContinueAsyncDisposable`
+    не ожидает результат sync-fallback (await undefined сохраняется).
+  - `src/jscompiler.pas`: `opUsingCheck` получает hint-операнд (sync/async),
+    скрытые переменные `$usingN$m` (метод) и `$usingN$a` (async-флаг)
+    объявляются и заполняются в `CompileUsingDecl`/`CompileForInLeft` для
+    всех контекстов (statement list, for-head, for-of/for-await-of);
+    `CompileUsingDispose` передаёт `HasPending` (bool) + значение ошибки.
+  - `src/jsvm.pas`: `opUsingCheck` разрешает и валидирует dispose-метод по
+    hint (`@@dispose` / `@@asyncDispose` с fallback), бросает TypeError при
+    отсутствии/non-callable у объекта; `opUsingDispose`/`opUsingDisposeAsync`
+    используют сохранённый метод, отдельный `HasPending` (корректно
+    подавляет `throw undefined`), sync-fallback не ожидает возвращённый
+    Promise; `TJSAsyncDisposeState.HasPending`; вложенный native/bound
+    `CallFunction(AConstructing=False)` сбрасывает унаследованные
+    `NativeConstructing`/`NativeNewTarget` (иначе `SuppressedError` внутри
+    Promise-executor получал `Promise.prototype`).
+  - Локальный `tests/cases/using_es2026.{js,expected}` приведён к спеке
+    (подтверждено Node v24.24.0: `using x = {}` → TypeError, `null/undefined`
+    допустимы); добавлена проверка `missing true`.
+  - Проверки: `./tests/run_tests.sh` зелёный; дополнительно после правок
+    `resizable-arraybuffer` 954/954 и `Proxy` 810/810; полный Test262 не
+    запускался.
+
+- 2026-12-27 — `R-07/batch orchestration (15 кластеров + <none> + parse-error)`:
+  - Inventory из `tmp/repro/full_after_proxy.jsonl` (3134 failed): исключены
+    out-of-scope (430 regexp-unicode-property-escapes, 31 timeout,
+    6 Symbol.toPrimitive hint); in-scope 2667 runs / 1672 файла.
+  - Точечный прогон inventory: **2592/2667 passed**, осталось 75 runs / 47
+    файлов (assertion 32, parse/compile 21, negative-wrong-type:Test262Error
+    10, runtime 9, negative-wrong-type:EvalError 3). Полный Test262 не
+    запускался.
+  - Исправлены крупные группы: Annex B String HTML-методы, URI encode/decode,
+    Number/Math (toFixed/toPrecision/radix, sumPrecise, hyperbolic),
+    Array (sort/shift/unshift/splice/reverse/change-by-copy, species/limits),
+    JSON wrapper/replacer/reviver/QuoteString, Date (MakeDay/MakeTime, ISO
+    expanded years, set* NaN, lengths, newTarget), Promise all/allSettled/any/
+    finally (AlreadyCalled, CreateDataProperty, SpeciesConstructor, observable
+    then), Map/Set/WeakMap/WeakSet subclass/iterable/set-methods, BigInt
+    shifts/ToDouble, TypedArray.from/set/slice, Atomics value coercion/detach,
+    RegExp early errors/Canonicalize/lastIndex/constructor order, parser/compiler
+    class/private/for/early errors/completion/Annex B, lexer escapes/template,
+    Function/arguments/caller restrictions, global script declarations.
+  - Исправлены регрессии, найденные централизованной проверкой:
+    `Proto.IsMethod := False` для class constructor в `jscompiler.pas`;
+    `SuspendedStart` в `TJSStdlib.IteratorHelper` (return из suspended-start
+    не выставляет Executing до IteratorClose) — iterator-helpers 20 runs
+    регрессии закрыты, срез 1218/1218.
+  - Финальные feature-срезы (jobs 8, timeout 40): resizable-arraybuffer
+    954 passed/0 failed, arrow-function 1374/0, explicit-resource-management
+    941/0, BigInt 2461/0, Reflect.construct 1070/0, change-array-by-copy 274/0,
+    Atomics 528/0, TypedArray 4714/6 (6 pre-existing timeout), exponentiation
+    204/0, ArrayBuffer 552/0, iterator-helpers 1218/0, class-static-block 132/0,
+    Promise.prototype.finally 58/0, RegExp.escape 40/0, string-trimming 108/0;
+    новых регрессий относительно `full_after_proxy` — 0.
+  - `./tests/run_tests.sh` зелёный. Локальные `tests/cases/*.expected`
+    синхронизированы с Node v24.24.0 / node@latest (arguments mapping,
+    flat/RegExp.escape/JSON lowercase hex/push length, sumPrecise 0.6).
+  - Остаток 75 runs — manual_review/conflict/accepted debt: HTML comments и
+    tagged-template escapes (нужен goal/AST), source retention для
+    Function.prototype.toString, VM caller/arguments stack, Annex B call
+    assignment/update, Unicode 16 fold tables, Error.stack staging,
+    Intl.RelativeTimeFormat (вне практического Intl), etc.
+
+- 2026-12-27 — `R-07/regression batch (35 регрессий после rep43)`:
+  - Инвентарь `tmp/repro/regression_state/inventory.jsonl`: 35 регрессий
+    относительно `full_after_proxy.jsonl` (C1 13, C2 8, C3 6, C4 4, C5 2,
+    C6 1, C7 1); 6 аналитиков → 12 RC, все fixed.
+  - `src/jscompiler.pas`: `EmitWithBaseThis` заменён на
+    `EmitIdentifierCallCallee` (with-proxy call без лишнего has-трапа);
+    порядок `ToPropertyKey`/`GetSuperBase` для `super[expr] = rhs` и
+    `obj[expr] = rhs` возвращён к spec (ключ после RHS); `delete super[expr]`
+    снова бросает ReferenceError без `ToPropertyKey`; strict assignment
+    проверяет `HasProperty(globalObject, name)` после RHS (ReferenceError
+    вместо воссоздания свойства).
+  - `src/jscollections.pas`: `AddIterable` проверяет iterable на
+    `undefined/null` до чтения `set`/`add` (Map/Set/WeakMap/WeakSet).
+  - `src/jsparser.pas`: duplicate `__proto__` откладывается и снимается для
+    ObjectAssignmentPattern (`ConvertToPattern`); `async of` запрет не
+    применяется к `for await`; `IsBindingStartToken` снова считает
+    `await`/`yield` binding-start, поэтому `let\nawait` в async — SyntaxError.
+  - `src/jsstdlib.pas`: `soSplit` вызывает `ToString(separator)` до раннего
+    выхода при `Limit=0`, сохраняя порядок `limit.valueOf → separator.toString`.
+  - `src/jsregex.pas`: добавлены legacy-статики `RegExp` (`input`,
+    `lastMatch`, `leftContext`, `rightContext`, `lastParen`, `$1..$9`) и
+    accessor-алиасы `$&`, `$``, `$'`, `$_`, `$+`; native getter-имена
+    сделаны валидными (`$`), чтобы `Function.prototype.toString` проходил
+    NativeFunction grammar.
+  - `src/jsvm.pas`: direct eval в `opTailCall`/`opCallSpread` определяется
+    как `IsEval and (NeedsArguments or (IsArrow and HasDynamicScope))` —
+    strict-стрелка с direct eval снова даёт SyntaxError.
+  - Проверки: 35/35 регрессионных runs passed; 15 feature-срезов (rep41)
+    — 0 новых падений относительно `full_after_proxy` и
+    `full_after_batch`; `./tests/run_tests.sh` зелёный
+    (`tmp/repro/regression_state/run_tests_final.log`). Полный Test262 не
+    запускался.
+
+- 2026-12-27 — `Intl full API (stub implementation)`:
+  - `src/jsintldata.pas` (+~973 строки): английские display-name таблицы
+    (языки/регионы/валюты/скрипты), `IntlSupportedValuesOf`, en-US
+    DurationFormat/RelativeTimeFormat/ListFormat, упрощённые Segmenter
+    Grapheme/Word/Sentence.
+  - `src/jsintl.pas` (2590 → 4745 строк): новые конструкторы `Locale`,
+    `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter`
+    (итерируемый `Segments` + `containing`), `DurationFormat` (staging),
+    `Intl.supportedValuesOf`, `Intl.__corvusStub=true`, расширения
+    NumberFormat/DateTimeFormat (`formatRange*`, notation/compact/unit/
+    currencySign/significant digits, dateStyle/timeStyle/fractionalSeconds/
+    weekday/era/2-digit year), отдельный `PluralRules.selectRange`.
+  - Набор локалей не расширялся (6), Intl feature-not-implemented не
+    убирались. `jsengine.pas` не изменялся (регистрация в
+    `TJSIntlSupport.Setup`/`MarkRoots`).
+  - Проверки: `./tests/run_tests.sh` зелёный; excluded scan совпал
+    (10007/19210, 9262/441/9/295); 4 OOS runs прошли (staging Proxy revoked
+    realm, quote-string NUL); 15 feature-срезов rep41 + Proxy/Reflect.construct/
+    class — 0 новых падений относительно `full_after_proxy` и
+    `full_after_batch`; полный Test262 не запускался.
+
+- 2026-12-27 — `R-07/in-scope batch (110 actionable runs / 60 файлов)`:
+  - Инвентарь `tmp/repro/inscope_state/` из `full_after_batch.jsonl`:
+    осталось 533 runs / 276 файлов (после rep44/rep45); Phase1-разбиение:
+    110 IN_SCOPE_BUG, 105 ACCEPTED_DEBT, 294 OOS_UCD, 24 OOS_TIMEOUT,
+    0 OOS_SYMBOL_TOPRIM; 7 аналитических кластеров, RC01–RC16.
+  - `src/jslexer.pas`/`src/jsparser.pas`: goal-aware Annex B HTML-комментарии
+    (`<!--`/`-->`, Script-only правила line-start/LineTerminator, Module
+    отвергает; Function params/body — Script); invalid template escapes
+    откладываются флагом токена до tagged-контекста (untagged SyntaxError,
+    tagged cooked=undefined + raw).
+  - `src/jslexer.pas`/`src/jsast.pas`/`src/jsparser.pas`/`src/jscompiler.pas`/
+    `src/jscore.pas`/`src/jsvm.pas`/`src/jsstdlib.pas`: единый source retention
+    (`TToken.EndIndex`, `TJSFunctionNode/TJSClassNode.SourceText`,
+    `TJSFunctionCode.SourceText`); `Function.prototype.toString` отдаёт
+    исходный span для script-функций/async/generator/стрелок/классов/методов/
+    аксессоров; динамические конструкторы синтезируют spec SourceText.
+  - `src/jscompiler.pas`/`src/jsopcode.pas`/`src/jsvm.pas`: Annex B sloppy
+    call assignment/update targets (call for effect + runtime ReferenceError);
+    compile-time strict-контекст heritage/computed keys класса; `opPutVarEnvName`
+    для Annex B eval-copy в Frame.VarEnv; `opInstanceOf` использует
+    `GetMethod(@@hasInstance)` (null/undefined — ordinary, non-callable —
+    TypeError, callable — Call; ordinary разворачивает bound).
+  - `src/jsstdlib.pas`: Math acosh/asinh/atanh/log1p переведены на
+    overflow-safe ветки и `Extended(1)/N`-коэффициенты (FPC компилировал
+    `1.0/N` как Single); `Error.stack` не синтезируется (accepted debt).
+  - `scripts/gen_unicode_regex.py` + перегенерированный `src/jsunicode.pas`:
+    `Script=Unknown`/`Zzzz` как complement всех явных скриптов + sc/scx
+    алиасы; ES allowlist binary properties (Table 66 + `Bidi_Mirrored` +
+    `Changes_When_NFKC_Casefolded` + `ASCII_Hex_Digit`), не-ES свойства
+    (`Grapheme_Link`, `Hyphen`, `Other_*`, `Prepend...` и др.) отфильтрованы;
+    824 sets / 42979 ranges.
+  - `src/jsbuiltins.pas`: `HasOwnProperty` вычисляет `ToPropertyKey(V)` до
+    `ToObject(this)` (как `PropertyIsEnumerable`).
+  - Проверки: Math RC10–RC13 8/8; HasOwn RC16 2/2; Unicode RC14–RC15 46/50
+    (44/44 unsupported-binary + 2/2 special-property-value Unknown проходят;
+    `Script_-_Unknown`/`Script_Extensions_-_Unknown` 4 runs исправлены на
+    уровне parse, но падают assertion на U+1138B из-за UCD 17 vs 15.1 →
+    переклассифицированы в OOS_UCD). Сводно 107/111 actual runs passed
+    (106/110 inventory); остаток 4 — OOS_UCD. 14 feature-срезов: 0 failed,
+    0 регрессий относительно `full_after_proxy`/`full_after_batch`;
+    `./tests/run_tests.sh` зелёный (`tmp/repro/inscope_state/resume_run_tests.log`).
+  - Полный Test262 не запускался; итоговая оценка — projection: ожидается
+    84333/84760 (~99.50%) passed (427 failed: 105 ACCEPTED_DEBT + 298 OOS_UCD
+    + 24 OOS_TIMEOUT). Артефакты: `tmp/repro/inscope_state/{worklist.md,
+    resume_verify_110.jsonl,resume_final_*,resume_run_tests.log}`,
+    `bugs/rep46.txt`.
+
+- 2026-12-28 — `scope_state: 9 in-scope багов + $262.IsHTMLDDA; $262.createRealm manual_review`:
+  - C1 (`Function.prototype.toString` CR/CRLF, 4 runs): root cause — universal
+    newline translation в `tests/test262/run_full.py` (`Path.read_text` →
+    `\r`/`\r\n` → `\n`); добавлены `read_raw_text`/`write_raw_text` с
+    `newline=''` для source и временных файлов; 4/4 passed.
+  - C2 (logical assignment early SyntaxError, 5 runs): `CheckAssignmentTarget`
+    получил `AAllowSloppyCall`; для `&&=`/`||=`/`??=` sloppy `nkCall` запрещён
+    (Annex B runtime ReferenceError для `=`/compound/update сохранён);
+    10/10 runs (5 файлов × sloppy/strict), annexB assignmenttargettype 7/7;
+    `logical-assignment-operators` 196/198 (2 pre-existing IsHTMLDDA).
+  - B1 (`$262.IsHTMLDDA`): `src/jscore.pas` — бит `jofIsHTMLDDA`,
+    `IsHTMLDDAObject`/`MarkIsHTMLDDA`, `NewIsHTMLDDAFunction`/callback (null для
+    no-args/`""`), Annex B `ToBoolean`/`TypeOfName`; `src/jsvm.pas` —
+    `AbstractEquals` special-case для `== null/undefined`; host hook
+    `__corvus_test262_ishtmldda__` в `JScript.lpr` и `tests/test262/harness/262.js`.
+    Чтобы `??`/`?.`/`??=` не использовали Abstract Equality, добавлен
+    `opIsNullish` (`src/jsopcode.pas`, `src/jsvm.pas`, `src/jscompiler.pas`).
+    Feature `IsHTMLDDA`: **84/84 passed** (42 файла; закрыто 54 ранее failed
+    runs, в т.ч. 32 missing vs Node).
+  - B2 (`$262.createRealm`): STOP B0 — CorvusJS single-realm (`TJSHeap` хранит
+    единственные intrinsics/global, `TJSBuiltins`/`TJSStdlib`/`TJSVM` — один
+    realm; функции не имеют realm-ссылки; `GetPrototypeFromConstructor`/
+    `CheckFunctionRealm` realm-unaware). 284 файла / 446 runs требуют
+    `TJSRealm` refactor (L, >1 сессии); фейковый realm запрещён →
+    `RC04` manual_review, описание объёма —
+    `tmp/repro/scope_state/analysis/partB_architecture.md`.
+  - Проверки: 9/9 inventory runs passed (14/14 actual runs); 14 feature-срезов
+    (arrow-function, class, Proxy, Reflect.construct, Symbol, Symbol.species,
+    generators, async-functions, async-iteration, BigInt, TypedArray, Atomics,
+    resizable-arraybuffer, iterator-helpers) — **0 регрессий** относительно
+    `engine_jscript_all.jsonl`; `./tests/run_tests.sh` зелёный
+    (`tmp/repro/scope_state/run_tests_B.log`). Полный Test262 не запускался.
+  - Projection: 86102 + 9 + 54 = **86165 passed / 17587 failed / 103752 run
+    (~83.05%)**; createRealm 446 runs остаются manual_review. Артефакты:
+    `tmp/repro/scope_state/{worklist.md,inventory_A.jsonl,analysis/,
+    file_*.md,verify_A*,verifyB_*,verify_B_9*}`.
+
+- 2026-12-28 — `rep48–rep51: полный Test262 baseline, Node runner, 9 in-scope + IsHTMLDDA, финальная верификация`:
+  - rep48: полный baseline JScript на Test262 commit
+    `e4a5a93b463b02653ce963c58c9fabbfaec528d3` (`--include-all --jobs 16
+    --timeout 300`) — **86 102 passed / 17 650 failed / 0 timeout / 0 crash /
+    103 752 run**, 294 fixture исключены. Внешние движки без штатного
+    `tools/run-tests.py` не прогонялись; `run_full.py` получил `--include-all`.
+  - rep49: восстановлен официальный `test262-harness@10.0.0` локально в
+    `tmp/repro/npm_runner`; Node.js v18.19.1 raw 80 353 / 24 240 / 104 593
+    (76.82%), common subset 80 117 / 23 635 / 103 752 (77.22%); QuickJS
+    2021-03-27 не прогнан (несовместим с eshost qjs: `-N`/`$262`).
+    `missing_vs_node`: 665 путей / 1297 failed runs; `$262.createRealm` 446,
+    `$262.IsHTMLDDA` 32, Intl 778, UCD 0.
+  - rep50: 9 in-scope runs закрыты (CR/CRLF `Function.prototype.toString` — 4;
+    logical assignment early SyntaxError — 5), `$262.IsHTMLDDA` — 84/84
+    (54 ранее failed runs), `$262.createRealm` STOP B0 → `manual_review`
+    (284 файла / 446 runs; multi-realm `TJSRealm` refactor, L). 14
+    feature-срезов — 0 регрессий; `run_tests.sh` зелёный.
+  - rep51: финальный полный прогон (2026-12-28 10:05→10:15 UTC,
+    634.9 с, `--include-all --jobs 16 --timeout 300`, FPC 3.2.2):
+    **86 165 passed / 17 587 failed / 103 752 run = 83.049%**, timeout 0,
+    crash 0, parse-error 581, 294 fixture; категории `passed 86 165,
+    known-failure 17 006, parse-error 581`; buckets `runtime 14 143,
+    assertion 2 754, parse/compile 581, async-failure 109`. Дельта к rep48:
+    +63 passed / −63 failed (ровно 9 + 54), 0 регрессий. `$262.createRealm`
+    остаётся 446 failed / 231 missing path. Артефакты —
+    `tmp/repro/full_after_scope.*`, отчёт — `bugs/rep51.txt`; `git` не
+    использовался, Test262/harness не менялись.
+  - 2026-12-28 — документационный аудит rep51: русские первичные документы
+    синхронизированы с full baseline, `IsHTMLDDA` убран из host-required,
+    `createRealm` отмечен как запланированная отдельная сессия; английские
+    производные синхронизированы по затронутым разделам.
+
+## 22. Текущее состояние реализации (обновлено 2026-12-28)
 
 Сборка: Linux x86_64 — `./compile.sh` → `./JScript`; Windows x86_64 —
 `lazbuild --build-mode=Windows_x64 JScript.lpi` → `JScript_win64.exe`
@@ -4231,8 +5285,13 @@ JScript -h | --help
   актуальный отчёт `tests/test262/report-es5.json`. Курируемый
   supported-subset: 7306/7306 файлов, 14419/14419 запусков,
   `tests/test262/report-es2015.json`; W3-0 debt отсутствует.
-  Дальнейшие работы — дальнейшая post-C стабилизация по §24.10 и поддержание
-  полного прогона Test262.
+  Полный Test262 (rep51, 2026-12-28): **86 165 passed / 17 587 failed /
+  103 752 run (83.049%)**, timeout 0, crash 0, 294 fixture исключены;
+  `$262.IsHTMLDDA` реализован (84/84), `$262.createRealm` (446 runs) —
+  `manual_review`. Артефакты — `tmp/repro/full_after_scope.*`,
+  отчёт — `bugs/rep51.txt`, детали — §24.10.7. Дальнейшие работы —
+  post-C стабилизация по §24.10, документационный аудит и отдельная
+  multi-realm сессия для `$262.createRealm`.
 
 - Отладчик M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
   stack/locals/this, get/set, `DebugEvaluate`, exception pause; выключен по
@@ -4315,7 +5374,9 @@ JScript -h | --help
   многопоточным тестом (`tests/thread_test.lpr`).
 - API Pascal-объектов (M12): `WrapObject/BindProperty/BindMethod/BindPublished/
   DetachObject`, value factory; канонический `UndefinedValue` без доступа к
-  heap; проверено `tests/host_test.lpr`.
+  heap; проверено `tests/host_test.lpr`. Ленивое разрешение неизвестных
+  идентификаторов (`OnResolveUnknownIdentifier`) — §15.2.1,
+  `tests/lazy_identifier_test.lpr`.
 - Память: точный mark & sweep GC значений и окружений, `Protect/Unprotect`,
   `CollectGarbage`, статистика, refcount прототипов, трассируемые bound-функции,
   явный стек фреймов VM; `tests/gc_test.lpr` проверяет сборку и время жизни.
@@ -4966,19 +6027,21 @@ Iterator/Set и RegExp indices/backreference.
 
 План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. W3-0, этап A,
 этап B, HOST-4, F12, BIN-3, HOST-1 и HOST-3 закрыты. Все этапы C
-(`C0`…`C4b`) закрыты; актуальная незаблокированная работа — post-C
-стабилизация известных долгов/ограничений, а Stage D остаётся внешне
-заблокированным. Каждый пункт завершается зелёными `./compile.sh`,
-`./tests/run_tests.sh`, релевантным Test262-срезом и обновлёнными
-`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
+(`C0`…`C4b`) закрыты; in-scope остаток Test262 после rep51 — только
+`$262.createRealm` (`manual_review`, запланирован отдельной multi-realm
+сессией), остальные failed runs относятся к out-of-scope/accepted debt.
+Stage D остаётся внешне заблокированным. Каждый пункт завершается зелёными
+`./compile.sh`, `./tests/run_tests.sh`, релевантным Test262-срезом и
+обновлёнными `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
 
 **Статусная матрица (каноническая):**
 
 | Категория | Что относится | Правило |
 |---|---|---|
-| **Closed** | W3-0, этапы A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Wave 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, PLAN.txt stages 1–4, W4–W7 (практический объём) | не переоткрывать без регрессии; см. §22.2 и §24.10.0 |
+| **Closed** | W3-0, этапы A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Wave 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, PLAN.txt stages 1–4, W4–W7 (практический объём), rep47–rep51 in-scope исправления и `$262.IsHTMLDDA` | не переоткрывать без регрессии; см. §22.2 и §24.10.0 |
+| **Planned / deferred (separate session)** | `$262.createRealm` — 284 файла / 446 runs: multi-realm `TJSRealm` refactor (отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`), L, 2–4 сессии | не подменять фейковым realm; не входит в текущий критический путь; до реализации 446 runs остаются `manual_review`/failing |
 | **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits; GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
-| **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
+| **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness кроме запланированного `$262.createRealm`), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
 
 #### 24.10.0. Закрытая база (не переоткрывать без регрессии)
 
@@ -4989,7 +6052,9 @@ Iterator/Set и RegExp indices/backreference.
   F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + программные параметры/JSON/default locale).
 - Базовая линия: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py`
-  7306/7306 (14419/14419), локальные тесты зелёные.
+  7306/7306 (14419/14419), полный Test262 rep51 — **86 165 passed /
+  17 587 failed / 103 752 run (83.049%)**, timeout 0, crash 0, 294 fixture
+  исключены; локальные тесты зелёные.
 
 #### 24.10.1. Этап C — закрытый порядок (все пункты closed)
 
@@ -5425,8 +6490,8 @@ catastrophic backtracking за линейное время, изменение R
   только после Stage 4/финализации семантики.
 - Immutable ArrayBuffer — в C1 только если семантика зафиксирована; иначе D.
 - Browser `Worker` global/`importScripts` — отдельный product/host контракт.
-- Full cross-realm Test262/async harness/100% ES2026 — отдельная harness/realm
-  инфраструктура.
+- Full cross-realm Test262/harness — **кроме запланированного
+  `$262.createRealm`** (он — separate multi-realm session, §24.10 matrix; не Stage D и не OOS).
 
 #### 24.10.4. Post-C performance plan (источник: `docs/PLAN.txt`)
 
@@ -5506,6 +6571,117 @@ OrderBook: 52 955 762 → 47 492 184 инструкций (около −10%).
 Микробенчмарки/детали — `docs/CROSS_ENGINE_BENCHMARKS.md` и
 `docs/PERFORMANCE_PROFILING.md`.
 
+#### 24.10.7. Полный прогон Test262 с явным `$262`-harness (2026-12-23)
+
+**Решение.** Курируемые `run_es5.py`/`run_es2015.py` остаются регрессионными
+срезами; для честного измерения по всему корпусу добавлен отдельный
+`tests/test262/run_full.py`, который обходит все `test/**/*.js`, явно
+классифицирует каждое исключение и публикует отчёт вместе со списком
+исключённых тестов. Это измерение поддержки, а не заявление о 100%
+ES2026-конформансе.
+
+**Явный `$262`-harness.** `tests/test262/harness/262.js` определяет
+host-объект `$262` со свойствами `global`, `evalScript`, `detachArrayBuffer`
+(через `ArrayBuffer.prototype.transfer`), `gc` (через временный native-hook
+CLI) и `IsHTMLDDA` (через hidden-hook `__corvus_test262_ishtmldda__`,
+реализован в rep50). `print` оборачивается для фиксации
+`Test262:AsyncTestComplete`/`Test262:AsyncTestFailure`. Недоступные
+возможности (`createRealm`, `agent`, `AbstractModuleSource`) не подменяются
+заглушками: тесты, требующие их, исключаются с явной причиной;
+`$262.createRealm` — `manual_review` до отдельной multi-realm сессии.
+
+**CLI.** `JScript --test262-harness harness.js test.js` создаёт движок,
+регистрирует временный native `gc` (вызывает `TJSEngine.CollectGarbage`),
+выполняет harness отдельным script-goal (чтобы `"use strict";` теста не
+попадал в harness), затем тест, и прокручивает per-engine deferred/таймеры до
+пустой очереди или завершения async-теста. Обычный CLI-режим не меняется.
+
+**Классификация исключений.** Причины фиксируются в
+`tests/test262/report-full.json` (`exclusion_categories`,
+`exclusion_details`, `feature_not_implemented`, `known_failure_by_feature`)
+и в `tests/test262/excluded-full.csv`, `results-full.jsonl`,
+`failures-full.csv`: `fixture`, `path:intl402`,
+`flag:module`, `flag:CanBlockIsTrue/False`, `feature:<...>`,
+`harness:$262.createRealm`, `harness:$262.agent`,
+`harness:$262.IsHTMLDDA`, `harness:$262.AbstractModuleSource`, `decode`.
+Поддерживаемые фичи задаются явным списком в `run_full.py` по реализованному
+подмножеству; модульные/Intl/Temporal/decorators/новые iterator- и
+RegExp-proposals и прочие нереализованные фичи перечисляются в отчёте
+дословно. Module-goal тесты (`flags: [module]`) выполняются через
+`JScript --test262-harness-module`: harness исполняется как classic script в
+глобальном realm, затем тест — как ES-модуль через локальный file-loader
+(`TCLIModuleLoader`); файл теста остаётся на месте, чтобы относительные
+imports и `*_FIXTURE.js`/JSON разрешались от его каталога. `run_full.py`
+поддерживает `--flag module` и фичи `dynamic-import`, `import.meta`,
+`import-attributes`, `json-modules`, `top-level-await`,
+`arbitrary-module-namespace-names`, `export-star-as-namespace-from-module`;
+`import-defer`, `import-text`/`import-bytes`, `source-phase-imports`,
+`ShadowRealm`, `nonextensible-applies-to-private` остаются
+`feature-not-implemented`, `$262.AbstractModuleSource` — `host-required`.
+
+**Статус (2026-12-24).** Приведённое выше описание — целевая схема;
+исторический полный прогон не дал полного комплекта артефактов, а часть
+заявленных ключей и module-goal поддержки отсутствовала. Аудит зафиксирован
+в `bugs/`, план устранения — в `docs/TEST262_REMEDIATION_PLAN.md`. Полный
+Test262 не считается пройденным до завершения плана и публикации
+`results-full.jsonl`, `excluded-full.csv`, `failures-full.csv`, `run-full.log`.
+Задача `R-03` (`regexp-modifiers`) закрыта: 230/230 файлов, 460/460 запусков
+без исключений и падений (`tests/test262/artifacts/run-full.log`, фильтр
+`--feature regexp-modifiers`); это выборочный срез, не полный прогон.
+Задача `R-08` (module-goal harness) закрыта 2026-12-24: smoke
+`--flag module --limit 100` — 79/79 запусков passed, 0 failed (21 excluded:
+8 `host-required`, 13 `feature-not-implemented`); полный `--flag module`
+(843 matched files) — 712/712 запусков passed, 0 failed, 131 excluded
+(11 `host-required`, 120 `feature-not-implemented`: `import-defer`,
+`import-text`/`import-bytes`, `ShadowRealm`, `source-phase-imports`,
+`nonextensible-applies-to-private`). Артефакты — `tests/test262/artifacts/*`;
+это выборочный module-срез, не полный Test262. `run_tests.sh`, ES5.1
+(8087/8087, 15269/15269) и curated ES2015–ES2026 (7306/7306, 14419/14419)
+зелёные. `R-01`/`R-02` закрыты 2026-12-24: точечный перегон всех 44
+crash-файлов дал 0 `crash`, все 7 файлов (14 запусков) `R-02` прошли;
+полный Test262 не перезапускался, исторический `report-full.json` остаётся
+историческим до финального этапа 5. `R-07` (крупнейший actionable кластер):
+`RangeError: regular expression too complex` — 588 runs / 294 файла → 0
+(точечный перегон; линейный fast-path простых квантификаторов в R-1a).
+`R-07/global-lexical-env` закрыт: 364 файла / 728 runs с `ReferenceError`
+из harness-include → 632 passed, 96 failed (30 known-failure, 66 documented
+parse-error); class 654→652, resizable-arraybuffer 384→26,
+regexp-unicode-property-escapes known 688→568; полный Test262 не
+перезапускался.
+
+**Статус (2026-12-26).** Полный Test262 (`--timeout 40`) завершён:
+79312 passed / 5282 failed (93.76% на selected, 41300/44313 файлов),
+timeout 31, class 0. `harness-limitation: 72 → 0` — это был артефакт
+параллельной пересборки `JScript` в 18:55, не регрессия раннера; полный
+Test262 нельзя запускать параллельно с `compile.sh`. Symbol family L
+(RegExp `@@match/@@replace/@@matchAll/@@split/@@search`) закрыт точечными
+`--feature` прогонами (все 0 failed). Полный Test262 13:39: 79873 passed /
+4721 failed (94.4% selected, 41582/44313 файлов); Symbol family:
+`Symbol` 122→90, `species` 128→82, `iterator` 78→62,
+`replace`/`match`/`matchAll`/`split`/`toPrimitive` вне top-20. После
+named/v S/M-фиксов полный Test262 не запускался — milestone после named/v.
+`--timeout 40` на curated ES2015–ES2026 даёт 3 известных медленных
+`TypedArray/copyWithin/*detached*` timeout, это не регрессия; для
+curated-прогонов использовать `--timeout 60`.
+
+**Статус (2026-12-28, rep51).** Полный Test262 (`--include-all --jobs 16
+--timeout 300`, Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
+FPC 3.2.2, 2026-12-28 10:05→10:15 UTC, 634.9 с):
+**86 165 passed / 17 587 failed / 103 752 run = 83.049%**, timeout 0,
+crash 0, parse-error 581; исключено 294 fixture (0 non-fixture).
+Категории: `passed 86 165, known-failure 17 006, parse-error 581`; buckets:
+`runtime 14 143, assertion 2 754, parse/compile 581, async-failure 109`.
+Дельта к baseline rep48 (`86 102 / 17 650 / 103 752`): **+63 passed /
+−63 failed** (9 in-scope багов + 54 `IsHTMLDDA`), **0 регрессий**.
+`$262.IsHTMLDDA` — 84/84 (42 файла); `$262.createRealm` остаётся
+`manual_review` — 446 runs / 284 файла (231 missing path), запланирован
+отдельной multi-realm сессией. Out-of-scope/accepted debt не менялись.
+Артефакты: `tmp/repro/full_after_scope.{json,jsonl,excluded.csv,failures.csv,log}`;
+отчёт: `bugs/rep51.txt`. Примечание: в обычном (без `--include-all`) режиме
+`run_full.py` ещё содержит legacy-классификацию `$262.IsHTMLDDA` как
+`host-required`; исправление классификации — отдельная задача, не
+входившая в документационный аудит.
+
 #### 24.10.3. История закрытых планов (кратко)
 
 Детальные критерии закрытых пунктов сохранены ниже как история реализации.
@@ -5520,8 +6696,9 @@ OrderBook: 52 955 762 → 47 492 184 инструкций (около −10%).
 **Семантика.**
 - `import(specifier)` — expression-form, доступна и в script goal, и в module
   goal. Specifier вычисляется как обычное выражение, строковое значение
-  получается через `ToString` синхронно; ошибка coercion бросается как обычное
-  JS-исключение текущего контекста.
+  получается через `ToString` внутри promise capability; ошибка coercion
+  отклоняет возвращаемый Promise (`IfAbruptRejectPromise`), а не бросается
+  синхронно.
 - Результат `import()` — Promise. Успех резолвит namespace object того же
   module record, что и static import (`EvaluateModule` cache invariant).
 - Ошибки resolve/load/link/evaluation приводят к reject Promise. Синхронный

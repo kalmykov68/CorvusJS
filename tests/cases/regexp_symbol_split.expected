@@ -1,0 +1,17 @@
+desc [Symbol.split] 2
+basic a|b|c
+captures a|1|b|2|c
+empty-re a|b
+lazy a|b
+greedy |b
+limit a|b
+limit0 0
+limit-neg 3
+empty-string 1 0 1
+trailing a|b|
+undefined-capture a|U|B|c|/|B|
+species || true|gy
+generic a|bc flags|ctor
+primitive a|b
+this-passthrough custom:5
+nonobject-this TypeError

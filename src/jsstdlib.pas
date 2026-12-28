@@ -8,17 +8,49 @@ unit jsstdlib;
   Object/Symbol/RegExp-флаги), глобальные parseInt/parseFloat/isNaN/isFinite/
   encodeURI, URI-кодирование, escape/unescape, Function constructor,
   WeakRef/FinalizationRegistry, DisposableStack/AsyncDisposableStack
-  (use/adopt/defer/dispose/disposeAsync/move, SuppressedError-цепочки и
-  async-await disposal), Array.fromAsync (async iterator/array-like с await
-  элементов и mapFn); M58 wrappers, ES5 this-value checks и точный toFixed.
+  (use/adopt/defer/dispose/disposeAsync/move, SuppressedError-цепочки,
+  async-await disposal и sync fallback @@dispose без ожидания результата),
+  %IteratorPrototype%[Symbol.dispose]; ES2019–ES2026 library-возможности,
+  в том числе
+  Iterator helpers, Iterator.from с GetIteratorFlattenable и
+  %WrapForValidIteratorPrototype%; async iterator helpers/consumers с
+  закэшированным SourceNext/InnerNext (GetIteratorDirect), async
+  AsyncIteratorClose (await return, исходная ошибка важнее) и валидацией
+  callback/limit до чтения next; AsyncIterator.from принимает primitive
+  string; Array.fromAsync (однократный GetMethod @@asyncIterator/@@iterator,
+  cached next, раздельные async/sync/array-like await-пути, mapFn thisArg
+  boxing и асинхронное закрытие итератора при ошибках); M58 wrappers,
+  ES5 this-value checks и точный toFixed.
   Устройство: нативные колбэки с кодами операций в UserData; доступ к прототипам
   через heap; для вызова пользовательских функций (callbacks, getters) и eval
   используется TJSVM; bound-функции — обычные TJSFunction с трассируемыми
   Target/BoundThis/BoundArgs; regex-методы строк работают через jsregex.
   Object.values/entries фиксируют ключи и перепроверяют дескрипторы, чтобы
-  getter мог удалить ещё не прочитанное свойство; Array.from использует
-  ES2015 ToLength/ArrayCreate. Связи: создаётся jsengine после jsvm;
-  дополняет jsbuiltins.
+  getter мог удалить ещё не прочитанное свойство; Object.keys идёт через
+  [[OwnPropertyKeys]]/[[GetOwnProperty]] (namespace/proxy), а
+  Object.freeze/isFrozen учитывают exotic namespace; Array.from использует
+  ES2015 ToLength/ArrayCreate. String symbol-методы используют GetMethodValue
+  (null/undefined → отсутствие, non-callable → TypeError) и ищут @@-метод у
+  Object до ToString(this); для match/search/matchAll/replace/replaceAll/split
+  @-вызов получает исходный thisValue, а без метода создаётся RegExp и
+  вызывается его @@-метод; Array.prototype[@@iterator] разделяет function
+  object с values. Fallback строкового replace после отсутствия @@replace
+  выполняет spec-строковый поиск и единый GetSubstitutionValue (без старого
+  ExpandReplacement), с функциональным replacer без groups-аргумента.
+  Связи: создаётся jsengine после jsvm; дополняет jsbuiltins.
+  Дополнительно: Annex B HTML-методы String и trimLeft/trimRight; простые
+  Unicode case-таблицы (BMP+supplementary) с Final_Sigma; точное форматирование
+  Number (toFixed/toExponential/toPrecision до 100 цифр); строгая валидация
+  encodeURI/decodeURI (%XX/UTF-8/surrogates); Array sort/splice/shift/unshift/
+  reverse и change-by-copy по спеке; subclass-прототипы конструкторов;
+  Symbol.keyFor с пустым именем; Function.prototype.apply/bind/hasInstance.
+  EN: Extra: Annex B String HTML methods and trimLeft/trimRight; simple Unicode
+  case tables (BMP+supplementary) with Final_Sigma; exact Number formatting
+  (toFixed/toExponential/toPrecision up to 100 digits); strict
+  encodeURI/decodeURI validation (%XX/UTF-8/surrogates); spec-correct Array
+  sort/splice/shift/unshift/reverse and change-by-copy; subclass prototypes for
+  built-in constructors; Symbol.keyFor with empty name; Function
+  apply/bind/hasInstance.
   EN: Purpose: extended ES5/ES2015–ES2017 stdlib (String/Number/Boolean/Math/
   EN: Function/Object/Array extras/Reflect/statics/globals/URI/eval helpers,
   EN: WeakRef/FinalizationRegistry).
@@ -26,14 +58,38 @@ unit jsstdlib;
   EN: bound functions are traceable TJSFunction; string regex methods use jsregex.
   EN: Object.values/entries snapshot keys and re-check descriptors so a getter
   EN: may delete a not-yet-read property; Array.from uses ES2015 ToLength/
-  EN: ArrayCreate. Links: created by jsengine after jsvm; extends jsbuiltins.
+  EN: ArrayCreate. String symbol methods use GetMethodValue (null/undefined →
+  absent, non-callable → TypeError) and look up @@ methods only on Objects
+  before coercing this; match/search/matchAll/replace/replaceAll/split pass
+  the original thisValue and fall back to RegExpCreate + Invoke. The string
+  replace fallback uses spec string search and the unified
+  GetSubstitutionValue (old ExpandReplacement removed). Async iterator
+  helpers/consumers cache SourceNext/InnerNext (GetIteratorDirect), close
+  the underlying iterator with awaited AsyncIteratorClose (original error
+  wins) on callback/await failures, and validate callback/limit before
+  reading next; AsyncIterator.from accepts primitive strings.
+  Array.fromAsync resolves @@asyncIterator/@@iterator once (non-callable →
+  TypeError), caches next, uses distinct async/sync/array-like await paths,
+  boxes sloppy mapFn thisArg and closes iterators asynchronously on errors.
+  Links: created by jsengine after jsvm; extends jsbuiltins.
 
   EN: jsstdlib — extended ES5 standard library.
   Purpose: String, Number, Boolean, Math, Function.call/apply/bind,
   Object statics and descriptors, generic Array extras for array-like/holes,
   Array/Number/Boolean/String locale methods, global parseInt/parseFloat/
-  isNaN/isFinite/encodeURI, URI encoding, escape/unescape, Function constructor; M58
-  wrappers, ES5 this-value checks, and exact toFixed.
+  isNaN/isFinite/encodeURI, URI encoding, escape/unescape, Function constructor;
+  ES2019–ES2026 library features including Iterator helpers,
+  %IteratorPrototype%[Symbol.dispose] (calls return() and ignores its result),
+  Iterator.from with GetIteratorFlattenable and
+  %WrapForValidIteratorPrototype%; AsyncDisposableStack sync @@dispose
+  fallback ignores the call result while preserving the microtask await; async iterator
+  helpers/consumers cache SourceNext/InnerNext, close via awaited
+  AsyncIteratorClose on callback/await failures, and validate callback/limit
+  before reading next; AsyncIterator.from accepts primitive strings;
+  Array.fromAsync resolves @@asyncIterator/@@iterator once, caches next,
+  separates async/sync/array-like await paths and closes iterators
+  asynchronously on errors; M58 wrappers, ES5 this-value checks, and exact
+  toFixed.
   Design: native callbacks with operation codes in UserData; prototype access via
   heap; TJSVM is used to call user functions (callbacks, getters) and eval;
   bound functions are plain TJSFunction with traceable Target/BoundThis/BoundArgs;
@@ -44,7 +100,8 @@ interface
 
 uses
   {$IFDEF UNIX}cwstring,{$ENDIF}
-  SysUtils, Classes, Math, jscore, jsvm, jsregex, jsbigint, jsunidata;
+  SysUtils, Classes, Math, jscore, jsvm, jsproxy, jsregex, jsbigint, jsunidata,
+  jsunicode;
 
 type
   TMathOp = (moAbs, moFloor, moCeil, moRound, moSqrt, moPow, moMax, moMin,
@@ -59,7 +116,9 @@ type
     soToLocaleUpperCase, soToLocaleLowerCase, soIncludes, soStartsWith,
     soEndsWith, soRepeat, soCodePointAt, soPadStart, soPadEnd,
     soTrimStart, soTrimEnd, soIsWellFormed, soToWellFormed, soReplaceAll,
-    soMatchAll, soNormalize, soAt);
+    soMatchAll, soNormalize, soAt,
+    soAnchor, soBig, soBlink, soBold, soFixed, soFontColor, soFontSize,
+    soItalics, soLink, soSmall, soStrike, soSub, soSup);
 
   TNumberOp = (noToString, noValueOf, noToFixed, noToExponential,
     noToPrecision, noToLocaleString);
@@ -96,12 +155,29 @@ type
   public
     HelperKind: TJSIteratorHelperKind;
     Source: TJSValue;
+    SourceNext: TJSValue;
     Callback: TJSValue;
     Inner: TJSValue;
+    InnerNext: TJSValue;
     Counter: Int64;
     Remaining: Int64;
     Done: Boolean;
+    Executing: Boolean;
+    SuspendedStart: Boolean;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Внутренний слот [[Iterated]] для %WrapForValidIteratorPrototype%:
+  // хранит iterator и однажды прочитанный next; оба поля трассируются GC.
+  // EN: [[Iterated]] internal slot for %WrapForValidIteratorPrototype%:
+  // stores the iterator and the once-read next method; both are GC-traced.
+  TJSWrapForValidIterator = class(TJSObject)
+  public
+    Iter: TJSValue;
+    NextMethod: TJSValue;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const AIter, ANext: TJSValue);
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -113,8 +189,10 @@ type
   public
     HelperKind: TJSAsyncHelperKind;
     Source: TJSValue;
+    SourceNext: TJSValue;
     Callback: TJSValue;
     Inner: TJSValue;
+    InnerNext: TJSValue;
     Counter: Int64;
     Remaining: Int64;
     Done: Boolean;
@@ -138,14 +216,18 @@ type
   public
     ConsumerKind: TJSAsyncConsumerKind;
     Source: TJSValue;
+    SourceNext: TJSValue;
     Callback: TJSValue;
     ResultPromise: TJSValue;
     AwaitPromise: TJSValue;
     Values: TJSValue;
     Acc: TJSValue;
     Current: TJSValue;
+    FinishValue: TJSValue;
     Index: Int64;
     HasAcc: Boolean;
+    Done: Boolean;
+    Closing: Boolean;
     Stage: Integer;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
     procedure TraceChildren(AHeap: TJSHeap); override;
@@ -159,18 +241,40 @@ type
   public
     Source: TJSValue;
     Iterator: TJSValue;
+    IteratorNext: TJSValue;
     MapFn: TJSValue;
     ThisArg: TJSValue;
     ResultArray: TJSObject;
     ResultPromise: TJSValue;
     AwaitPromise: TJSValue;
     Current: TJSValue;
+    PendingError: TJSValue;
     Index: Int64;
     Length: Int64;
     Stage: Integer;
     IsArrayLike: Boolean;
+    IsSyncIterator: Boolean;
+    NextDone: Boolean;
+    Closing: Boolean;
     Done: Boolean;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject);
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  // Состояние асинхронного AsyncIteratorClose: ждёт результат return() и
+  // затем завершает promise исходной ошибкой (throw-completion) либо
+  // проверяет объектность результата (normal-completion).
+  // EN: AsyncIteratorClose state: awaits the return() result, then settles the
+  // promise with the original error (throw completion) or validates objectness
+  // (normal completion).
+  TJSAsyncCloseState = class(TJSObject)
+  public
+    ResultPromise: TJSValue;
+    AwaitPromise: TJSValue;
+    ErrorValue: TJSValue;
+    HasThrow: Boolean;
+    constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
+      const APromise, AError: TJSValue; AHasThrow: Boolean);
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -179,7 +283,15 @@ type
     Value: TJSValue;
     Method: TJSValue;
     AdoptArg: Boolean;
-    constructor Create(const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+    // True — результат disposer-вызова нужно await-ить (async @@asyncDispose,
+    // adopt/defer и undefined-запись); False — sync fallback @@dispose,
+    // вызов выполняется, но его результат игнорируется.
+    // EN: True — the disposer call result must be awaited (async
+    // @@asyncDispose, adopt/defer and the undefined entry); False — sync
+    // fallback @@dispose: call still runs but its result is ignored.
+    AwaitResult: Boolean;
+    constructor Create(const AValue, AMethod: TJSValue; AAdoptArg,
+      AAwaitResult: Boolean);
   end;
 
   TJSDisposableEntryList = class(TList)
@@ -229,10 +341,12 @@ type
     FHeap: TJSHeap;
     FIteratorPrototype: TJSObject;
     FIteratorHelperPrototype: TJSObject;
+    FWrapForValidIteratorPrototype: TJSObject;
     FIteratorCtor: TJSFunction;
     FAsyncIteratorPrototype: TJSObject;
     FAsyncIteratorHelperPrototype: TJSObject;
     FAsyncIteratorCtor: TJSFunction;
+    FSymbolCtor: TJSFunction;
     FGlobalEnv: TJSEnv;
     FGlobal: TJSObject;
     FVM: TJSVM;
@@ -275,7 +389,8 @@ type
     procedure SettleArrayFromAsync(AState: TJSArrayFromAsyncState;
       const AValue: TJSValue; ARejected: Boolean);
     procedure FailArrayFromAsync(AState: TJSArrayFromAsyncState;
-      const AError: TJSValue);
+      const AError: TJSValue; ACloseIterator: Boolean);
+    procedure CompleteArrayFromAsync(AState: TJSArrayFromAsyncState);
     procedure StoreArrayFromAsync(AObject: TJSObject; AIndex: Int64;
       const AValue: TJSValue);
     function ArrayKeysMethod(const AThis: TJSValue;
@@ -290,14 +405,65 @@ type
       AUserData: Pointer): TJSValue;
     function IteratorSelf(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function IteratorDispose(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    function IteratorPrototypeCtorGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function IteratorPrototypeCtorSetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function IteratorPrototypeTagGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function IteratorPrototypeTagSetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure SetterThatIgnoresPrototypeProperties(const AThis: TJSValue;
+      AHome: TJSObject; const AName: UnicodeString; const AValue: TJSValue);
     function IteratorHelperNext(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function IteratorHelperReturn(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function WrapForValidIteratorNext(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function WrapForValidIteratorReturn(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function IteratorHelperMethod(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function IteratorConsumeMethod(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure CloseIteratorQuiet(const AObject: TJSValue);
+    procedure CloseIteratorOnThrow(const AIterator: TJSValue);
+    function ErrorValueOf(E: EJSThrow): TJSValue;
+    function AsyncNoopCallback(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure IgnoreAsyncPromise(const APromise: TJSValue);
+    function AsyncIteratorClosePromise(const AIterator, AValue: TJSValue;
+      AHasThrow, AHasArg: Boolean): TJSValue;
+    function AsyncCloseFulfilled(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function AsyncCloseRejected(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure AsyncCloseIteratorQuiet(const AObject: TJSValue);
+    function MapFnThisArg(const AMapFn, AThisArg: TJSValue): TJSValue;
+    function SymbolIsConstructing: Boolean;
+    procedure FailAsyncHelperWithClose(AState: TJSAsyncHelperStep;
+      const AError: TJSValue);
+    procedure FailAsyncConsumerWithClose(AState: TJSAsyncConsumerState;
+      const AError: TJSValue);
+    procedure StartAsyncConsumerFinish(AState: TJSAsyncConsumerState;
+      const AValue: TJSValue);
+    function GetValueProperty(const AValue: TJSValue;
+      const AName: UnicodeString): TJSValue;
+    function GetMethodValue(const AValue: TJSValue;
+      const AName: UnicodeString): TJSValue;
+    function ToStringValue(const AValue: TJSValue): UnicodeString;
+    function IsIteratorInstance(const AValue: TJSValue): Boolean;
+    procedure GetIteratorFlattenable(const AValue: TJSValue;
+      AAllowString: Boolean; out AIter, ANext: TJSValue);
+    procedure GetIteratorFlattenableForFlatMap(const AValue: TJSValue;
+      out AIter, ANext: TJSValue);
+    function StepCachedIterator(const AIter, ANext: TJSValue;
+      out ADone: Boolean; AReadValue: Boolean = True): TJSValue;
     function NewIteratorHelper(AKind: TJSIteratorHelperKind;
-      const ASource, ACallback: TJSValue): TJSValue;
+      const ASource, ASourceNext, ACallback: TJSValue): TJSValue;
     function AsyncIteratorSelf(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function AsyncIteratorConstructor(const AThis: TJSValue;
@@ -313,11 +479,11 @@ type
     function AsyncIteratorConsumeMethod(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function NewAsyncIteratorHelper(AKind: TJSAsyncHelperKind;
-      const ASource, ACallback: TJSValue): TJSValue;
+      const ASource, ASourceNext, ACallback: TJSValue): TJSValue;
     function NewAsyncHelperStep(AHelper: TJSAsyncIteratorHelper;
       const APromise: TJSValue): TJSAsyncHelperStep;
     function NewAsyncConsumer(AKind: TJSAsyncConsumerKind;
-      const ASource, ACallback: TJSValue): TJSAsyncConsumerState;
+      const ASource, ASourceNext, ACallback: TJSValue): TJSAsyncConsumerState;
     procedure StartAsyncHelperNext(AState: TJSAsyncHelperStep);
     procedure StartAsyncHelperReturn(AState: TJSAsyncHelperStep; const AValue: TJSValue);
     procedure StartAsyncConsumerNext(AState: TJSAsyncConsumerState);
@@ -329,6 +495,12 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function AsyncConsumerRejected(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    procedure RunAsyncIteratorMethod(const AIterator, AMethodValue: TJSValue;
+      const AValue: TJSValue; AHasValue: Boolean; const P: TJSValue;
+      out AResultPromise: TJSValue);
+    function CallCachedAsyncIteratorMethod(const AIterator,
+      AMethodValue: TJSValue; const AValue: TJSValue; AHasValue: Boolean;
+      out AResultPromise: TJSValue): Boolean;
     function CallAsyncIteratorMethod(const AIterator: TJSValue;
       const AMethod: UnicodeString; const AValue: TJSValue;
       out AResultPromise: TJSValue): Boolean;
@@ -370,6 +542,8 @@ type
       AUserData: Pointer): TJSValue;
     function FunctionBind(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function FunctionHasInstance(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function RestrictedFunctionProperty(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function ObjectKeys(const AThis: TJSValue; AArgs: TJSValueList;
@@ -389,6 +563,7 @@ type
     function IsConcatSpreadable(const AValue: TJSValue): Boolean;
     function ArraySpeciesCreate(const AObject: TJSObject;
       ALength: Int64): TJSObject;
+    procedure SetSpeciesResultLength(AObject: TJSObject; ALen: Int64);
     procedure AddArrayLikeResult(AObject: TJSObject; AIndex: Int64;
       AValue: TJSValue);
     procedure FlattenInto(const AValue: TJSValue; ADepth: Int64;
@@ -401,8 +576,8 @@ type
       AUserData: Pointer): TJSValue;
     function GlobalIsFinite(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
-    function MakeReplacement(const AReplacement: TJSValue; const S, Match: UnicodeString;
-      R: TJSRegExp; MStart, MEnd: Integer): UnicodeString;
+    function MakeReplacement(const AReplacement: TJSValue; const S,
+      Match: UnicodeString; MStart: Int64): UnicodeString;
     function EvalFunction(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function FunctionToString(const AThis: TJSValue; AArgs: TJSValueList;
@@ -440,6 +615,8 @@ type
     function BuildDescriptorObject(AObject: TJSObject;
       P: TJSProperty): TJSObject;
     procedure DefinePropertiesFromObject(AObject, AProps: TJSObject);
+    procedure CollectSparseReversePairs(AObject: TJSObject; ALen: Int64;
+      AList: TJSValueList);
     function FunctionConstructor(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function LifetimePrototype(ADefault: TJSObject): TJSObject;
@@ -486,10 +663,11 @@ type
     function FirstDisposeMethod(const AValue: TJSValue;
       const AName: UnicodeString): TJSValue;
     function ResolveDisposableMethod(const AValue: TJSValue;
-      AAsync: Boolean): TJSValue;
+      AAsync: Boolean; out AMethodIsAsync: Boolean): TJSValue;
     function InvokeDisposableEntry(AEntry: TJSDisposableEntry): TJSValue;
     procedure AddStackEntry(AStack: TJSDisposableStackBase;
-      const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+      const AValue, AMethod: TJSValue; AAdoptArg,
+      AAwaitResult: Boolean);
     function MakeSuppressedErrorValue(const AError,
       ASuppressed: TJSValue): TJSValue;
     procedure CombinePendingDisposeError(var APending: TJSValue;
@@ -511,6 +689,11 @@ type
       AVM: TJSVM);
     destructor Destroy; override;
     procedure Setup;
+    // Корни внутренних прототипов/конструкторов, недостижимых из global
+    // (iterator helper wrappers, async iterator helpers, disposable stack).
+    // EN: Roots for internal prototypes/constructors not reachable from global
+    // (iterator helper wrappers, async iterator helpers, disposable stack).
+    procedure MarkRoots(AHeap: TJSHeap);
   end;
 
 function StrUpper(const S: UnicodeString): UnicodeString;
@@ -522,15 +705,22 @@ function NumberToRadix(const N: Double; ARadix: Integer): UnicodeString;
 implementation
 
 type
-  TJSBigInt = array[0..7] of UInt32;
+  // 2560-битный буфер для точного форматирования double (toFixed/toExponential/
+  // toPrecision): хватает на полное разложение subnormal (2^53 * 5^1074) и
+  // 100 цифр после точки.
+  // EN: 2560-bit buffer for exact double formatting (toFixed/toExponential/
+  // toPrecision): enough for the full subnormal expansion (2^53 * 5^1074) and
+  // 100 fractional digits.
+  TJSBigInt = array[0..79] of UInt32;
 
 constructor TJSDisposableEntry.Create(const AValue, AMethod: TJSValue;
-  AAdoptArg: Boolean);
+  AAdoptArg, AAwaitResult: Boolean);
 begin
   inherited Create;
   Value := AValue;
   Method := AMethod;
   AdoptArg := AAdoptArg;
+  AwaitResult := AAwaitResult;
 end;
 
 function TJSDisposableEntryList.EntryAt(AIndex: Integer): TJSDisposableEntry;
@@ -634,11 +824,15 @@ begin
   inherited Create(AHeap, APrototype, 'Iterator Helper');
   HelperKind := ihWrap;
   Source := nil;
+  SourceNext := nil;
   Callback := nil;
   Inner := nil;
+  InnerNext := nil;
   Counter := 0;
   Remaining := 0;
   Done := False;
+  Executing := False;
+  SuspendedStart := True;
 end;
 
 procedure TJSIteratorHelper.TraceChildren(AHeap: TJSHeap);
@@ -646,10 +840,31 @@ begin
   inherited TraceChildren(AHeap);
   if Source <> nil then
     AHeap.MarkValue(Source);
+  if SourceNext <> nil then
+    AHeap.MarkValue(SourceNext);
   if Callback <> nil then
     AHeap.MarkValue(Callback);
   if Inner <> nil then
     AHeap.MarkValue(Inner);
+  if InnerNext <> nil then
+    AHeap.MarkValue(InnerNext);
+end;
+
+constructor TJSWrapForValidIterator.Create(AHeap: TJSHeap;
+  APrototype: TJSObject; const AIter, ANext: TJSValue);
+begin
+  inherited Create(AHeap, APrototype, 'Wrap For Valid Iterator');
+  Iter := AIter;
+  NextMethod := ANext;
+end;
+
+procedure TJSWrapForValidIterator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if Iter <> nil then
+    AHeap.MarkValue(Iter);
+  if NextMethod <> nil then
+    AHeap.MarkValue(NextMethod);
 end;
 
 constructor TJSAsyncIteratorHelper.Create(AHeap: TJSHeap;
@@ -658,8 +873,10 @@ begin
   inherited Create(AHeap, APrototype, 'Async Iterator Helper');
   HelperKind := ahMap;
   Source := nil;
+  SourceNext := nil;
   Callback := nil;
   Inner := nil;
+  InnerNext := nil;
   Counter := 0;
   Remaining := 0;
   Done := False;
@@ -670,10 +887,14 @@ begin
   inherited TraceChildren(AHeap);
   if Source <> nil then
     AHeap.MarkValue(Source);
+  if SourceNext <> nil then
+    AHeap.MarkValue(SourceNext);
   if Callback <> nil then
     AHeap.MarkValue(Callback);
   if Inner <> nil then
     AHeap.MarkValue(Inner);
+  if InnerNext <> nil then
+    AHeap.MarkValue(InnerNext);
 end;
 
 constructor TJSAsyncHelperStep.Create(AHeap: TJSHeap; APrototype: TJSObject);
@@ -706,14 +927,18 @@ begin
   inherited Create(AHeap, APrototype, 'Async Iterator Consumer');
   ConsumerKind := acToArray;
   Source := nil;
+  SourceNext := nil;
   Callback := nil;
   ResultPromise := nil;
   AwaitPromise := nil;
   Values := nil;
   Acc := nil;
   Current := nil;
+  FinishValue := nil;
   Index := 0;
   HasAcc := False;
+  Done := False;
+  Closing := False;
   Stage := 0;
 end;
 
@@ -722,6 +947,8 @@ begin
   inherited TraceChildren(AHeap);
   if Source <> nil then
     AHeap.MarkValue(Source);
+  if SourceNext <> nil then
+    AHeap.MarkValue(SourceNext);
   if Callback <> nil then
     AHeap.MarkValue(Callback);
   if ResultPromise <> nil then
@@ -734,6 +961,8 @@ begin
     AHeap.MarkValue(Acc);
   if Current <> nil then
     AHeap.MarkValue(Current);
+  if FinishValue <> nil then
+    AHeap.MarkValue(FinishValue);
 end;
 
 constructor TJSArrayFromAsyncState.Create(AHeap: TJSHeap;
@@ -742,16 +971,21 @@ begin
   inherited Create(AHeap, APrototype, 'Array.fromAsync State');
   Source := nil;
   Iterator := nil;
+  IteratorNext := nil;
   MapFn := nil;
   ThisArg := nil;
   ResultArray := nil;
   ResultPromise := nil;
   AwaitPromise := nil;
   Current := nil;
+  PendingError := nil;
   Index := 0;
   Length := 0;
   Stage := 0;
   IsArrayLike := False;
+  IsSyncIterator := False;
+  NextDone := False;
+  Closing := False;
   Done := False;
 end;
 
@@ -762,6 +996,8 @@ begin
     AHeap.MarkValue(Source);
   if Iterator <> nil then
     AHeap.MarkValue(Iterator);
+  if IteratorNext <> nil then
+    AHeap.MarkValue(IteratorNext);
   if MapFn <> nil then
     AHeap.MarkValue(MapFn);
   if ThisArg <> nil then
@@ -774,6 +1010,29 @@ begin
     AHeap.MarkValue(AwaitPromise);
   if Current <> nil then
     AHeap.MarkValue(Current);
+  if PendingError <> nil then
+    AHeap.MarkValue(PendingError);
+end;
+
+constructor TJSAsyncCloseState.Create(AHeap: TJSHeap; APrototype: TJSObject;
+  const APromise, AError: TJSValue; AHasThrow: Boolean);
+begin
+  inherited Create(AHeap, APrototype, 'Async Iterator Close State');
+  ResultPromise := APromise;
+  AwaitPromise := nil;
+  ErrorValue := AError;
+  HasThrow := AHasThrow;
+end;
+
+procedure TJSAsyncCloseState.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if ResultPromise <> nil then
+    AHeap.MarkValue(ResultPromise);
+  if AwaitPromise <> nil then
+    AHeap.MarkValue(AwaitPromise);
+  if ErrorValue <> nil then
+    AHeap.MarkValue(ErrorValue);
 end;
 
 function ArgAt(AArgs: TJSValueList; AIndex: Integer; ADefault: TJSValue): TJSValue; forward;
@@ -885,7 +1144,7 @@ end;
 
 function BigBit(const A: TJSBigInt; ABit: Integer): Boolean;
 begin
-  if (ABit < 0) or (ABit >= 256) then
+  if (ABit < 0) or (ABit > High(A) * 32 + 31) then
     Exit(False);
   Result := ((A[ABit div 32] shr (ABit mod 32)) and 1) <> 0;
 end;
@@ -970,6 +1229,179 @@ begin
   end;
 end;
 
+procedure BigAdd(var A: TJSBigInt; const B: TJSBigInt);
+var
+  I: Integer;
+  Carry, Cur: QWord;
+begin
+  Carry := 0;
+  for I := 0 to High(A) do
+  begin
+    Cur := QWord(A[I]) + QWord(B[I]) + Carry;
+    A[I] := UInt32(Cur and $FFFFFFFF);
+    Carry := Cur shr 32;
+  end;
+end;
+
+// A := A - B (предполагается A >= B).
+procedure BigSub(var A: TJSBigInt; const B: TJSBigInt);
+var
+  I: Integer;
+  Borrow: Int64;
+  Cur: Int64;
+begin
+  Borrow := 0;
+  for I := 0 to High(A) do
+  begin
+    Cur := Int64(A[I]) - Int64(B[I]) - Borrow;
+    if Cur < 0 then
+    begin
+      Cur := Cur + Int64($100000000);
+      Borrow := 1;
+    end
+    else
+      Borrow := 0;
+    A[I] := UInt32(Cur);
+  end;
+end;
+
+function BigCompare(const A, B: TJSBigInt): Integer;
+var
+  I: Integer;
+begin
+  for I := High(A) downto 0 do
+  begin
+    if A[I] < B[I] then
+      Exit(-1);
+    if A[I] > B[I] then
+      Exit(1);
+  end;
+  Result := 0;
+end;
+
+function BigHighestBit(const A: TJSBigInt): Integer;
+var
+  I, Bits: Integer;
+  V: UInt32;
+begin
+  for I := High(A) downto 0 do
+    if A[I] <> 0 then
+    begin
+      V := A[I];
+      Bits := 0;
+      while V <> 0 do
+      begin
+        Inc(Bits);
+        V := V shr 1;
+      end;
+      Exit(I * 32 + Bits - 1);
+    end;
+  Result := -1;
+end;
+
+// Точное значение |A| * 2^-1074 (сумма double-слагаемых в единицах 2^-1074)
+// округляется к ближайшему double (round-to-nearest-even), включая subnormal
+// и переполнение в ±Infinity.
+// EN: Exact |A| * 2^-1074 (sum of double terms in 2^-1074 units) is rounded
+// to the nearest double (round-to-nearest-even), including subnormals and
+// overflow to ±Infinity.
+function BigToDoubleSigned(const A: TJSBigInt; ANegative: Boolean): Double;
+var
+  P, K, E, I: Integer;
+  R, Bits: QWord;
+  D: Double;
+  Guard, Sticky: Boolean;
+begin
+  P := BigHighestBit(A);
+  if P < 0 then
+    Exit(0);
+  if P <= 51 then
+  begin
+    // Subnormal: fraction = A (52-bit field).
+    R := (QWord(A[1] and $FFFFF) shl 32) or QWord(A[0]);
+    Bits := R;
+    if ANegative then
+      Bits := Bits or (QWord(1) shl 63);
+    Move(Bits, D, SizeOf(D));
+    Exit(D);
+  end;
+  K := P - 52;
+  R := 0;
+  for I := 0 to 52 do
+    if BigBit(A, K + I) then
+      R := R or (QWord(1) shl I);
+  if K > 0 then
+  begin
+    Guard := BigBit(A, K - 1);
+    if Guard then
+    begin
+      Sticky := False;
+      for I := 0 to K - 2 do
+        if BigBit(A, I) then
+        begin
+          Sticky := True;
+          Break;
+        end;
+      if Sticky or ((R and 1) <> 0) then
+      begin
+        Inc(R);
+        if R = (QWord(1) shl 53) then
+        begin
+          R := R shr 1;
+          Inc(K);
+        end;
+      end;
+    end;
+  end;
+  E := K + 1;
+  if E >= 2047 then
+  begin
+    if ANegative then
+      Exit(-Infinity)
+    else
+      Exit(Infinity);
+  end;
+  Bits := (QWord(E) shl 52) or (R and QWord($FFFFFFFFFFFFF));
+  if ANegative then
+    Bits := Bits or (QWord(1) shl 63);
+  Move(Bits, D, SizeOf(D));
+  Result := D;
+end;
+
+// Добавляет конечное ненулевое double X в точную сумму (раздельно
+// положительные и отрицательные слагаемые в единицах 2^-1074).
+// EN: Adds a finite nonzero double X to the exact sum (separate positive and
+// negative terms in units of 2^-1074).
+procedure AccumulateDoubleTerm(var APos, ANeg: TJSBigInt; X: Double);
+var
+  BitsVal: QWord;
+  ExpField, Shift: Integer;
+  Mantissa: QWord;
+  Term: TJSBigInt;
+  Neg: Boolean;
+  AbsVal: Double;
+begin
+  Neg := X < 0;
+  AbsVal := Abs(X);
+  Move(AbsVal, BitsVal, SizeOf(BitsVal));
+  ExpField := Integer((BitsVal shr 52) and $7FF);
+  Mantissa := BitsVal and QWord($000FFFFFFFFFFFFF);
+  if ExpField = 0 then
+    Shift := 0
+  else
+  begin
+    Mantissa := Mantissa or (QWord(1) shl 52);
+    Shift := ExpField - 1;
+  end;
+  BigSet(Term, Mantissa);
+  if Shift > 0 then
+    BigShiftLeft(Term, Shift);
+  if Neg then
+    BigAdd(ANeg, Term)
+  else
+    BigAdd(APos, Term);
+end;
+
 function ExactToFixed(ANumber: Double; ADigits: Integer): UnicodeString;
 var
   BitsVal: QWord;
@@ -1010,10 +1442,116 @@ begin
     Digits := Copy(Digits, 1, FracPos) + '.' +
       Copy(Digits, FracPos + 1, ADigits);
   end;
-  if Neg and (Digits <> '0') then
+  if Neg then
     Result := '-' + Digits
   else
     Result := Digits;
+end;
+
+// Точные десятичные цифры ненулевого конечного положительного double:
+// ADigits — значащие цифры без ведущих нулей, AExp — степень 10 первой цифры.
+// EN: Exact decimal digits of a nonzero finite positive double: ADigits are
+// significant digits without leading zeros, AExp is the base-10 exponent of
+// the first digit.
+procedure GetExactDecimal(AAbsNumber: Double; out ADigits: UnicodeString;
+  out AExp: Integer);
+var
+  BitsVal: QWord;
+  ExpField, E2, I: Integer;
+  Mantissa: QWord;
+  Big: TJSBigInt;
+begin
+  Move(AAbsNumber, BitsVal, SizeOf(BitsVal));
+  ExpField := Integer((BitsVal shr 52) and $7FF);
+  Mantissa := BitsVal and QWord($000FFFFFFFFFFFFF);
+  if ExpField = 0 then
+    E2 := -1022 - 52
+  else
+  begin
+    Mantissa := Mantissa or (QWord(1) shl 52);
+    E2 := ExpField - 1023 - 52;
+  end;
+  BigSet(Big, Mantissa);
+  if E2 >= 0 then
+  begin
+    BigShiftLeft(Big, E2);
+    ADigits := BigToDecimal(Big);
+    AExp := Length(ADigits) - 1;
+  end
+  else
+  begin
+    // x = Mantissa * 2^E2 = (Mantissa * 5^-E2) / 10^-E2.
+    // EN: x = Mantissa * 2^E2 = (Mantissa * 5^-E2) / 10^-E2.
+    for I := 1 to -E2 do
+      BigMulSmall(Big, 5);
+    ADigits := BigToDecimal(Big);
+    AExp := Length(ADigits) - (-E2) - 1;
+  end;
+end;
+
+// Округляет точные цифры до APrecision значащих (half away from zero),
+// дополняет нулями и корректирует экспоненту при переносе 999 -> 1000.
+// EN: Rounds exact digits to APrecision significant digits (half away from
+// zero), pads with zeros, and adjusts the exponent on 999 -> 1000 carry.
+procedure RoundSignificantDigits(var ADigits: UnicodeString;
+  APrecision: Integer; var AExp: Integer);
+var
+  I, Carry: Integer;
+  S: UnicodeString;
+begin
+  if Length(ADigits) > APrecision then
+  begin
+    if ADigits[APrecision + 1] >= '5' then
+    begin
+      S := Copy(ADigits, 1, APrecision);
+      Carry := 1;
+      for I := APrecision downto 1 do
+      begin
+        if S[I] = '9' then
+        begin
+          S[I] := '0';
+          Carry := 1;
+        end
+        else
+        begin
+          S[I] := WideChar(Ord(S[I]) + 1);
+          Carry := 0;
+          Break;
+        end;
+      end;
+      if Carry <> 0 then
+      begin
+        S := '1' + StringOfChar('0', APrecision - 1);
+        Inc(AExp);
+      end;
+      ADigits := S;
+    end
+    else
+      ADigits := Copy(ADigits, 1, APrecision);
+  end
+  else if Length(ADigits) < APrecision then
+    ADigits := ADigits + StringOfChar('0', APrecision - Length(ADigits));
+end;
+
+// Сборка экспоненциальной записи из округлённых значащих цифр и экспоненты.
+// EN: Builds exponential notation from rounded significant digits and exponent.
+function FormatExponentialDigits(const ADigits: UnicodeString;
+  AExp: Integer; ANeg: Boolean): UnicodeString;
+var
+  S: UnicodeString;
+begin
+  S := '';
+  if ANeg then
+    S := '-';
+  S := S + ADigits[1];
+  if Length(ADigits) > 1 then
+    S := S + '.' + Copy(ADigits, 2, Length(ADigits) - 1);
+  S := S + 'e';
+  if AExp >= 0 then
+    S := S + '+' + UnicodeString(IntToStr(AExp))
+  else
+    S := S + UnicodeString(IntToStr(AExp));
+  Result := S;
 end;
 
 // ES5 this-value checks для String/Number/Boolean prototypes: методы
@@ -1151,17 +1689,356 @@ begin
     Result := Mant + 'e-' + UnicodeString(IntToStr(-Exp));
 end;
 
-// Unicode SpecialCasing для toUpperCase (unconditional mappings).
-// EN: Unicode SpecialCasing for toUpperCase (unconditional mappings).
+function CodePointAt(const S: UnicodeString; APos: Integer;
+  out ALen: Integer): Cardinal; forward;
+
+// Добавляет code point в UTF-16 строку (суррогатная пара для > U+FFFF).
+// EN: Appends a code point to a UTF-16 string (surrogate pair above U+FFFF).
+procedure AppendCodePoint(var AResult: UnicodeString; ACode: Cardinal);
+var
+  Hi, Lo: Cardinal;
+begin
+  if ACode <= $FFFF then
+    AResult := AResult + WideChar(ACode)
+  else
+  begin
+    Hi := $D800 + ((ACode - $10000) shr 10);
+    Lo := $DC00 + ((ACode - $10000) and $3FF);
+    AResult := AResult + WideChar(Hi) + WideChar(Lo);
+  end;
+end;
+
+// Сгенерированные таблицы простого case mapping (BMP + supplementary,
+// Unicode 17): диапазон [start..end] с линейным отображением в targetStart.
+// Упаковка QWord: start (21 бит) | end (21 бит) | targetStart (21 бит).
+// Многосимвольные SpecialCasing-отображения обрабатываются отдельно в
+// StrUpper/StrLower.
+// EN: Generated simple case-mapping tables (BMP + supplementary, Unicode 17):
+// range [start..end] linearly mapping to targetStart. QWord packing:
+// start (21 bits) | end (21 bits) | targetStart (21 bits). Multi-character
+// SpecialCasing mappings are handled separately in StrUpper/StrLower.
+const
+  JSSimpleUpperRanges: array[0..686] of QWord = (
+    $000E700016A000B5, $000300001EC000E0, $000360001FC000F8, $0005E0001FE000FF, $0004000020200101, $0004080020600103,
+    $0004100020A00105, $0004180020E00107, $0004200021200109, $000428002160010B, $0004300021A0010D, $0004380021E0010F,
+    $0004400022200111, $0004480022600113, $0004500022A00115, $0004580022E00117, $0004600023200119, $000468002360011B,
+    $0004700023A0011D, $0004780023E0011F, $0004800024200121, $0004880024600123, $0004900024A00125, $0004980024E00127,
+    $0004A00025200129, $0004A8002560012B, $0004B00025A0012D, $0004B80025E0012F, $0001240026200131, $0004C80026600133,
+    $0004D00026A00135, $0004D80026E00137, $0004E4002740013A, $0004EC002780013C, $0004F40027C0013E, $0004FC0028000140,
+    $0005040028400142, $00050C0028800144, $0005140028C00146, $00051C0029000148, $000528002960014B, $0005300029A0014D,
+    $0005380029E0014F, $000540002A200151, $000548002A600153, $000550002AA00155, $000558002AE00157, $000560002B200159,
+    $000568002B60015B, $000570002BA0015D, $000578002BE0015F, $000580002C200161, $000588002C600163, $000590002CA00165,
+    $000598002CE00167, $0005A0002D200169, $0005A8002D60016B, $0005B0002DA0016D, $0005B8002DE0016F, $0005C0002E200171,
+    $0005C8002E600173, $0005D0002EA00175, $0005D8002EE00177, $0005E4002F40017A, $0005EC002F80017C, $0005F4002FC0017E,
+    $00014C002FE0017F, $00090C0030000180, $0006080030600183, $0006100030A00185, $00061C0031000188, $00062C003180018C,
+    $0006440032400192, $0007D80032A00195, $0006600033200199, $0008F4003340019A, $029F70003360019B, $0008800033C0019E,
+    $00068000342001A1, $00068800346001A3, $0006900034A001A5, $00069C00350001A8, $0006B00035A001AD, $0006BC00360001B0,
+    $0006CC00368001B4, $0006D40036C001B6, $0006E000372001B9, $0006F00037A001BD, $0007DC0037E001BF, $0007100038A001C5,
+    $0007100038C001C6, $00071C00390001C8, $00071C00392001C9, $00072800396001CB, $00072800398001CC, $0007340039C001CE,
+    $00073C003A0001D0, $000744003A4001D2, $00074C003A8001D4, $000754003AC001D6, $00075C003B0001D8, $000764003B4001DA,
+    $00076C003B8001DC, $000638003BA001DD, $000778003BE001DF, $000780003C2001E1, $000788003C6001E3, $000790003CA001E5,
+    $000798003CE001E7, $0007A0003D2001E9, $0007A8003D6001EB, $0007B0003DA001ED, $0007B8003DE001EF, $0007C4003E4001F2,
+    $0007C4003E6001F3, $0007D0003EA001F5, $0007E0003F2001F9, $0007E8003F6001FB, $0007F0003FA001FD, $0007F8003FE001FF,
+    $0008000040200201, $0008080040600203, $0008100040A00205, $0008180040E00207, $0008200041200209, $000828004160020B,
+    $0008300041A0020D, $0008380041E0020F, $0008400042200211, $0008480042600213, $0008500042A00215, $0008580042E00217,
+    $0008600043200219, $000868004360021B, $0008700043A0021D, $0008780043E0021F, $0008880044600223, $0008900044A00225,
+    $0008980044E00227, $0008A00045200229, $0008A8004560022B, $0008B00045A0022D, $0008B80045E0022F, $0008C00046200231,
+    $0008C80046600233, $0008EC004780023C, $00B1F8004800023F, $0009040048400242, $0009180048E00247, $0009200049200249,
+    $000928004960024B, $0009300049A0024D, $0009380049E0024F, $00B1BC004A000250, $00B1B4004A200251, $00B1C0004A400252,
+    $000604004A600253, $000618004A800254, $000624004AE00256, $00063C004B200259, $000640004B60025B, $029EAC004B80025C,
+    $00064C004C000260, $029EB0004C200261, $000650004C600263, $029F2C004C800264, $029E34004CA00265, $029EA8004CC00266,
+    $00065C004D000268, $000658004D200269, $029EB8004D40026A, $00B188004D60026B, $029EB4004D80026C, $000670004DE0026F,
+    $00B1B8004E200271, $000674004E400272, $00067C004EA00275, $00B190004FA0027D, $0006980050000280, $029F140050400282,
+    $0006A40050600283, $029EC40050E00287, $0006B80051000288, $0009100051200289, $0006C4005160028A, $000914005180028C,
+    $0006DC0052400292, $029EC80053A0029D, $029EC00053C0029E, $000E640068A00345, $000DC0006E200371, $000DC8006E600373,
+    $000DD8006EE00377, $000FF4006FA0037B, $000E1800758003AC, $000E200075E003AD, $000E4400782003B1, $000E8C00784003C2,
+    $000E8C00796003C3, $000E3000798003CC, $000E380079C003CD, $000E48007A0003D0, $000E60007A2003D1, $000E98007AA003D5,
+    $000E80007AC003D6, $000F3C007AE003D7, $000F60007B2003D9, $000F68007B6003DB, $000F70007BA003DD, $000F78007BE003DF,
+    $000F80007C2003E1, $000F88007C6003E3, $000F90007CA003E5, $000F98007CE003E7, $000FA0007D2003E9, $000FA8007D6003EB,
+    $000FB0007DA003ED, $000FB8007DE003EF, $000E68007E0003F0, $000E84007E2003F1, $000FE4007E4003F2, $000DFC007E6003F3,
+    $000E54007EA003F5, $000FDC007F0003F8, $000FE8007F6003FB, $0010400089E00430, $001000008BE00450, $001180008C200461,
+    $001188008C600463, $001190008CA00465, $001198008CE00467, $0011A0008D200469, $0011A8008D60046B, $0011B0008DA0046D,
+    $0011B8008DE0046F, $0011C0008E200471, $0011C8008E600473, $0011D0008EA00475, $0011D8008EE00477, $0011E0008F200479,
+    $0011E8008F60047B, $0011F0008FA0047D, $0011F8008FE0047F, $0012000090200481, $001228009160048B, $0012300091A0048D,
+    $0012380091E0048F, $0012400092200491, $0012480092600493, $0012500092A00495, $0012580092E00497, $0012600093200499,
+    $001268009360049B, $0012700093A0049D, $0012780093E0049F, $00128000942004A1, $00128800946004A3, $0012900094A004A5,
+    $0012980094E004A7, $0012A000952004A9, $0012A800956004AB, $0012B00095A004AD, $0012B80095E004AF, $0012C000962004B1,
+    $0012C800966004B3, $0012D00096A004B5, $0012D80096E004B7, $0012E000972004B9, $0012E800976004BB, $0012F00097A004BD,
+    $0012F80097E004BF, $00130400984004C2, $00130C00988004C4, $0013140098C004C6, $00131C00990004C8, $00132400994004CA,
+    $00132C00998004CC, $0013340099C004CE, $0013000099E004CF, $001340009A2004D1, $001348009A6004D3, $001350009AA004D5,
+    $001358009AE004D7, $001360009B2004D9, $001368009B6004DB, $001370009BA004DD, $001378009BE004DF, $001380009C2004E1,
+    $001388009C6004E3, $001390009CA004E5, $001398009CE004E7, $0013A0009D2004E9, $0013A8009D6004EB, $0013B0009DA004ED,
+    $0013B8009DE004EF, $0013C0009E2004F1, $0013C8009E6004F3, $0013D0009EA004F5, $0013D8009EE004F7, $0013E0009F2004F9,
+    $0013E8009F6004FB, $0013F0009FA004FD, $0013F8009FE004FF, $00140000A0200501, $00140800A0600503, $00141000A0A00505,
+    $00141800A0E00507, $00142000A1200509, $00142800A160050B, $00143000A1A0050D, $00143800A1E0050F, $00144000A2200511,
+    $00144800A2600513, $00145000A2A00515, $00145800A2E00517, $00146000A3200519, $00146800A360051B, $00147000A3A0051D,
+    $00147800A3E0051F, $00148000A4200521, $00148800A4600523, $00149000A4A00525, $00149800A4E00527, $0014A000A5200529,
+    $0014A800A560052B, $0014B000A5A0052D, $0014B800A5E0052F, $0014C400B0C00561, $007240021F4010D0, $0072F4021FE010FD,
+    $004FC0027FA013F8, $0010480390001C80, $0010500390201C81, $0010780390401C82, $0010840390801C83, $0010880390A01C85,
+    $0010A80390C01C86, $0011880390E01C87, $0299280391001C88, $0072240391401C8A, $029DF403AF201D79, $00B18C03AFA01D7D,
+    $029F1803B1C01D8E, $00780003C0201E01, $00780803C0601E03, $00781003C0A01E05, $00781803C0E01E07, $00782003C1201E09,
+    $00782803C1601E0B, $00783003C1A01E0D, $00783803C1E01E0F, $00784003C2201E11, $00784803C2601E13, $00785003C2A01E15,
+    $00785803C2E01E17, $00786003C3201E19, $00786803C3601E1B, $00787003C3A01E1D, $00787803C3E01E1F, $00788003C4201E21,
+    $00788803C4601E23, $00789003C4A01E25, $00789803C4E01E27, $0078A003C5201E29, $0078A803C5601E2B, $0078B003C5A01E2D,
+    $0078B803C5E01E2F, $0078C003C6201E31, $0078C803C6601E33, $0078D003C6A01E35, $0078D803C6E01E37, $0078E003C7201E39,
+    $0078E803C7601E3B, $0078F003C7A01E3D, $0078F803C7E01E3F, $00790003C8201E41, $00790803C8601E43, $00791003C8A01E45,
+    $00791803C8E01E47, $00792003C9201E49, $00792803C9601E4B, $00793003C9A01E4D, $00793803C9E01E4F, $00794003CA201E51,
+    $00794803CA601E53, $00795003CAA01E55, $00795803CAE01E57, $00796003CB201E59, $00796803CB601E5B, $00797003CBA01E5D,
+    $00797803CBE01E5F, $00798003CC201E61, $00798803CC601E63, $00799003CCA01E65, $00799803CCE01E67, $0079A003CD201E69,
+    $0079A803CD601E6B, $0079B003CDA01E6D, $0079B803CDE01E6F, $0079C003CE201E71, $0079C803CE601E73, $0079D003CEA01E75,
+    $0079D803CEE01E77, $0079E003CF201E79, $0079E803CF601E7B, $0079F003CFA01E7D, $0079F803CFE01E7F, $007A0003D0201E81,
+    $007A0803D0601E83, $007A1003D0A01E85, $007A1803D0E01E87, $007A2003D1201E89, $007A2803D1601E8B, $007A3003D1A01E8D,
+    $007A3803D1E01E8F, $007A4003D2201E91, $007A4803D2601E93, $007A5003D2A01E95, $00798003D3601E9B, $007A8003D4201EA1,
+    $007A8803D4601EA3, $007A9003D4A01EA5, $007A9803D4E01EA7, $007AA003D5201EA9, $007AA803D5601EAB, $007AB003D5A01EAD,
+    $007AB803D5E01EAF, $007AC003D6201EB1, $007AC803D6601EB3, $007AD003D6A01EB5, $007AD803D6E01EB7, $007AE003D7201EB9,
+    $007AE803D7601EBB, $007AF003D7A01EBD, $007AF803D7E01EBF, $007B0003D8201EC1, $007B0803D8601EC3, $007B1003D8A01EC5,
+    $007B1803D8E01EC7, $007B2003D9201EC9, $007B2803D9601ECB, $007B3003D9A01ECD, $007B3803D9E01ECF, $007B4003DA201ED1,
+    $007B4803DA601ED3, $007B5003DAA01ED5, $007B5803DAE01ED7, $007B6003DB201ED9, $007B6803DB601EDB, $007B7003DBA01EDD,
+    $007B7803DBE01EDF, $007B8003DC201EE1, $007B8803DC601EE3, $007B9003DCA01EE5, $007B9803DCE01EE7, $007BA003DD201EE9,
+    $007BA803DD601EEB, $007BB003DDA01EED, $007BB803DDE01EEF, $007BC003DE201EF1, $007BC803DE601EF3, $007BD003DEA01EF5,
+    $007BD803DEE01EF7, $007BE003DF201EF9, $007BE803DF601EFB, $007BF003DFA01EFD, $007BF803DFE01EFF, $007C2003E0E01F00,
+    $007C6003E2A01F10, $007CA003E4E01F20, $007CE003E6E01F30, $007D2003E8A01F40, $007D6403EA201F51, $007D6C03EA601F53,
+    $007D7403EAA01F55, $007D7C03EAE01F57, $007DA003ECE01F60, $007EE803EE201F70, $007F2003EEA01F72, $007F6803EEE01F76,
+    $007FE003EF201F78, $007FA803EF601F7A, $007FE803EFA01F7C, $007EE003F6201FB0, $000E6403F7C01FBE, $007F6003FA201FD0,
+    $007FA003FC201FE0, $007FB003FCA01FE5, $0084C80429C0214E, $008580042FE02170, $00860C0430802184, $0092D8049D2024D0,
+    $00B000058BE02C30, $00B180058C202C61, $0008E8058CA02C65, $0008F8058CC02C66, $00B19C058D002C68, $00B1A4058D402C6A,
+    $00B1AC058D802C6C, $00B1C8058E602C73, $00B1D4058EC02C76, $00B2000590202C81, $00B2080590602C83, $00B2100590A02C85,
+    $00B2180590E02C87, $00B2200591202C89, $00B2280591602C8B, $00B2300591A02C8D, $00B2380591E02C8F, $00B2400592202C91,
+    $00B2480592602C93, $00B2500592A02C95, $00B2580592E02C97, $00B2600593202C99, $00B2680593602C9B, $00B2700593A02C9D,
+    $00B2780593E02C9F, $00B2800594202CA1, $00B2880594602CA3, $00B2900594A02CA5, $00B2980594E02CA7, $00B2A00595202CA9,
+    $00B2A80595602CAB, $00B2B00595A02CAD, $00B2B80595E02CAF, $00B2C00596202CB1, $00B2C80596602CB3, $00B2D00596A02CB5,
+    $00B2D80596E02CB7, $00B2E00597202CB9, $00B2E80597602CBB, $00B2F00597A02CBD, $00B2F80597E02CBF, $00B3000598202CC1,
+    $00B3080598602CC3, $00B3100598A02CC5, $00B3180598E02CC7, $00B3200599202CC9, $00B3280599602CCB, $00B3300599A02CCD,
+    $00B3380599E02CCF, $00B340059A202CD1, $00B348059A602CD3, $00B350059AA02CD5, $00B358059AE02CD7, $00B360059B202CD9,
+    $00B368059B602CDB, $00B370059BA02CDD, $00B378059BE02CDF, $00B380059C202CE1, $00B388059C602CE3, $00B3AC059D802CEC,
+    $00B3B4059DC02CEE, $00B3C8059E602CF3, $00428005A4A02D00, $00431C05A4E02D27, $00433405A5A02D2D, $02990014C820A641,
+    $02990814C860A643, $02991014C8A0A645, $02991814C8E0A647, $02992014C920A649, $02992814C960A64B, $02993014C9A0A64D,
+    $02993814C9E0A64F, $02994014CA20A651, $02994814CA60A653, $02995014CAA0A655, $02995814CAE0A657, $02996014CB20A659,
+    $02996814CB60A65B, $02997014CBA0A65D, $02997814CBE0A65F, $02998014CC20A661, $02998814CC60A663, $02999014CCA0A665,
+    $02999814CCE0A667, $0299A014CD20A669, $0299A814CD60A66B, $0299B014CDA0A66D, $029A0014D020A681, $029A0814D060A683,
+    $029A1014D0A0A685, $029A1814D0E0A687, $029A2014D120A689, $029A2814D160A68B, $029A3014D1A0A68D, $029A3814D1E0A68F,
+    $029A4014D220A691, $029A4814D260A693, $029A5014D2A0A695, $029A5814D2E0A697, $029A6014D320A699, $029A6814D360A69B,
+    $029C8814E460A723, $029C9014E4A0A725, $029C9814E4E0A727, $029CA014E520A729, $029CA814E560A72B, $029CB014E5A0A72D,
+    $029CB814E5E0A72F, $029CC814E660A733, $029CD014E6A0A735, $029CD814E6E0A737, $029CE014E720A739, $029CE814E760A73B,
+    $029CF014E7A0A73D, $029CF814E7E0A73F, $029D0014E820A741, $029D0814E860A743, $029D1014E8A0A745, $029D1814E8E0A747,
+    $029D2014E920A749, $029D2814E960A74B, $029D3014E9A0A74D, $029D3814E9E0A74F, $029D4014EA20A751, $029D4814EA60A753,
+    $029D5014EAA0A755, $029D5814EAE0A757, $029D6014EB20A759, $029D6814EB60A75B, $029D7014EBA0A75D, $029D7814EBE0A75F,
+    $029D8014EC20A761, $029D8814EC60A763, $029D9014ECA0A765, $029D9814ECE0A767, $029DA014ED20A769, $029DA814ED60A76B,
+    $029DB014EDA0A76D, $029DB814EDE0A76F, $029DE414EF40A77A, $029DEC14EF80A77C, $029DF814EFE0A77F, $029E0014F020A781,
+    $029E0814F060A783, $029E1014F0A0A785, $029E1814F0E0A787, $029E2C14F180A78C, $029E4014F220A791, $029E4814F260A793,
+    $029F1014F280A794, $029E5814F2E0A797, $029E6014F320A799, $029E6814F360A79B, $029E7014F3A0A79D, $029E7814F3E0A79F,
+    $029E8014F420A7A1, $029E8814F460A7A3, $029E9014F4A0A7A5, $029E9814F4E0A7A7, $029EA014F520A7A9, $029ED014F6A0A7B5,
+    $029ED814F6E0A7B7, $029EE014F720A7B9, $029EE814F760A7BB, $029EF014F7A0A7BD, $029EF814F7E0A7BF, $029F0014F820A7C1,
+    $029F0814F860A7C3, $029F1C14F900A7C8, $029F2414F940A7CA, $029F3014F9A0A7CD, $029F3814F9E0A7CF, $029F4014FA20A7D1,
+    $029F4814FA60A7D3, $029F5014FAA0A7D5, $029F5814FAE0A7D7, $029F6014FB20A7D9, $029F6814FB60A7DB, $029FD414FEC0A7F6,
+    $029ECC156A60AB53, $004E801577E0AB70, $03FC841FEB40FF41, $0410002089E10428, $0412C0209F6104D8, $0415C020B4210597,
+    $0415F020B62105A3, $04163020B72105B3, $04165020B78105BB, $043200219E410CC0, $04354021B0A10D70, $046280231BE118C0,
+    $05B9002DCFE16E60, $05BA802DDA616EBB, $07A4003D2861E922
+  );
+  JSSimpleLowerRanges: array[0..675] of QWord = (
+    $000380001AC000C0, $0003E0001BC000D8, $0004040020000100, $00040C0020400102, $0004140020800104, $00041C0020C00106,
+    $0004240021000108, $00042C002140010A, $000434002180010C, $00043C0021C0010E, $0004440022000110, $00044C0022400112,
+    $0004540022800114, $00045C0022C00116, $0004640023000118, $00046C002340011A, $000474002380011C, $00047C0023C0011E,
+    $0004840024000120, $00048C0024400122, $0004940024800124, $00049C0024C00126, $0004A40025000128, $0004AC002540012A,
+    $0004B4002580012C, $0004BC0025C0012E, $0004CC0026400132, $0004D40026800134, $0004DC0026C00136, $0004E80027200139,
+    $0004F0002760013B, $0004F80027A0013D, $0005000027E0013F, $0005080028200141, $0005100028600143, $0005180028A00145,
+    $0005200028E00147, $00052C002940014A, $000534002980014C, $00053C0029C0014E, $000544002A000150, $00054C002A400152,
+    $000554002A800154, $00055C002AC00156, $000564002B000158, $00056C002B40015A, $000574002B80015C, $00057C002BC0015E,
+    $000584002C000160, $00058C002C400162, $000594002C800164, $00059C002CC00166, $0005A4002D000168, $0005AC002D40016A,
+    $0005B4002D80016C, $0005BC002DC0016E, $0005C4002E000170, $0005CC002E400172, $0005D4002E800174, $0005DC002EC00176,
+    $0003FC002F000178, $0005E8002F200179, $0005F0002F60017B, $0005F8002FA0017D, $00094C0030200181, $00060C0030400182,
+    $0006140030800184, $0009500030C00186, $0006200030E00187, $0009580031400189, $000630003160018B, $0007740031C0018E,
+    $0009640031E0018F, $00096C0032000190, $0006480032200191, $0009800032600193, $00098C0032800194, $0009A40032C00196,
+    $0009A00032E00197, $0006640033000198, $0009BC003380019C, $0009C80033A0019D, $0009D40033E0019F, $00068400340001A0,
+    $00068C00344001A2, $00069400348001A4, $000A000034C001A6, $0006A00034E001A7, $000A0C00352001A9, $0006B400358001AC,
+    $000A200035C001AE, $0006C00035E001AF, $000A2800364001B1, $0006D000366001B3, $0006D80036A001B5, $000A480036E001B7,
+    $0006E400370001B8, $0006F400378001BC, $00071800388001C4, $0007180038A001C5, $0007240038E001C7, $00072400390001C8,
+    $00073000394001CA, $00073000396001CB, $0007380039A001CD, $0007400039E001CF, $000748003A2001D1, $000750003A6001D3,
+    $000758003AA001D5, $000760003AE001D7, $000768003B2001D9, $000770003B6001DB, $00077C003BC001DE, $000784003C0001E0,
+    $00078C003C4001E2, $000794003C8001E4, $00079C003CC001E6, $0007A4003D0001E8, $0007AC003D4001EA, $0007B4003D8001EC,
+    $0007BC003DC001EE, $0007CC003E2001F1, $0007CC003E4001F2, $0007D4003E8001F4, $000654003EC001F6, $0006FC003EE001F7,
+    $0007E4003F0001F8, $0007EC003F4001FA, $0007F4003F8001FC, $0007FC003FC001FE, $0008040040000200, $00080C0040400202,
+    $0008140040800204, $00081C0040C00206, $0008240041000208, $00082C004140020A, $000834004180020C, $00083C0041C0020E,
+    $0008440042000210, $00084C0042400212, $0008540042800214, $00085C0042C00216, $0008640043000218, $00086C004340021A,
+    $000874004380021C, $00087C0043C0021E, $0006780044000220, $00088C0044400222, $0008940044800224, $00089C0044C00226,
+    $0008A40045000228, $0008AC004540022A, $0008B4004580022C, $0008BC0045C0022E, $0008C40046000230, $0008CC0046400232,
+    $00B194004740023A, $0008F0004760023B, $0006680047A0023D, $00B1980047C0023E, $0009080048200241, $0006000048600243,
+    $000A240048800244, $000A300048A00245, $00091C0048C00246, $0009240049000248, $00092C004940024A, $000934004980024C,
+    $00093C0049C0024E, $000DC4006E000370, $000DCC006E400372, $000DDC006EC00376, $000FCC006FE0037F, $000EB00070C00386,
+    $000EB40071400388, $000F30007180038C, $000F340071E0038E, $000EC40074200391, $000F0C00756003A3, $000F5C0079E003CF,
+    $000F64007B0003D8, $000F6C007B4003DA, $000F74007B8003DC, $000F7C007BC003DE, $000F84007C0003E0, $000F8C007C4003E2,
+    $000F94007C8003E4, $000F9C007CC003E6, $000FA4007D0003E8, $000FAC007D4003EA, $000FB4007D8003EC, $000FBC007DC003EE,
+    $000EE0007E8003F4, $000FE0007EE003F7, $000FC8007F2003F9, $000FEC007F4003FA, $000DEC007FE003FD, $0011400081E00400,
+    $0010C00085E00410, $001184008C000460, $00118C008C400462, $001194008C800464, $00119C008CC00466, $0011A4008D000468,
+    $0011AC008D40046A, $0011B4008D80046C, $0011BC008DC0046E, $0011C4008E000470, $0011CC008E400472, $0011D4008E800474,
+    $0011DC008EC00476, $0011E4008F000478, $0011EC008F40047A, $0011F4008F80047C, $0011FC008FC0047E, $0012040090000480,
+    $00122C009140048A, $001234009180048C, $00123C0091C0048E, $0012440092000490, $00124C0092400492, $0012540092800494,
+    $00125C0092C00496, $0012640093000498, $00126C009340049A, $001274009380049C, $00127C0093C0049E, $00128400940004A0,
+    $00128C00944004A2, $00129400948004A4, $00129C0094C004A6, $0012A400950004A8, $0012AC00954004AA, $0012B400958004AC,
+    $0012BC0095C004AE, $0012C400960004B0, $0012CC00964004B2, $0012D400968004B4, $0012DC0096C004B6, $0012E400970004B8,
+    $0012EC00974004BA, $0012F400978004BC, $0012FC0097C004BE, $00133C00980004C0, $00130800982004C1, $00131000986004C3,
+    $0013180098A004C5, $0013200098E004C7, $00132800992004C9, $00133000996004CB, $0013380099A004CD, $001344009A0004D0,
+    $00134C009A4004D2, $001354009A8004D4, $00135C009AC004D6, $001364009B0004D8, $00136C009B4004DA, $001374009B8004DC,
+    $00137C009BC004DE, $001384009C0004E0, $00138C009C4004E2, $001394009C8004E4, $00139C009CC004E6, $0013A4009D0004E8,
+    $0013AC009D4004EA, $0013B4009D8004EC, $0013BC009DC004EE, $0013C4009E0004F0, $0013CC009E4004F2, $0013D4009E8004F4,
+    $0013DC009EC004F6, $0013E4009F0004F8, $0013EC009F4004FA, $0013F4009F8004FC, $0013FC009FC004FE, $00140400A0000500,
+    $00140C00A0400502, $00141400A0800504, $00141C00A0C00506, $00142400A1000508, $00142C00A140050A, $00143400A180050C,
+    $00143C00A1C0050E, $00144400A2000510, $00144C00A2400512, $00145400A2800514, $00145C00A2C00516, $00146400A3000518,
+    $00146C00A340051A, $00147400A380051C, $00147C00A3C0051E, $00148400A4000520, $00148C00A4400522, $00149400A4800524,
+    $00149C00A4C00526, $0014A400A5000528, $0014AC00A540052A, $0014B400A580052C, $0014BC00A5C0052E, $00158400AAC00531,
+    $00B4000218A010A0, $00B49C0218E010C7, $00B4B40219A010CD, $02ADC0027DE013A0, $004FE0027EA013F0, $0072280391201C89,
+    $0043400397401C90, $0043F40397E01CBD, $00780403C0001E00, $00780C03C0401E02, $00781403C0801E04, $00781C03C0C01E06,
+    $00782403C1001E08, $00782C03C1401E0A, $00783403C1801E0C, $00783C03C1C01E0E, $00784403C2001E10, $00784C03C2401E12,
+    $00785403C2801E14, $00785C03C2C01E16, $00786403C3001E18, $00786C03C3401E1A, $00787403C3801E1C, $00787C03C3C01E1E,
+    $00788403C4001E20, $00788C03C4401E22, $00789403C4801E24, $00789C03C4C01E26, $0078A403C5001E28, $0078AC03C5401E2A,
+    $0078B403C5801E2C, $0078BC03C5C01E2E, $0078C403C6001E30, $0078CC03C6401E32, $0078D403C6801E34, $0078DC03C6C01E36,
+    $0078E403C7001E38, $0078EC03C7401E3A, $0078F403C7801E3C, $0078FC03C7C01E3E, $00790403C8001E40, $00790C03C8401E42,
+    $00791403C8801E44, $00791C03C8C01E46, $00792403C9001E48, $00792C03C9401E4A, $00793403C9801E4C, $00793C03C9C01E4E,
+    $00794403CA001E50, $00794C03CA401E52, $00795403CA801E54, $00795C03CAC01E56, $00796403CB001E58, $00796C03CB401E5A,
+    $00797403CB801E5C, $00797C03CBC01E5E, $00798403CC001E60, $00798C03CC401E62, $00799403CC801E64, $00799C03CCC01E66,
+    $0079A403CD001E68, $0079AC03CD401E6A, $0079B403CD801E6C, $0079BC03CDC01E6E, $0079C403CE001E70, $0079CC03CE401E72,
+    $0079D403CE801E74, $0079DC03CEC01E76, $0079E403CF001E78, $0079EC03CF401E7A, $0079F403CF801E7C, $0079FC03CFC01E7E,
+    $007A0403D0001E80, $007A0C03D0401E82, $007A1403D0801E84, $007A1C03D0C01E86, $007A2403D1001E88, $007A2C03D1401E8A,
+    $007A3403D1801E8C, $007A3C03D1C01E8E, $007A4403D2001E90, $007A4C03D2401E92, $007A5403D2801E94, $00037C03D3C01E9E,
+    $007A8403D4001EA0, $007A8C03D4401EA2, $007A9403D4801EA4, $007A9C03D4C01EA6, $007AA403D5001EA8, $007AAC03D5401EAA,
+    $007AB403D5801EAC, $007ABC03D5C01EAE, $007AC403D6001EB0, $007ACC03D6401EB2, $007AD403D6801EB4, $007ADC03D6C01EB6,
+    $007AE403D7001EB8, $007AEC03D7401EBA, $007AF403D7801EBC, $007AFC03D7C01EBE, $007B0403D8001EC0, $007B0C03D8401EC2,
+    $007B1403D8801EC4, $007B1C03D8C01EC6, $007B2403D9001EC8, $007B2C03D9401ECA, $007B3403D9801ECC, $007B3C03D9C01ECE,
+    $007B4403DA001ED0, $007B4C03DA401ED2, $007B5403DA801ED4, $007B5C03DAC01ED6, $007B6403DB001ED8, $007B6C03DB401EDA,
+    $007B7403DB801EDC, $007B7C03DBC01EDE, $007B8403DC001EE0, $007B8C03DC401EE2, $007B9403DC801EE4, $007B9C03DCC01EE6,
+    $007BA403DD001EE8, $007BAC03DD401EEA, $007BB403DD801EEC, $007BBC03DDC01EEE, $007BC403DE001EF0, $007BCC03DE401EF2,
+    $007BD403DE801EF4, $007BDC03DEC01EF6, $007BE403DF001EF8, $007BEC03DF401EFA, $007BF403DF801EFC, $007BFC03DFC01EFE,
+    $007C0003E1E01F08, $007C4003E3A01F18, $007C8003E5E01F28, $007CC003E7E01F38, $007D0003E9A01F48, $007D4403EB201F59,
+    $007D4C03EB601F5B, $007D5403EBA01F5D, $007D5C03EBE01F5F, $007D8003EDE01F68, $007E0003F1E01F88, $007E4003F3E01F98,
+    $007E8003F5E01FA8, $007EC003F7201FB8, $007DC003F7601FBA, $007ECC03F7801FBC, $007DC803F9601FC8, $007F0C03F9801FCC,
+    $007F4003FB201FD8, $007DD803FB601FDA, $007F8003FD201FE8, $007DE803FD601FEA, $007F9403FD801FEC, $007DE003FF201FF8,
+    $007DF003FF601FFA, $007FCC03FF801FFC, $000F240424C02126, $0001AC042540212A, $000394042560212B, $0085380426402132,
+    $0085C0042DE02160, $0086100430602183, $0093400499E024B6, $00B0C00585E02C00, $00B184058C002C60, $0009AC058C402C62,
+    $0075F4058C602C63, $0009F4058C802C64, $00B1A0058CE02C67, $00B1A8058D202C69, $00B1B0058D602C6B, $000944058DA02C6D,
+    $0009C4058DC02C6E, $000940058DE02C6F, $000948058E002C70, $00B1CC058E402C72, $00B1D8058EA02C75, $0008FC058FE02C7E,
+    $00B2040590002C80, $00B20C0590402C82, $00B2140590802C84, $00B21C0590C02C86, $00B2240591002C88, $00B22C0591402C8A,
+    $00B2340591802C8C, $00B23C0591C02C8E, $00B2440592002C90, $00B24C0592402C92, $00B2540592802C94, $00B25C0592C02C96,
+    $00B2640593002C98, $00B26C0593402C9A, $00B2740593802C9C, $00B27C0593C02C9E, $00B2840594002CA0, $00B28C0594402CA2,
+    $00B2940594802CA4, $00B29C0594C02CA6, $00B2A40595002CA8, $00B2AC0595402CAA, $00B2B40595802CAC, $00B2BC0595C02CAE,
+    $00B2C40596002CB0, $00B2CC0596402CB2, $00B2D40596802CB4, $00B2DC0596C02CB6, $00B2E40597002CB8, $00B2EC0597402CBA,
+    $00B2F40597802CBC, $00B2FC0597C02CBE, $00B3040598002CC0, $00B30C0598402CC2, $00B3140598802CC4, $00B31C0598C02CC6,
+    $00B3240599002CC8, $00B32C0599402CCA, $00B3340599802CCC, $00B33C0599C02CCE, $00B344059A002CD0, $00B34C059A402CD2,
+    $00B354059A802CD4, $00B35C059AC02CD6, $00B364059B002CD8, $00B36C059B402CDA, $00B374059B802CDC, $00B37C059BC02CDE,
+    $00B384059C002CE0, $00B38C059C402CE2, $00B3B0059D602CEB, $00B3B8059DA02CED, $00B3CC059E402CF2, $02990414C800A640,
+    $02990C14C840A642, $02991414C880A644, $02991C14C8C0A646, $02992414C900A648, $02992C14C940A64A, $02993414C980A64C,
+    $02993C14C9C0A64E, $02994414CA00A650, $02994C14CA40A652, $02995414CA80A654, $02995C14CAC0A656, $02996414CB00A658,
+    $02996C14CB40A65A, $02997414CB80A65C, $02997C14CBC0A65E, $02998414CC00A660, $02998C14CC40A662, $02999414CC80A664,
+    $02999C14CCC0A666, $0299A414CD00A668, $0299AC14CD40A66A, $0299B414CD80A66C, $029A0414D000A680, $029A0C14D040A682,
+    $029A1414D080A684, $029A1C14D0C0A686, $029A2414D100A688, $029A2C14D140A68A, $029A3414D180A68C, $029A3C14D1C0A68E,
+    $029A4414D200A690, $029A4C14D240A692, $029A5414D280A694, $029A5C14D2C0A696, $029A6414D300A698, $029A6C14D340A69A,
+    $029C8C14E440A722, $029C9414E480A724, $029C9C14E4C0A726, $029CA414E500A728, $029CAC14E540A72A, $029CB414E580A72C,
+    $029CBC14E5C0A72E, $029CCC14E640A732, $029CD414E680A734, $029CDC14E6C0A736, $029CE414E700A738, $029CEC14E740A73A,
+    $029CF414E780A73C, $029CFC14E7C0A73E, $029D0414E800A740, $029D0C14E840A742, $029D1414E880A744, $029D1C14E8C0A746,
+    $029D2414E900A748, $029D2C14E940A74A, $029D3414E980A74C, $029D3C14E9C0A74E, $029D4414EA00A750, $029D4C14EA40A752,
+    $029D5414EA80A754, $029D5C14EAC0A756, $029D6414EB00A758, $029D6C14EB40A75A, $029D7414EB80A75C, $029D7C14EBC0A75E,
+    $029D8414EC00A760, $029D8C14EC40A762, $029D9414EC80A764, $029D9C14ECC0A766, $029DA414ED00A768, $029DAC14ED40A76A,
+    $029DB414ED80A76C, $029DBC14EDC0A76E, $029DE814EF20A779, $029DF014EF60A77B, $0075E414EFA0A77D, $029DFC14EFC0A77E,
+    $029E0414F000A780, $029E0C14F040A782, $029E1414F080A784, $029E1C14F0C0A786, $029E3014F160A78B, $00099414F1A0A78D,
+    $029E4414F200A790, $029E4C14F240A792, $029E5C14F2C0A796, $029E6414F300A798, $029E6C14F340A79A, $029E7414F380A79C,
+    $029E7C14F3C0A79E, $029E8414F400A7A0, $029E8C14F440A7A2, $029E9414F480A7A4, $029E9C14F4C0A7A6, $029EA414F500A7A8,
+    $00099814F540A7AA, $00097014F560A7AB, $00098414F580A7AC, $0009B014F5A0A7AD, $0009A814F5C0A7AE, $000A7814F600A7B0,
+    $000A1C14F620A7B1, $000A7414F640A7B2, $02AD4C14F660A7B3, $029ED414F680A7B4, $029EDC14F6C0A7B6, $029EE414F700A7B8,
+    $029EEC14F740A7BA, $029EF414F780A7BC, $029EFC14F7C0A7BE, $029F0414F800A7C0, $029F0C14F840A7C2, $029E5014F880A7C4,
+    $000A0814F8A0A7C5, $00763814F8C0A7C6, $029F2014F8E0A7C7, $029F2814F920A7C9, $00099014F960A7CB, $029F3414F980A7CC,
+    $029F3C14F9C0A7CE, $029F4414FA00A7D0, $029F4C14FA40A7D2, $029F5414FA80A7D4, $029F5C14FAC0A7D6, $029F6414FB00A7D8,
+    $029F6C14FB40A7DA, $00066C14FB80A7DC, $029FD814FEA0A7F5, $03FD041FE740FF21, $0410A02084E10400, $041360209A6104B0,
+    $04165C20AF410570, $04168C20B141057C, $0416CC20B241058C, $0416EC20B2A10594, $0433002196410C80, $0435C021ACA10D50,
+    $0463002317E118A0, $05B9802DCBE16E40, $05BAEC2DD7016EA0, $07A4883D2421E900
+  );
+
+function JSSimpleUpper(CP: Cardinal): Cardinal;
+var
+  L, R, M: Integer;
+  V: QWord;
+  S, E, T: Cardinal;
+begin
+  if CP < 128 then
+  begin
+    if (CP >= Ord('a')) and (CP <= Ord('z')) then
+      Exit(CP - 32);
+    Exit(CP);
+  end;
+  L := 0;
+  R := High(JSSimpleUpperRanges);
+  while L <= R do
+  begin
+    M := (L + R) div 2;
+    V := JSSimpleUpperRanges[M];
+    S := Cardinal(V and $1FFFFF);
+    E := Cardinal((V shr 21) and $1FFFFF);
+    if CP < S then
+      R := M - 1
+    else if CP > E then
+      L := M + 1
+    else
+    begin
+      T := Cardinal((V shr 42) and $1FFFFF);
+      Exit(T + (CP - S));
+    end;
+  end;
+  Result := CP;
+end;
+
+function JSSimpleLower(CP: Cardinal): Cardinal;
+var
+  L, R, M: Integer;
+  V: QWord;
+  S, E, T: Cardinal;
+begin
+  if CP < 128 then
+  begin
+    if (CP >= Ord('A')) and (CP <= Ord('Z')) then
+      Exit(CP + 32);
+    Exit(CP);
+  end;
+  L := 0;
+  R := High(JSSimpleLowerRanges);
+  while L <= R do
+  begin
+    M := (L + R) div 2;
+    V := JSSimpleLowerRanges[M];
+    S := Cardinal(V and $1FFFFF);
+    E := Cardinal((V shr 21) and $1FFFFF);
+    if CP < S then
+      R := M - 1
+    else if CP > E then
+      L := M + 1
+    else
+    begin
+      T := Cardinal((V shr 42) and $1FFFFF);
+      Exit(T + (CP - S));
+    end;
+  end;
+  Result := CP;
+end;
+
+// Unicode SpecialCasing для toUpperCase (unconditional mappings) с поддержкой
+// supplementary plane через code-point итерацию.
+// EN: Unicode SpecialCasing for toUpperCase (unconditional mappings) with
+// supplementary-plane support via code-point iteration.
 function StrUpper(const S: UnicodeString): UnicodeString;
 var
-  I: Integer;
+  I, Adv: Integer;
   C: WideChar;
   U: UnicodeString;
+  CP: Cardinal;
 begin
   Result := '';
-  for I := 1 to Length(S) do
+  I := 1;
+  while I <= Length(S) do
   begin
+    CP := CodePointAt(S, I, Adv);
+    if CP > $FFFF then
+    begin
+      AppendCodePoint(Result, JSSimpleUpper(CP));
+      Inc(I, Adv);
+      Continue;
+    end;
     C := S[I];
     case C of
       #$00DF: Result := Result + WideChar(#$0053) + WideChar(#$0053);
@@ -1268,42 +2145,34 @@ begin
       #$FB16: Result := Result + WideChar(#$054E) + WideChar(#$0546);
       #$FB17: Result := Result + WideChar(#$0544) + WideChar(#$053D);
     else
-      U := UnicodeUpperCase(C);
-      if U = '' then
-        Result := Result + C
-      else
-        Result := Result + U;
+      AppendCodePoint(Result, JSSimpleUpper(Ord(C)));
     end;
+    Inc(I);
   end;
 end;
 
-// Свойства Cased/Case_Ignorable, нужные для Final_Sigma в UTF-16.
-// EN: Cased/Case_Ignorable properties needed for Final_Sigma in UTF-16.
-function IsCaseIgnorableChar(C: WideChar): Boolean;
-begin
-  Result := (C = #$002E) or (C = #$00AD) or (C = #$0345) or
-    ((C >= #$0300) and (C <= #$036F));
-end;
-
+// Свойства Cased/Case_Ignorable из UCD 15.1 (jsunicode), нужные для
+// Final_Sigma и обхода игнорируемых code points.
+// EN: Cased/Case_Ignorable from UCD 15.1 (jsunicode), needed for Final_Sigma
+// and skipping ignorable code points.
 function IsCasedCodePoint(ACode: Cardinal): Boolean;
+var
+  SetId: Integer;
 begin
-  if ACode <= $FFFF then
-    Exit(IsCasedChar(WideChar(ACode)));
-  // Mathematical Alphanumeric Symbols: буквы (не digits).
-// EN: Mathematical Alphanumeric Symbols: letters (not digits).
-  Result := (ACode >= $1D400) and (ACode <= $1D7CB);
+  if JSUnicodeResolveProperty('', 'Cased', SetId) then
+    Result := JSUnicodeSetHas(SetId, ACode)
+  else
+    Result := False;
 end;
 
 function IsIgnorableCodePoint(ACode: Cardinal): Boolean;
+var
+  SetId: Integer;
 begin
-  if ACode <= $FFFF then
-    Exit(IsCaseIgnorableChar(WideChar(ACode)));
-  Result := ((ACode >= $1D165) and (ACode <= $1D169)) or
-    ((ACode >= $1D16D) and (ACode <= $1D172)) or
-    ((ACode >= $1D17B) and (ACode <= $1D182)) or
-    ((ACode >= $1D185) and (ACode <= $1D18B)) or
-    ((ACode >= $1D1AA) and (ACode <= $1D1AD)) or
-    ((ACode >= $1D242) and (ACode <= $1D244));
+  if JSUnicodeResolveProperty('', 'Case_Ignorable', SetId) then
+    Result := JSUnicodeSetHas(SetId, ACode)
+  else
+    Result := False;
 end;
 
 function CodePointAt(const S: UnicodeString; APos: Integer;
@@ -1334,6 +2203,13 @@ begin
   I := 1;
   while I <= Length(S) do
   begin
+    CP := CodePointAt(S, I, Adv);
+    if CP > $FFFF then
+    begin
+      AppendCodePoint(Result, JSSimpleLower(CP));
+      Inc(I, Adv);
+      Continue;
+    end;
     C := S[I];
     if C = #$0130 then
     begin
@@ -1386,13 +2262,7 @@ begin
         Result := Result + WideChar(#$03C3);
     end
     else
-    begin
-      L := UnicodeLowerCase(C);
-      if L = '' then
-        Result := Result + C
-      else
-        Result := Result + L;
-    end;
+      AppendCodePoint(Result, JSSimpleLower(Ord(C)));
     Inc(I);
   end;
 end;
@@ -1556,6 +2426,21 @@ begin
   Result := Cardinal(Trunc(M));
 end;
 
+// ToInt32 от Double по ES5: NaN/±Infinity/±0 -> 0, иначе модульная редукция
+// по 2^32 и знаковое представление Int32 в Int64.
+// EN: ES5 ToInt32 from Double: NaN/±Infinity/±0 -> 0, otherwise modular
+// reduction modulo 2^32 and signed Int32 in Int64.
+function JSStdToInt32(N: Double): Int64;
+var
+  U: Cardinal;
+begin
+  U := JSMathToUint32(N);
+  if (U shr 31) <> 0 then
+    Result := Int64(U) - Int64(4294967296)
+  else
+    Result := Int64(U);
+end;
+
 function ToIntValue(AValue: TJSValue): Int64;
 var
   N: Double;
@@ -1641,6 +2526,7 @@ begin
   FGlobal := AGlobal;
   FVM := AVM;
   FSeed := Cardinal(PtrUInt(Self)) xor Cardinal(GetTickCount64);
+  FSymbolCtor := nil;
 end;
 
 destructor TJSStdlib.Destroy;
@@ -1884,17 +2770,31 @@ end;
 // EN: Extends standard library on top of jsbuiltins: String/Number/Boolean
 // EN: prototypes, Math, Function methods, Object statics/defineProperty,
 // EN: global functions and URI/eval helpers.
+procedure TJSStdlib.MarkRoots(AHeap: TJSHeap);
+begin
+  AHeap.MarkValue(FIteratorPrototype);
+  AHeap.MarkValue(FIteratorHelperPrototype);
+  AHeap.MarkValue(FWrapForValidIteratorPrototype);
+  AHeap.MarkValue(FIteratorCtor);
+  AHeap.MarkValue(FAsyncIteratorPrototype);
+  AHeap.MarkValue(FAsyncIteratorHelperPrototype);
+  AHeap.MarkValue(FAsyncIteratorCtor);
+  AHeap.MarkValue(FSymbolCtor);
+  AHeap.MarkValue(FDisposableStackPrototype);
+  AHeap.MarkValue(FAsyncDisposableStackPrototype);
+end;
+
 procedure TJSStdlib.Setup;
 var
   ObjProto, FnProto, ArrProto: TJSObject;
   StrProto, NumProto, BoolProto, SymProto, BigIntProto: TJSObject;
   StrCtor, NumCtor, BoolCtor, BigIntCtor, FnCtor, EvalFn, SymCtor,
-    Getter: TJSFunction;
+    Getter, Setter, ValuesFn, ParseFn: TJSFunction;
   ArrCtor, ErrCtor, AggCtor, SuppCtor: TJSFunction;
   MathObj, ObjCtor, ReflectObj, ErrProto, AggProto, SuppProto,
   Unscopables: TJSObject;
   I: Integer;
-  UnscopableNames: array[0..16] of AnsiString;
+  UnscopableNames: array[0..15] of AnsiString;
   Names: array[0..8] of AnsiString;
   Values: array[0..8] of Double;
   MethodNames: array[0..19] of AnsiString;
@@ -1912,10 +2812,17 @@ begin
   // EN: ES2025 Iterator: shared %IteratorPrototype% and helper methods.
   FIteratorPrototype := FHeap.NewObject(ObjProto);
   FHeap.IteratorPrototype := FIteratorPrototype;
-  FIteratorPrototype.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
-    FHeap.NewString('Iterator'), False, False, True);
+  Getter := FHeap.NewNativeFunction('get [Symbol.toStringTag]', 0,
+    @IteratorPrototypeTagGetter, nil);
+  Setter := FHeap.NewNativeFunction('set [Symbol.toStringTag]', 1,
+    @IteratorPrototypeTagSetter, nil);
+  FIteratorPrototype.DefineAccessorProperty(
+    FHeap.SymbolToStringTag.StringValue, Getter, Setter, False, True);
   FIteratorPrototype.DefineDataProperty(FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.iterator]', 0, @IteratorSelf, nil),
+    True, False, True);
+  FIteratorPrototype.DefineDataProperty(FHeap.SymbolDispose.StringValue,
+    FHeap.NewNativeFunction('[Symbol.dispose]', 0, @IteratorDispose, nil),
     True, False, True);
   DefineNative(FIteratorPrototype, 'map', @IteratorHelperMethod, 1,
     Pointer(PtrInt(Ord(ihMap))));
@@ -1943,14 +2850,27 @@ begin
   FIteratorHelperPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 0, @IteratorHelperNext, nil),
     True, False, True);
+  FIteratorHelperPrototype.DefineDataProperty('return',
+    FHeap.NewNativeFunction('return', 0, @IteratorHelperReturn, nil),
+    True, False, True);
   FIteratorHelperPrototype.DefineDataProperty(FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.iterator]', 0,
       @IteratorSelf, nil), True, False, True);
+  FWrapForValidIteratorPrototype := FHeap.NewObject(FIteratorPrototype);
+  DefineNative(FWrapForValidIteratorPrototype, 'next',
+    @WrapForValidIteratorNext, 0, nil);
+  DefineNative(FWrapForValidIteratorPrototype, 'return',
+    @WrapForValidIteratorReturn, 0, nil);
   FIteratorCtor := FHeap.NewNativeFunction('Iterator', 0,
     @IteratorConstructor, nil);
+  FIteratorCtor.IsConstructor := True;
   FIteratorCtor.DefineDataProperty('prototype', FIteratorPrototype, False,
     False, False);
-  FIteratorPrototype.DefineDataProperty('constructor', FIteratorCtor, True,
+  Getter := FHeap.NewNativeFunction('get constructor', 0,
+    @IteratorPrototypeCtorGetter, nil);
+  Setter := FHeap.NewNativeFunction('set constructor', 1,
+    @IteratorPrototypeCtorSetter, nil);
+  FIteratorPrototype.DefineAccessorProperty('constructor', Getter, Setter,
     False, True);
   DefineNative(FIteratorCtor, 'from', @IteratorFrom, 1, nil);
   FGlobal.DefineDataProperty('Iterator', FIteratorCtor, True, False, True);
@@ -1999,6 +2919,7 @@ begin
       nil), True, False, True);
   FAsyncIteratorCtor := FHeap.NewNativeFunction('AsyncIterator', 0,
     @AsyncIteratorConstructor, nil);
+  FAsyncIteratorCtor.IsConstructor := True;
   FAsyncIteratorCtor.DefineDataProperty('prototype', FAsyncIteratorPrototype,
     False, False, False);
   FAsyncIteratorPrototype.DefineDataProperty('constructor', FAsyncIteratorCtor,
@@ -2076,6 +2997,39 @@ begin
     Pointer(PtrInt(Ord(soTrimStart))));
   DefineNative(StrProto, 'trimEnd', @StringCallback, 0,
     Pointer(PtrInt(Ord(soTrimEnd))));
+  // Annex B trimLeft/trimRight — те же function object, что trimStart/trimEnd.
+  // EN: Annex B trimLeft/trimRight are the same function objects as
+  // trimStart/trimEnd.
+  StrProto.DefineDataProperty('trimLeft', StrProto.Get('trimStart'), True,
+    False, True);
+  StrProto.DefineDataProperty('trimRight', StrProto.Get('trimEnd'), True,
+    False, True);
+  DefineNative(StrProto, 'anchor', @StringCallback, 1,
+    Pointer(PtrInt(Ord(soAnchor))));
+  DefineNative(StrProto, 'big', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soBig))));
+  DefineNative(StrProto, 'blink', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soBlink))));
+  DefineNative(StrProto, 'bold', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soBold))));
+  DefineNative(StrProto, 'fixed', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soFixed))));
+  DefineNative(StrProto, 'fontcolor', @StringCallback, 1,
+    Pointer(PtrInt(Ord(soFontColor))));
+  DefineNative(StrProto, 'fontsize', @StringCallback, 1,
+    Pointer(PtrInt(Ord(soFontSize))));
+  DefineNative(StrProto, 'italics', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soItalics))));
+  DefineNative(StrProto, 'link', @StringCallback, 1,
+    Pointer(PtrInt(Ord(soLink))));
+  DefineNative(StrProto, 'small', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soSmall))));
+  DefineNative(StrProto, 'strike', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soStrike))));
+  DefineNative(StrProto, 'sub', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soSub))));
+  DefineNative(StrProto, 'sup', @StringCallback, 0,
+    Pointer(PtrInt(Ord(soSup))));
   DefineNative(StrProto, 'isWellFormed', @StringCallback, 0,
     Pointer(PtrInt(Ord(soIsWellFormed))));
   DefineNative(StrProto, 'toWellFormed', @StringCallback, 0,
@@ -2092,6 +3046,7 @@ begin
   StrCtor.DefineDataProperty('fromCharCode',
     FHeap.NewNativeFunction('fromCharCode', 1, @StringFromCharCode, nil),
     True, False, True);
+  StrCtor.DeferPrototypeLookup := True;
   StrCtor.DefineDataProperty('raw',
     FHeap.NewNativeFunction('raw', 1, @StringFromRaw, nil),
     True, False, True);
@@ -2100,10 +3055,15 @@ begin
     True, False, True);
   DefineGlobal('String', StrCtor);
   SymCtor := FHeap.NewNativeFunction('Symbol', 0, @SymbolFunction, nil);
+  FSymbolCtor := SymCtor;
   // Symbol имеет [[Construct]], но вызов new/Super с ним запрещён в самом
-  // SymbolFunction (проверка NativeConstructing).
+  // SymbolFunction; проверяем, что конструкция относится к Symbol/его
+  // наследнику, а не к внешнему native-конструктору (например Promise,
+  // вызывающему executor), чтобы Symbol() внутри executor оставался call.
   // EN: Symbol has [[Construct]], but new/Super is rejected inside
-  // EN: SymbolFunction via NativeConstructing.
+  // EN: SymbolFunction; check that construction targets Symbol/its subclass
+  // rather than an outer native constructor (e.g. Promise running its
+  // executor), so Symbol() inside the executor remains a call.
   SymCtor.IsConstructor := True;
   SymProto := FHeap.NewObject(ObjProto);
   FHeap.SymbolPrototype := SymProto;
@@ -2174,19 +3134,17 @@ begin
   UnscopableNames[13] := 'toSorted';
   UnscopableNames[14] := 'toSpliced';
   UnscopableNames[15] := 'values';
-  UnscopableNames[16] := 'with';
-  Unscopables := FHeap.NewObject(FHeap.ObjectPrototype);
+  // ObjectCreate(null): прототип null, свойства enumerable/writable/configurable.
+  // EN: ObjectCreate(null): null prototype, enumerable/writable/configurable.
+  Unscopables := FHeap.NewObject(nil);
   for I := 0 to High(UnscopableNames) do
     Unscopables.DefineDataProperty(UnicodeString(UnscopableNames[I]),
-      FHeap.NewBoolean(True), True, False, True);
+      FHeap.NewBoolean(True), True, True, True);
   ArrProto.DefineDataProperty(FHeap.SymbolUnscopables.StringValue,
     Unscopables, False, False, True);
-  ArrProto.DefineDataProperty(FHeap.SymbolIterator.StringValue,
-    FHeap.NewNativeFunction('', 0, @FHeap.ArrayIteratorMethod, nil),
-    True, False, True);
   StrProto.DefineDataProperty(FHeap.SymbolIterator.StringValue,
-    FHeap.NewNativeFunction('', 0, @FHeap.StringIteratorMethod, nil),
-    True, False, True);
+    FHeap.NewNativeFunction('[Symbol.iterator]', 0, @FHeap.StringIteratorMethod,
+      nil), True, False, True);
 
   NumProto := FHeap.NewNumberObject(0);
   NumProto.Prototype := ObjProto;
@@ -2199,6 +3157,7 @@ begin
   DefineNative(NumProto, 'toLocaleString', @NumberCallback, 0,
     Pointer(PtrInt(5)));
   NumCtor := NewConstructor('Number', @NumberConstructor, NumProto, 1);
+  NumCtor.DeferPrototypeLookup := True;
   NumCtor.DefineDataProperty('MAX_VALUE',
     FHeap.NewNumber(1.7976931348623157e308), False, False, False);
   NumCtor.DefineDataProperty('MIN_VALUE', FHeap.NewNumber(5.0e-324), False,
@@ -2222,8 +3181,15 @@ begin
     Pointer(PtrInt(Ord(nsoIsInteger))));
   DefineNative(NumCtor, 'isSafeInteger', @NumberStaticCallback, 1,
     Pointer(PtrInt(Ord(nsoIsSafeInteger))));
-  DefineNative(NumCtor, 'parseInt', @GlobalParseInt, 2, nil);
-  DefineNative(NumCtor, 'parseFloat', @GlobalParseFloat, 1, nil);
+  // Number.parseInt/parseFloat — те же function object, что глобальные.
+  // EN: Number.parseInt/parseFloat are the same function objects as the
+  // globals.
+  ParseFn := FHeap.NewNativeFunction('parseInt', 2, @GlobalParseInt, nil);
+  NumCtor.DefineDataProperty('parseInt', ParseFn, True, False, True);
+  DefineGlobal('parseInt', ParseFn);
+  ParseFn := FHeap.NewNativeFunction('parseFloat', 1, @GlobalParseFloat, nil);
+  NumCtor.DefineDataProperty('parseFloat', ParseFn, True, False, True);
+  DefineGlobal('parseFloat', ParseFn);
   DefineGlobal('Number', NumCtor);
 
   BoolProto := FHeap.NewBooleanObject(False);
@@ -2231,9 +3197,12 @@ begin
   FHeap.BooleanPrototype := BoolProto;
   DefineNative(BoolProto, 'toString', @BooleanCallback, 0, Pointer(PtrInt(0)));
   DefineNative(BoolProto, 'valueOf', @BooleanCallback, 0, Pointer(PtrInt(1)));
-  DefineNative(BoolProto, 'toLocaleString', @BooleanCallback, 0,
-    Pointer(PtrInt(2)));
+  // Boolean.prototype наследует Object.prototype.toLocaleString (вызывает
+  // переопределяемый toString с primitive receiver).
+  // EN: Boolean.prototype inherits Object.prototype.toLocaleString (calls the
+  // overridable toString with a primitive receiver).
   BoolCtor := NewConstructor('Boolean', @BooleanConstructor, BoolProto, 1);
+  BoolCtor.DeferPrototypeLookup := True;
   DefineGlobal('Boolean', BoolCtor);
 
   BigIntProto := FHeap.NewObjectWithClass(ObjProto, 'BigInt');
@@ -2256,6 +3225,8 @@ begin
   DefineGlobal('BigInt', BigIntCtor);
 
   MathObj := FHeap.NewObjectWithClass(ObjProto, 'Math');
+  MathObj.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
+    FHeap.NewString('Math'), False, False, True);
   Names[0] := 'PI'; Values[0] := Pi;
   Names[1] := 'E'; Values[1] := Exp(1);
   Names[2] := 'LN2'; Values[2] := Ln(2);
@@ -2319,6 +3290,9 @@ begin
   DefineNative(FnProto, 'apply', @FunctionApply, 2, nil);
   DefineNative(FnProto, 'bind', @FunctionBind, 1, nil);
   DefineNative(FnProto, 'toString', @FunctionToString, 0, nil);
+  FnProto.DefineDataProperty(FHeap.SymbolHasInstance.StringValue,
+    FHeap.NewNativeFunction('[Symbol.hasInstance]', 1,
+      @FunctionHasInstance, nil), False, False, False);
 
   ObjCtor := TJSObject(FGlobal.Get('Object'));
   DefineNative(ObjProto, 'toLocaleString', @ObjectToLocaleString, 0, nil);
@@ -2415,7 +3389,11 @@ begin
   DefineNative(ArrProto, 'with', @ArrayCallback, 2,
     Pointer(PtrInt(Ord(aoWith))));
   DefineNative(ArrProto, 'keys', @ArrayKeysMethod, 0, nil);
-  DefineNative(ArrProto, 'values', @ArrayValuesMethod, 0, nil);
+  ValuesFn := FHeap.NewNativeFunction('values', 0, @ArrayValuesMethod, nil);
+  ArrProto.DefineDataProperty('values', ValuesFn, True, False, True);
+  ArrProto.DefineDataProperty(FHeap.SymbolIterator.StringValue, ValuesFn,
+    True, False, True);
+  FHeap.ArrayIteratorFunction := ValuesFn;
   DefineNative(ArrProto, 'entries', @ArrayEntriesMethod, 0, nil);
   ArrCtor := TJSFunction(FGlobal.Get('Array'));
   ArrCtor.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
@@ -2432,6 +3410,7 @@ begin
   DefineGlobal('eval', EvalFn);
   FnCtor := FHeap.NewNativeFunction('Function', 1, @FunctionConstructor, nil);
   FnCtor.IsConstructor := True;
+  FnCtor.DeferPrototypeLookup := True;
   FnCtor.DefineDataProperty('prototype', FnProto, False, False, False);
   FnProto.DefineDataProperty('constructor', FnCtor, True, False, True);
   DefineGlobal('Function', FnCtor);
@@ -2446,10 +3425,6 @@ begin
   DefineGlobal('escape', FHeap.NewNativeFunction('escape', 1, @GlobalEscape, nil));
   DefineGlobal('unescape', FHeap.NewNativeFunction('unescape', 1,
     @GlobalUnescape, nil));
-  DefineGlobal('parseInt', FHeap.NewNativeFunction('parseInt', 2,
-    @GlobalParseInt, nil));
-  DefineGlobal('parseFloat', FHeap.NewNativeFunction('parseFloat', 1,
-    @GlobalParseFloat, nil));
   DefineGlobal('isNaN', FHeap.NewNativeFunction('isNaN', 1, @GlobalIsNaN, nil));
   DefineGlobal('isFinite', FHeap.NewNativeFunction('isFinite', 1,
     @GlobalIsFinite, nil));
@@ -2468,6 +3443,7 @@ begin
   AggCtor := FHeap.NewNativeFunction('AggregateError', 2,
     @AggregateErrorConstructor, Pointer(AggProto));
   AggCtor.IsConstructor := True;
+  AggCtor.DeferPrototypeLookup := True;
   AggCtor.DefineDataProperty('prototype', AggProto, False, False, False);
   AggProto.DefineDataProperty('constructor', AggCtor, True, False, True);
   AggCtor.Prototype := ErrCtor;
@@ -2554,13 +3530,53 @@ begin
   Result := I;
 end;
 
+// Отличает реальную конструкцию Symbol/его наследника от вызова Symbol()
+// внутри executor другого native-конструктора (там NativeConstructing ещё
+// взведён, но newTarget — внешний конструктор).
+// EN: Distinguishes real construction of Symbol/its subclass from a Symbol()
+// call inside another native constructor's executor (NativeConstructing is
+// still set there, but newTarget is the outer constructor).
+function TJSStdlib.SymbolIsConstructing: Boolean;
+var
+  NT, P: TJSValue;
+  O: TJSObject;
+begin
+  Result := False;
+  if not FHeap.NativeConstructing then
+    Exit;
+  NT := FHeap.NativeNewTarget;
+  if NT = nil then
+    Exit(True);
+  if NT = FSymbolCtor then
+    Exit(True);
+  if NT is TJSFunction then
+  begin
+    try
+      P := TJSFunction(NT).Get('prototype');
+    except
+      on EJSThrow do
+        Exit(False);
+    end;
+    if P.IsObject then
+    begin
+      O := TJSObject(P);
+      while O <> nil do
+      begin
+        if O = FHeap.SymbolPrototype then
+          Exit(True);
+        O := O.GetPrototypeForTraversal;
+      end;
+    end;
+  end;
+end;
+
 function TJSStdlib.SymbolFunction(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Desc: UnicodeString;
   HasDesc: Boolean;
 begin
-  if FHeap.NativeConstructing then
+  if SymbolIsConstructing then
     raise EJSThrow.Create('TypeError: Symbol is not a constructor', nil, 0, 0);
   HasDesc := (AArgs <> nil) and (AArgs.Count > 0) and
     (not AArgs.ValueAt(0).IsUndefined);
@@ -2681,6 +3697,205 @@ begin
   Result := R;
 end;
 
+// Устойчивые expm1/log1p: ряд для малых |x| (без потери точности при
+// Exp(x)-1 или Ln(1+x)), а для log1p около нуля — atanh-преобразование
+// z=x/(2+x). Точность в пределах нескольких ULP на всём диапазоне double.
+// EN: Stable expm1/log1p: series for small |x| (no precision loss in
+// Exp(x)-1 or Ln(1+x)) and an atanh transform z=x/(2+x) for log1p near zero.
+// Accuracy within a few ULPs across the double range.
+function JSExpm1Ext(X: Extended): Extended;
+var
+  Term, Sum: Extended;
+  K: Integer;
+begin
+  if Abs(X) < 0.5 then
+  begin
+    Term := X;
+    Sum := X;
+    for K := 2 to 24 do
+    begin
+      Term := Term * X / K;
+      Sum := Sum + Term;
+    end;
+    Exit(Sum);
+  end;
+  if X > 709 then
+    Exit(Infinity);
+  if X < -40 then
+    Exit(-1);
+  Result := Exp(X) - 1;
+end;
+
+function JSLog1pExt(X: Extended): Extended;
+var
+  Z, Z2, S: Extended;
+begin
+  if Abs(X) < 1.0e-4 then
+  begin
+    Result := X * (1 + X * (-0.5 + X * (Extended(1) / 3 + X * (-0.25 + X *
+      (0.2 + X * (-Extended(1) / 6 + X * (Extended(1) / 7 + X * (-0.125))))))));
+    Exit;
+  end;
+  Z := X / (2 + X);
+  if Abs(Z) <= 0.25 then
+  begin
+    Z2 := Z * Z;
+    S := Extended(1) / 25;
+    S := Extended(1) / 23 + Z2 * S;
+    S := Extended(1) / 21 + Z2 * S;
+    S := Extended(1) / 19 + Z2 * S;
+    S := Extended(1) / 17 + Z2 * S;
+    S := Extended(1) / 15 + Z2 * S;
+    S := Extended(1) / 13 + Z2 * S;
+    S := Extended(1) / 11 + Z2 * S;
+    S := Extended(1) / 9 + Z2 * S;
+    S := Extended(1) / 7 + Z2 * S;
+    S := Extended(1) / 5 + Z2 * S;
+    S := Extended(1) / 3 + Z2 * S;
+    Result := 2 * Z * (1 + Z2 * S);
+  end
+  else
+    Result := Ln(1 + X);
+end;
+
+function JSExpm1(X: Double): Double;
+var
+  Xe: Extended;
+begin
+  if IsNaN(X) or (X = 0) then
+    Exit(X);
+  if IsInfinite(X) then
+  begin
+    if X > 0 then Exit(Infinity) else Exit(-1);
+  end;
+  Xe := X;
+  Result := JSExpm1Ext(Xe);
+end;
+
+function JSLog1p(X: Double): Double;
+var
+  Xe: Extended;
+begin
+  if IsNaN(X) or (X < -1) then
+    Exit(NaN);
+  if X = -1 then
+    Exit(-Infinity);
+  if X = 0 then
+    Exit(X);
+  if IsInfinite(X) then
+    Exit(Infinity);
+  Xe := X;
+  Result := JSLog1pExt(Xe);
+end;
+
+function JSCbrt(X: Double): Double;
+var
+  AX, R: Double;
+  K: Integer;
+begin
+  if (X = 0) or IsNaN(X) or IsInfinite(X) then
+    Exit(X);
+  AX := Abs(X);
+  R := Power(AX, 1.0 / 3.0);
+  for K := 1 to 3 do
+    R := (2 * R + AX / (R * R)) / 3;
+  if X < 0 then
+    Result := -R
+  else
+    Result := R;
+end;
+
+function JSAcosh(X: Double): Double;
+var
+  Xe, T: Extended;
+begin
+  if IsNaN(X) or (X < 1) then
+    Exit(NaN);
+  if X = 1 then
+    Exit(0);
+  if IsInfinite(X) then
+    Exit(Infinity);
+  Xe := X;
+  if Xe > 1.0e8 then
+    Exit(Ln(Xe) + 0.693147180559945309417232121458176568);
+  if Xe <= 2 then
+  begin
+    T := Xe - 1;
+    Exit(JSLog1pExt(T + Sqrt(T * (T + 2))));
+  end;
+  Result := Ln(Xe + Sqrt(Xe * Xe - 1));
+end;
+
+function JSAsinh(X: Double): Double;
+var
+  Xe, AX, R: Extended;
+begin
+  if IsNaN(X) or IsInfinite(X) or (X = 0) then
+    Exit(X);
+  Xe := X;
+  AX := Abs(Xe);
+  if AX > 1.0e8 then
+    R := Ln(AX) + 0.693147180559945309417232121458176568
+  else
+    R := JSLog1pExt(AX + (AX * AX) / (1 + Sqrt(AX * AX + 1)));
+  if Xe < 0 then
+    R := -R;
+  Result := R;
+end;
+
+function JSAtanh(X: Double): Double;
+var
+  Xe: Extended;
+begin
+  if IsNaN(X) or (X < -1) or (X > 1) then
+    Exit(NaN);
+  if X = -1 then
+    Exit(-Infinity);
+  if X = 1 then
+    Exit(Infinity);
+  if X = 0 then
+    Exit(X);
+  Xe := X;
+  Result := 0.5 * (JSLog1pExt(Xe) - JSLog1pExt(-Xe));
+end;
+
+function JSSinh(X: Double): Double;
+var
+  Xe: Extended;
+begin
+  if IsNaN(X) or IsInfinite(X) or (X = 0) then
+    Exit(X);
+  Xe := X;
+  Result := 0.5 * (JSExpm1Ext(Xe) - JSExpm1Ext(-Xe));
+end;
+
+function JSTanh(X: Double): Double;
+var
+  Xe, AX, R, T, E: Extended;
+begin
+  if IsNaN(X) or (X = 0) then
+    Exit(X);
+  if IsInfinite(X) then
+  begin
+    if X < 0 then Exit(-1) else Exit(1);
+  end;
+  Xe := X;
+  AX := Abs(Xe);
+  if AX < 0.5 then
+  begin
+    T := JSExpm1Ext(-2 * AX);
+    R := -T / (2 + T);
+  end
+  else
+  begin
+    E := Exp(-2 * AX);
+    R := (1 - E) / (1 + E);
+  end;
+  if Xe < 0 then
+    R := -R;
+  Result := R;
+end;
+
 function TJSStdlib.MathCallback(const AThis: TJSValue; AArgs: TJSValueList;
   AUserData: Pointer): TJSValue;
 var
@@ -2688,23 +3903,35 @@ var
   A, B, R, Sum, C, X, T, Scale, Y: Double;
   I: Integer;
   HasNaN, HasInf, Done, PosInf, NegInf: Boolean;
+  HasNonZero, HasPosZero: Boolean;
+  PosSum, NegSum: TJSBigInt;
+  BigCmp: Integer;
   Nums: TJSValueList;
   Card1, Card2: Cardinal;
   Sng: Single;
   Iter, V: TJSValue;
 begin
   Op := TMathOp(PtrInt(AUserData));
-  // ES2026 Math.sumPrecise(iterable): компенсированное суммирование
-  // (Neumaier) по iterator protocol; бесконечности обрабатываются отдельно.
-  // EN: ES2026 Math.sumPrecise(iterable): compensated (Neumaier) summation
-  // over the iterator protocol; infinities are handled separately.
+  // ES2026 Math.sumPrecise(iterable): точное суммирование по iterator protocol
+  // с одним финальным округлением; бесконечности и NaN обрабатываются отдельно.
+  // EN: ES2026 Math.sumPrecise(iterable): exact summation over the iterator
+  // protocol with a single final rounding; infinities and NaN are handled
+  // separately.
   if Op = moSumPrecise then
   begin
-    Sum := 0;
-    C := 0;
-    Scale := 1;
+    // Точное суммирование: все конечные слагаемые накапливаются как целые
+    // в единицах 2^-1074 (2560-битный буфер), затем результат один раз
+    // округляется к ближайшему double (round-to-nearest-even).
+    // EN: Exact summation: all finite terms accumulate as integers in units of
+    // 2^-1074 (2560-bit buffer), then the result is rounded once to the
+    // nearest double (round-to-nearest-even).
+    BigSet(PosSum, 0);
+    BigSet(NegSum, 0);
     PosInf := False;
     NegInf := False;
+    HasNaN := False;
+    HasNonZero := False;
+    HasPosZero := False;
     Iter := FVM.GetIteratorValue(ArgAt(AArgs, 0, FHeap.Undefined));
     Done := False;
     try
@@ -2713,58 +3940,74 @@ begin
         V := FVM.IteratorStepValue(Iter, Done);
         if Done then
           Break;
-        X := V.ToNumber;
+        // Элемент обязан быть Number: без ToNumber/valueOf; иначе TypeError
+        // (внешний except один раз закроет iterator).
+        // EN: The element must be a Number: no ToNumber/valueOf; otherwise
+        // TypeError (the outer except closes the iterator exactly once).
+        if not V.IsNumber then
+          raise EJSThrow.Create(
+            'TypeError: Math.sumPrecise requires number elements', nil, 0, 0);
+        X := V.NumberValue;
         if IsNaN(X) then
         begin
-          Sum := NaN;
-          Break;
+          HasNaN := True;
+          Continue;
         end;
         if IsInfinite(X) then
         begin
           if X > 0 then PosInf := True else NegInf := True;
           Continue;
         end;
-        // При переполнении промежуточной суммы уменьшаем масштаб вдвое:
-        // это сохраняет точность (степень двойки) и позволяет корректно
-        // обработать 1e308 + 1e308 - 1e308 - 1e308.
-        // EN: On intermediate overflow halve the scale: this preserves
-        // precision (a power of two) and handles large cancellation.
-        repeat
-          Y := X * Scale;
-          T := Sum + Y;
-          if IsInfinite(T) and (not IsInfinite(Sum)) and
-            (not IsInfinite(Y)) then
-          begin
-            Scale := Scale * 0.5;
-            Sum := Sum * 0.5;
-            C := C * 0.5;
-            Continue;
-          end;
-          Break;
-        until False;
-        if Abs(Sum) >= Abs(Y) then
-          C := C + (Sum - T) + Y
-        else
-          C := C + (Y - T) + Sum;
-        Sum := T;
+        if X = 0 then
+        begin
+          if not IsNegativeZero(X) then
+            HasPosZero := True;
+          Continue;
+        end;
+        HasNonZero := True;
+        AccumulateDoubleTerm(PosSum, NegSum, X);
       end;
     except
       on E: EJSThrow do
       begin
-        FVM.IteratorCloseValue(Iter);
+        // IteratorClose ровно один раз; ошибка return() не важнее исходной.
+        // EN: IteratorClose exactly once; a return() error does not mask the
+        // original exception.
+        try
+          FVM.IteratorCloseValue(Iter);
+        except
+          on E2: EJSThrow do ;
+        end;
         raise;
       end;
     end;
-    if IsNaN(Sum) then
-      R := NaN
-    else if PosInf and NegInf then
+    if HasNaN or (PosInf and NegInf) then
       R := NaN
     else if PosInf then
       R := Infinity
     else if NegInf then
       R := -Infinity
     else
-      R := (Sum + C) / Scale;
+    begin
+      BigCmp := BigCompare(PosSum, NegSum);
+      if BigCmp = 0 then
+      begin
+        if HasNonZero or HasPosZero then
+          R := 0
+        else
+          R := NegativeZero;
+      end
+      else if BigCmp > 0 then
+      begin
+        BigSub(PosSum, NegSum);
+        R := BigToDoubleSigned(PosSum, False);
+      end
+      else
+      begin
+        BigSub(NegSum, PosSum);
+        R := BigToDoubleSigned(NegSum, True);
+      end;
+    end;
     Result := FHeap.NewNumber(R);
     Exit;
   end;
@@ -2839,10 +4082,18 @@ begin
             HasNaN := True
           else if Op = moMax then
           begin
-            if B > R then R := B;
+            if B > R then
+              R := B
+            else if (B = 0) and (R = 0) and (not IsNegativeZero(B)) then
+              R := B;
           end
-          else if B < R then
-            R := B;
+          else
+          begin
+            if B < R then
+              R := B
+            else if (B = 0) and (R = 0) and IsNegativeZero(B) then
+              R := B;
+          end;
         end;
         if HasNaN then
           R := NaN;
@@ -2889,27 +4140,7 @@ begin
           R := 1;
       end;
     moCbrt:
-      begin
-        // ES2015: cbrt(±0)=±0, NaN/±Infinity возвращаются без изменений.
-        // EN: ES2015: cbrt(±0)=±0; NaN/±Infinity pass through unchanged.
-        if (A = 0) or IsNaN(A) or IsInfinite(A) then
-          R := A
-        else
-        begin
-          // Один шаг Ньютона убирает ошибку округления у точных кубов (27 -> 3).
-          // EN: One Newton step removes rounding error for exact cubes (27 -> 3).
-          if A < 0 then
-            R := -Power(-A, 1.0 / 3.0)
-          else
-            R := Power(A, 1.0 / 3.0);
-          if (R <> 0) and (not IsInfinite(R)) then
-            R := (2 * R + A / (R * R)) / 3;
-          // Точные кубы (8, 27, …) возвращаем как целые: убираем 1 ULP.
-          // EN: Return exact cubes (8, 27, …) as integers: remove 1 ULP.
-          if (Abs(R) < 1e15) and (Abs(R - Round(R)) < 1e-12) then
-            R := Round(R);
-        end;
-      end;
+      R := JSCbrt(A);
     moClz32:
       begin
         Card1 := JSMathToUint32(A);
@@ -2972,25 +4203,9 @@ begin
         end;
       end;
     moExpm1:
-      begin
-        if A = 0 then
-          R := A
-        else if IsInfinite(A) then
-          R := Exp(A) - 1
-        else
-          R := Exp(A) - 1;
-      end;
+      R := JSExpm1(A);
     moLog1p:
-      begin
-        if IsNaN(A) or (A < -1) then
-          R := NaN
-        else if A = -1 then
-          R := -Infinity
-        else if A = 0 then
-          R := A
-        else
-          R := Ln(1 + A);
-      end;
+      R := JSLog1p(A);
     moLog2:
       begin
         if IsNaN(A) then
@@ -3014,38 +4229,11 @@ begin
           R := Ln(A) / Ln(10);
       end;
     moAcosh:
-      begin
-        if A < 1 then
-          R := NaN
-        else if A = 1 then
-          R := 0
-        else
-          R := Ln(A + Sqrt(A * A - 1));
-      end;
+      R := JSAcosh(A);
     moAsinh:
-      begin
-        if A = 0 then
-          R := A
-        else if IsInfinite(A) then
-          R := A
-        else if A < 0 then
-          R := -Ln(-A + Sqrt(A * A + 1))
-        else
-          R := Ln(A + Sqrt(A * A + 1));
-      end;
+      R := JSAsinh(A);
     moAtanh:
-      begin
-        if A = 0 then
-          R := A
-        else if A = -1 then
-          R := -Infinity
-        else if A = 1 then
-          R := Infinity
-        else if (A < -1) or (A > 1) then
-          R := NaN
-        else
-          R := 0.5 * Ln((1 + A) / (1 - A));
-      end;
+      R := JSAtanh(A);
     moCosh:
       begin
         if IsInfinite(A) then
@@ -3054,25 +4242,9 @@ begin
           R := (Exp(A) + Exp(-A)) / 2;
       end;
     moSinh:
-      begin
-        if A = 0 then
-          R := A
-        else if IsInfinite(A) then
-          R := A
-        else
-          R := (Exp(A) - Exp(-A)) / 2;
-      end;
+      R := JSSinh(A);
     moTanh:
-      begin
-        if A = 0 then
-          R := A
-        else if IsInfinite(A) then
-        begin
-          if A < 0 then R := -1 else R := 1;
-        end
-        else
-          R := (Exp(A) - Exp(-A)) / (Exp(A) + Exp(-A));
-      end;
+      R := JSTanh(A);
   else
     R := NaN;
   end;
@@ -3091,9 +4263,10 @@ var
   SearchVal, ReplVal, V: TJSValue;
   CallArgs: TJSValueList;
   N, D: Double;
-  IsRe, LastEmpty: Boolean;
+  LastEmpty: Boolean;
   Pad, RepeatText: UnicodeString;
   PadLen, FillLen, CP: Integer;
+  TagName, AttrName, AttrVal: UnicodeString;
 
   // ES2015 IsRegExp: @@match имеет приоритет, затем [[RegExpMatcher]].
   // EN: ES2015 IsRegExp: @@match takes priority, then [[RegExpMatcher]].
@@ -3121,13 +4294,18 @@ begin
   // отдельно в конструкторе String.
   // EN: abstract ToString(Symbol) throws TypeError; String(sym) is handled
   // EN: separately by the String constructor.
-  if AThis.IsSymbol then
-    raise EJSThrow.Create('TypeError: cannot convert Symbol to string',
-      nil, 0, 0);
-  if Op in [soToString, soValueOf] then
-    S := ThisStringValue(AThis)
+  if Op in [soMatch, soSearch, soReplace, soReplaceAll, soMatchAll, soSplit] then
+    S := ''
   else
-    S := AThis.ToString;
+  begin
+    if AThis.IsSymbol then
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to string',
+        nil, 0, 0);
+    if Op in [soToString, soValueOf] then
+      S := ThisStringValue(AThis)
+    else
+      S := AThis.ToString;
+  end;
   case Op of
     soCharAt:
       begin
@@ -3148,6 +4326,46 @@ begin
           Result := FHeap.Undefined
         else
           Result := FHeap.NewString(Copy(S, I + 1, 1));
+      end;
+    // Annex B String.prototype HTML-методы: CreateHTML(tag, attribute, value)
+    // после ToString(this) (S уже вычислен выше); атрибут приводится к строке
+    // и экранирует только двойные кавычки.
+    // EN: Annex B String.prototype HTML methods: CreateHTML(tag, attribute,
+    // value) after ToString(this) (S computed above); the attribute is
+    // stringified and only double quotes are escaped.
+    soAnchor, soBig, soBlink, soBold, soFixed, soFontColor, soFontSize,
+    soItalics, soLink, soSmall, soStrike, soSub, soSup:
+      begin
+        AttrName := '';
+        case Op of
+          soAnchor: begin TagName := 'a'; AttrName := 'name'; end;
+          soBig: begin TagName := 'big'; end;
+          soBlink: begin TagName := 'blink'; end;
+          soBold: begin TagName := 'b'; end;
+          soFixed: begin TagName := 'tt'; end;
+          soFontColor: begin TagName := 'font'; AttrName := 'color'; end;
+          soFontSize: begin TagName := 'font'; AttrName := 'size'; end;
+          soItalics: begin TagName := 'i'; end;
+          soLink: begin TagName := 'a'; AttrName := 'href'; end;
+          soSmall: begin TagName := 'small'; end;
+          soStrike: begin TagName := 'strike'; end;
+          soSub: begin TagName := 'sub'; end;
+        else
+          TagName := 'sup';
+        end;
+        Res := '<' + TagName;
+        if AttrName <> '' then
+        begin
+          AttrVal := ToStringValue(ArgAt(AArgs, 0, FHeap.Undefined));
+          Sub := '';
+          for I := 1 to Length(AttrVal) do
+            if AttrVal[I] = '"' then
+              Sub := Sub + '&quot;'
+            else
+              Sub := Sub + AttrVal[I];
+          Res := Res + ' ' + AttrName + '="' + Sub + '"';
+        end;
+        Result := FHeap.NewString(Res + '>' + S + '</' + TagName + '>');
       end;
     soCharCodeAt:
       begin
@@ -3320,12 +4538,12 @@ begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
         if SearchVal.IsObject then
         begin
-          V := TJSObject(SearchVal).Get(FHeap.SymbolSplit.StringValue);
-          if V is TJSFunction then
+          V := GetMethodValue(SearchVal, FHeap.SymbolSplit.StringValue);
+          if not V.IsUndefined then
           begin
             CallArgs := TJSValueList.Create;
             try
-              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(AThis);
               if AArgs.Count > 1 then
                 CallArgs.AddValue(AArgs.ValueAt(1))
               else
@@ -3336,28 +4554,35 @@ begin
             end;
           end;
         end;
+        S := ToStringValue(AThis);
         Arr := FHeap.NewArray(FHeap.ArrayPrototype);
+        // ToUint32(limit) вычисляется до ToString(separator); для не-regexp
+        // separator ToString должен вызываться даже при limit=0, но после
+        // приведения limit (порядок: limit.valueOf -> separator.toString).
+        // EN: ToUint32(limit) is computed before ToString(separator); for a
+        // non-regexp separator ToString must run even when limit=0, but after
+        // limit coercion (order: limit.valueOf -> separator.toString).
+        if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
+        begin
+          N := AArgs.ValueAt(1).ToNumber;
+          if IsNaN(N) or IsInfinite(N) or (N = 0) then
+            Limit := 0
+          else
+          begin
+            D := Int(N);
+            D := D - Floor(D / 4294967296.0) * 4294967296.0;
+            if D < 0 then
+              D := D + 4294967296.0;
+            Limit := Int64(Trunc(D));
+          end;
+        end
+        else
+          Limit := 4294967295;
         if (AArgs.Count > 0) and (AArgs.ValueAt(0) is TJSRegExp) then
         begin
-          R := TJSRegExp(AArgs.ValueAt(0));
-          if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
-          begin
-            N := AArgs.ValueAt(1).ToNumber;
-            if IsNaN(N) or IsInfinite(N) or (N = 0) then
-              Limit := 0
-            else
-            begin
-              D := Int(N);
-              D := D - Floor(D / 4294967296.0) * 4294967296.0;
-              if D < 0 then
-                D := D + 4294967296.0;
-              Limit := Int64(Trunc(D));
-            end;
-          end
-          else
-            Limit := 4294967295;
           if Limit = 0 then
             Exit(Arr);
+          R := TJSRegExp(AArgs.ValueAt(0));
           // ES: пустая строка при совпадении разделителя даёт [], иначе [""];
           // захваты при этом не добавляются.
           // EN: An empty subject with a matching separator yields [], otherwise [""];
@@ -3412,28 +4637,12 @@ begin
         end;
         if (AArgs.Count = 0) or AArgs.ValueAt(0).IsUndefined then
         begin
+          if Limit = 0 then
+            Exit(Arr);
           AddArrayResult(Arr, 0, FHeap.NewString(S));
           Exit(Arr);
         end;
-        if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
-        begin
-          N := AArgs.ValueAt(1).ToNumber;
-          if IsNaN(N) or IsInfinite(N) or (N = 0) then
-            Limit := 0
-          else
-          begin
-            D := Int(N);
-            D := D - Floor(D / 4294967296.0) * 4294967296.0;
-            if D < 0 then
-              D := D + 4294967296.0;
-            Limit := Int64(Trunc(D));
-          end;
-        end
-        else
-          Limit := 4294967295;
-        // ES5: ToUint32(limit) вычисляется до ToString(separator).
-// EN: ES5: ToUint32(limit) is computed before ToString(separator).
-        Sep := AArgs.ValueAt(0).ToString;
+        Sep := ToStringValue(AArgs.ValueAt(0));
         if Limit = 0 then
           Exit(Arr);
         if Sep = '' then
@@ -3468,7 +4677,10 @@ begin
     soLocaleCompare:
       begin
         Sub := ArgAt(AArgs, 0, FHeap.Undefined).ToString;
-        I := UnicodeCompareText(S, Sub);
+        // Каноническая эквивалентность Unicode: NFC с обеих сторон.
+        // EN: Unicode canonical equivalence: NFC on both sides.
+        I := UnicodeCompareText(JSUnicodeNormalize(S, unfNFC),
+          JSUnicodeNormalize(Sub, unfNFC));
         if I < 0 then Result := FHeap.NewNumber(-1)
         else if I > 0 then Result := FHeap.NewNumber(1)
         else Result := FHeap.NewNumber(0);
@@ -3476,50 +4688,41 @@ begin
     soMatch:
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
+        // 22.1.3.13: @@match ищется только у Object; для примитивов
+        // сразу RegExpCreate(pattern, undefined) и Invoke(@@match).
+        // EN: 22.1.3.13: @@match is looked up only on Objects; primitives go
+        // straight to RegExpCreate(pattern, undefined) and Invoke(@@match).
         if SearchVal.IsObject then
         begin
-          V := TJSObject(SearchVal).Get(FHeap.SymbolMatch.StringValue);
-          if V is TJSFunction then
+          V := GetMethodValue(SearchVal, FHeap.SymbolMatch.StringValue);
+          if not V.IsUndefined then
           begin
             CallArgs := TJSValueList.Create;
             try
-              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(AThis);
               Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
             finally
               CallArgs.Free;
             end;
           end;
         end;
-        if SearchVal is TJSRegExp then
-          R := TJSRegExp(SearchVal)
+        S := ToStringValue(AThis);
+        if SearchVal.IsUndefined then
+          SearchText := ''
         else
-        begin
-          if SearchVal.IsUndefined then
-            SearchText := ''
-          else
-            SearchText := SearchVal.ToString;
-          R := CreateRegExp(FHeap, SearchText, '');
-          FHeap.Register(R);
-        end;
-        if R.Global then
-        begin
-          Arr := FHeap.NewArray(FHeap.ArrayPrototype);
-          Count := 0;
-          StartPos := 0;
-          while R.ExecAt(S, StartPos, MS, ME) do
-          begin
-            AddArrayResult(Arr, Count, FHeap.NewString(Copy(S, MS + 1, ME - MS)));
-            Inc(Count);
-            if ME = MS then StartPos := ME + 1 else StartPos := ME;
-            if StartPos > Length(S) then Break;
-          end;
-          if Count = 0 then Result := FHeap.Null else Result := Arr;
-        end
-        else
-        begin
-          R.LastIndex := 0;
-          Temp := RegExpExecArray(FHeap, R, S, MS, ME);
-          if Temp = nil then Result := FHeap.Null else Result := Temp;
+          SearchText := ToStringValue(SearchVal);
+        R := CreateRegExp(FHeap, SearchText, '');
+        FHeap.Register(R);
+        V := R.Get(FHeap.SymbolMatch.StringValue);
+        if not (V is TJSFunction) then
+          raise EJSThrow.Create('TypeError: match method is not callable', nil,
+            0, 0);
+        CallArgs := TJSValueList.Create;
+        try
+          CallArgs.AddValue(FHeap.NewString(S));
+          Result := FVM.CallScript(TJSFunction(V), R, CallArgs);
+        finally
+          CallArgs.Free;
         end;
       end;
     soSearch:
@@ -3527,33 +4730,36 @@ begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
         if SearchVal.IsObject then
         begin
-          V := TJSObject(SearchVal).Get(FHeap.SymbolSearch.StringValue);
-          if V is TJSFunction then
+          V := GetMethodValue(SearchVal, FHeap.SymbolSearch.StringValue);
+          if not V.IsUndefined then
           begin
             CallArgs := TJSValueList.Create;
             try
-              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(AThis);
               Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
             finally
               CallArgs.Free;
             end;
           end;
         end;
-        if SearchVal is TJSRegExp then
-          R := TJSRegExp(SearchVal)
+        S := ToStringValue(AThis);
+        if SearchVal.IsUndefined then
+          SearchText := ''
         else
-        begin
-          if SearchVal.IsUndefined then
-            SearchText := ''
-          else
-            SearchText := SearchVal.ToString;
-          R := CreateRegExp(FHeap, SearchText, '');
-          FHeap.Register(R);
+          SearchText := ToStringValue(SearchVal);
+        R := CreateRegExp(FHeap, SearchText, '');
+        FHeap.Register(R);
+        V := R.Get(FHeap.SymbolSearch.StringValue);
+        if not (V is TJSFunction) then
+          raise EJSThrow.Create('TypeError: search method is not callable', nil,
+            0, 0);
+        CallArgs := TJSValueList.Create;
+        try
+          CallArgs.AddValue(FHeap.NewString(S));
+          Result := FVM.CallScript(TJSFunction(V), R, CallArgs);
+        finally
+          CallArgs.Free;
         end;
-        if R.ExecAt(S, 0, MS, ME) then
-          Result := FHeap.NewNumber(MS)
-        else
-          Result := FHeap.NewNumber(-1);
       end;
     soReplace:
       begin
@@ -3561,12 +4767,12 @@ begin
         ReplVal := ArgAt(AArgs, 1, FHeap.Undefined);
         if SearchVal.IsObject then
         begin
-          V := TJSObject(SearchVal).Get(FHeap.SymbolReplace.StringValue);
-          if V is TJSFunction then
+          V := GetMethodValue(SearchVal, FHeap.SymbolReplace.StringValue);
+          if not V.IsUndefined then
           begin
             CallArgs := TJSValueList.Create;
             try
-              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(AThis);
               CallArgs.AddValue(ReplVal);
               Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
             finally
@@ -3574,53 +4780,16 @@ begin
             end;
           end;
         end;
-        IsRe := SearchVal is TJSRegExp;
-        if IsRe then
-          R := TJSRegExp(SearchVal)
+        S := ToStringValue(AThis);
+        SearchText := ToStringValue(SearchVal);
+        if not (ReplVal is TJSFunction) then
+          ReplVal := FHeap.NewString(ToStringValue(ReplVal));
+        Idx := StrIndexOf(S, SearchText, 0);
+        if Idx >= 0 then
+          Res := Copy(S, 1, Idx) + MakeReplacement(ReplVal, S, SearchText, Idx) +
+            Copy(S, Idx + Length(SearchText) + 1, MaxInt)
         else
-        begin
-          SearchText := SearchVal.ToString;
-          R := CreateRegExp(FHeap, SearchText, '');
-          FHeap.Register(R);
-        end;
-        if IsRe then
-        begin
-          if R.Global then
-          begin
-            Res := '';
-            StartPos := 0;
-            LastEnd := 0;
-            while R.ExecAt(S, StartPos, MS, ME) do
-            begin
-              Res := Res + Copy(S, LastEnd + 1, MS - LastEnd);
-              Match := Copy(S, MS + 1, ME - MS);
-              Res := Res + MakeReplacement(ReplVal, S, Match, R, MS, ME);
-              LastEnd := ME;
-              if ME = MS then StartPos := ME + 1 else StartPos := ME;
-              if StartPos > Length(S) then Break;
-            end;
-            Res := Res + Copy(S, LastEnd + 1, MaxInt);
-          end
-          else if R.ExecAt(S, 0, MS, ME) then
-          begin
-            Match := Copy(S, MS + 1, ME - MS);
-            Res := Copy(S, 1, MS) + MakeReplacement(ReplVal, S, Match, R, MS, ME) +
-              Copy(S, ME + 1, MaxInt);
-          end
-          else
-            Res := S;
-        end
-        else
-        begin
-          SearchText := SearchVal.ToString;
-          Idx := StrIndexOf(S, SearchText, 0);
-          if Idx >= 0 then
-            Res := Copy(S, 1, Idx) + MakeReplacement(ReplVal, S, SearchText, nil,
-              Idx, Idx + Length(SearchText)) +
-              Copy(S, Idx + Length(SearchText) + 1, MaxInt)
-          else
-            Res := S;
-        end;
+          Res := S;
         Result := FHeap.NewString(Res);
       end;
     // ES2021 String.prototype.replaceAll.
@@ -3628,54 +4797,64 @@ begin
       begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
         ReplVal := ArgAt(AArgs, 1, FHeap.Undefined);
-        if SearchVal is TJSRegExp then
+        // ES2021: IsRegExp(searchValue) -> flags check (require "g"), затем
+        // GetMethod(@@replace) (вызывается даже для RegExp); только при
+        // отсутствии replacer — string-search fallback.
+        // EN: ES2021: IsRegExp(searchValue) -> flags check (must contain "g"),
+        // then GetMethod(@@replace) (invoked even for RegExp); string-search
+        // fallback only when replacer is absent.
+        if SearchVal.IsObject then
         begin
-          R := TJSRegExp(SearchVal);
-          if not R.Global then
-            raise EJSThrow.Create(
-              'TypeError: replaceAll requires a global RegExp', nil, 0, 0);
-          Res := '';
-          StartPos := 0;
-          LastEnd := 0;
-          while R.ExecAt(S, StartPos, MS, ME) do
+          if IsRegExpValue(SearchVal) then
           begin
-            Res := Res + Copy(S, LastEnd + 1, MS - LastEnd);
-            Match := Copy(S, MS + 1, ME - MS);
-            Res := Res + MakeReplacement(ReplVal, S, Match, R, MS, ME);
-            LastEnd := ME;
-            if ME = MS then StartPos := ME + 1 else StartPos := ME;
-            if StartPos > Length(S) then Break;
+            V := TJSObject(SearchVal).Get('flags');
+            if V.IsUndefined or V.IsNull then
+              raise EJSThrow.Create(
+                'TypeError: RegExp flags are not object-coercible', nil, 0, 0);
+            if Pos('g', ToStringValue(V)) = 0 then
+              raise EJSThrow.Create(
+                'TypeError: replaceAll requires a global RegExp', nil, 0, 0);
           end;
-          Res := Res + Copy(S, LastEnd + 1, MaxInt);
+          V := GetMethodValue(SearchVal, FHeap.SymbolReplace.StringValue);
+          if not V.IsUndefined then
+          begin
+            CallArgs := TJSValueList.Create;
+            try
+              CallArgs.AddValue(AThis);
+              CallArgs.AddValue(ReplVal);
+              Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
+            finally
+              CallArgs.Free;
+            end;
+          end;
+        end;
+        S := ToStringValue(AThis);
+        SearchText := ToStringValue(SearchVal);
+        if not (ReplVal is TJSFunction) then
+          ReplVal := FHeap.NewString(ToStringValue(ReplVal));
+        if SearchText = '' then
+        begin
+          Res := MakeReplacement(ReplVal, S, '', 0);
+          for I := 1 to Length(S) do
+            Res := Res + Copy(S, I, 1) +
+              MakeReplacement(ReplVal, S, '', I);
         end
         else
         begin
-          SearchText := SearchVal.ToString;
-          if SearchText = '' then
+          Res := '';
+          LastEnd := 0;
+          StartPos := 0;
+          while True do
           begin
-            Res := MakeReplacement(ReplVal, S, '', nil, 0, 0);
-            for I := 1 to Length(S) do
-              Res := Res + Copy(S, I, 1) +
-                MakeReplacement(ReplVal, S, '', nil, I, I);
-          end
-          else
-          begin
-            Res := '';
-            LastEnd := 0;
-            StartPos := 0;
-            while True do
-            begin
-              Idx := StrIndexOf(S, SearchText, StartPos);
-              if Idx < 0 then
-                Break;
-              Res := Res + Copy(S, LastEnd + 1, Idx - LastEnd);
-              Res := Res + MakeReplacement(ReplVal, S, SearchText, nil, Idx,
-                Idx + Length(SearchText));
-              LastEnd := Idx + Length(SearchText);
-              StartPos := LastEnd;
-            end;
-            Res := Res + Copy(S, LastEnd + 1, MaxInt);
+            Idx := StrIndexOf(S, SearchText, StartPos);
+            if Idx < 0 then
+              Break;
+            Res := Res + Copy(S, LastEnd + 1, Idx - LastEnd);
+            Res := Res + MakeReplacement(ReplVal, S, SearchText, Idx);
+            LastEnd := Idx + Length(SearchText);
+            StartPos := LastEnd;
           end;
+          Res := Res + Copy(S, LastEnd + 1, MaxInt);
         end;
         Result := FHeap.NewString(Res);
       end;
@@ -3690,39 +4869,46 @@ begin
         SearchVal := ArgAt(AArgs, 0, FHeap.Undefined);
         if SearchVal.IsObject then
         begin
-          V := TJSObject(SearchVal).Get(FHeap.SymbolMatchAll.StringValue);
-          if V is TJSFunction then
+          if IsRegExpValue(SearchVal) then
+          begin
+            V := TJSObject(SearchVal).Get('flags');
+            if V.IsUndefined or V.IsNull then
+              raise EJSThrow.Create(
+                'TypeError: RegExp flags are not object-coercible', nil, 0, 0);
+            if Pos('g', ToStringValue(V)) = 0 then
+              raise EJSThrow.Create(
+                'TypeError: matchAll requires a global RegExp', nil, 0, 0);
+          end;
+          V := GetMethodValue(SearchVal, FHeap.SymbolMatchAll.StringValue);
+          if not V.IsUndefined then
           begin
             CallArgs := TJSValueList.Create;
             try
-              CallArgs.AddValue(FHeap.NewString(S));
+              CallArgs.AddValue(AThis);
               Exit(FVM.CallScript(TJSFunction(V), SearchVal, CallArgs));
             finally
               CallArgs.Free;
             end;
           end;
         end;
-        if SearchVal is TJSRegExp then
-        begin
-          R := TJSRegExp(SearchVal);
-          if not R.Global then
-            raise EJSThrow.Create(
-              'TypeError: matchAll requires a global RegExp', nil, 0, 0);
-          V := R.Get('lastIndex');
-          R := CreateRegExp(FHeap, R.Source, R.Flags);
-          R.Put('lastIndex', V, False);
-          FHeap.Register(R);
-        end
+        S := ToStringValue(AThis);
+        if SearchVal.IsUndefined then
+          SearchText := ''
         else
-        begin
-          if SearchVal.IsUndefined or SearchVal.IsNull then
-            SearchText := ''
-          else
-            SearchText := SearchVal.ToString;
-          R := CreateRegExp(FHeap, SearchText, 'g');
-          FHeap.Register(R);
+          SearchText := ToStringValue(SearchVal);
+        R := CreateRegExp(FHeap, SearchText, 'g');
+        FHeap.Register(R);
+        V := R.Get(FHeap.SymbolMatchAll.StringValue);
+        if not (V is TJSFunction) then
+          raise EJSThrow.Create('TypeError: matchAll method is not callable',
+            nil, 0, 0);
+        CallArgs := TJSValueList.Create;
+        try
+          CallArgs.AddValue(FHeap.NewString(S));
+          Result := FVM.CallScript(TJSFunction(V), R, CallArgs);
+        finally
+          CallArgs.Free;
         end;
-        Result := CreateRegExpStringIterator(FHeap, R, S);
       end;
     soNormalize:
       begin
@@ -3817,8 +5003,15 @@ begin
         if Count > 100000000 then
           raise EJSThrow.Create('RangeError: repeat count too large', nil, 0, 0);
         Res := '';
-        for I := 1 to Count do
-          Res := Res + S;
+        RepeatText := S;
+        while Count > 0 do
+        begin
+          if (Count and 1) <> 0 then
+            Res := Res + RepeatText;
+          Count := Count shr 1;
+          if Count > 0 then
+            RepeatText := RepeatText + RepeatText;
+        end;
         Result := FHeap.NewString(Res);
       end;
     soCodePointAt:
@@ -3868,13 +5061,41 @@ function TJSStdlib.StringConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   S: UnicodeString;
+  Proto: TJSObject;
+  Obj: TJSStringObject;
+  I: Integer;
 begin
   if AArgs.Count = 0 then
     S := ''
+  else if AArgs.ValueAt(0).IsSymbol then
+  begin
+    if FHeap.NativeConstructing then
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to string', nil,
+        0, 0);
+    Result := FHeap.NewString('Symbol(' +
+      AArgs.ValueAt(0).SymbolDescription + ')');
+    Exit;
+  end
   else
-    S := AArgs.ValueAt(0).ToString;
+    S := ToStringValue(AArgs.ValueAt(0));
   if FHeap.NativeConstructing then
-    Result := FHeap.NewStringObject(S)
+  begin
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.StringPrototype);
+    if Proto = FHeap.StringPrototype then
+      Result := FHeap.NewStringObject(S)
+    else
+    begin
+      Obj := TJSStringObject.Create(FHeap, Proto, S);
+      FHeap.Register(Obj);
+      Obj.DefineDataProperty('length', FHeap.NewNumber(Length(S)), False,
+        False, False);
+      for I := 1 to Length(S) do
+        Obj.DefineDataProperty(IntToStr(I - 1),
+          FHeap.NewString(Copy(S, I, 1)), False, True, False);
+      Result := Obj;
+    end;
+  end
   else
     Result := FHeap.NewString(S);
 end;
@@ -4024,10 +5245,24 @@ begin
           raise EJSThrow.Create('TypeError: Symbol.keyFor requires a symbol',
             nil, 0, 0);
         Sym := AArgs.ValueAt(0);
-        if FHeap.GlobalSymbolName(Sym) = '' then
+        Name := FHeap.GlobalSymbolName(Sym);
+        if Name <> '' then
+          Result := FHeap.NewString(Name)
+        else if Sym.SymbolDescription <> '' then
+          // Непустое описание, но не найдено в реестре -> локальный Symbol.
+          // EN: Non-empty description absent from the registry -> local Symbol.
           Result := FHeap.Undefined
         else
-          Result := FHeap.NewString(FHeap.GlobalSymbolName(Sym));
+        begin
+          // Пустое описание неоднозначно: Symbol.for("") тоже имеет имя ''.
+          // Сравниваем identity с реестровым символом для пустого описания.
+          // EN: Empty description is ambiguous: Symbol.for("") is also named ''.
+          // Compare identity with the registry symbol for the empty description.
+          if FHeap.SymbolFor('') = Sym then
+            Result := FHeap.NewString('')
+          else
+            Result := FHeap.Undefined;
+        end;
       end;
   else
     Result := FHeap.Undefined;
@@ -4322,26 +5557,32 @@ begin
         ResultObj := FHeap.NewObject(FHeap.ObjectPrototype);
         Iter := FVM.GetIteratorValue(ArgAt(AArgs, 0, FHeap.Undefined));
         Done := False;
-        try
-          while not Done do
+        while not Done do
+        begin
+          Entry := FVM.IteratorStepValue(Iter, Done);
+          if Done then
+            Break;
+          if not Entry.IsObject then
           begin
-            Entry := FVM.IteratorStepValue(Iter, Done);
-            if Done then
-              Break;
-            if not Entry.IsObject then
-              raise EJSThrow.Create(
-                'TypeError: Object.fromEntries entry is not an object',
-                nil, 0, 0);
+            Self.CloseIteratorOnThrow(Iter);
+            raise EJSThrow.Create(
+              'TypeError: Object.fromEntries entry is not an object',
+              nil, 0, 0);
+          end;
+          try
             KeyVal := TJSObject(Entry).Get('0');
             V := TJSObject(Entry).Get('1');
-            ResultObj.DefineDataProperty(KeyVal.PropertyKey, V,
-              True, True, True);
-          end;
-        except
-          on E: EJSThrow do
-          begin
-            FVM.IteratorCloseValue(Iter);
-            raise;
+            if not ResultObj.DefineDataProperty(KeyVal.PropertyKey, V,
+              True, True, True) then
+              raise EJSThrow.Create(
+                'TypeError: Object.fromEntries property definition failed',
+                nil, 0, 0);
+          except
+            on E: EJSThrow do
+            begin
+              Self.CloseIteratorOnThrow(Iter);
+              raise;
+            end;
           end;
         end;
         Result := ResultObj;
@@ -4413,12 +5654,13 @@ function TJSStdlib.ArrayStaticCallback(const AThis: TJSValue;
 var
   Op: TArrayStaticOp;
   Items, Iter, V, MapFn, ThisArg, Mapped: TJSValue;
+  Method, NextMethod, IterResult: TJSValue;
   Arr: TJSArray;
   AObj, Obj: TJSObject;
   Len, I: Int64;
   Done: Boolean;
   CallArgs, CtorArgs: TJSValueList;
-  HasIter, IsCtor: Boolean;
+  IsCtor: Boolean;
   N, D: Double;
 
   // CreateDataPropertyOrThrow для результата: игнорирует prototype setter-ы
@@ -4492,29 +5734,36 @@ begin
       raise EJSThrow.Create('TypeError: Array.from mapFn is not a function',
         nil, 0, 0);
     ThisArg := ArgAt(AArgs, 2, FHeap.Undefined);
-    // Prefer the iterator protocol when Symbol.iterator is callable; otherwise
-    // fall back to the array-like length/index path. Strings are iterable too,
-    // but their iterator lives on String.prototype.
-    // EN: Prefer the iterator protocol when Symbol.iterator is callable; strings
-    // EN: are iterable via String.prototype.
-    HasIter := False;
-    if Items.IsString then
-      HasIter := FHeap.StringPrototype.Get(FHeap.SymbolIterator.StringValue)
-        is TJSFunction
-    else if Items.IsObject then
-      HasIter := TJSObject(Items).Get(FHeap.SymbolIterator.StringValue)
-        is TJSFunction;
-    if HasIter then
+    // GetMethod(items, @@iterator): Symbol.iterator читается ровно один раз;
+    // null/undefined означает array-like путь, не-callable — TypeError.
+    // Strings are iterable too via String.prototype[Symbol.iterator].
+    // EN: GetMethod(items, @@iterator): Symbol.iterator is read exactly once;
+    // EN: null/undefined selects the array-like path, non-callable throws.
+    Method := GetValueProperty(Items, FHeap.SymbolIterator.StringValue);
+    if not (Method.IsUndefined or Method.IsNull) then
     begin
+      if not (Method is TJSFunction) then
+        raise EJSThrow.Create('TypeError: value is not iterable', nil, 0, 0);
       CtorArgs := TJSValueList.Create;
       InitResult(0, CtorArgs);
-      Iter := FVM.GetIteratorValue(Items);
+      Iter := FVM.CallScript(TJSFunction(Method), Items, nil);
+      if not Iter.IsObject then
+        raise EJSThrow.Create('TypeError: iterator is not object', nil, 0, 0);
+      NextMethod := TJSObject(Iter).Get('next');
+      if not (NextMethod is TJSFunction) then
+        raise EJSThrow.Create('TypeError: iterator.next is not a function',
+          nil, 0, 0);
       I := 0;
       while True do
       begin
-        V := FVM.IteratorStepValue(Iter, Done);
+        IterResult := FVM.CallScript(TJSFunction(NextMethod), Iter, nil);
+        if not IterResult.IsObject then
+          raise EJSThrow.Create('TypeError: iterator result is not object',
+            nil, 0, 0);
+        Done := TJSObject(IterResult).Get('done').ToBoolean;
         if Done then
           Break;
+        V := TJSObject(IterResult).Get('value');
         try
           if not MapFn.IsUndefined then
           begin
@@ -4593,6 +5842,11 @@ begin
       else
         StoreElement(AObj, I, V);
     end;
+    // Array.from array-like path: Set(A, "length", len, true) как в iterable
+    // ветке; без этого у результата-конструктора length оставался undefined.
+    // EN: Array.from array-like path: Set(A, "length", len, true) like the
+    // iterable branch; without it a constructor result had length undefined.
+    AObj.Put('length', FHeap.NewNumber(Len), True);
     Result := AObj;
   finally
     CtorArgs.Free;
@@ -4638,200 +5892,375 @@ begin
   if AState.Done then
     Exit;
   AState.Done := True;
+  AState.Closing := False;
   AState.AwaitPromise := nil;
-  if (not ARejected) and (AState.ResultArray <> nil) then
-  begin
-    if (AState.ResultArray is TJSArray) and
-      AState.ResultArray.IsArrayObject then
-      TJSArray(AState.ResultArray).SetLengthValue(
-        FHeap.NewNumber(AState.Index))
-    else
-      AState.ResultArray.Put('length', FHeap.NewNumber(AState.Index), True);
-  end;
   FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, ARejected);
 end;
 
-procedure TJSStdlib.FailArrayFromAsync(AState: TJSArrayFromAsyncState;
-  const AError: TJSValue);
+// Завершает Array.fromAsync: выставляет length результата (Set с throw=true,
+// как в спеке) и выполняет result promise; ошибка Set отклоняет promise.
+// EN: Finishes Array.fromAsync: sets the result length (Set with throw=true as
+// in the spec) and settles the result promise; a Set failure rejects it.
+procedure TJSStdlib.CompleteArrayFromAsync(AState: TJSArrayFromAsyncState);
 var
-  M: TJSValue;
-  Args: TJSValueList;
+  Len: Int64;
 begin
-  if AState.Done then
+  if AState.Done or AState.Closing then
     Exit;
-  if (AState.Iterator <> nil) and AState.Iterator.IsObject then
+  if AState.ResultArray <> nil then
   begin
+    if AState.IsArrayLike then
+      Len := AState.Length
+    else
+      Len := AState.Index;
     try
-      M := TJSObject(AState.Iterator).Get('return');
-      if M is TJSFunction then
-      begin
-        Args := TJSValueList.Create;
-        try
-          Args.AddValue(FHeap.Undefined);
-          FVM.CallScript(TJSFunction(M), AState.Iterator, Args);
-        finally
-          Args.Free;
-        end;
-      end;
+      AState.ResultArray.Put('length', FHeap.NewNumber(Len), True);
     except
-      on EJSThrow do ;
+      on E: EJSThrow do
+      begin
+        FailArrayFromAsync(AState, ErrorValueOf(E), False);
+        Exit;
+      end;
     end;
+  end;
+  SettleArrayFromAsync(AState, AState.ResultArray, False);
+end;
+
+// Отклоняет Array.fromAsync; при ACloseIterator итератор закрывается
+// асинхронно (AsyncIteratorClose await-ит return), исходная ошибка
+// сохраняется после завершения закрытия.
+// EN: Rejects Array.fromAsync; with ACloseIterator the iterator is closed
+// asynchronously (AsyncIteratorClose awaits return), preserving the original
+// error after the close completes.
+procedure TJSStdlib.FailArrayFromAsync(AState: TJSArrayFromAsyncState;
+  const AError: TJSValue; ACloseIterator: Boolean);
+var
+  CP: TJSValue;
+begin
+  if AState.Done or AState.Closing then
+    Exit;
+  if ACloseIterator and (not AState.IsArrayLike) and
+    (AState.Iterator <> nil) and AState.Iterator.IsObject then
+  begin
+    AState.Closing := True;
+    AState.PendingError := AError;
+    CP := AsyncIteratorClosePromise(AState.Iterator, AError, True, False);
+    ArrayFromAsyncAttach(AState, CP, 4);
+    Exit;
   end;
   SettleArrayFromAsync(AState, AError, True);
 end;
 
 procedure TJSStdlib.StartArrayFromAsync(AState: TJSArrayFromAsyncState);
 var
-  V, P: TJSValue;
+  V, P, R, SyncRes: TJSValue;
+  Done: Boolean;
+  Args: TJSValueList;
 begin
-  if AState.Done then
+  if AState.Done or AState.Closing then
     Exit;
-  if AState.IsArrayLike then
-  begin
-    if AState.Index >= AState.Length then
+  try
+    if AState.IsArrayLike then
     begin
-      SettleArrayFromAsync(AState, AState.ResultArray, False);
-      Exit;
-    end;
-    try
-      V := TJSObject(AState.Source).Get(IntToStr(AState.Index));
-    except
-      on E: EJSThrow do
+      if AState.Index >= AState.Length then
       begin
-        if E.Value <> nil then
-          FailArrayFromAsync(AState, E.Value)
-        else
-          FailArrayFromAsync(AState, FVM.MakeErrorValue(E.Message));
+        CompleteArrayFromAsync(AState);
         Exit;
       end;
+      V := TJSObject(AState.Source).Get(IntToStr(AState.Index));
+      AState.Current := V;
+      try
+        P := FVM.AsyncHost.AsyncResolveValue(V);
+      except
+        on E: EJSThrow do
+        begin
+          FailArrayFromAsync(AState, ErrorValueOf(E), False);
+          Exit;
+        end;
+      end;
+      ArrayFromAsyncAttach(AState, P, 1);
+      Exit;
     end;
-    AState.Current := V;
-    P := FVM.AsyncHost.AsyncResolveValue(V);
-    ArrayFromAsyncAttach(AState, P, 1);
-    Exit;
+    if AState.IsSyncIterator then
+    begin
+      if not (AState.IteratorNext is TJSFunction) then
+        raise EJSThrow.Create('TypeError: iterator.next is not a function', nil,
+          0, 0);
+      SyncRes := FVM.CallScript(TJSFunction(AState.IteratorNext), AState.Iterator,
+        nil);
+      if not SyncRes.IsObject then
+        raise EJSThrow.Create('TypeError: iterator result is not an object',
+          nil, 0, 0);
+      Done := TJSObject(SyncRes).Get('done').ToBoolean;
+      V := TJSObject(SyncRes).Get('value');
+      AState.NextDone := Done;
+      AState.Current := V;
+      try
+        P := FVM.AsyncHost.AsyncResolveValue(V);
+      except
+        on E: EJSThrow do
+        begin
+          FailArrayFromAsync(AState, ErrorValueOf(E), not Done);
+          Exit;
+        end;
+      end;
+      ArrayFromAsyncAttach(AState, P, 3);
+      Exit;
+    end;
+    CallCachedAsyncIteratorMethod(AState.Iterator, AState.IteratorNext,
+      FHeap.Undefined, False, P);
+    ArrayFromAsyncAttach(AState, P, 0);
+  except
+    on E: EJSThrow do
+      FailArrayFromAsync(AState, ErrorValueOf(E), False);
   end;
-  CallAsyncIteratorMethod(AState.Iterator, 'next', FHeap.Undefined, P);
-  ArrayFromAsyncAttach(AState, P, 0);
 end;
 
 function TJSStdlib.ArrayFromAsyncFulfilled(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   State: TJSArrayFromAsyncState;
-  V, P, Mapped: TJSValue;
+  V, R, P: TJSValue;
   Done: Boolean;
   Args: TJSValueList;
 begin
   State := TJSArrayFromAsyncState(AUserData);
   V := ArgAt(AArgs, 0, FHeap.Undefined);
   Result := FHeap.Undefined;
-  case State.Stage of
-    0:
-      begin
-        try
-          if not V.IsObject then
-            raise EJSThrow.Create(
-              'TypeError: async iterator result is not an object', nil, 0, 0);
-          Done := TJSObject(V).Get('done').ToBoolean;
-          State.Current := TJSObject(V).Get('value');
-        except
-          on E: EJSThrow do
+  if State.Done then
+    Exit;
+  try
+    case State.Stage of
+      0: // direct async iterator next() result
+        begin
+          try
+            if not V.IsObject then
+              raise EJSThrow.Create(
+                'TypeError: async iterator result is not an object', nil, 0, 0);
+            Done := TJSObject(V).Get('done').ToBoolean;
+            if not Done then
+              State.Current := TJSObject(V).Get('value');
+          except
+            on E: EJSThrow do
+            begin
+              FailArrayFromAsync(State, ErrorValueOf(E), False);
+              Exit;
+            end;
+          end;
+          if Done then
           begin
-            if E.Value <> nil then
-              FailArrayFromAsync(State, E.Value)
-            else
-              FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+            CompleteArrayFromAsync(State);
             Exit;
           end;
-        end;
-        if Done then
-        begin
-          SettleArrayFromAsync(State, State.ResultArray, False);
-          Exit;
-        end;
-        P := FVM.AsyncHost.AsyncResolveValue(State.Current);
-        ArrayFromAsyncAttach(State, P, 1);
-      end;
-    1:
-      begin
-        State.Current := V;
-        if not State.MapFn.IsUndefined then
-        begin
-          Args := TJSValueList.Create;
-          try
-            Args.AddValue(V);
-            Args.AddValue(FHeap.NewNumber(State.Index));
+          if not State.MapFn.IsUndefined then
+          begin
+            Args := TJSValueList.Create;
             try
-              Mapped := FVM.CallScript(TJSFunction(State.MapFn),
-                State.ThisArg, Args);
+              Args.AddValue(State.Current);
+              Args.AddValue(FHeap.NewNumber(State.Index));
+              try
+                R := FVM.CallScript(TJSFunction(State.MapFn),
+                  MapFnThisArg(State.MapFn, State.ThisArg), Args);
+              except
+                on E: EJSThrow do
+                begin
+                  FailArrayFromAsync(State, ErrorValueOf(E), True);
+                  Exit;
+                end;
+              end;
+            finally
+              Args.Free;
+            end;
+            try
+              P := FVM.AsyncHost.AsyncResolveValue(R);
             except
               on E: EJSThrow do
               begin
-                if E.Value <> nil then
-                  FailArrayFromAsync(State, E.Value)
-                else
-                  FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+                FailArrayFromAsync(State, ErrorValueOf(E), True);
                 Exit;
               end;
             end;
-          finally
-            Args.Free;
+            ArrayFromAsyncAttach(State, P, 2);
+          end
+          else
+          begin
+            try
+              StoreArrayFromAsync(State.ResultArray, State.Index,
+                State.Current);
+            except
+              on E: EJSThrow do
+              begin
+                FailArrayFromAsync(State, ErrorValueOf(E), True);
+                Exit;
+              end;
+            end;
+            Inc(State.Index);
+            StartArrayFromAsync(State);
           end;
-          P := FVM.AsyncHost.AsyncResolveValue(Mapped);
-          ArrayFromAsyncAttach(State, P, 2);
-        end
-        else
+        end;
+      1: // array-like awaited element value
+        begin
+          if not State.MapFn.IsUndefined then
+          begin
+            Args := TJSValueList.Create;
+            try
+              Args.AddValue(V);
+              Args.AddValue(FHeap.NewNumber(State.Index));
+              try
+                R := FVM.CallScript(TJSFunction(State.MapFn),
+                  MapFnThisArg(State.MapFn, State.ThisArg), Args);
+              except
+                on E: EJSThrow do
+                begin
+                  FailArrayFromAsync(State, ErrorValueOf(E), False);
+                  Exit;
+                end;
+              end;
+            finally
+              Args.Free;
+            end;
+            try
+              P := FVM.AsyncHost.AsyncResolveValue(R);
+            except
+              on E: EJSThrow do
+              begin
+                FailArrayFromAsync(State, ErrorValueOf(E), False);
+                Exit;
+              end;
+            end;
+            ArrayFromAsyncAttach(State, P, 2);
+          end
+          else
+          begin
+            try
+              StoreArrayFromAsync(State.ResultArray, State.Index, V);
+            except
+              on E: EJSThrow do
+              begin
+                FailArrayFromAsync(State, ErrorValueOf(E), False);
+                Exit;
+              end;
+            end;
+            Inc(State.Index);
+            StartArrayFromAsync(State);
+          end;
+        end;
+      2: // awaited mapfn result
         begin
           try
             StoreArrayFromAsync(State.ResultArray, State.Index, V);
           except
             on E: EJSThrow do
             begin
-              if E.Value <> nil then
-                FailArrayFromAsync(State, E.Value)
-              else
-                FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+              FailArrayFromAsync(State, ErrorValueOf(E),
+                not State.IsArrayLike);
               Exit;
             end;
           end;
           Inc(State.Index);
           StartArrayFromAsync(State);
         end;
-      end;
-    2:
-      begin
-        try
-          StoreArrayFromAsync(State.ResultArray, State.Index, V);
-        except
-          on E: EJSThrow do
+      3: // sync-iterator result value awaited once
+        begin
+          if State.NextDone then
           begin
-            if E.Value <> nil then
-              FailArrayFromAsync(State, E.Value)
-            else
-              FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
+            CompleteArrayFromAsync(State);
             Exit;
           end;
+          if not State.MapFn.IsUndefined then
+          begin
+            Args := TJSValueList.Create;
+            try
+              Args.AddValue(V);
+              Args.AddValue(FHeap.NewNumber(State.Index));
+              try
+                R := FVM.CallScript(TJSFunction(State.MapFn),
+                  MapFnThisArg(State.MapFn, State.ThisArg), Args);
+              except
+                on E: EJSThrow do
+                begin
+                  FailArrayFromAsync(State, ErrorValueOf(E), True);
+                  Exit;
+                end;
+              end;
+            finally
+              Args.Free;
+            end;
+            try
+              P := FVM.AsyncHost.AsyncResolveValue(R);
+            except
+              on E: EJSThrow do
+              begin
+                FailArrayFromAsync(State, ErrorValueOf(E), True);
+                Exit;
+              end;
+            end;
+            ArrayFromAsyncAttach(State, P, 2);
+          end
+          else
+          begin
+            try
+              StoreArrayFromAsync(State.ResultArray, State.Index, V);
+            except
+              on E: EJSThrow do
+              begin
+                FailArrayFromAsync(State, ErrorValueOf(E), True);
+                Exit;
+              end;
+            end;
+            Inc(State.Index);
+            StartArrayFromAsync(State);
+          end;
         end;
-        Inc(State.Index);
-        StartArrayFromAsync(State);
-      end;
+      4: // close-after-error completed (original error still wins)
+        SettleArrayFromAsync(State, State.PendingError, True);
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      if not State.Done then
+        FailArrayFromAsync(State, ErrorValueOf(E), not State.IsArrayLike);
+    end;
   end;
 end;
 
 function TJSStdlib.ArrayFromAsyncRejected(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSArrayFromAsyncState;
+  Reason: TJSValue;
 begin
-  FailArrayFromAsync(TJSArrayFromAsyncState(AUserData),
-    ArgAt(AArgs, 0, FHeap.Undefined));
+  State := TJSArrayFromAsyncState(AUserData);
+  Reason := ArgAt(AArgs, 0, FHeap.Undefined);
   Result := FHeap.Undefined;
+  if State.Done then
+    Exit;
+  if State.Stage = 4 then
+  begin
+    SettleArrayFromAsync(State, State.PendingError, True);
+    Exit;
+  end;
+  case State.Stage of
+    0: // async iterator next() rejection is a step error: no close
+      FailArrayFromAsync(State, Reason, False);
+    1: // array-like element await rejection: no iterator
+      FailArrayFromAsync(State, Reason, False);
+    2: // mapfn result rejection: close iterator inputs
+      FailArrayFromAsync(State, Reason, not State.IsArrayLike);
+    3: // sync iterator value rejection: close unless done result
+      FailArrayFromAsync(State, Reason,
+        (not State.IsArrayLike) and (not State.NextDone));
+  else
+    FailArrayFromAsync(State, Reason, False);
+  end;
 end;
 
 function TJSStdlib.ArrayFromAsyncCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  Items, MapFn, ThisArg, V: TJSValue;
+  Items, MapFn, ThisArg, V, Iter, NextFn: TJSValue;
   State: TJSArrayFromAsyncState;
-  IsCtor, HasIter: Boolean;
+  IsCtor: Boolean;
   CtorArgs: TJSValueList;
   Obj: TJSObject;
 begin
@@ -4841,64 +6270,97 @@ begin
   FHeap.Register(State);
   try
     Items := ArgAt(AArgs, 0, FHeap.Undefined);
-    if Items.IsUndefined or Items.IsNull then
-      raise EJSThrow.Create(
-        'TypeError: Array.fromAsync requires an array-like or iterable',
-        nil, 0, 0);
     MapFn := ArgAt(AArgs, 1, FHeap.Undefined);
     if (not MapFn.IsUndefined) and (not (MapFn is TJSFunction)) then
       raise EJSThrow.Create(
         'TypeError: Array.fromAsync mapFn is not a function', nil, 0, 0);
     ThisArg := ArgAt(AArgs, 2, FHeap.Undefined);
+    State.MapFn := MapFn;
+    State.ThisArg := ThisArg;
+    if Items.IsUndefined or Items.IsNull then
+      raise EJSThrow.Create(
+        'TypeError: Array.fromAsync requires an array-like or iterable',
+        nil, 0, 0);
+    // GetMethod(@@asyncIterator) ровно один раз; non-callable — TypeError,
+    // а не fallback на array-like. При отсутствии обоих методов — array-like.
+    // EN: GetMethod(@@asyncIterator) exactly once; non-callable is a TypeError,
+    // not an array-like fallback. With neither method present, array-like.
+    V := GetValueProperty(Items, FHeap.SymbolAsyncIterator.StringValue);
+    if (not V.IsUndefined) and (not V.IsNull) then
+    begin
+      if not (V is TJSFunction) then
+        raise EJSThrow.Create(
+          'TypeError: Symbol.asyncIterator is not a function', nil, 0, 0);
+      Iter := FVM.CallScript(TJSFunction(V), Items, nil);
+      if not Iter.IsObject then
+        raise EJSThrow.Create('TypeError: async iterator is not an object',
+          nil, 0, 0);
+      NextFn := TJSObject(Iter).Get('next');
+      State.Iterator := Iter;
+      State.IteratorNext := NextFn;
+      State.IsSyncIterator := False;
+      State.IsArrayLike := False;
+    end
+    else
+    begin
+      V := GetValueProperty(Items, FHeap.SymbolIterator.StringValue);
+      if (not V.IsUndefined) and (not V.IsNull) then
+      begin
+        if not (V is TJSFunction) then
+          raise EJSThrow.Create(
+            'TypeError: Symbol.iterator is not a function', nil, 0, 0);
+        Iter := FVM.CallScript(TJSFunction(V), Items, nil);
+        if not Iter.IsObject then
+          raise EJSThrow.Create('TypeError: iterator is not an object', nil, 0,
+            0);
+        NextFn := TJSObject(Iter).Get('next');
+        State.Iterator := Iter;
+        State.IteratorNext := NextFn;
+        State.IsSyncIterator := True;
+        State.IsArrayLike := False;
+      end
+      else
+      begin
+        Obj := ToObjectValue(Items);
+        State.Source := Obj;
+        State.IsArrayLike := True;
+        State.Length := ArrayLikeLength(Obj);
+      end;
+    end;
     IsCtor := (AThis is TJSFunction) and TJSFunction(AThis).IsConstructor and
       (not TJSFunction(AThis).IsArrow) and (not TJSFunction(AThis).IsMethod);
     if IsCtor then
     begin
       CtorArgs := TJSValueList.Create;
       try
-        State.ResultArray := TJSObject(FVM.ConstructScriptFunction(
-          TJSFunction(AThis), CtorArgs));
+        if State.IsArrayLike then
+          CtorArgs.AddValue(FHeap.NewNumber(State.Length));
+        V := FVM.ConstructScriptFunction(TJSFunction(AThis), CtorArgs);
       finally
         CtorArgs.Free;
       end;
+      if not V.IsObject then
+        raise EJSThrow.Create('TypeError: constructor did not return an object',
+          nil, 0, 0);
+      State.ResultArray := TJSObject(V);
     end
     else
-      State.ResultArray := FHeap.NewArray(FHeap.ArrayPrototype);
-
-    HasIter := False;
-    if Items.IsString then
-      HasIter := True
-    else if Items.IsObject then
     begin
-      V := TJSObject(Items).Get(FHeap.SymbolAsyncIterator.StringValue);
-      if V is TJSFunction then
-        HasIter := True
-      else
+      if State.IsArrayLike then
       begin
-        V := TJSObject(Items).Get(FHeap.SymbolIterator.StringValue);
-        HasIter := V is TJSFunction;
-      end;
-    end;
-    State.MapFn := MapFn;
-    State.ThisArg := ThisArg;
-    State.IsArrayLike := not HasIter;
-    if HasIter then
-      State.Iterator := FVM.GetAsyncIteratorValue(Items)
-    else
-    begin
-      Obj := ToObjectValue(Items);
-      State.Source := Obj;
-      State.Length := ArrayLikeLength(Obj);
+        if State.Length > 4294967295 then
+          raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
+        State.ResultArray := FHeap.NewArray(FHeap.ArrayPrototype);
+        TJSArray(State.ResultArray).SetLengthValue(
+          FHeap.NewNumber(State.Length));
+      end
+      else
+        State.ResultArray := FHeap.NewArray(FHeap.ArrayPrototype);
     end;
     StartArrayFromAsync(State);
   except
     on E: EJSThrow do
-    begin
-      if E.Value <> nil then
-        FailArrayFromAsync(State, E.Value)
-      else
-        FailArrayFromAsync(State, FVM.MakeErrorValue(E.Message));
-    end;
+      FailArrayFromAsync(State, ErrorValueOf(E), False);
   end;
 end;
 
@@ -4934,14 +6396,427 @@ begin
   Result.DefineDataProperty('done', FHeap.NewBoolean(ADone), True, True, True);
 end;
 
+// Закрывает underlying iterator при ошибке валидации аргументов/прочего
+// abrupt-пути: читает и вызывает return, подавляя ошибку close, чтобы исходная
+// ошибка (TypeError/RangeError/user throw) сохранилась.
+// EN: Closes the underlying iterator on argument-validation/abrupt errors:
+// reads and calls return, suppressing close errors so the original error wins.
+procedure TJSStdlib.CloseIteratorQuiet(const AObject: TJSValue);
+var
+  Ret: TJSValue;
+begin
+  if (AObject = nil) or (not AObject.IsObject) then
+    Exit;
+  try
+    Ret := TJSObject(AObject).Get('return');
+    if Ret is TJSFunction then
+      FVM.CallScript(TJSFunction(Ret), AObject, nil);
+  except
+    // Исходная ошибка важнее ошибки закрытия (IteratorClose с throw completion).
+    // EN: Original error wins over a close error (IteratorClose with throw).
+  end;
+end;
+
+procedure TJSStdlib.CloseIteratorOnThrow(const AIterator: TJSValue);
+begin
+  if AIterator = nil then
+    Exit;
+  try
+    FVM.IteratorCloseValue(AIterator);
+  except
+    // For throw completions, errors and non-object results from return are
+    // suppressed; the original abrupt completion is propagated.
+  end;
+end;
+
+// Значение брошенного исключения: E.Value, иначе созданный Error по
+// сообщению (для rejection/rethrow без активного значения).
+// EN: Thrown value: E.Value, or an Error built from the message.
+function TJSStdlib.ErrorValueOf(E: EJSThrow): TJSValue;
+begin
+  if E.Value <> nil then
+    Result := E.Value
+  else
+    Result := FVM.MakeErrorValue(E.Message);
+end;
+
+// Приводит thisArg для вызова mapfn в Array.fromAsync: для не-strict функции
+// примитив должен быть обёрнут ToObject (включая BigInt/Symbol, которые
+// native-вызов иначе передаёт как primitive); null/undefined обрабатывает
+// обычный sloppy-binding вызывающей стороны.
+// EN: Coerces thisArg for Array.fromAsync mapfn calls: for a non-strict
+// function a primitive is boxed with ToObject (including BigInt/Symbol that the
+// native call would otherwise pass as a primitive); null/undefined are left to
+// normal sloppy binding.
+function TJSStdlib.MapFnThisArg(const AMapFn, AThisArg: TJSValue): TJSValue;
+begin
+  Result := AThisArg;
+  if (AThisArg = nil) or AThisArg.IsUndefined or AThisArg.IsNull or
+    AThisArg.IsObject then
+    Exit;
+  if not (AMapFn is TJSFunction) then
+    Exit;
+  if TJSFunction(AMapFn).StrictMode then
+    Exit;
+  if AThisArg.IsBigInt then
+    Result := FHeap.NewBigIntObject(AThisArg.StringValue)
+  else if AThisArg.IsSymbol then
+    Result := FHeap.NewSymbolObject(AThisArg)
+  else
+    Result := ToObjectValue(AThisArg);
+end;
+
+function TJSStdlib.AsyncNoopCallback(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := FHeap.Undefined;
+end;
+
+// Прикрепляет пустые обработчики к внутреннему Promise, чтобы ошибки
+// закрытия/игнорируемых операций не попадали в unhandled rejections.
+// EN: Attaches no-op handlers to an internal Promise so close/ignored
+// failures do not surface as unhandled rejections.
+procedure TJSStdlib.IgnoreAsyncPromise(const APromise: TJSValue);
+begin
+  if (APromise = nil) or (not APromise.IsObject) then
+    Exit;
+  try
+    FVM.AsyncHost.AsyncThen(APromise,
+      FHeap.NewNativeFunction('', 1, @AsyncNoopCallback, nil),
+      FHeap.NewNativeFunction('', 1, @AsyncNoopCallback, nil));
+  except
+    on EJSThrow do ;
+  end;
+end;
+
+function TJSStdlib.AsyncCloseFulfilled(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncCloseState;
+  V: TJSValue;
+begin
+  State := TJSAsyncCloseState(AUserData);
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  State.AwaitPromise := nil;
+  if State.HasThrow then
+    FVM.AsyncHost.AsyncSettle(State.ResultPromise, State.ErrorValue, True)
+  else if (V <> nil) and V.IsObject then
+    FVM.AsyncHost.AsyncSettle(State.ResultPromise, FHeap.Undefined, False)
+  else
+    FVM.AsyncHost.AsyncSettle(State.ResultPromise,
+      FVM.MakeErrorValue('TypeError: iterator.return did not return an object'),
+      True);
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.AsyncCloseRejected(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncCloseState;
+begin
+  State := TJSAsyncCloseState(AUserData);
+  State.AwaitPromise := nil;
+  if State.HasThrow then
+    FVM.AsyncHost.AsyncSettle(State.ResultPromise, State.ErrorValue, True)
+  else
+    FVM.AsyncHost.AsyncSettle(State.ResultPromise,
+      ArgAt(AArgs, 0, FHeap.Undefined), True);
+  Result := FHeap.Undefined;
+end;
+
+// AsyncIteratorClose как Promise: динамически читает return, вызывает его
+// (с аргументом только для helper.return), await-ит результат. При throw
+// completion исходная ошибка всегда побеждает (promise отклоняется ею после
+// завершения await); при normal completion не-объектный результат даёт
+// TypeError. Ошибки Get/call/await не вылетают синхронно.
+// EN: AsyncIteratorClose as a Promise: dynamically reads return, calls it
+// (with an argument only for helper.return), awaits the result. For a throw
+// completion the original error always wins (the promise rejects with it after
+// the await finishes); for a normal completion a non-object result yields
+// TypeError. Get/call/await failures never escape synchronously.
+function TJSStdlib.AsyncIteratorClosePromise(const AIterator,
+  AValue: TJSValue; AHasThrow, AHasArg: Boolean): TJSValue;
+var
+  P, M, R: TJSValue;
+  State: TJSAsyncCloseState;
+  Args: TJSValueList;
+  OnF, OnR: TJSFunction;
+begin
+  P := FVM.AsyncHost.AsyncNewPromise;
+  State := TJSAsyncCloseState.Create(FHeap, FHeap.ObjectPrototype, P, AValue,
+    AHasThrow);
+  FHeap.Register(State);
+  Result := P;
+  try
+    if (AIterator = nil) or (not AIterator.IsObject) then
+    begin
+      if AHasThrow then
+        FVM.AsyncHost.AsyncSettle(P, AValue, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, FHeap.Undefined, False);
+      Exit;
+    end;
+    M := TJSObject(AIterator).Get('return');
+  except
+    on E: EJSThrow do
+    begin
+      if AHasThrow then
+        FVM.AsyncHost.AsyncSettle(P, AValue, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, ErrorValueOf(E), True);
+      Exit;
+    end;
+  end;
+  if M.IsUndefined or M.IsNull then
+  begin
+    if AHasThrow then
+      FVM.AsyncHost.AsyncSettle(P, AValue, True)
+    else
+      FVM.AsyncHost.AsyncSettle(P, FHeap.Undefined, False);
+    Exit;
+  end;
+  if not (M is TJSFunction) then
+  begin
+    if AHasThrow then
+      FVM.AsyncHost.AsyncSettle(P, AValue, True)
+    else
+      FVM.AsyncHost.AsyncSettle(P,
+        FVM.MakeErrorValue('TypeError: iterator.return is not a function'),
+        True);
+    Exit;
+  end;
+  try
+    if AHasArg then
+    begin
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(AValue);
+        R := FVM.CallScript(TJSFunction(M), AIterator, Args);
+      finally
+        Args.Free;
+      end;
+    end
+    else
+      R := FVM.CallScript(TJSFunction(M), AIterator, nil);
+  except
+    on E: EJSThrow do
+    begin
+      if AHasThrow then
+        FVM.AsyncHost.AsyncSettle(P, AValue, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, ErrorValueOf(E), True);
+      Exit;
+    end;
+  end;
+  try
+    State.AwaitPromise := FVM.AsyncHost.AsyncResolveValue(R);
+  except
+    on E: EJSThrow do
+    begin
+      if AHasThrow then
+        FVM.AsyncHost.AsyncSettle(P, AValue, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, ErrorValueOf(E), True);
+      Exit;
+    end;
+  end;
+  OnF := FHeap.NewNativeFunction('', 1, @AsyncCloseFulfilled, State);
+  OnF.DefineDataProperty('@@async', State, False, False, False);
+  OnR := FHeap.NewNativeFunction('', 1, @AsyncCloseRejected, State);
+  OnR.DefineDataProperty('@@async', State, False, False, False);
+  FVM.AsyncHost.AsyncThen(State.AwaitPromise, OnF, OnR);
+end;
+
+procedure TJSStdlib.AsyncCloseIteratorQuiet(const AObject: TJSValue);
+var
+  CP: TJSValue;
+begin
+  if (AObject = nil) or (not AObject.IsObject) then
+    Exit;
+  CP := AsyncIteratorClosePromise(AObject, FHeap.Undefined, False, False);
+  IgnoreAsyncPromise(CP);
+end;
+
+// Один шаг iterator record с закэшированным next-методом (GetIteratorDirect):
+// next читается один раз при создании helper/consumer, а не на каждом шаге.
+// EN: One step of an iterator record with a cached next method (GetIteratorDirect):
+// next is read once when creating the helper/consumer, not on every step.
+function TJSStdlib.StepCachedIterator(const AIter, ANext: TJSValue;
+  out ADone: Boolean; AReadValue: Boolean): TJSValue;
+var
+  R: TJSValue;
+begin
+  if not (ANext is TJSFunction) then
+    raise EJSThrow.Create('TypeError: iterator.next is not a function', nil, 0,
+      0);
+  R := FVM.CallScript(TJSFunction(ANext), AIter, nil);
+  if not R.IsObject then
+    raise EJSThrow.Create('TypeError: iterator result is not object', nil, 0, 0);
+  ADone := TJSObject(R).Get('done').ToBoolean;
+  if ADone or (not AReadValue) then
+    Result := FHeap.Undefined
+  else
+    Result := TJSObject(R).Get('value');
+end;
+
+// Чтение свойства с учётом примитивного receiver (GetV в спеке): для
+// primitive String/Number/etc. getter получает исходный примитив, а поиск
+// идёт по соответствующему встроенному прототипу.
+// EN: Property read honoring a primitive receiver (spec GetV): for primitive
+// String/Number/etc. the getter receives the original primitive while lookup
+// uses the corresponding built-in prototype.
+function TJSStdlib.GetValueProperty(const AValue: TJSValue;
+  const AName: UnicodeString): TJSValue;
+begin
+  if (AValue = nil) or AValue.IsUndefined or AValue.IsNull then
+    Exit(FHeap.Undefined);
+  if AValue.IsObject then
+    Exit(TJSObject(AValue).Get(AName));
+  if AValue.IsString then
+  begin
+    if AName = 'length' then
+      Exit(FHeap.NewNumber(Length(AValue.StringValue)));
+    if FHeap.StringPrototype <> nil then
+      Exit(FHeap.StringPrototype.GetWithReceiver(AName, AValue));
+  end
+  else if AValue.IsNumber then
+  begin
+    if FHeap.NumberPrototype <> nil then
+      Exit(FHeap.NumberPrototype.GetWithReceiver(AName, AValue));
+  end
+  else if AValue.IsBigInt then
+  begin
+    if FHeap.BigIntPrototype <> nil then
+      Exit(FHeap.BigIntPrototype.GetWithReceiver(AName, AValue));
+  end
+  else if AValue.IsBoolean then
+  begin
+    if FHeap.BooleanPrototype <> nil then
+      Exit(FHeap.BooleanPrototype.GetWithReceiver(AName, AValue));
+  end
+  else if AValue.IsSymbol then
+  begin
+    if FHeap.SymbolPrototype <> nil then
+      Exit(FHeap.SymbolPrototype.GetWithReceiver(AName, AValue));
+  end;
+  Result := FHeap.Undefined;
+end;
+
+// GetMethod(V, P): null/undefined-результат трактуется как отсутствие метода,
+// не-callable значение — TypeError; primitive receiver поддерживается через GetV.
+// EN: GetMethod(V, P): a null/undefined result means the method is absent, a
+// non-callable value throws TypeError; primitive receivers use GetV.
+function TJSStdlib.GetMethodValue(const AValue: TJSValue;
+  const AName: UnicodeString): TJSValue;
+begin
+  if (AValue = nil) or AValue.IsUndefined or AValue.IsNull then
+    Exit(FHeap.Undefined);
+  Result := GetValueProperty(AValue, AName);
+  if Result.IsUndefined or Result.IsNull then
+    Exit(FHeap.Undefined);
+  if not (Result is TJSFunction) then
+    raise EJSThrow.Create('TypeError: method is not a function', nil, 0, 0);
+end;
+
+// ToString с проверкой Symbol: абстрактный ToString(Symbol) бросает TypeError.
+// EN: ToString with Symbol check: abstract ToString(Symbol) throws TypeError.
+function TJSStdlib.ToStringValue(const AValue: TJSValue): UnicodeString;
+var
+  Prim: TJSValue;
+begin
+  if AValue.IsSymbol then
+    raise EJSThrow.Create('TypeError: cannot convert Symbol to string', nil, 0,
+      0);
+  if AValue.IsObject then
+  begin
+    Prim := AValue.ToPrimitive(jvkString);
+    if Prim.IsSymbol then
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to string', nil, 0,
+        0);
+    Result := Prim.ToString;
+  end
+  else
+    Result := AValue.ToString;
+end;
+
+// OrdinaryHasInstance(%Iterator%, iterator): обход цепочки от прототипа
+// iterator (для Proxy это вызывает getPrototypeOf trap).
+// EN: OrdinaryHasInstance(%Iterator%, iterator): walk the chain starting at
+// the iterator's prototype (a Proxy triggers its getPrototypeOf trap).
+function TJSStdlib.IsIteratorInstance(const AValue: TJSValue): Boolean;
+var
+  O: TJSObject;
+begin
+  Result := False;
+  if (AValue = nil) or (not AValue.IsObject) or
+    (FIteratorPrototype = nil) then
+    Exit;
+  O := TJSObject(AValue).GetPrototypeForTraversal;
+  while O <> nil do
+  begin
+    if O = FIteratorPrototype then
+      Exit(True);
+    O := O.GetPrototypeForTraversal;
+  end;
+end;
+
+// GetIteratorFlattenable(obj, primitiveHandling): primitive разрешён только
+// для String (и только когда AAllowString); при @@iterator null/undefined
+// iterator — сам объект, иначе @@iterator обязан быть callable и вернуть
+// объект; next кэшируется один раз (GetIteratorDirect).
+// EN: GetIteratorFlattenable(obj, primitiveHandling): only String primitives
+// are allowed (only when AAllowString); a null/undefined @@iterator falls back
+// to the object itself, otherwise @@iterator must be callable and return an
+// object; next is cached once (GetIteratorDirect).
+procedure TJSStdlib.GetIteratorFlattenable(const AValue: TJSValue;
+  AAllowString: Boolean; out AIter, ANext: TJSValue);
+var
+  Method: TJSValue;
+begin
+  AIter := nil;
+  ANext := nil;
+  if (AValue = nil) or AValue.IsUndefined or AValue.IsNull then
+    raise EJSThrow.Create('TypeError: value is not iterable', nil, 0, 0);
+  if (not AValue.IsObject) and
+    (not (AAllowString and AValue.IsString)) then
+    raise EJSThrow.Create('TypeError: value is not iterable', nil, 0, 0);
+  Method := GetValueProperty(AValue, FHeap.SymbolIterator.StringValue);
+  if Method.IsUndefined or Method.IsNull then
+    AIter := AValue
+  else
+  begin
+    if not (Method is TJSFunction) then
+      raise EJSThrow.Create('TypeError: value is not iterable', nil, 0, 0);
+    AIter := FVM.CallScript(TJSFunction(Method), AValue, nil);
+  end;
+  if not AIter.IsObject then
+    raise EJSThrow.Create('TypeError: iterator is not object', nil, 0, 0);
+  ANext := TJSObject(AIter).Get('next');
+end;
+
+// GetIteratorFlattenable(mapped) для flatMap: mapper-result обязан быть
+// объектом (primitive string/число запрещены), при @@iterator null/undefined
+// используется сам объект как iterator (fallback), иначе @@iterator обязан
+// быть callable и вернуть объект; next кэшируется один раз.
+// EN: GetIteratorFlattenable(mapped) for flatMap: mapper result must be an
+// object (primitive string/number rejected), null/undefined @@iterator falls
+// back to the object itself, otherwise @@iterator must be callable and return
+// an object; next is cached once.
+procedure TJSStdlib.GetIteratorFlattenableForFlatMap(const AValue: TJSValue;
+  out AIter, ANext: TJSValue);
+begin
+  GetIteratorFlattenable(AValue, False, AIter, ANext);
+end;
+
 function TJSStdlib.NewIteratorHelper(AKind: TJSIteratorHelperKind;
-  const ASource, ACallback: TJSValue): TJSValue;
+  const ASource, ASourceNext, ACallback: TJSValue): TJSValue;
 var
   H: TJSIteratorHelper;
 begin
   H := TJSIteratorHelper.Create(FHeap, FIteratorHelperPrototype);
   H.HelperKind := AKind;
   H.Source := ASource;
+  H.SourceNext := ASourceNext;
   H.Callback := ACallback;
   FHeap.Register(H);
   Result := H;
@@ -4950,7 +6825,16 @@ end;
 function TJSStdlib.IteratorConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
-  raise EJSThrow.Create('TypeError: Iterator is not a constructor', nil, 0, 0);
+  // Iterator — конструктор (IsConstructor = True), но абстрактный: вызов без
+  // new или с NewTarget === Iterator даёт TypeError; subclassable через
+  // class X extends Iterator {}.
+  // EN: Iterator is a constructor (IsConstructor = True) but abstract: call
+  // without new or with NewTarget === Iterator throws TypeError; it is
+  // subclassable via class X extends Iterator {}.
+  if (not FHeap.NativeConstructing) or (FHeap.NativeNewTarget = nil) or
+    (FHeap.NativeNewTarget = FIteratorCtor) then
+    raise EJSThrow.Create('TypeError: Iterator is not a constructor', nil, 0, 0);
+  Result := AThis;
 end;
 
 function TJSStdlib.IteratorSelf(const AThis: TJSValue;
@@ -4959,55 +6843,212 @@ begin
   Result := AThis;
 end;
 
-// Iterator.from(obj): по @@iterator либо по наличию next создаёт helper-wrap.
-// EN: Iterator.from(obj): creates a helper wrap from @@iterator or a next method.
+// %IteratorPrototype%[@@dispose](): GetMethod(this, "return") и вызов
+// return() с this=iterator (результат игнорируется). undefined/null this
+// приводит TypeError, как ToObject в GetMethod.
+// EN: %IteratorPrototype%[@@dispose](): GetMethod(this, "return") and call
+// return() with this=iterator (result ignored). undefined/null this throws
+// TypeError, matching ToObject inside GetMethod.
+function TJSStdlib.IteratorDispose(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  M: TJSValue;
+begin
+  if (AThis = nil) or AThis.IsUndefined or AThis.IsNull then
+    raise EJSThrow.Create('TypeError: Iterator.dispose called on null or undefined',
+      nil, 0, 0);
+  M := GetMethodValue(AThis, 'return');
+  if not M.IsUndefined then
+    FVM.CallScript(TJSFunction(M), AThis, nil);
+  Result := FHeap.Undefined;
+end;
+
+// SetterThatIgnoresPrototypeProperties(%Iterator.prototype%, P, V): сеттер
+// constructor/@@toStringTag; не позволяет менять home, но создаёт/меняет
+// собственное свойство на другом object-receiver.
+// EN: SetterThatIgnoresPrototypeProperties(%Iterator.prototype%, P, V):
+// setter for constructor/@@toStringTag; it rejects changing home but creates
+// or updates an own property on another object receiver.
+procedure TJSStdlib.SetterThatIgnoresPrototypeProperties(const AThis: TJSValue;
+  AHome: TJSObject; const AName: UnicodeString; const AValue: TJSValue);
+var
+  O: TJSObject;
+begin
+  if not AThis.IsObject then
+    raise EJSThrow.Create('TypeError: setter receiver is not an object', nil,
+      0, 0);
+  O := TJSObject(AThis);
+  if O = AHome then
+    raise EJSThrow.Create('TypeError: cannot set property on Iterator.prototype',
+      nil, 0, 0);
+  if O.GetOwnProperty(AName) = nil then
+  begin
+    if not O.DefineDataProperty(AName, AValue, True, True, True) then
+      raise EJSThrow.Create('TypeError: cannot create property', nil, 0, 0);
+  end
+  else
+    O.Put(AName, AValue, True);
+end;
+
+function TJSStdlib.IteratorPrototypeCtorGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := FIteratorCtor;
+end;
+
+function TJSStdlib.IteratorPrototypeCtorSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  SetterThatIgnoresPrototypeProperties(AThis, FIteratorPrototype,
+    'constructor', ArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+function TJSStdlib.IteratorPrototypeTagGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  Result := FHeap.NewString('Iterator');
+end;
+
+function TJSStdlib.IteratorPrototypeTagSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  SetterThatIgnoresPrototypeProperties(AThis, FIteratorPrototype,
+    FHeap.SymbolToStringTag.StringValue,
+    ArgAt(AArgs, 0, FHeap.Undefined));
+  Result := FHeap.Undefined;
+end;
+
+// Iterator.from(obj): получить iterator record через
+// GetIteratorFlattenable(obj, iterate-string-primitives); если полученный
+// iterator является instance of Iterator — вернуть его, иначе обернуть в
+// объект с %WrapForValidIteratorPrototype% и [[Iterated]].
+// EN: Iterator.from(obj): obtain an iterator record via
+// GetIteratorFlattenable(obj, iterate-string-primitives); if the resulting
+// iterator is an instance of Iterator return it, otherwise wrap it in an
+// object with %WrapForValidIteratorPrototype% and [[Iterated]].
 function TJSStdlib.IteratorFrom(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  V, Iter, IterFn: TJSValue;
+  V, Iter, NextFn: TJSValue;
+  W: TJSWrapForValidIterator;
 begin
   V := ArgAt(AArgs, 0, FHeap.Undefined);
-  if V.IsUndefined or V.IsNull or (not V.IsObject) then
-    raise EJSThrow.Create('TypeError: Iterator.from argument is not iterable',
-      nil, 0, 0);
-  IterFn := TJSObject(V).Get(FHeap.SymbolIterator.StringValue);
-  if IterFn is TJSFunction then
-    Iter := FVM.GetIteratorValue(V)
-  else if TJSObject(V).Get('next') is TJSFunction then
-    Iter := V
-  else
-    raise EJSThrow.Create('TypeError: Iterator.from argument is not iterable',
-      nil, 0, 0);
-  Result := NewIteratorHelper(ihWrap, Iter, FHeap.Undefined);
+  GetIteratorFlattenable(V, True, Iter, NextFn);
+  if IsIteratorInstance(Iter) then
+    Exit(Iter);
+  W := TJSWrapForValidIterator.Create(FHeap, FWrapForValidIteratorPrototype,
+    Iter, NextFn);
+  FHeap.Register(W);
+  Result := W;
+end;
+
+// %WrapForValidIteratorPrototype%.next: вызывает закэшированный next
+// underlying iterator без аргументов и возвращает сырой результат.
+// EN: %WrapForValidIteratorPrototype%.next: calls the cached underlying
+// next with no arguments and returns the raw result.
+function TJSStdlib.WrapForValidIteratorNext(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  W: TJSWrapForValidIterator;
+begin
+  if not (AThis is TJSWrapForValidIterator) then
+    raise EJSThrow.Create(
+      'TypeError: wrap iterator next on incompatible receiver', nil, 0, 0);
+  W := TJSWrapForValidIterator(AThis);
+  if not (W.NextMethod is TJSFunction) then
+    raise EJSThrow.Create('TypeError: iterator.next is not a function', nil, 0,
+      0);
+  Result := FVM.CallScript(TJSFunction(W.NextMethod), W.Iter, nil);
+end;
+
+// %WrapForValidIteratorPrototype%.return: GetMethod(iterator, "return")
+// читается динамически; отсутствующий метод даёт {done: true, value:
+// undefined}, иначе вызывается без аргументов и возвращается сырой результат.
+// EN: %WrapForValidIteratorPrototype%.return: GetMethod(iterator, "return")
+// is read dynamically; a missing method yields {done: true, value: undefined},
+// otherwise call it with no arguments and return the raw result.
+function TJSStdlib.WrapForValidIteratorReturn(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  W: TJSWrapForValidIterator;
+  M: TJSValue;
+begin
+  if not (AThis is TJSWrapForValidIterator) then
+    raise EJSThrow.Create(
+      'TypeError: wrap iterator return on incompatible receiver', nil, 0, 0);
+  W := TJSWrapForValidIterator(AThis);
+  M := TJSObject(W.Iter).Get('return');
+  if M.IsUndefined or M.IsNull then
+    Exit(MakeIteratorResult(FHeap.Undefined, True));
+  if not (M is TJSFunction) then
+    raise EJSThrow.Create('TypeError: iterator.return is not a function', nil,
+      0, 0);
+  Result := FVM.CallScript(TJSFunction(M), W.Iter, nil);
 end;
 
 function TJSStdlib.IteratorHelperMethod(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Kind: TJSIteratorHelperKind;
-  Callback, NextFn: TJSValue;
+  Callback, NextFn, LimitArg: TJSValue;
   H: TJSIteratorHelper;
+  N: Double;
+  LimitI: Int64;
 begin
   Kind := TJSIteratorHelperKind(PtrInt(AUserData));
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: iterator helper on non-object', nil, 0, 0);
-  NextFn := TJSObject(AThis).Get('next');
-  if not (NextFn is TJSFunction) then
-    raise EJSThrow.Create('TypeError: iterator has no next method', nil, 0, 0);
+  // Порядок по спеке: валидация callback/ToNumber(limit) и RangeError ДО
+  // GetIteratorDirect; при ошибке валидации — IteratorClose без чтения next.
+  // EN: Spec order: validate callback/ToNumber(limit) and RangeError BEFORE
+  // GetIteratorDirect; on validation failure IteratorClose without reading next.
   Callback := FHeap.Undefined;
-  if Kind in [ihMap, ihFilter, ihFlatMap] then
-  begin
-    Callback := ArgAt(AArgs, 0, FHeap.Undefined);
-    if not (Callback is TJSFunction) then
-      raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  LimitI := 0;
+  try
+    if Kind in [ihMap, ihFilter, ihFlatMap] then
+    begin
+      Callback := ArgAt(AArgs, 0, FHeap.Undefined);
+      if not (Callback is TJSFunction) then
+        raise EJSThrow.Create('TypeError: callback is not a function', nil, 0,
+          0);
+    end
+    else if Kind in [ihTake, ihDrop] then
+    begin
+      LimitArg := ArgAt(AArgs, 0, FHeap.Undefined);
+      N := LimitArg.ToNumber;
+      if IsNaN(N) then
+        raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+      if IsInfinite(N) then
+      begin
+        if N < 0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+        LimitI := High(Int64);
+      end
+      else
+      begin
+        if N > 9007199254740991.0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+        LimitI := Trunc(N);
+        if LimitI < 0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+      end;
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      CloseIteratorQuiet(AThis);
+      raise;
+    end;
   end;
-  H := TJSIteratorHelper(NewIteratorHelper(Kind, AThis, Callback));
+  // GetIteratorDirect читает next один раз, но не требует его вызываемости
+  // до первого шага helper-а (TypeError возникнет при next()).
+  // EN: GetIteratorDirect reads next once but only requires callability at the
+  // first helper step (TypeError is thrown from next()).
+  NextFn := TJSObject(AThis).Get('next');
+  H := TJSIteratorHelper(NewIteratorHelper(Kind, AThis, NextFn, Callback));
   if Kind in [ihTake, ihDrop] then
-  begin
-    H.Remaining := ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0)));
-    if H.Remaining < 0 then
-      H.Remaining := 0;
-  end;
+    H.Remaining := LimitI;
   Result := H;
 end;
 
@@ -5023,12 +7064,23 @@ begin
     raise EJSThrow.Create('TypeError: iterator helper next on incompatible receiver',
       nil, 0, 0);
   H := TJSIteratorHelper(AThis);
+  // Вспомогательный итератор исполняет собственный generator-контекст:
+  // повторный next() из callback/тела обязан дать TypeError, а не рекурсию.
+  // EN: An iterator helper runs its own generator context: a re-entrant
+  // next() from a callback/body must throw TypeError, not recurse.
+  if H.Executing then
+    raise EJSThrow.Create('TypeError: iterator helper is already running',
+      nil, 0, 0);
   if H.Done then
     Exit(MakeIteratorResult(FHeap.Undefined, True));
+  H.Executing := True;
+  H.SuspendedStart := False;
+  try
+  try
   case H.HelperKind of
     ihWrap:
       begin
-        V := FVM.IteratorStepValue(H.Source, Done);
+        V := StepCachedIterator(H.Source, H.SourceNext, Done);
         if Done then
         begin
           H.Done := True;
@@ -5039,7 +7091,7 @@ begin
       end;
     ihMap:
       begin
-        V := FVM.IteratorStepValue(H.Source, Done);
+        V := StepCachedIterator(H.Source, H.SourceNext, Done);
         if Done then
         begin
           H.Done := True;
@@ -5050,8 +7102,17 @@ begin
           Args.AddValue(V);
           Args.AddValue(FHeap.NewNumber(H.Counter));
           Inc(H.Counter);
-          Mapped := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
-            Args);
+          try
+            Mapped := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
+              Args);
+          except
+            on E: EJSThrow do
+            begin
+              H.Done := True;
+              CloseIteratorQuiet(H.Source);
+              raise;
+            end;
+          end;
         finally
           Args.Free;
         end;
@@ -5061,7 +7122,7 @@ begin
       begin
         while True do
         begin
-          V := FVM.IteratorStepValue(H.Source, Done);
+          V := StepCachedIterator(H.Source, H.SourceNext, Done);
           if Done then
           begin
             H.Done := True;
@@ -5072,8 +7133,17 @@ begin
             Args.AddValue(V);
             Args.AddValue(FHeap.NewNumber(H.Counter));
             Inc(H.Counter);
-            Pred := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
-              Args);
+            try
+              Pred := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
+                Args);
+            except
+              on E: EJSThrow do
+              begin
+                H.Done := True;
+                CloseIteratorQuiet(H.Source);
+                raise;
+              end;
+            end;
           finally
             Args.Free;
           end;
@@ -5086,9 +7156,10 @@ begin
         if H.Remaining <= 0 then
         begin
           H.Done := True;
+          FVM.IteratorCloseValue(H.Source);
           Exit(MakeIteratorResult(FHeap.Undefined, True));
         end;
-        V := FVM.IteratorStepValue(H.Source, Done);
+        V := StepCachedIterator(H.Source, H.SourceNext, Done);
         if Done then
         begin
           H.Done := True;
@@ -5101,7 +7172,7 @@ begin
       begin
         while H.Remaining > 0 do
         begin
-          V := FVM.IteratorStepValue(H.Source, Done);
+          V := StepCachedIterator(H.Source, H.SourceNext, Done, False);
           if Done then
           begin
             H.Done := True;
@@ -5109,7 +7180,7 @@ begin
           end;
           Dec(H.Remaining);
         end;
-        V := FVM.IteratorStepValue(H.Source, Done);
+        V := StepCachedIterator(H.Source, H.SourceNext, Done);
         if Done then
         begin
           H.Done := True;
@@ -5123,12 +7194,22 @@ begin
         begin
           if H.Inner <> nil then
           begin
-            V := FVM.IteratorStepValue(H.Inner, Done);
+            try
+              V := StepCachedIterator(H.Inner, H.InnerNext, Done);
+            except
+              on E: EJSThrow do
+              begin
+                H.Done := True;
+                CloseIteratorQuiet(H.Source);
+                raise;
+              end;
+            end;
             if not Done then
               Exit(MakeIteratorResult(V, False));
             H.Inner := nil;
+            H.InnerNext := nil;
           end;
-          V := FVM.IteratorStepValue(H.Source, Done);
+          V := StepCachedIterator(H.Source, H.SourceNext, Done);
           if Done then
           begin
             H.Done := True;
@@ -5139,17 +7220,93 @@ begin
             Args.AddValue(V);
             Args.AddValue(FHeap.NewNumber(H.Counter));
             Inc(H.Counter);
-            Mapped := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
-              Args);
+            try
+              Mapped := FVM.CallScript(TJSFunction(H.Callback), FHeap.Undefined,
+                Args);
+            except
+              on E: EJSThrow do
+              begin
+                H.Done := True;
+                CloseIteratorQuiet(H.Source);
+                raise;
+              end;
+            end;
           finally
             Args.Free;
           end;
-          H.Inner := FVM.GetIteratorValue(Mapped);
+          try
+            GetIteratorFlattenableForFlatMap(Mapped, H.Inner, H.InnerNext);
+          except
+            on E: EJSThrow do
+            begin
+              H.Done := True;
+              CloseIteratorQuiet(H.Source);
+              raise;
+            end;
+          end;
         end;
       end;
   else
     Result := MakeIteratorResult(FHeap.Undefined, True);
   end;
+  except
+    on E: EJSThrow do
+    begin
+      H.Done := True;
+      raise;
+    end;
+  end;
+  finally
+    H.Executing := False;
+  end;
+end;
+
+// IteratorHelper.prototype.return: завершает helper и закрывает underlying
+// (inner для flatMap, затем source), если helper ещё не завершён; повторный
+// вызов/после завершения — no-op.
+// EN: IteratorHelper.prototype.return: completes the helper and closes the
+// underlying (inner for flatMap, then source) unless already completed;
+// repeated calls/after completion are no-ops.
+function TJSStdlib.IteratorHelperReturn(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  H: TJSIteratorHelper;
+begin
+  if not (AThis is TJSIteratorHelper) then
+    raise EJSThrow.Create('TypeError: iterator helper return on incompatible receiver',
+      nil, 0, 0);
+  H := TJSIteratorHelper(AThis);
+  if H.Executing then
+    raise EJSThrow.Create('TypeError: iterator helper is already running',
+      nil, 0, 0);
+  if H.Done then
+    Exit(MakeIteratorResult(FHeap.Undefined, True));
+  // return() из suspended-start переводит generator в completed до
+  // IteratorClose: reentrant next() из underlying.return() видит completed
+  // (done=true), а не executing. Из suspended-yield (после первого next)
+  // состояние executing, поэтому reentrant next() обязан дать TypeError.
+  // EN: return() from suspended-start moves the generator to completed before
+  // IteratorClose: a reentrant next() from underlying.return() sees completed
+  // (done=true), not executing. From suspended-yield (after first next) the
+  // state is executing, so a reentrant next() must throw TypeError.
+  if not H.SuspendedStart then
+    H.Executing := True;
+  try
+    H.Done := True;
+    if H.Inner <> nil then
+    begin
+      try
+        FVM.IteratorCloseValue(H.Inner);
+      finally
+        H.Inner := nil;
+        H.InnerNext := nil;
+      end;
+    end;
+    FVM.IteratorCloseValue(H.Source);
+  finally
+    H.Executing := False;
+  end;
+  Result := MakeIteratorResult(FHeap.Undefined, True);
 end;
 
 // Синхронные потребители iterator helper: toArray/forEach/some/every/find/reduce.
@@ -5168,22 +7325,27 @@ begin
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: iterator consumer on non-object',
       nil, 0, 0);
-  NextFn := TJSObject(AThis).Get('next');
-  if not (NextFn is TJSFunction) then
-    raise EJSThrow.Create('TypeError: iterator has no next method', nil, 0, 0);
+  // Валидация callback до GetIteratorDirect; при ошибке — IteratorClose без
+  // чтения next.
+  // EN: Validate callback before GetIteratorDirect; on failure close iterator
+  // without reading next.
   Fn := FHeap.Undefined;
   if Op <> 0 then
   begin
     Fn := ArgAt(AArgs, 0, FHeap.Undefined);
     if not (Fn is TJSFunction) then
+    begin
+      CloseIteratorQuiet(AThis);
       raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+    end;
   end;
+  NextFn := TJSObject(AThis).Get('next');
   if Op = 0 then
   begin
     Arr := FHeap.NewArray(FHeap.ArrayPrototype);
     while True do
     begin
-      V := FVM.IteratorStepValue(AThis, Done);
+      V := StepCachedIterator(AThis, NextFn, Done);
       if Done then
         Break;
       Arr.Put(IntToStr(Arr.LengthValue), V, False);
@@ -5195,14 +7357,26 @@ begin
     Index := 0;
     while True do
     begin
-      V := FVM.IteratorStepValue(AThis, Done);
+      V := StepCachedIterator(AThis, NextFn, Done);
       if Done then
         Break;
       Args := TJSValueList.Create;
       try
         Args.AddValue(V);
         Args.AddValue(FHeap.NewNumber(Index));
-        FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        try
+          FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        except
+          on E: EJSThrow do
+          begin
+            // IfAbruptCloseIterator: ошибка callback закрывает iterator,
+            // но исходное исключение важнее ошибки закрытия.
+            // EN: IfAbruptCloseIterator: a callback error closes the iterator,
+            // while the original exception wins over a close error.
+            CloseIteratorQuiet(AThis);
+            raise;
+          end;
+        end;
       finally
         Args.Free;
       end;
@@ -5215,14 +7389,22 @@ begin
     Index := 0;
     while True do
     begin
-      V := FVM.IteratorStepValue(AThis, Done);
+      V := StepCachedIterator(AThis, NextFn, Done);
       if Done then
         Break;
       Args := TJSValueList.Create;
       try
         Args.AddValue(V);
         Args.AddValue(FHeap.NewNumber(Index));
-        Pred := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        try
+          Pred := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        except
+          on E: EJSThrow do
+          begin
+            CloseIteratorQuiet(AThis);
+            raise;
+          end;
+        end;
       finally
         Args.Free;
       end;
@@ -5258,7 +7440,7 @@ begin
   Index := 0;
   while True do
   begin
-    V := FVM.IteratorStepValue(AThis, Done);
+    V := StepCachedIterator(AThis, NextFn, Done);
     if Done then
       Break;
     if not HasAcc then
@@ -5273,7 +7455,15 @@ begin
         Args.AddValue(Acc);
         Args.AddValue(V);
         Args.AddValue(FHeap.NewNumber(Index));
-        Acc := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        try
+          Acc := FVM.CallScript(TJSFunction(Fn), FHeap.Undefined, Args);
+        except
+          on E: EJSThrow do
+          begin
+            CloseIteratorQuiet(AThis);
+            raise;
+          end;
+        end;
       finally
         Args.Free;
       end;
@@ -5287,56 +7477,105 @@ begin
 end;
 
 // async iterator helpers: next() каждого helper-а и consumer-а возвращает
-// Promise; состояния шага/потребителя держат source/callback/result и
-// трассируются GC. Ошибки iterator/callback превращаются в rejection.
+// Promise; состояния шага/потребителя держат source/закэшированный next/
+// callback/result и трассируются GC. Get/call/getter-ошибки становятся
+// rejection; callback/await-ошибки закрывают underlying iterator через
+// AsyncIteratorClose (с await return) и сохраняют исходную ошибку.
 // EN: async iterator helpers: every helper/consumer next() returns a Promise;
-// step/consumer state keeps and traces source/callback/result. Iterator/callback
-// errors become rejections.
-function TJSStdlib.CallAsyncIteratorMethod(const AIterator: TJSValue;
-  const AMethod: UnicodeString; const AValue: TJSValue;
+// step/consumer state keeps and traces source/cached next/callback/result.
+// Get/call/getter failures become rejections; callback/await failures close
+// the underlying iterator via AsyncIteratorClose (awaiting return) and keep the
+// original error.
+procedure TJSStdlib.RunAsyncIteratorMethod(const AIterator, AMethodValue: TJSValue;
+  const AValue: TJSValue; AHasValue: Boolean; const P: TJSValue;
+  out AResultPromise: TJSValue);
+var
+  R: TJSValue;
+  Args: TJSValueList;
+begin
+  AResultPromise := P;
+  try
+    if (AIterator = nil) or (not AIterator.IsObject) then
+      raise EJSThrow.Create('TypeError: async iterator is not an object', nil,
+        0, 0);
+    if not (AMethodValue is TJSFunction) then
+      raise EJSThrow.Create('TypeError: async iterator method is not a function',
+        nil, 0, 0);
+    if AHasValue then
+    begin
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(AValue);
+        R := FVM.CallScript(TJSFunction(AMethodValue), AIterator, Args);
+      finally
+        Args.Free;
+      end;
+    end
+    else
+      R := FVM.CallScript(TJSFunction(AMethodValue), AIterator, nil);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FVM.AsyncHost.AsyncSettle(P, E.Value, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, FVM.MakeErrorValue(E.Message), True);
+      Exit;
+    end;
+  end;
+  try
+    AResultPromise := FVM.AsyncHost.AsyncResolveValue(R);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FVM.AsyncHost.AsyncSettle(P, E.Value, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, FVM.MakeErrorValue(E.Message), True);
+      AResultPromise := P;
+    end;
+  end;
+end;
+
+function TJSStdlib.CallCachedAsyncIteratorMethod(const AIterator,
+  AMethodValue: TJSValue; const AValue: TJSValue; AHasValue: Boolean;
   out AResultPromise: TJSValue): Boolean;
 var
-  M, R: TJSValue;
-  Args: TJSValueList;
   P: TJSValue;
 begin
   Result := True;
   P := FVM.AsyncHost.AsyncNewPromise;
   AResultPromise := P;
-  if not AIterator.IsObject then
-  begin
-    FVM.AsyncHost.AsyncSettle(P,
-      FVM.MakeErrorValue('TypeError: async iterator is not an object'), True);
-    Exit;
-  end;
-  M := TJSObject(AIterator).Get(AMethod);
-  if not (M is TJSFunction) then
-  begin
-    FVM.AsyncHost.AsyncSettle(P,
-      FVM.MakeErrorValue('TypeError: ' + AnsiString(AMethod) +
-        ' is not a function'), True);
-    Exit;
-  end;
-  Args := TJSValueList.Create;
+  RunAsyncIteratorMethod(AIterator, AMethodValue, AValue, AHasValue, P,
+    AResultPromise);
+end;
+
+function TJSStdlib.CallAsyncIteratorMethod(const AIterator: TJSValue;
+  const AMethod: UnicodeString; const AValue: TJSValue;
+  out AResultPromise: TJSValue): Boolean;
+var
+  M, P: TJSValue;
+begin
+  Result := True;
+  P := FVM.AsyncHost.AsyncNewPromise;
+  AResultPromise := P;
   try
-    if AMethod <> 'next' then
-      Args.AddValue(AValue);
-    try
-      R := FVM.CallScript(TJSFunction(M), AIterator, Args);
-    except
-      on E: EJSThrow do
-      begin
-        if E.Value <> nil then
-          FVM.AsyncHost.AsyncSettle(P, E.Value, True)
-        else
-          FVM.AsyncHost.AsyncSettle(P, FVM.MakeErrorValue(E.Message), True);
-        Exit;
-      end;
+    if (AIterator = nil) or (not AIterator.IsObject) then
+      raise EJSThrow.Create('TypeError: async iterator is not an object', nil,
+        0, 0);
+    M := TJSObject(AIterator).Get(AMethod);
+  except
+    on E: EJSThrow do
+    begin
+      if E.Value <> nil then
+        FVM.AsyncHost.AsyncSettle(P, E.Value, True)
+      else
+        FVM.AsyncHost.AsyncSettle(P, FVM.MakeErrorValue(E.Message), True);
+      Exit;
     end;
-  finally
-    Args.Free;
   end;
-  AResultPromise := FVM.AsyncHost.AsyncResolveValue(R);
+  RunAsyncIteratorMethod(AIterator, M, AValue, AMethod <> 'next', P,
+    AResultPromise);
 end;
 
 procedure TJSStdlib.AttachAsyncHelperStep(AState: TJSAsyncHelperStep;
@@ -5384,6 +7623,25 @@ begin
   FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, True);
 end;
 
+// Завершает helper после ошибки callback/внутреннего шага: помечает Done и
+// запускает AsyncIteratorClose с throw completion (исходная ошибка побеждает
+// после await return); stage 6 затем отклоняет result promise.
+// EN: Completes a helper after a callback/inner-step failure: marks Done and
+// starts AsyncIteratorClose with a throw completion (the original error wins
+// after awaiting return); stage 6 then rejects the result promise.
+procedure TJSStdlib.FailAsyncHelperWithClose(AState: TJSAsyncHelperStep;
+  const AError: TJSValue);
+var
+  H: TJSAsyncIteratorHelper;
+  P: TJSValue;
+begin
+  H := AState.Helper;
+  H.Done := True;
+  AState.Current := AError;
+  P := AsyncIteratorClosePromise(H.Source, AError, True, False);
+  AttachAsyncHelperStep(AState, P, 6);
+end;
+
 function TJSStdlib.NewAsyncHelperStep(AHelper: TJSAsyncIteratorHelper;
   const APromise: TJSValue): TJSAsyncHelperStep;
 begin
@@ -5396,8 +7654,7 @@ end;
 procedure TJSStdlib.StartAsyncHelperNext(AState: TJSAsyncHelperStep);
 var
   H: TJSAsyncIteratorHelper;
-  P, M: TJSValue;
-  Args: TJSValueList;
+  P: TJSValue;
 begin
   H := AState.Helper;
   if H.Done then
@@ -5408,41 +7665,19 @@ begin
   if (H.HelperKind = ahTake) and (H.Remaining <= 0) then
   begin
     H.Done := True;
-    M := TJSObject(H.Source).Get('return');
-    if M is TJSFunction then
-    begin
-      Args := TJSValueList.Create;
-      try
-        Args.AddValue(FHeap.Undefined);
-        try
-          P := FVM.AsyncHost.AsyncResolveValue(
-            FVM.CallScript(TJSFunction(M), H.Source, Args));
-        except
-          on E: EJSThrow do
-          begin
-            if E.Value <> nil then
-              SettleAsyncHelperError(AState, E.Value)
-            else
-              SettleAsyncHelperError(AState, FVM.MakeErrorValue(E.Message));
-            Exit;
-          end;
-        end;
-      finally
-        Args.Free;
-      end;
-      AttachAsyncHelperStep(AState, P, 4);
-    end
-    else
-      SettleAsyncHelper(AState, FHeap.Undefined, True);
+    P := AsyncIteratorClosePromise(H.Source, FHeap.Undefined, False, False);
+    AttachAsyncHelperStep(AState, P, 4);
     Exit;
   end;
   if (H.HelperKind = ahFlatMap) and (H.Inner <> nil) then
   begin
-    CallAsyncIteratorMethod(H.Inner, 'next', FHeap.Undefined, P);
+    CallCachedAsyncIteratorMethod(H.Inner, H.InnerNext, FHeap.Undefined, False,
+      P);
     AttachAsyncHelperStep(AState, P, 1);
     Exit;
   end;
-  CallAsyncIteratorMethod(H.Source, 'next', FHeap.Undefined, P);
+  CallCachedAsyncIteratorMethod(H.Source, H.SourceNext, FHeap.Undefined, False,
+    P);
   AttachAsyncHelperStep(AState, P, 0);
 end;
 
@@ -5450,36 +7685,23 @@ procedure TJSStdlib.StartAsyncHelperReturn(AState: TJSAsyncHelperStep;
   const AValue: TJSValue);
 var
   H: TJSAsyncIteratorHelper;
-  M, R, P: TJSValue;
-  Args: TJSValueList;
+  P: TJSValue;
 begin
   H := AState.Helper;
-  H.Done := True;
-  M := TJSObject(H.Source).Get('return');
-  if not (M is TJSFunction) then
+  if H.Done then
   begin
     SettleAsyncHelper(AState, FHeap.Undefined, True);
     Exit;
   end;
-  Args := TJSValueList.Create;
-  try
-    Args.AddValue(AValue);
-    try
-      R := FVM.CallScript(TJSFunction(M), H.Source, Args);
-    except
-      on E: EJSThrow do
-      begin
-        if E.Value <> nil then
-          SettleAsyncHelperError(AState, E.Value)
-        else
-          SettleAsyncHelperError(AState, FVM.MakeErrorValue(E.Message));
-        Exit;
-      end;
-    end;
-  finally
-    Args.Free;
+  H.Done := True;
+  AState.Current := AValue;
+  if H.Inner <> nil then
+  begin
+    P := AsyncIteratorClosePromise(H.Inner, FHeap.Undefined, False, False);
+    AttachAsyncHelperStep(AState, P, 5);
+    Exit;
   end;
-  P := FVM.AsyncHost.AsyncResolveValue(R);
+  P := AsyncIteratorClosePromise(H.Source, AValue, False, True);
   AttachAsyncHelperStep(AState, P, 3);
 end;
 
@@ -5499,20 +7721,27 @@ begin
   case State.Stage of
     0: // source.next() result
       begin
-        if not V.IsObject then
-        begin
-          SettleAsyncHelperError(State,
-            FVM.MakeErrorValue('TypeError: iterator result is not an object'));
-          Exit;
+        try
+          if not V.IsObject then
+            raise EJSThrow.Create(
+              'TypeError: iterator result is not an object', nil, 0, 0);
+          Done := V.AsObject.Get('done').ToBoolean;
+          if not Done then
+            State.Current := V.AsObject.Get('value');
+        except
+          on E: EJSThrow do
+          begin
+            H.Done := True;
+            SettleAsyncHelperError(State, ErrorValueOf(E));
+            Exit;
+          end;
         end;
-        Done := V.AsObject.Get('done').ToBoolean;
         if Done then
         begin
           H.Done := True;
           SettleAsyncHelper(State, FHeap.Undefined, True);
           Exit;
         end;
-        State.Current := V.AsObject.Get('value');
         case H.HelperKind of
           ahMap, ahFilter, ahFlatMap:
             begin
@@ -5528,17 +7757,22 @@ begin
                 except
                   on E: EJSThrow do
                   begin
-                    if E.Value <> nil then
-                      SettleAsyncHelperError(State, E.Value)
-                    else
-                      SettleAsyncHelperError(State, FVM.MakeErrorValue(E.Message));
+                    FailAsyncHelperWithClose(State, ErrorValueOf(E));
                     Exit;
                   end;
                 end;
               finally
                 Args.Free;
               end;
-              P := FVM.AsyncHost.AsyncResolveValue(R);
+              try
+                P := FVM.AsyncHost.AsyncResolveValue(R);
+              except
+                on E: EJSThrow do
+                begin
+                  FailAsyncHelperWithClose(State, ErrorValueOf(E));
+                  Exit;
+                end;
+              end;
               AttachAsyncHelperStep(State, P, 2);
             end;
           ahTake:
@@ -5562,20 +7796,28 @@ begin
       end;
     1: // inner.next() result
       begin
-        if not V.IsObject then
-        begin
-          SettleAsyncHelperError(State,
-            FVM.MakeErrorValue('TypeError: iterator result is not an object'));
-          Exit;
+        try
+          if not V.IsObject then
+            raise EJSThrow.Create(
+              'TypeError: iterator result is not an object', nil, 0, 0);
+          Done := V.AsObject.Get('done').ToBoolean;
+          if not Done then
+            State.Current := V.AsObject.Get('value');
+        except
+          on E: EJSThrow do
+          begin
+            FailAsyncHelperWithClose(State, ErrorValueOf(E));
+            Exit;
+          end;
         end;
-        Done := V.AsObject.Get('done').ToBoolean;
         if Done then
         begin
           H.Inner := nil;
+          H.InnerNext := nil;
           StartAsyncHelperNext(State);
         end
         else
-          SettleAsyncHelper(State, V.AsObject.Get('value'), False);
+          SettleAsyncHelper(State, State.Current, False);
       end;
     2: // callback result
       begin
@@ -5590,13 +7832,11 @@ begin
             begin
               try
                 H.Inner := FVM.GetAsyncIteratorValue(V);
+                H.InnerNext := TJSObject(H.Inner).Get('next');
               except
                 on E: EJSThrow do
                 begin
-                  if E.Value <> nil then
-                    SettleAsyncHelperError(State, E.Value)
-                  else
-                    SettleAsyncHelperError(State, FVM.MakeErrorValue(E.Message));
+                  FailAsyncHelperWithClose(State, ErrorValueOf(E));
                   Exit;
                 end;
               end;
@@ -5604,32 +7844,64 @@ begin
             end;
         end;
       end;
-    3: // return()
-      begin
-        State.AwaitPromise := nil;
-        FVM.AsyncHost.AsyncSettle(State.ResultPromise, V, False);
-      end;
-    4: // take(): underlying return() completed, now done
+    3: // helper.return() source close completed
       SettleAsyncHelper(State, FHeap.Undefined, True);
+    4: // take(): underlying close completed, now done
+      SettleAsyncHelper(State, FHeap.Undefined, True);
+    5: // flatMap inner closed; now close source with the original value
+      begin
+        H.Inner := nil;
+        H.InnerNext := nil;
+        P := AsyncIteratorClosePromise(H.Source, State.Current, False, True);
+        AttachAsyncHelperStep(State, P, 3);
+      end;
+    6: // throw-completion close completed (unexpected fulfilment)
+      SettleAsyncHelperError(State, State.Current);
   end;
 end;
 
 function TJSStdlib.AsyncHelperRejected(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncHelperStep;
+  H: TJSAsyncIteratorHelper;
+  Reason: TJSValue;
 begin
-  SettleAsyncHelperError(TJSAsyncHelperStep(AUserData),
-    ArgAt(AArgs, 0, FHeap.Undefined));
+  State := TJSAsyncHelperStep(AUserData);
+  H := State.Helper;
+  Reason := ArgAt(AArgs, 0, FHeap.Undefined);
   Result := FHeap.Undefined;
+  case State.Stage of
+    0: // source step failure: no IteratorClose per spec, complete helper
+      begin
+        H.Done := True;
+        SettleAsyncHelperError(State, Reason);
+      end;
+    1, 2: // inner step or awaited callback failure: close source
+      FailAsyncHelperWithClose(State, Reason);
+    5: // inner close failed: clear inner, error wins (sync finally parity)
+      begin
+        H.Inner := nil;
+        H.InnerNext := nil;
+        SettleAsyncHelperError(State, Reason);
+      end;
+  else
+    begin
+      H.Done := True;
+      SettleAsyncHelperError(State, Reason);
+    end;
+  end;
 end;
 
 function TJSStdlib.NewAsyncIteratorHelper(AKind: TJSAsyncHelperKind;
-  const ASource, ACallback: TJSValue): TJSValue;
+  const ASource, ASourceNext, ACallback: TJSValue): TJSValue;
 var
   H: TJSAsyncIteratorHelper;
 begin
   H := TJSAsyncIteratorHelper.Create(FHeap, FAsyncIteratorHelperPrototype);
   H.HelperKind := AKind;
   H.Source := ASource;
+  H.SourceNext := ASourceNext;
   H.Callback := ACallback;
   FHeap.Register(H);
   Result := H;
@@ -5639,28 +7911,66 @@ function TJSStdlib.AsyncIteratorHelperMethod(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Kind: TJSAsyncHelperKind;
-  Callback: TJSValue;
+  Callback, LimitArg, NextFn: TJSValue;
   H: TJSAsyncIteratorHelper;
+  N: Double;
+  LimitI: Int64;
 begin
   Kind := TJSAsyncHelperKind(PtrInt(AUserData));
   if not AThis.IsObject then
-    raise EJSThrow.Create('TypeError: async iterator helper on non-object', nil, 0, 0);
-  if not (TJSObject(AThis).Get('next') is TJSFunction) then
-    raise EJSThrow.Create('TypeError: async iterator has no next method', nil, 0, 0);
+    raise EJSThrow.Create('TypeError: async iterator helper on non-object', nil,
+      0, 0);
+  // Валидация callback/limit и RangeError до GetIteratorDirect; ошибка
+  // валидации закрывает underlying iterator без чтения next.
+  // EN: Validate callback/limit and RangeError before GetIteratorDirect; a
+  // validation failure closes the underlying iterator without reading next.
   Callback := FHeap.Undefined;
-  if Kind in [ahMap, ahFilter, ahFlatMap] then
-  begin
-    Callback := ArgAt(AArgs, 0, FHeap.Undefined);
-    if not (Callback is TJSFunction) then
-      raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+  LimitI := 0;
+  try
+    if Kind in [ahMap, ahFilter, ahFlatMap] then
+    begin
+      Callback := ArgAt(AArgs, 0, FHeap.Undefined);
+      if not (Callback is TJSFunction) then
+        raise EJSThrow.Create('TypeError: callback is not a function', nil, 0,
+          0);
+    end
+    else if Kind in [ahTake, ahDrop] then
+    begin
+      LimitArg := ArgAt(AArgs, 0, FHeap.Undefined);
+      N := LimitArg.ToNumber;
+      if IsNaN(N) then
+        raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+      if IsInfinite(N) then
+      begin
+        if N < 0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+        LimitI := High(Int64);
+      end
+      else
+      begin
+        if N > 9007199254740991.0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+        LimitI := Trunc(N);
+        if LimitI < 0 then
+          raise EJSThrow.Create('RangeError: invalid iterator limit', nil, 0, 0);
+      end;
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      AsyncCloseIteratorQuiet(AThis);
+      raise;
+    end;
   end;
-  H := TJSAsyncIteratorHelper(NewAsyncIteratorHelper(Kind, AThis, Callback));
+  // GetIteratorDirect: next читается один раз; вызываемость проверяется при
+  // первом шаге (ошибка -> rejection, как в sync helpers).
+  // EN: GetIteratorDirect: next is read once; callability is checked on the
+  // first step (failure becomes a rejection, matching sync helpers).
+  NextFn := TJSObject(AThis).Get('next');
+  H := TJSAsyncIteratorHelper(NewAsyncIteratorHelper(Kind, AThis, NextFn,
+    Callback));
   if Kind in [ahTake, ahDrop] then
-  begin
-    H.Remaining := ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0)));
-    if H.Remaining < 0 then
-      H.Remaining := 0;
-  end;
+    H.Remaining := LimitI;
   Result := H;
 end;
 
@@ -5708,28 +8018,41 @@ end;
 function TJSStdlib.AsyncIteratorConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
-  raise EJSThrow.Create('TypeError: AsyncIterator is not a constructor', nil, 0, 0);
+  // См. IteratorConstructor: абстрактный конструктор, subclassable.
+  // EN: Same as IteratorConstructor: abstract constructor, subclassable.
+  if (not FHeap.NativeConstructing) or (FHeap.NativeNewTarget = nil) or
+    (FHeap.NativeNewTarget = FAsyncIteratorCtor) then
+    raise EJSThrow.Create('TypeError: AsyncIterator is not a constructor', nil,
+      0, 0);
+  Result := AThis;
 end;
 
 function TJSStdlib.AsyncIteratorFrom(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  V, Iter: TJSValue;
+  V, Iter, NextFn: TJSValue;
 begin
   V := ArgAt(AArgs, 0, FHeap.Undefined);
-  if V.IsUndefined or V.IsNull or (not V.IsObject) then
+  // Primitive string допускается через String iterator; прочие primitive
+  // (кроме object) дают TypeError.
+  // EN: A primitive string is allowed through the String iterator; other
+  // primitives (non-objects) throw TypeError.
+  if V.IsUndefined or V.IsNull or
+    ((not V.IsObject) and (not V.IsString)) then
     raise EJSThrow.Create('TypeError: AsyncIterator.from argument is not iterable',
       nil, 0, 0);
   Iter := FVM.GetAsyncIteratorValue(V);
-  Result := NewAsyncIteratorHelper(ahWrap, Iter, FHeap.Undefined);
+  NextFn := TJSObject(Iter).Get('next');
+  Result := NewAsyncIteratorHelper(ahWrap, Iter, NextFn, FHeap.Undefined);
 end;
 
 function TJSStdlib.NewAsyncConsumer(AKind: TJSAsyncConsumerKind;
-  const ASource, ACallback: TJSValue): TJSAsyncConsumerState;
+  const ASource, ASourceNext, ACallback: TJSValue): TJSAsyncConsumerState;
 begin
   Result := TJSAsyncConsumerState.Create(FHeap, FHeap.ObjectPrototype);
   Result.ConsumerKind := AKind;
   Result.Source := ASource;
+  Result.SourceNext := ASourceNext;
   Result.Callback := ACallback;
   FHeap.Register(Result);
 end;
@@ -5738,15 +8061,42 @@ procedure TJSStdlib.StartAsyncConsumerNext(AState: TJSAsyncConsumerState);
 var
   P: TJSValue;
 begin
-  CallAsyncIteratorMethod(AState.Source, 'next', FHeap.Undefined, P);
+  CallCachedAsyncIteratorMethod(AState.Source, AState.SourceNext,
+    FHeap.Undefined, False, P);
   AttachAsyncConsumer(AState, P, 0);
 end;
 
 procedure TJSStdlib.SettleAsyncConsumer(AState: TJSAsyncConsumerState;
   const AValue: TJSValue; ARejected: Boolean);
 begin
+  if AState.Done then
+    Exit;
+  AState.Done := True;
+  AState.Closing := False;
   AState.AwaitPromise := nil;
   FVM.AsyncHost.AsyncSettle(AState.ResultPromise, AValue, ARejected);
+end;
+
+procedure TJSStdlib.FailAsyncConsumerWithClose(AState: TJSAsyncConsumerState;
+  const AError: TJSValue);
+var
+  P: TJSValue;
+begin
+  AState.Closing := True;
+  AState.FinishValue := AError;
+  P := AsyncIteratorClosePromise(AState.Source, AError, True, False);
+  AttachAsyncConsumer(AState, P, 5);
+end;
+
+procedure TJSStdlib.StartAsyncConsumerFinish(AState: TJSAsyncConsumerState;
+  const AValue: TJSValue);
+var
+  P: TJSValue;
+begin
+  AState.Closing := True;
+  AState.FinishValue := AValue;
+  P := AsyncIteratorClosePromise(AState.Source, FHeap.Undefined, False, False);
+  AttachAsyncConsumer(AState, P, 4);
 end;
 
 function TJSStdlib.AsyncConsumerFulfilled(const AThis: TJSValue;
@@ -5761,168 +8111,242 @@ begin
   State := TJSAsyncConsumerState(AUserData);
   V := ArgAt(AArgs, 0, FHeap.Undefined);
   Result := FHeap.Undefined;
-  if State.Stage = 0 then
-  begin
-    if not V.IsObject then
-    begin
-      SettleAsyncConsumer(State, FVM.MakeErrorValue(
-        'TypeError: iterator result is not an object'), True);
-      Exit;
-    end;
-    Done := V.AsObject.Get('done').ToBoolean;
-    if Done then
-    begin
-      case State.ConsumerKind of
-        acToArray: SettleAsyncConsumer(State, State.Values, False);
-        acForEach, acFind: SettleAsyncConsumer(State, FHeap.Undefined, False);
-        acSome: SettleAsyncConsumer(State, FHeap.FalseValue, False);
-        acEvery: SettleAsyncConsumer(State, FHeap.TrueValue, False);
-        acReduce:
-          if State.HasAcc then
-            SettleAsyncConsumer(State, State.Acc, False)
-          else
-            SettleAsyncConsumer(State, FVM.MakeErrorValue(
-              'TypeError: reduce of empty iterator with no initial value'), True);
-      end;
-      Exit;
-    end;
-    State.Current := V.AsObject.Get('value');
-    case State.ConsumerKind of
-      acToArray:
-        begin
-          Arr := TJSArray(State.Values);
-          AddArrayResult(Arr, State.Index, State.Current);
-          Inc(State.Index);
-          StartAsyncConsumerNext(State);
-        end;
-      acForEach, acSome, acEvery, acFind:
-        begin
-          Args := TJSValueList.Create;
-          try
-            Args.AddValue(State.Current);
-            Args.AddValue(FHeap.NewNumber(State.Index));
-            Inc(State.Index);
-            try
-              R := FVM.CallScript(TJSFunction(State.Callback), FHeap.Undefined,
-                Args);
-            except
-              on E: EJSThrow do
-              begin
-                if E.Value <> nil then
-                  SettleAsyncConsumer(State, E.Value, True)
-                else
-                  SettleAsyncConsumer(State, FVM.MakeErrorValue(E.Message), True);
-                Exit;
-              end;
-            end;
-          finally
-            Args.Free;
-          end;
-          P := FVM.AsyncHost.AsyncResolveValue(R);
-          if State.ConsumerKind = acForEach then
-            AttachAsyncConsumer(State, P, 1)
-          else
-            AttachAsyncConsumer(State, P, 2);
-        end;
-      acReduce:
-        if not State.HasAcc then
-        begin
-          State.Acc := State.Current;
-          State.HasAcc := True;
-          Inc(State.Index);
-          StartAsyncConsumerNext(State);
-        end
-        else
-        begin
-          Args := TJSValueList.Create;
-          try
-            Args.AddValue(State.Acc);
-            Args.AddValue(State.Current);
-            Args.AddValue(FHeap.NewNumber(State.Index));
-            Inc(State.Index);
-            try
-              R := FVM.CallScript(TJSFunction(State.Callback), FHeap.Undefined,
-                Args);
-            except
-              on E: EJSThrow do
-              begin
-                if E.Value <> nil then
-                  SettleAsyncConsumer(State, E.Value, True)
-                else
-                  SettleAsyncConsumer(State, FVM.MakeErrorValue(E.Message), True);
-                Exit;
-              end;
-            end;
-          finally
-            Args.Free;
-          end;
-          P := FVM.AsyncHost.AsyncResolveValue(R);
-          AttachAsyncConsumer(State, P, 3);
-        end;
-    end;
+  if State.Done then
     Exit;
-  end;
-  case State.Stage of
-    1: StartAsyncConsumerNext(State); // forEach callback
-    2: // predicate
-      begin
-        Pred := V.ToBoolean;
-        case State.ConsumerKind of
-          acSome:
-            if Pred then
-              SettleAsyncConsumer(State, FHeap.TrueValue, False)
-            else
-              StartAsyncConsumerNext(State);
-          acEvery:
-            if not Pred then
-              SettleAsyncConsumer(State, FHeap.FalseValue, False)
-            else
-              StartAsyncConsumerNext(State);
-          acFind:
-            if Pred then
-              SettleAsyncConsumer(State, State.Current, False)
-            else
-              StartAsyncConsumerNext(State);
+  try
+    case State.Stage of
+      0: // source.next() result
+        begin
+          try
+            if not V.IsObject then
+              raise EJSThrow.Create(
+                'TypeError: iterator result is not an object', nil, 0, 0);
+            Done := V.AsObject.Get('done').ToBoolean;
+            if not Done then
+              State.Current := V.AsObject.Get('value');
+          except
+            on E: EJSThrow do
+            begin
+              SettleAsyncConsumer(State, ErrorValueOf(E), True);
+              Exit;
+            end;
+          end;
+          if Done then
+          begin
+            case State.ConsumerKind of
+              acToArray: SettleAsyncConsumer(State, State.Values, False);
+              acForEach, acFind:
+                SettleAsyncConsumer(State, FHeap.Undefined, False);
+              acSome: SettleAsyncConsumer(State, FHeap.FalseValue, False);
+              acEvery: SettleAsyncConsumer(State, FHeap.TrueValue, False);
+              acReduce:
+                if State.HasAcc then
+                  SettleAsyncConsumer(State, State.Acc, False)
+                else
+                  SettleAsyncConsumer(State, FVM.MakeErrorValue(
+                    'TypeError: reduce of empty iterator with no initial value'),
+                    True);
+            end;
+            Exit;
+          end;
+          case State.ConsumerKind of
+            acToArray:
+              begin
+                try
+                  Arr := TJSArray(State.Values);
+                  AddArrayResult(Arr, State.Index, State.Current);
+                except
+                  on E: EJSThrow do
+                  begin
+                    SettleAsyncConsumer(State, ErrorValueOf(E), True);
+                    Exit;
+                  end;
+                end;
+                Inc(State.Index);
+                StartAsyncConsumerNext(State);
+              end;
+            acForEach, acSome, acEvery, acFind:
+              begin
+                Args := TJSValueList.Create;
+                try
+                  Args.AddValue(State.Current);
+                  Args.AddValue(FHeap.NewNumber(State.Index));
+                  Inc(State.Index);
+                  try
+                    R := FVM.CallScript(TJSFunction(State.Callback),
+                      FHeap.Undefined, Args);
+                  except
+                    on E: EJSThrow do
+                    begin
+                      FailAsyncConsumerWithClose(State, ErrorValueOf(E));
+                      Exit;
+                    end;
+                  end;
+                finally
+                  Args.Free;
+                end;
+                try
+                  P := FVM.AsyncHost.AsyncResolveValue(R);
+                except
+                  on E: EJSThrow do
+                  begin
+                    FailAsyncConsumerWithClose(State, ErrorValueOf(E));
+                    Exit;
+                  end;
+                end;
+                if State.ConsumerKind = acForEach then
+                  AttachAsyncConsumer(State, P, 1)
+                else
+                  AttachAsyncConsumer(State, P, 2);
+              end;
+            acReduce:
+              if not State.HasAcc then
+              begin
+                State.Acc := State.Current;
+                State.HasAcc := True;
+                Inc(State.Index);
+                StartAsyncConsumerNext(State);
+              end
+              else
+              begin
+                Args := TJSValueList.Create;
+                try
+                  Args.AddValue(State.Acc);
+                  Args.AddValue(State.Current);
+                  Args.AddValue(FHeap.NewNumber(State.Index));
+                  Inc(State.Index);
+                  try
+                    R := FVM.CallScript(TJSFunction(State.Callback),
+                      FHeap.Undefined, Args);
+                  except
+                    on E: EJSThrow do
+                    begin
+                      FailAsyncConsumerWithClose(State, ErrorValueOf(E));
+                      Exit;
+                    end;
+                  end;
+                finally
+                  Args.Free;
+                end;
+                try
+                  P := FVM.AsyncHost.AsyncResolveValue(R);
+                except
+                  on E: EJSThrow do
+                  begin
+                    FailAsyncConsumerWithClose(State, ErrorValueOf(E));
+                    Exit;
+                  end;
+                end;
+                AttachAsyncConsumer(State, P, 3);
+              end;
+          end;
         end;
-      end;
-    3: // reduce callback
-      begin
-        State.Acc := V;
-        StartAsyncConsumerNext(State);
-      end;
+      1: StartAsyncConsumerNext(State); // forEach callback awaited
+      2: // predicate result
+        begin
+          Pred := V.ToBoolean;
+          case State.ConsumerKind of
+            acSome:
+              if Pred then
+                StartAsyncConsumerFinish(State, FHeap.TrueValue)
+              else
+                StartAsyncConsumerNext(State);
+            acEvery:
+              if not Pred then
+                StartAsyncConsumerFinish(State, FHeap.FalseValue)
+              else
+                StartAsyncConsumerNext(State);
+            acFind:
+              if Pred then
+                StartAsyncConsumerFinish(State, State.Current)
+              else
+                StartAsyncConsumerNext(State);
+          else
+            StartAsyncConsumerNext(State);
+          end;
+        end;
+      3: // reduce callback result awaited
+        begin
+          State.Acc := V;
+          StartAsyncConsumerNext(State);
+        end;
+      4: // normal-completion close fulfilled
+        SettleAsyncConsumer(State, State.FinishValue, False);
+      5: // throw-completion close fulfilled unexpectedly: reject original
+        SettleAsyncConsumer(State, State.FinishValue, True);
+    end;
+  except
+    on E: EJSThrow do
+    begin
+      if State.Done then
+        Exit;
+      if State.Closing then
+        SettleAsyncConsumer(State, ErrorValueOf(E), True)
+      else if State.Stage in [1, 2, 3] then
+        FailAsyncConsumerWithClose(State, ErrorValueOf(E))
+      else
+        SettleAsyncConsumer(State, ErrorValueOf(E), True);
+    end;
   end;
 end;
 
 function TJSStdlib.AsyncConsumerRejected(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  State: TJSAsyncConsumerState;
+  Reason: TJSValue;
 begin
-  SettleAsyncConsumer(TJSAsyncConsumerState(AUserData),
-    ArgAt(AArgs, 0, FHeap.Undefined), True);
+  State := TJSAsyncConsumerState(AUserData);
+  Reason := ArgAt(AArgs, 0, FHeap.Undefined);
   Result := FHeap.Undefined;
+  if State.Done then
+    Exit;
+  if State.Closing then
+  begin
+    SettleAsyncConsumer(State, Reason, True);
+    Exit;
+  end;
+  case State.Stage of
+    0: // source step failure: no close per spec
+      SettleAsyncConsumer(State, Reason, True);
+    1, 2, 3: // callback/predicate/reduce rejection: close source
+      FailAsyncConsumerWithClose(State, Reason);
+  else
+    SettleAsyncConsumer(State, Reason, True);
+  end;
 end;
 
 function TJSStdlib.AsyncIteratorConsumeMethod(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Kind: TJSAsyncConsumerKind;
-  Callback: TJSValue;
+  Callback, NextFn: TJSValue;
   State: TJSAsyncConsumerState;
 begin
   Kind := TJSAsyncConsumerKind(PtrInt(AUserData));
   if not AThis.IsObject then
     raise EJSThrow.Create('TypeError: async iterator consumer on non-object',
       nil, 0, 0);
-  if not (TJSObject(AThis).Get('next') is TJSFunction) then
-    raise EJSThrow.Create('TypeError: async iterator has no next method',
-      nil, 0, 0);
+  // Валидация callback до GetIteratorDirect; ошибка закрывает iterator.
+  // EN: Validate callback before GetIteratorDirect; failure closes iterator.
   Callback := FHeap.Undefined;
   if Kind <> acToArray then
   begin
-    Callback := ArgAt(AArgs, 0, FHeap.Undefined);
-    if not (Callback is TJSFunction) then
-      raise EJSThrow.Create('TypeError: callback is not a function', nil, 0, 0);
+    try
+      Callback := ArgAt(AArgs, 0, FHeap.Undefined);
+      if not (Callback is TJSFunction) then
+        raise EJSThrow.Create('TypeError: callback is not a function', nil, 0,
+          0);
+    except
+      on E: EJSThrow do
+      begin
+        AsyncCloseIteratorQuiet(AThis);
+        raise;
+      end;
+    end;
   end;
-  State := NewAsyncConsumer(Kind, AThis, Callback);
+  NextFn := TJSObject(AThis).Get('next');
+  State := NewAsyncConsumer(Kind, AThis, NextFn, Callback);
   State.ResultPromise := FVM.AsyncHost.AsyncNewPromise;
   if Kind = acToArray then
     State.Values := FHeap.NewArray(FHeap.ArrayPrototype);
@@ -6060,10 +8484,13 @@ begin
       Result := ObjectGetOwnPropertyDescriptor(AThis, AArgs, nil);
     roGetPrototypeOf:
       begin
-        if Target.VisiblePrototype = nil then
+        // VisiblePrototype читается один раз: trap может ревокировать proxy.
+        // EN: VisiblePrototype is read once: the trap may revoke the proxy.
+        Proto := Target.VisiblePrototype;
+        if Proto = nil then
           Result := FHeap.Null
         else
-          Result := Target.VisiblePrototype;
+          Result := Proto;
       end;
     roSetPrototypeOf:
       begin
@@ -6119,10 +8546,13 @@ function TJSStdlib.NumberCallback(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Op: TNumberOp;
-  N, D: Double;
-  Radix, Digits, E, FracDigits: Integer;
+  N, D, AbsN: Double;
+  Radix, Digits, E, FracDigits, ExactExp: Integer;
+  Radix64, Digits64: Int64;
   FS: TFormatSettings;
   SA: AnsiString;
+  ExactDigits, NumStr: UnicodeString;
+  Neg: Boolean;
 begin
   Op := TNumberOp(PtrInt(AUserData));
   N := ThisNumberValue(AThis);
@@ -6131,7 +8561,16 @@ begin
       begin
         Radix := 10;
         if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
-          Radix := Integer(ToIntValue(AArgs.ValueAt(0)));
+        begin
+          // ToIntegerOrInfinity(radix): без 32-битного усечения, иначе
+          // 2^32+10 превращалось в 10 вместо RangeError.
+          // EN: ToIntegerOrInfinity(radix): no 32-bit truncation, otherwise
+          // 2^32+10 wrapped to 10 instead of throwing RangeError.
+          Radix64 := ToIntValue(AArgs.ValueAt(0));
+          if (Radix64 < 2) or (Radix64 > 36) then
+            raise EJSThrow.Create('RangeError: invalid radix', nil, 0, 0);
+          Radix := Integer(Radix64);
+        end;
         Result := FHeap.NewString(NumberToRadix(N, Radix));
       end;
     noValueOf:
@@ -6149,11 +8588,12 @@ begin
       end;
     noToFixed:
       begin
-        Digits := 0;
+        Digits64 := 0;
         if AArgs.Count > 0 then
-          Digits := Integer(ToIntValue(AArgs.ValueAt(0)));
-        if (Digits < 0) or (Digits > 20) then
+          Digits64 := ToIntValue(AArgs.ValueAt(0));
+        if (Digits64 < 0) or (Digits64 > 100) then
           raise EJSThrow.Create('RangeError: invalid digits', nil, 0, 0);
+        Digits := Integer(Digits64);
         if IsNaN(N) or IsInfinite(N) or (Abs(N) >= 1.0e21) then
         begin
           Result := FHeap.NewString(JSNumberToString(N));
@@ -6164,72 +8604,75 @@ begin
     noToExponential:
       begin
         if (AArgs.Count = 0) or AArgs.ValueAt(0).IsUndefined then
-          Digits := -1
-        else
-          Digits := Integer(ToIntValue(AArgs.ValueAt(0)));
-        if (Digits < -1) or (Digits > 20) then
-          raise EJSThrow.Create('RangeError: invalid digits', nil, 0, 0);
+        begin
+          if IsNaN(N) or IsInfinite(N) then
+            Exit(FHeap.NewString(JSNumberToString(N)));
+          Exit(FHeap.NewString(DecimalToExponential(JSNumberToString(N))));
+        end;
+        Digits64 := ToIntValue(AArgs.ValueAt(0));
+        // Non-finite проверяется до диапазона fractionDigits.
+        // EN: Non-finite is checked before the fractionDigits range.
         if IsNaN(N) or IsInfinite(N) then
           Exit(FHeap.NewString(JSNumberToString(N)));
-        FS := DefaultFormatSettings;
-        FS.DecimalSeparator := '.';
-        FS.ThousandSeparator := #0;
-        if Digits < 0 then
-          Result := FHeap.NewString(DecimalToExponential(JSNumberToString(N)))
+        if (Digits64 < 0) or (Digits64 > 100) then
+          raise EJSThrow.Create('RangeError: invalid digits', nil, 0, 0);
+        Digits := Integer(Digits64);
+        if N = 0 then
+        begin
+          ExactDigits := '0' + StringOfChar('0', Digits);
+          Result := FHeap.NewString(FormatExponentialDigits(ExactDigits, 0,
+            False));
+        end
         else
         begin
-          if Digits > 0 then
-            SA := FormatFloat('0.' + StringOfChar('0', Digits) + 'E+0', N, FS)
-          else
-            SA := FormatFloat('0E+0', N, FS);
-          Result := FHeap.NewString(UnicodeString(NormalizeExponent(SA)));
+          Neg := N < 0;
+          if Neg then AbsN := -N else AbsN := N;
+          GetExactDecimal(AbsN, ExactDigits, ExactExp);
+          RoundSignificantDigits(ExactDigits, Digits + 1, ExactExp);
+          Result := FHeap.NewString(FormatExponentialDigits(ExactDigits,
+            ExactExp, Neg));
         end;
       end;
     noToPrecision:
       begin
         if (AArgs.Count = 0) or AArgs.ValueAt(0).IsUndefined then
           Exit(FHeap.NewString(JSNumberToString(N)));
-        Digits := Integer(ToIntValue(AArgs.ValueAt(0)));
-        if (Digits < 1) or (Digits > 21) then
-          raise EJSThrow.Create('RangeError: invalid precision', nil, 0, 0);
+        Digits64 := ToIntValue(AArgs.ValueAt(0));
         if IsNaN(N) or IsInfinite(N) then
           Exit(FHeap.NewString(JSNumberToString(N)));
+        if (Digits64 < 1) or (Digits64 > 100) then
+          raise EJSThrow.Create('RangeError: invalid precision', nil, 0, 0);
+        Digits := Integer(Digits64);
         if N = 0 then
         begin
           if Digits = 1 then
             Exit(FHeap.NewString('0'));
           Exit(FHeap.NewString('0.' + StringOfChar('0', Digits - 1)));
         end;
-        FS := DefaultFormatSettings;
-        FS.DecimalSeparator := '.';
-        FS.ThousandSeparator := #0;
-        E := Floor(Log10(Abs(N)));
-        if Abs(N) < Power(10, E) then
-          Dec(E)
-        else if Abs(N) >= Power(10, E + 1) then
-          Inc(E);
-        if (E < -6) or (E >= Digits) then
-        begin
-          SA := FormatFloat('0.' + StringOfChar('0', Digits - 1) + 'E+0', N, FS);
-          Result := FHeap.NewString(UnicodeString(NormalizeExponent(SA)));
-        end
+        Neg := N < 0;
+        if Neg then AbsN := -N else AbsN := N;
+        GetExactDecimal(AbsN, ExactDigits, ExactExp);
+        RoundSignificantDigits(ExactDigits, Digits, ExactExp);
+        if (ExactExp < -6) or (ExactExp >= Digits) then
+          Result := FHeap.NewString(FormatExponentialDigits(ExactDigits,
+            ExactExp, Neg))
         else
         begin
-          FracDigits := Digits - (E + 1);
-          if FracDigits < 0 then
-            FracDigits := 0;
-          SA := ExactToFixed(N, FracDigits);
-          // Округление могло увеличить экспоненту (999.9 -> 1000).
-// EN: Rounding may have increased exponent (999.9 -> 1000).
-          if Abs(StrToFloat(UTF8Encode(SA), FS)) >= Power(10, Digits) then
+          NumStr := '';
+          if Neg then
+            NumStr := '-';
+          if ExactExp >= 0 then
           begin
-            Inc(E);
-            SA := FormatFloat('0.' + StringOfChar('0', Digits - 1) + 'E+0', N,
-              FS);
-            Result := FHeap.NewString(UnicodeString(NormalizeExponent(SA)));
+            if Digits > ExactExp + 1 then
+              NumStr := NumStr + Copy(ExactDigits, 1, ExactExp + 1) + '.' +
+                Copy(ExactDigits, ExactExp + 2, Digits - ExactExp - 1)
+            else
+              NumStr := NumStr + ExactDigits;
           end
           else
-            Result := FHeap.NewString(UnicodeString(SA));
+            NumStr := NumStr + '0.' + StringOfChar('0', -ExactExp - 1) +
+              ExactDigits;
+          Result := FHeap.NewString(NumStr);
         end;
       end;
   else
@@ -6242,6 +8685,8 @@ function TJSStdlib.NumberConstructor(const AThis: TJSValue;
 var
   N: Double;
   V: TJSValue;
+  Proto: TJSObject;
+  Obj: TJSNumberObject;
 begin
   if AArgs.Count = 0 then
     N := 0
@@ -6256,7 +8701,18 @@ begin
       N := V.ToNumber;
   end;
   if FHeap.NativeConstructing then
-    Result := FHeap.NewNumberObject(N)
+  begin
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.NumberPrototype);
+    if Proto = FHeap.NumberPrototype then
+      Result := FHeap.NewNumberObject(N)
+    else
+    begin
+      Obj := TJSNumberObject.Create(FHeap, Proto, N);
+      FHeap.Register(Obj);
+      Result := Obj;
+    end;
+  end
   else
     Result := FHeap.NewNumber(N);
 end;
@@ -6374,13 +8830,26 @@ function TJSStdlib.BooleanConstructor(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   B: Boolean;
+  Proto: TJSObject;
+  Obj: TJSBooleanObject;
 begin
   if AArgs.Count = 0 then
     B := False
   else
     B := AArgs.ValueAt(0).ToBoolean;
   if FHeap.NativeConstructing then
-    Result := FHeap.NewBooleanObject(B)
+  begin
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.BooleanPrototype);
+    if Proto = FHeap.BooleanPrototype then
+      Result := FHeap.NewBooleanObject(B)
+    else
+    begin
+      Obj := TJSBooleanObject.Create(FHeap, Proto, B);
+      FHeap.Register(Obj);
+      Result := Obj;
+    end;
+  end
   else
     Result := FHeap.NewBoolean(B);
 end;
@@ -6395,38 +8864,36 @@ var
   Iter, V, Cause: TJSValue;
   Done: Boolean;
 begin
-  if not FHeap.NativeConstructing then
-    raise EJSThrow.Create('TypeError: AggregateError requires new', nil, 0, 0);
+  // AggregateError можно вызывать без new: newTarget по умолчанию — сама
+  // функция (прототип из AUserData). При new/subclass используется
+  // GetPrototypeFromConstructor.
+  // EN: AggregateError is callable without new: default newTarget is the
+  // function itself (prototype from AUserData); with new/subclass use
+  // GetPrototypeFromConstructor.
   Proto := TJSObject(AUserData);
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget, Proto);
   Obj := FHeap.NewObjectWithClass(Proto, 'Error');
+  if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
+    Obj.DefineDataProperty('message',
+      FHeap.NewString(ToStringValue(AArgs.ValueAt(1))), True, False, True);
   if AArgs.Count > 0 then
   begin
     ErrorsArr := FHeap.NewArray(FHeap.ArrayPrototype);
     Iter := FVM.GetIteratorValue(AArgs.ValueAt(0));
     Done := False;
-    try
-      while not Done do
-      begin
-        V := FVM.IteratorStepValue(Iter, Done);
-        if Done then
-          Break;
-        ErrorsArr.Put(IntToStr(ErrorsArr.LengthValue), V, False);
-      end;
-    except
-      on E: EJSThrow do
-      begin
-        FVM.IteratorCloseValue(Iter);
-        raise;
-      end;
+    while not Done do
+    begin
+      V := FVM.IteratorStepValue(Iter, Done);
+      if Done then
+        Break;
+      ErrorsArr.Put(IntToStr(ErrorsArr.LengthValue), V, False);
     end;
     Obj.DefineDataProperty('errors', ErrorsArr, True, False, True);
   end
   else
     raise EJSThrow.Create('TypeError: AggregateError errors is required',
       nil, 0, 0);
-  if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
-    Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(1).ToString),
-      True, False, True);
   if (AArgs.Count > 2) and AArgs.ValueAt(2).IsObject and
     TJSObject(AArgs.ValueAt(2)).HasProperty('cause') then
   begin
@@ -6445,14 +8912,16 @@ var
   Proto, Obj: TJSObject;
 begin
   Proto := TJSObject(AUserData);
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget, Proto);
   Obj := FHeap.NewObjectWithClass(Proto, 'Error');
+  if (AArgs.Count > 2) and (not AArgs.ValueAt(2).IsUndefined) then
+    Obj.DefineDataProperty('message',
+      FHeap.NewString(ToStringValue(AArgs.ValueAt(2))), True, False, True);
   Obj.DefineDataProperty('error', ArgAt(AArgs, 0, FHeap.Undefined), True,
     False, True);
   Obj.DefineDataProperty('suppressed', ArgAt(AArgs, 1, FHeap.Undefined), True,
     False, True);
-  if (AArgs.Count > 2) and (not AArgs.ValueAt(2).IsUndefined) then
-    Obj.DefineDataProperty('message', FHeap.NewString(AArgs.ValueAt(2).ToString),
-      True, False, True);
   Result := Obj;
 end;
 
@@ -6474,18 +8943,23 @@ begin
 end;
 
 // Разрешает sync/async dispose-метод по hint: для async сначала
-// @@asyncDispose, затем fallback на @@dispose.
+// @@asyncDispose, затем fallback на @@dispose. AMethodIsAsync=True, только
+// если выбран callable @@asyncDispose; fallback и sync-режим дают False.
 // EN: Resolves the sync/async dispose method by hint: for async, @@asyncDispose
-// first, then fallback to @@dispose.
+// first, then fallback to @@dispose. AMethodIsAsync is True only when a
+// callable @@asyncDispose was chosen; fallback and sync mode yield False.
 function TJSStdlib.ResolveDisposableMethod(const AValue: TJSValue;
-  AAsync: Boolean): TJSValue;
+  AAsync: Boolean; out AMethodIsAsync: Boolean): TJSValue;
 begin
+  AMethodIsAsync := False;
   if AAsync then
   begin
     Result := FirstDisposeMethod(AValue,
       FHeap.SymbolAsyncDispose.StringValue);
     if Result.IsUndefined then
-      Result := FirstDisposeMethod(AValue, FHeap.SymbolDispose.StringValue);
+      Result := FirstDisposeMethod(AValue, FHeap.SymbolDispose.StringValue)
+    else
+      AMethodIsAsync := True;
   end
   else
     Result := FirstDisposeMethod(AValue, FHeap.SymbolDispose.StringValue);
@@ -6517,10 +8991,10 @@ begin
 end;
 
 procedure TJSStdlib.AddStackEntry(AStack: TJSDisposableStackBase;
-  const AValue, AMethod: TJSValue; AAdoptArg: Boolean);
+  const AValue, AMethod: TJSValue; AAdoptArg, AAwaitResult: Boolean);
 begin
   AStack.Entries.AddEntry(TJSDisposableEntry.Create(AValue, AMethod,
-    AAdoptArg));
+    AAdoptArg, AAwaitResult));
 end;
 
 function TJSStdlib.MakeSuppressedErrorValue(const AError,
@@ -6587,6 +9061,7 @@ function TJSStdlib.DisposableStackUse(const AThis: TJSValue;
 var
   Stack: TJSDisposableStack;
   Value, Method: TJSValue;
+  MethodIsAsync: Boolean;
 begin
   if not (AThis is TJSDisposableStack) then
     raise EJSThrow.Create(
@@ -6601,11 +9076,11 @@ begin
   if not Value.IsObject then
     raise EJSThrow.Create('TypeError: DisposableStack.use value is not an object',
       nil, 0, 0);
-  Method := ResolveDisposableMethod(Value, False);
+  Method := ResolveDisposableMethod(Value, False, MethodIsAsync);
   if Method.IsUndefined then
     raise EJSThrow.Create(
       'TypeError: value has no Symbol.dispose method', nil, 0, 0);
-  AddStackEntry(Stack, Value, Method, False);
+  AddStackEntry(Stack, Value, Method, False, False);
   Result := Value;
 end;
 
@@ -6627,7 +9102,7 @@ begin
   if not (OnDispose is TJSFunction) then
     raise EJSThrow.Create(
       'TypeError: DisposableStack.adopt onDispose is not callable', nil, 0, 0);
-  AddStackEntry(Stack, Value, OnDispose, True);
+  AddStackEntry(Stack, Value, OnDispose, True, False);
   Result := Value;
 end;
 
@@ -6648,7 +9123,7 @@ begin
   if not (OnDispose is TJSFunction) then
     raise EJSThrow.Create(
       'TypeError: DisposableStack.defer onDispose is not callable', nil, 0, 0);
-  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False);
+  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False, False);
   Result := FHeap.Undefined;
 end;
 
@@ -6745,6 +9220,7 @@ function TJSStdlib.AsyncDisposableStackUse(const AThis: TJSValue;
 var
   Stack: TJSAsyncDisposableStack;
   Value, Method: TJSValue;
+  MethodIsAsync: Boolean;
 begin
   if not (AThis is TJSAsyncDisposableStack) then
     raise EJSThrow.Create(
@@ -6761,18 +9237,18 @@ begin
     // disposeAsync выполнил хотя бы один Await.
     // EN: For async-dispose null/undefined still creates a resource so
     // disposeAsync performs at least one Await.
-    AddStackEntry(Stack, FHeap.Undefined, FHeap.Undefined, False);
+    AddStackEntry(Stack, FHeap.Undefined, FHeap.Undefined, False, True);
     Exit(Value);
   end;
   if not Value.IsObject then
     raise EJSThrow.Create(
       'TypeError: AsyncDisposableStack.use value is not an object', nil, 0, 0);
-  Method := ResolveDisposableMethod(Value, True);
+  Method := ResolveDisposableMethod(Value, True, MethodIsAsync);
   if Method.IsUndefined then
     raise EJSThrow.Create(
       'TypeError: value has no Symbol.asyncDispose or Symbol.dispose method',
       nil, 0, 0);
-  AddStackEntry(Stack, Value, Method, False);
+  AddStackEntry(Stack, Value, Method, False, MethodIsAsync);
   Result := Value;
 end;
 
@@ -6796,7 +9272,7 @@ begin
     raise EJSThrow.Create(
       'TypeError: AsyncDisposableStack.adopt onDispose is not callable',
       nil, 0, 0);
-  AddStackEntry(Stack, Value, OnDispose, True);
+  AddStackEntry(Stack, Value, OnDispose, True, True);
   Result := Value;
 end;
 
@@ -6819,7 +9295,7 @@ begin
     raise EJSThrow.Create(
       'TypeError: AsyncDisposableStack.defer onDispose is not callable',
       nil, 0, 0);
-  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False);
+  AddStackEntry(Stack, FHeap.Undefined, OnDispose, False, True);
   Result := FHeap.Undefined;
 end;
 
@@ -6866,6 +9342,12 @@ begin
           Continue;
         end;
       end;
+      // Sync fallback @@dispose: вызов выполнен, но его результат
+      // игнорируется (await микротаска для undefined сохраняется).
+      // EN: Sync fallback @@dispose: the call ran but its result is ignored
+      // (the microtask await of undefined is preserved).
+      if not Entry.AwaitResult then
+        R := FHeap.Undefined;
     end;
     P := FVM.AsyncHost.AsyncResolveValue(R);
     AState.AwaitPromise := P;
@@ -6963,6 +9445,41 @@ end;
 // FVM, поэтому script-функции получают нормальный кадр.
 // EN: Function.prototype.call: thisArg + remaining args; call goes through
 // EN: FVM so script functions get a normal frame.
+function TJSStdlib.FunctionHasInstance(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  V, P: TJSValue;
+  O, Target: TJSObject;
+  Fn: TJSFunction;
+begin
+  if not (AThis is TJSFunction) then
+    Exit(FHeap.FalseValue);
+  V := ArgAt(AArgs, 0, FHeap.Undefined);
+  if not V.IsObject then
+    Exit(FHeap.FalseValue);
+  // OrdinaryHasInstance: bound-функция разворачивается к [[BoundTargetFunction]]
+  // (FunctionBind сохраняет цель в UserData, поскольку поле FBoundTarget
+  // закрыто в jscore).
+  // EN: OrdinaryHasInstance: a bound function unwraps to its
+  // [[BoundTargetFunction]] (FunctionBind stores the target in UserData because
+  // FBoundTarget is private in jscore).
+  Fn := TJSFunction(AThis);
+  while (Fn.FunctionKind = jfkBound) and (Fn.UserData <> nil) do
+    Fn := TJSFunction(Fn.UserData);
+  P := Fn.Get('prototype');
+  if not P.IsObject then
+    raise EJSThrow.Create('TypeError: prototype is not an object', nil, 0, 0);
+  Target := TJSObject(P);
+  O := TJSObject(V).GetPrototypeForTraversal;
+  while O <> nil do
+  begin
+    if O = Target then
+      Exit(FHeap.TrueValue);
+    O := O.GetPrototypeForTraversal;
+  end;
+  Result := FHeap.FalseValue;
+end;
+
 function TJSStdlib.FunctionCall(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
@@ -7007,15 +9524,15 @@ begin
       (not AArgs.ValueAt(1).IsNull) then
     begin
       ArrayValue := AArgs.ValueAt(1);
-      Len := 0;
-      if ArrayValue.IsObject then
-        Len := ArrayLikeLength(TJSObject(ArrayValue));
+      // CreateListFromArrayLike требует Object (кроме undefined/null).
+      // EN: CreateListFromArrayLike requires an Object (except undefined/null).
+      if not ArrayValue.IsObject then
+        raise EJSThrow.Create(
+          'TypeError: CreateListFromArrayLike called on non-object', nil, 0, 0);
+      Len := ArrayLikeLength(TJSObject(ArrayValue));
       for I := 0 to Len - 1 do
       begin
-        if ArrayValue.IsObject then
-          V := TJSObject(ArrayValue).Get(IntToStr(I))
-        else
-          V := FHeap.Undefined;
+        V := TJSObject(ArrayValue).Get(IntToStr(I));
         CallArgs.AddValue(V);
       end;
     end;
@@ -7053,16 +9570,14 @@ begin
   finally
     BoundArgs.Free;
   end;
-  // ES5 15.3.4.5 шаг 20: у bound-функции caller/arguments — poison accessor-ы.
-// EN: ES5 15.3.4.5 step 20: bound function has poison accessors for caller/arguments.
-  Fn.DefineAccessorProperty('caller',
-    FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
-    FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
-    False, False);
-  Fn.DefineAccessorProperty('arguments',
-    FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
-    FHeap.NewNativeFunction('', 0, @RestrictedFunctionProperty, nil),
-    False, False);
+  // ES2015+: собственных caller/arguments у bound-функции нет — poison
+  // аксессоры наследуются от Function.prototype. UserData хранит цель для
+  // разворачивания в FunctionHasInstance (FBoundTarget закрыт в jscore).
+  // EN: ES2015+: a bound function has no own caller/arguments; poison
+  // accessors are inherited from Function.prototype. UserData stores the
+  // target for unwrapping in FunctionHasInstance (FBoundTarget is private in
+  // jscore).
+  Fn.UserData := Pointer(AThis);
   Fn.Host := FVM;
   FHeap.Register(Fn);
   Result := Fn;
@@ -7103,20 +9618,33 @@ var
   Arr: TJSArray;
   I, Count: Integer;
   P: TJSProperty;
-  PM: TJSPropertyMap;
+  Names: TJSStringList;
+  Key: UnicodeString;
 begin
   Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
   Arr := FHeap.NewArray(FHeap.ArrayPrototype);
   Count := 0;
-  PM := Obj.Properties;
-  for I := 0 to PM.Count - 1 do
-  begin
-    P := PM.PropAt(I);
-    if P.Enumerable and (not JSIsSymbolKey(P.Name)) then
+  // Object.keys использует [[OwnPropertyKeys]] и [[GetOwnProperty]] для
+  // каждого ключа (важно для proxy и module namespace live bindings).
+  // EN: Object.keys uses [[OwnPropertyKeys]] and [[GetOwnProperty]] for each
+  // key (important for proxy and module namespace live bindings).
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
     begin
-      AddArrayResult(Arr, Count, FHeap.NewString(P.Name));
-      Inc(Count);
+      Key := Names.NameAt(I);
+      if JSIsSymbolKey(Key) then
+        Continue;
+      P := Obj.GetOwnProperty(Key);
+      if (P <> nil) and P.Enumerable then
+      begin
+        AddArrayResult(Arr, Count, FHeap.NewString(Key));
+        Inc(Count);
+      end;
     end;
+  finally
+    Names.Free;
   end;
   Result := Arr;
 end;
@@ -7124,17 +9652,22 @@ end;
 function TJSStdlib.ObjectToLocaleString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
-  Obj: TJSObject;
   M: TJSValue;
   Args: TJSValueList;
 begin
-  Obj := ToObjectValue(AThis);
-  M := Obj.Get('toString');
+  // RequireObjectCoercible + GetV(this, "toString") + Call с исходным this,
+  // без боксинга примитива (strict getter/toString видит primitive receiver).
+  // EN: RequireObjectCoercible + GetV(this, "toString") + Call with the
+  // original this, without boxing the primitive.
+  if (AThis = nil) or AThis.IsUndefined or AThis.IsNull then
+    raise EJSThrow.Create('TypeError: cannot convert null or undefined to object',
+      nil, 0, 0);
+  M := GetValueProperty(AThis, 'toString');
   if not (M is TJSFunction) then
     raise EJSThrow.Create('TypeError: toString is not callable', nil, 0, 0);
   Args := TJSValueList.Create;
   try
-    Result := FVM.CallScript(TJSFunction(M), Obj, Args);
+    Result := FVM.CallScript(TJSFunction(M), AThis, Args);
   finally
     Args.Free;
   end;
@@ -7146,26 +9679,37 @@ var
   Obj: TJSObject;
   Arr: TJSArray;
   I: Integer;
-  PM: TJSPropertyMap;
+  Names: TJSStringList;
+  Key: UnicodeString;
 begin
   Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
   Arr := FHeap.NewArray(FHeap.ArrayPrototype);
-  PM := Obj.Properties;
-  for I := 0 to PM.Count - 1 do
-  begin
-    // length у String-обёртки экзотическое и должно идти последним.
-// EN: length of String wrapper is exotic and must go last.
-    if (Obj is TJSStringObject) and
-      (PM.PropAt(I).Name = 'length') then
-      Continue;
-    if JSIsSymbolKey(PM.PropAt(I).Name) then
-      Continue;
-    AddArrayResult(Arr, Arr.LengthValue,
-      FHeap.NewString(PM.PropAt(I).Name));
+  // [[OwnPropertyKeys]] без чтения дескрипторов: для proxy это только ownKeys
+  // trap (descriptor для каждого ключа не запрашивается).
+  // EN: [[OwnPropertyKeys]] without reading descriptors: for a proxy this is
+  // only the ownKeys trap (no descriptor read per key).
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      if JSIsSymbolKey(Key) then
+        Continue;
+      // length у String-обёртки экзотическое и должно идти последним.
+      // EN: length of String wrapper is exotic and must go last.
+      if (Obj is TJSStringObject) and (Key = 'length') then
+        Continue;
+      AddArrayResult(Arr, Arr.LengthValue, FHeap.NewString(Key));
+    end;
+  finally
+    Names.Free;
   end;
-  if Obj is TJSArray then
-    AddArrayResult(Arr, Arr.LengthValue, FHeap.NewString('length'))
-  else if Obj is TJSStringObject then
+  // CollectOwnKeys для Array уже включает length в нужном порядке; для
+  // String-обёртки экзотический length добавляем в конец.
+  // EN: CollectOwnKeys for Array already includes length in order; for a
+  // String wrapper append the exotic length at the end.
+  if Obj is TJSStringObject then
     AddArrayResult(Arr, Arr.LengthValue, FHeap.NewString('length'));
   Result := Arr;
 end;
@@ -7174,12 +9718,16 @@ function TJSStdlib.ObjectGetPrototypeOf(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Obj: TJSObject;
+  Proto: TJSObject;
 begin
   Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
-  if Obj.VisiblePrototype = nil then
+  // VisiblePrototype читается один раз: trap может ревокировать proxy.
+  // EN: VisiblePrototype is read once: the trap may revoke the proxy.
+  Proto := Obj.VisiblePrototype;
+  if Proto = nil then
     Result := FHeap.Null
   else
-    Result := Obj.VisiblePrototype;
+    Result := Proto;
 end;
 
 function TJSStdlib.ObjectCreate(const AThis: TJSValue;
@@ -7197,11 +9745,7 @@ begin
     Proto := TJSObject(AArgs.ValueAt(0));
   Obj := FHeap.NewObject(Proto);
   if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
-  begin
-    if not AArgs.ValueAt(1).IsObject then
-      raise EJSThrow.Create('TypeError: properties must be an object', nil, 0, 0);
-    DefinePropertiesFromObject(Obj, TJSObject(AArgs.ValueAt(1)));
-  end;
+    DefinePropertiesFromObject(Obj, ToObjectValue(AArgs.ValueAt(1)));
   Result := Obj;
 end;
 
@@ -7222,131 +9766,28 @@ begin
   Result := Obj;
 end;
 
-function ExpandReplacement(const Tmpl, S, Match: UnicodeString; R: TJSRegExp;
-  MStart, MEnd: Integer): UnicodeString;
-var
-  I, J, K, GS, GE: Integer;
-  C: WideChar;
-  Name: UnicodeString;
-begin
-  Result := '';
-  I := 1;
-  while I <= Length(Tmpl) do
-  begin
-    C := Tmpl[I];
-    if C <> '$' then
-    begin
-      Result := Result + C;
-      Inc(I);
-      Continue;
-    end;
-    Inc(I);
-    if I > Length(Tmpl) then
-    begin
-      Result := Result + '$';
-      Break;
-    end;
-    C := Tmpl[I];
-    case C of
-      '$': begin Result := Result + '$'; Inc(I); end;
-      '&': begin Result := Result + Match; Inc(I); end;
-      '<':
-        begin
-          J := I + 1;
-          while (J <= Length(Tmpl)) and (Tmpl[J] <> '>') do
-            Inc(J);
-          if (R <> nil) and R.HasNamedGroups and (J <= Length(Tmpl)) then
-          begin
-            Name := Copy(Tmpl, I + 1, J - I - 1);
-            GS := 0;
-            for K := 1 to R.GroupCount do
-              if R.GroupName(K) = Name then
-              begin
-                GS := K;
-                Break;
-              end;
-            if GS > 0 then
-            begin
-              GE := R.GroupStart(GS);
-              if GE >= 0 then
-                Result := Result + Copy(S, GE + 1,
-                  R.GroupEnd(GS) - GE);
-            end;
-            I := J + 1;
-          end
-          else
-          begin
-            // Нет named captures или нет закрывающего '>': '$<' остаётся
-            // литералом; '<' будет обработан на следующей итерации.
-            // EN: No named captures or no closing '>': '$<' stays literal;
-            // '<' is handled on the next iteration.
-            Result := Result + '$';
-          end;
-        end;
-      '`': begin Result := Result + Copy(S, 1, MStart); Inc(I); end;
-      '''': begin Result := Result + Copy(S, MEnd + 1, MaxInt); Inc(I); end;
-      '0'..'9':
-        begin
-          J := Ord(C) - Ord('0');
-          Inc(I);
-          if (I <= Length(Tmpl)) and (Tmpl[I] >= '0') and (Tmpl[I] <= '9') then
-          begin
-            if (R <> nil) and (J * 10 + (Ord(Tmpl[I]) - Ord('0')) <= R.GroupCount) then
-            begin
-              J := J * 10 + (Ord(Tmpl[I]) - Ord('0'));
-              Inc(I);
-            end;
-          end;
-          if (R <> nil) and (J > 0) and (J <= R.GroupCount) then
-          begin
-            GS := R.GroupStart(J);
-            GE := R.GroupEnd(J);
-            if GS >= 0 then
-              Result := Result + Copy(S, GS + 1, GE - GS);
-          end
-          else
-            Result := Result + '$' + UnicodeString(IntToStr(J));
-        end;
-    else
-      Result := Result + C;
-      Inc(I);
-    end;
-  end;
-end;
-
 function TJSStdlib.MakeReplacement(const AReplacement: TJSValue;
-  const S, Match: UnicodeString; R: TJSRegExp; MStart, MEnd: Integer): UnicodeString;
+  const S, Match: UnicodeString; MStart: Int64): UnicodeString;
 var
   Args: TJSValueList;
-  I, GS, GE: Integer;
 begin
   if AReplacement is TJSFunction then
   begin
     Args := TJSValueList.Create;
     try
       Args.AddValue(FHeap.NewString(Match));
-      if R <> nil then
-        for I := 1 to R.GroupCount do
-        begin
-          GS := R.GroupStart(I);
-          GE := R.GroupEnd(I);
-          if GS < 0 then
-            Args.AddValue(FHeap.Undefined)
-          else
-            Args.AddValue(FHeap.NewString(Copy(S, GS + 1, GE - GS)));
-        end;
       Args.AddValue(FHeap.NewNumber(MStart));
       Args.AddValue(FHeap.NewString(S));
-      Result := FVM.CallScript(TJSFunction(AReplacement), FHeap.Undefined,
-        Args).ToString;
+      Result := ToStringValue(FVM.CallScript(TJSFunction(AReplacement),
+        FHeap.Undefined, Args));
     finally
       Args.Free;
     end;
   end
   else
-    Result := ExpandReplacement(AReplacement.ToString, S, Match, R, MStart, MEnd);
+    Result := GetSubstitutionValue(Match, S, MStart, nil, FHeap.Undefined,
+      ToStringValue(AReplacement));
 end;
-
 
 function HexVal(C: WideChar; out V: Integer): Boolean;
 begin
@@ -7374,48 +9815,166 @@ begin
     (B = Ord('+')) or (B = Ord('$')) or (B = Ord(',')) or (B = Ord('#'));
 end;
 
+procedure EmitPercentByte(var AResult: UnicodeString; B: Byte;
+  AComponent: Boolean);
+begin
+  if IsUnreserved(B) or ((not AComponent) and IsURIReserved(B)) then
+    AResult := AResult + WideChar(B)
+  else
+    AResult := AResult + '%' + UnicodeString(IntToHex(B, 2));
+end;
+
+// PercentEncode по ES5: итерация по UTF-16 code units с явной проверкой
+// суррогатных пар; одиночный суррогат -> URIError. Непарные пары кодируются
+// в 4-байтовый UTF-8 вручную (UTF8Encode молча заменяет их).
+// EN: ES5 PercentEncode: iterate UTF-16 code units with explicit surrogate
+// pair validation; a lone surrogate throws URIError. Pairs are encoded into
+// 4-byte UTF-8 manually (UTF8Encode silently substitutes them).
 function PercentEncode(const S: UnicodeString; AComponent: Boolean): UnicodeString;
 var
-  U: UTF8String;
   I: Integer;
-  B: Byte;
+  C, Next: Cardinal;
+  CP: Cardinal;
 begin
-  U := UTF8Encode(S);
   Result := '';
-  for I := 1 to Length(U) do
+  I := 1;
+  while I <= Length(S) do
   begin
-    B := Ord(U[I]);
-    if IsUnreserved(B) or ((not AComponent) and IsURIReserved(B)) then
-      Result := Result + WideChar(B)
+    C := Ord(S[I]);
+    if (C >= $D800) and (C <= $DBFF) then
+    begin
+      if (I < Length(S)) and (Ord(S[I + 1]) >= $DC00) and
+        (Ord(S[I + 1]) <= $DFFF) then
+      begin
+        Next := Ord(S[I + 1]);
+        CP := $10000 + ((C - $D800) shl 10) + (Next - $DC00);
+        Inc(I, 2);
+      end
+      else
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    end
+    else if (C >= $DC00) and (C <= $DFFF) then
+      raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0)
     else
-      Result := Result + '%' + UnicodeString(IntToHex(B, 2));
+    begin
+      CP := C;
+      Inc(I);
+    end;
+    if CP <= $7F then
+      EmitPercentByte(Result, Byte(CP), AComponent)
+    else if CP <= $7FF then
+    begin
+      EmitPercentByte(Result, Byte($C0 or (CP shr 6)), AComponent);
+      EmitPercentByte(Result, Byte($80 or (CP and $3F)), AComponent);
+    end
+    else if CP <= $FFFF then
+    begin
+      EmitPercentByte(Result, Byte($E0 or (CP shr 12)), AComponent);
+      EmitPercentByte(Result, Byte($80 or ((CP shr 6) and $3F)), AComponent);
+      EmitPercentByte(Result, Byte($80 or (CP and $3F)), AComponent);
+    end
+    else
+    begin
+      EmitPercentByte(Result, Byte($F0 or (CP shr 18)), AComponent);
+      EmitPercentByte(Result, Byte($80 or ((CP shr 12) and $3F)), AComponent);
+      EmitPercentByte(Result, Byte($80 or ((CP shr 6) and $3F)), AComponent);
+      EmitPercentByte(Result, Byte($80 or (CP and $3F)), AComponent);
+    end;
   end;
 end;
 
-function PercentDecode(const S: UnicodeString): UnicodeString;
+// PercentDecode с полной валидацией %XX и UTF-8 (ES5 15.1.3.1/15.1.3.2):
+// неполная/невалидная escape-последовательность, overlong, surrogate или
+// code point > U+10FFFF -> URIError. Для decodeURI (AComponent=False)
+// зарезервированные ASCII-символы сохраняются в исходном %XX-виде.
+// EN: PercentDecode with full %XX and UTF-8 validation (ES5 15.1.3.1/2):
+// malformed escapes, overlong forms, surrogates, or code points > U+10FFFF
+// throw URIError. For decodeURI (AComponent=False), reserved ASCII characters
+// are kept as the original %XX escape (case preserved).
+function PercentDecode(const S: UnicodeString; AComponent: Boolean): UnicodeString;
 var
-  Bytes: AnsiString;
-  I, H1, H2: Integer;
+  I, J, H1, H2, N: Integer;
   C: WideChar;
+  Lead: Byte;
+  Bytes: array[0..3] of Byte;
+  V: Cardinal;
 begin
-  Bytes := '';
+  Result := '';
   I := 1;
   while I <= Length(S) do
   begin
     C := S[I];
-    if (C = '%') and (I + 2 <= Length(S)) and
-      HexVal(S[I + 1], H1) and HexVal(S[I + 2], H2) then
+    if C <> '%' then
     begin
-      Bytes := Bytes + AnsiChar(Byte(H1 * 16 + H2));
-      Inc(I, 3);
-    end
-    else
-    begin
-      Bytes := Bytes + UTF8Encode(C);
+      Result := Result + C;
       Inc(I);
+      Continue;
     end;
+    if (I + 2 > Length(S)) or (not HexVal(S[I + 1], H1)) or
+      (not HexVal(S[I + 2], H2)) then
+      raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    Lead := Byte(H1 * 16 + H2);
+    if Lead < $80 then
+      N := 1
+    else if (Lead and $E0) = $C0 then
+      N := 2
+    else if (Lead and $F0) = $E0 then
+      N := 3
+    else if (Lead and $F8) = $F0 then
+      N := 4
+    else
+      raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    if (N = 1) and (not AComponent) and IsURIReserved(Lead) then
+    begin
+      Result := Result + Copy(S, I, 3);
+      Inc(I, 3);
+      Continue;
+    end;
+    Bytes[0] := Lead;
+    for J := 1 to N - 1 do
+    begin
+      if (I + 3 * J + 2 > Length(S)) or (S[I + 3 * J] <> '%') or
+        (not HexVal(S[I + 3 * J + 1], H1)) or
+        (not HexVal(S[I + 3 * J + 2], H2)) then
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+      Bytes[J] := Byte(H1 * 16 + H2);
+      if (Bytes[J] and $C0) <> $80 then
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    end;
+    if N = 2 then
+    begin
+      if Lead < $C2 then
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    end
+    else if N = 3 then
+    begin
+      if ((Lead = $E0) and (Bytes[1] < $A0)) or
+        ((Lead = $ED) and (Bytes[1] > $9F)) then
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    end
+    else if N = 4 then
+    begin
+      if (Lead > $F4) or
+        ((Lead = $F0) and (Bytes[1] < $90)) or
+        ((Lead = $F4) and (Bytes[1] > $8F)) then
+        raise EJSThrow.Create('URIError: URI malformed', nil, 0, 0);
+    end;
+    case N of
+      1: V := Lead;
+      2: V := (Cardinal(Lead and $1F) shl 6) or
+           Cardinal(Bytes[1] and $3F);
+      3: V := (Cardinal(Lead and $0F) shl 12) or
+           (Cardinal(Bytes[1] and $3F) shl 6) or
+           Cardinal(Bytes[2] and $3F);
+    else
+      V := (Cardinal(Lead and $07) shl 18) or
+        (Cardinal(Bytes[1] and $3F) shl 12) or
+        (Cardinal(Bytes[2] and $3F) shl 6) or
+        Cardinal(Bytes[3] and $3F);
+    end;
+    AppendCodePoint(Result, V);
+    Inc(I, 3 * N);
   end;
-  Result := UTF8Decode(Bytes);
 end;
 
 function EscapeString(const S: UnicodeString): UnicodeString;
@@ -7536,6 +10095,9 @@ var
   W, E, C: Boolean;
   P: TJSProperty;
   ArrIndex: Int64;
+  N1, N2: Double;
+  U: Cardinal;
+  NewLen: Int64;
 
   // После определения индекса массива длина растёт до index+1.
 // EN: After defining an array index, length grows to index+1.
@@ -7546,12 +10108,42 @@ var
   end;
 
 begin
-  HasValue := ADesc.HasProperty('value');
-  HasWritable := ADesc.HasProperty('writable');
-  HasGet := ADesc.HasProperty('get');
-  HasSet := ADesc.HasProperty('set');
+  // ToPropertyDescriptor: поля читаются в спековом порядке, чередуя
+  // HasProperty и Get (наблюдаемо для Proxy-дескрипторов).
+  // EN: ToPropertyDescriptor: fields are read in spec order, interleaving
+  // EN: HasProperty and Get (observable for Proxy descriptors).
+  V := FHeap.Undefined;
+  G := FHeap.Undefined;
+  S := FHeap.Undefined;
+  W := False;
+  E := False;
+  C := False;
   HasEnumerable := ADesc.HasProperty('enumerable');
+  if HasEnumerable then
+    E := ADesc.Get('enumerable').ToBoolean;
   HasConfigurable := ADesc.HasProperty('configurable');
+  if HasConfigurable then
+    C := ADesc.Get('configurable').ToBoolean;
+  HasValue := ADesc.HasProperty('value');
+  if HasValue then
+    V := ADesc.Get('value');
+  HasWritable := ADesc.HasProperty('writable');
+  if HasWritable then
+    W := ADesc.Get('writable').ToBoolean;
+  HasGet := ADesc.HasProperty('get');
+  if HasGet then
+  begin
+    G := ADesc.Get('get');
+    if (not G.IsUndefined) and (not (G is TJSFunction)) then
+      DefineTypeError('getter must be a function');
+  end;
+  HasSet := ADesc.HasProperty('set');
+  if HasSet then
+  begin
+    S := ADesc.Get('set');
+    if (not S.IsUndefined) and (not (S is TJSFunction)) then
+      DefineTypeError('setter must be a function');
+  end;
 
   if (HasValue or HasWritable) and (HasGet or HasSet) then
     DefineTypeError('invalid property descriptor (data and accessor fields)');
@@ -7559,64 +10151,74 @@ begin
   IsAccessor := HasGet or HasSet;
   IsGeneric := (not IsData) and (not IsAccessor);
 
-  V := FHeap.Undefined;
-  G := FHeap.Undefined;
-  S := FHeap.Undefined;
-  W := False;
-  E := False;
-  C := False;
-  if HasValue then
-    V := ADesc.Get('value');
-  if HasWritable then
-    W := ADesc.Get('writable').ToBoolean;
-  if HasGet then
-  begin
-    G := ADesc.Get('get');
-    if (not G.IsUndefined) and (not (G is TJSFunction)) then
-      DefineTypeError('getter must be a function');
-  end;
-  if HasSet then
-  begin
-    S := ADesc.Get('set');
-    if (not S.IsUndefined) and (not (S is TJSFunction)) then
-      DefineTypeError('setter must be a function');
-  end;
-  if HasEnumerable then
-    E := ADesc.Get('enumerable').ToBoolean;
-  if HasConfigurable then
-    C := ADesc.Get('configurable').ToBoolean;
-
   // Exotic Array.length: non-enumerable/non-configurable, особый writable.
-// EN: Exotic Array.length: non-enumerable/non-configurable, special writable semantics.
+  // Порядок ES5 15.4.5.1: при наличии value сначала выполняются два
+  // наблюдаемых ToNumber (ToUint32/ToNumber) и проверка RangeError, и только
+  // затем валидация configurable/enumerable/writable.
+  // EN: Exotic Array.length: non-enumerable/non-configurable, special writable
+  // semantics. ES5 15.4.5.1 order: with value, the two observable ToNumber
+  // calls (ToUint32/ToNumber) and the RangeError check run first, then
+  // configurable/enumerable/writable validation.
   if (AObject is TJSArray) and AObject.IsArrayObject and (AName = 'length') then
   begin
     if IsAccessor then
       DefineTypeError('array length cannot be accessor');
+    if HasValue then
+    begin
+      N1 := V.ToNumber;
+      N2 := V.ToNumber;
+      U := JSMathToUint32(N1);
+      if IsNaN(N2) or IsInfinite(N2) or (Double(U) <> N2) then
+        raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
+      NewLen := Int64(U);
+      if HasConfigurable and C then
+        DefineTypeError('array length is not configurable');
+      if HasEnumerable and E then
+        DefineTypeError('array length is not enumerable');
+      if NewLen >= TJSArray(AObject).LengthValue then
+      begin
+        if not TJSArray(AObject).LengthWritable then
+        begin
+          if NewLen <> TJSArray(AObject).LengthValue then
+            DefineTypeError('cannot change read-only array length');
+          if HasWritable and W then
+            DefineTypeError('cannot make read-only array length writable');
+          Exit;
+        end;
+        TJSArray(AObject).ApplyArrayLength(NewLen, True);
+        if HasWritable then
+          TJSArray(AObject).LengthWritable := W;
+      end
+      else
+      begin
+        if not TJSArray(AObject).LengthWritable then
+          DefineTypeError('cannot change read-only array length');
+        try
+          TJSArray(AObject).ApplyArrayLength(NewLen, True);
+        except
+          // При неудачном сокращении дескриптор с writable:false всё равно
+          // применяется к length перед пробросом TypeError (ES5 15.4.5.1).
+          // EN: On failed shrink, descriptor with writable:false is still applied to length
+          // EN: before throwing TypeError (ES5 15.4.5.1).
+          if HasWritable then
+            TJSArray(AObject).LengthWritable := W;
+          raise;
+        end;
+        if HasWritable then
+          TJSArray(AObject).LengthWritable := W;
+      end;
+      Exit;
+    end;
     if HasConfigurable and C then
       DefineTypeError('array length is not configurable');
     if HasEnumerable and E then
       DefineTypeError('array length is not enumerable');
-    if HasWritable and W and (not TJSArray(AObject).LengthWritable) then
-      DefineTypeError('cannot make read-only array length writable');
-    if HasValue then
-    begin
-      if (not TJSArray(AObject).LengthWritable) and
-        (V.ToNumber <> TJSArray(AObject).LengthValue) then
-        DefineTypeError('cannot change read-only array length');
-      try
-        TJSArray(AObject).SetLengthValue(V);
-      except
-        // При неудачном сокращении дескриптор с writable:false всё равно
-        // применяется к length перед пробросом TypeError (ES5 15.4.5.1).
-        // EN: On failed shrink, descriptor with writable:false is still applied to length
-        // EN: before throwing TypeError (ES5 15.4.5.1).
-        if HasWritable then
-          TJSArray(AObject).LengthWritable := W;
-        raise;
-      end;
-    end;
     if HasWritable then
+    begin
+      if W and (not TJSArray(AObject).LengthWritable) then
+        DefineTypeError('cannot make read-only array length writable');
       TJSArray(AObject).LengthWritable := W;
+    end;
     Exit;
   end;
 
@@ -7625,7 +10227,6 @@ begin
     (not TJSArray(AObject).LengthWritable) then
     DefineTypeError('cannot add array index beyond read-only length');
 
-  P := AObject.GetOwnProperty(AName);
   if AObject.IsProxyObject or AObject.UsesExoticDefineOwnProperty then
   begin
     if IsAccessor then
@@ -7642,6 +10243,12 @@ begin
     end;
     Exit;
   end;
+  // GetOwnProperty читается только на generic-пути: proxy/exotic ветка выше
+  // не должна делать лишний observable GetOwnProperty до [[DefineOwnProperty]].
+  // EN: GetOwnProperty is read only on the generic path: the proxy/exotic branch
+  // EN: above must not perform an extra observable GetOwnProperty before
+  // EN: [[DefineOwnProperty]].
+  P := AObject.GetOwnProperty(AName);
   if P = nil then
   begin
     if not AObject.IsExtensible then
@@ -7688,8 +10295,13 @@ begin
         P.Value := V;
       if HasWritable then
         P.Writable := W;
+      // mapped arguments: value обновляет параметр, writable:false рвёт map.
+      // EN: mapped arguments: value updates the parameter, writable:false
+      // breaks the map.
       if HasValue then
-        AObject.PropertyDefined(AName, V, False);
+        AObject.PropertyDefined(AName, V, False)
+      else if HasWritable then
+        AObject.PropertyDefined(AName, nil, False);
     end
     else
     begin
@@ -7731,7 +10343,9 @@ begin
     if HasWritable then
       P.Writable := W;
     if HasValue then
-      AObject.PropertyDefined(AName, V, False);
+      AObject.PropertyDefined(AName, V, False)
+    else if HasWritable then
+      AObject.PropertyDefined(AName, nil, False);
   end
   else if IsAccessor then
   begin
@@ -7757,17 +10371,28 @@ var
   I: Integer;
   P: TJSProperty;
   Desc: TJSValue;
+  Keys: TJSStringList;
+  Key: UnicodeString;
 begin
-  for I := 0 to AProps.Properties.Count - 1 do
-  begin
-    P := AProps.Properties.PropAt(I);
-    if not P.Enumerable then
-      Continue;
-    Desc := AProps.Get(P.Name);
-    if not Desc.IsObject then
-      raise EJSThrow.Create('TypeError: property descriptor must be an object',
-        nil, 0, 0);
-    DefineOneProperty(AObject, P.Name, TJSObject(Desc));
+  Keys := TJSStringList.Create;
+  try
+    AProps.CollectOwnKeys(Keys);
+    for I := 0 to Keys.Count - 1 do
+    begin
+      Key := Keys.NameAt(I);
+      P := AProps.GetOwnProperty(Key);
+      if P = nil then
+        Continue;
+      if not P.Enumerable then
+        Continue;
+      Desc := AProps.Get(Key);
+      if not Desc.IsObject then
+        raise EJSThrow.Create('TypeError: property descriptor must be an object',
+          nil, 0, 0);
+      DefineOneProperty(AObject, Key, TJSObject(Desc));
+    end;
+  finally
+    Keys.Free;
   end;
 end;
 
@@ -7775,12 +10400,32 @@ function TJSStdlib.FunctionToString(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Name: UnicodeString;
+  Fn: TJSFunction;
 begin
   if not (AThis is TJSFunction) then
     raise EJSThrow.Create(
       'TypeError: Function.prototype.toString on non-function', nil, 0, 0);
-  Name := TJSFunction(AThis).Get('name').ToString;
+  Fn := TJSFunction(AThis);
+  // Bound-функция: NativeFunction string без имени (имя "bound fn" содержит
+  // пробел и нарушает NativeFunction grammar).
+  // EN: Bound function: an unnamed NativeFunction string (the name "bound fn"
+  // contains a space and violates NativeFunction grammar).
+  if Fn.FunctionKind = jfkBound then
+    Exit(FHeap.NewString('function () { [native code] }'));
+  // Script-функция/метод/аксессор/конструктор класса возвращает точный
+  // исходный срез; native/bound/без SourceText — валидный NativeFunction.
+  // EN: A script function/method/accessor/class constructor returns its exact
+  // source slice; native/bound/without SourceText use a valid NativeFunction.
+  if (Fn.Proto <> nil) and (Fn.Proto.SourceText <> '') then
+    Exit(FHeap.NewString(Fn.Proto.SourceText));
+  Name := Fn.Get('name').ToString;
   if Name = 'undefined' then Name := '';
+  // Private-имена (#f) не входят в NativeFunction grammar; без сохранённого
+  // source span отдаём валидную безымянную NativeFunction-строку.
+  // EN: Private names (#f) are not valid NativeFunction identifiers; without a
+  // retained source span emit a valid unnamed NativeFunction string.
+  if (Name <> '') and (Name[1] = '#') then
+    Name := '';
   Result := FHeap.NewString('function ' + Name + '() { [native code] }');
 end;
 
@@ -7799,13 +10444,15 @@ end;
 function TJSStdlib.GlobalDecodeComponent(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
-  Result := FHeap.NewString(PercentDecode(ArgAt(AArgs, 0, FHeap.Undefined).ToString));
+  Result := FHeap.NewString(PercentDecode(
+    ArgAt(AArgs, 0, FHeap.Undefined).ToString, True));
 end;
 
 function TJSStdlib.GlobalDecodeURI(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 begin
-  Result := FHeap.NewString(PercentDecode(ArgAt(AArgs, 0, FHeap.Undefined).ToString));
+  Result := FHeap.NewString(PercentDecode(
+    ArgAt(AArgs, 0, FHeap.Undefined).ToString, False));
 end;
 
 function TJSStdlib.GlobalEscape(const AThis: TJSValue;
@@ -7838,12 +10485,11 @@ var
   Obj: TJSObject;
   P: TJSProperty;
   Desc: TJSObject;
+  Key: UnicodeString;
 begin
-  if AArgs.Count < 2 then
-    raise EJSThrow.Create('TypeError: invalid arguments to getOwnPropertyDescriptor', nil, 0, 0);
-  Obj := ToObjectValue(AArgs.ValueAt(0));
-  if (Obj is TJSArray) and Obj.IsArrayObject and
-    (AArgs.ValueAt(1).PropertyKey = 'length') then
+  Obj := ToObjectValue(ArgAt(AArgs, 0, FHeap.Undefined));
+  Key := ArgAt(AArgs, 1, FHeap.Undefined).PropertyKey;
+  if (Obj is TJSArray) and Obj.IsArrayObject and (Key = 'length') then
   begin
     Desc := FHeap.NewObject(FHeap.ObjectPrototype);
     Desc.DefineDataProperty('value', FHeap.NewNumber(TJSArray(Obj).LengthValue),
@@ -7854,7 +10500,7 @@ begin
     Desc.DefineDataProperty('configurable', FHeap.FalseValue, True, True, True);
     Exit(Desc);
   end;
-  P := Obj.GetOwnProperty(AArgs.ValueAt(1).PropertyKey);
+  P := Obj.GetOwnProperty(Key);
   if P = nil then
     Exit(FHeap.Undefined);
   Desc := FHeap.NewObject(FHeap.ObjectPrototype);
@@ -7905,15 +10551,39 @@ function TJSStdlib.ObjectSeal(const AThis: TJSValue;
 var
   Obj: TJSObject;
   I: Integer;
+  P: TJSProperty;
+  Names: TJSStringList;
+  Key: UnicodeString;
 begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(ArgAt(AArgs, 0, FHeap.Undefined));
   Obj := TJSObject(AArgs.ValueAt(0));
-  Obj.PreventExtensions;
+  if not Obj.PreventExtensions then
+    raise EJSThrow.Create('TypeError: cannot seal object', nil, 0, 0);
   if Obj is TJSArray then
     TJSArray(Obj).LengthWritable := False;
-  for I := 0 to Obj.Properties.Count - 1 do
-    Obj.Properties.PropAt(I).Configurable := False;
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      P := Obj.GetOwnProperty(Key);
+      if P = nil then
+        Continue;
+      if P.Kind = jpkData then
+      begin
+        if not Obj.DefineDataPropertyEx(Key, FHeap.Undefined, False, False,
+          False, False, False, False, True) then
+          DefineTypeError('cannot seal object');
+      end
+      else if not Obj.DefineAccessorPropertyEx(Key, FHeap.Undefined,
+        FHeap.Undefined, False, False, False, False, False, True) then
+        DefineTypeError('cannot seal object');
+    end;
+  finally
+    Names.Free;
+  end;
   Result := Obj;
 end;
 
@@ -7923,19 +10593,68 @@ var
   Obj: TJSObject;
   I: Integer;
   P: TJSProperty;
+  Names: TJSStringList;
+  Key: UnicodeString;
 begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(ArgAt(AArgs, 0, FHeap.Undefined));
   Obj := TJSObject(AArgs.ValueAt(0));
-  Obj.PreventExtensions;
+  if not Obj.PreventExtensions then
+    raise EJSThrow.Create('TypeError: cannot freeze object', nil, 0, 0);
   if Obj is TJSArray then
     TJSArray(Obj).LengthWritable := False;
-  for I := 0 to Obj.Properties.Count - 1 do
+  // Module namespace — exotic [[DefineOwnProperty]]: попытка сделать
+  // export-свойство non-writable обязана дать TypeError.
+  // EN: Module namespace has exotic [[DefineOwnProperty]]: attempting to make
+  // an export property non-writable must throw TypeError.
+  if Obj.UsesExoticDefineOwnProperty and (Obj.ClassName = 'Module') then
   begin
-    P := Obj.Properties.PropAt(I);
-    P.Configurable := False;
-    if P.Kind = jpkData then
-      P.Writable := False;
+    Names := TJSStringList.Create;
+    try
+      Obj.CollectOwnKeys(Names);
+      for I := 0 to Names.Count - 1 do
+      begin
+        Key := Names.NameAt(I);
+        P := Obj.GetOwnProperty(Key);
+        if P = nil then
+          Continue;
+        if P.Kind = jpkData then
+        begin
+          if not Obj.DefineDataPropertyEx(Key, P.Value, False, False, True,
+            P.Enumerable, True, False, True) then
+            DefineTypeError('cannot freeze module namespace');
+        end
+        else if not Obj.DefineAccessorPropertyEx(Key, P.Getter, P.Setter,
+          False, False, P.Enumerable, True, False, True) then
+          DefineTypeError('cannot freeze module namespace');
+      end;
+    finally
+      Names.Free;
+    end;
+    Result := Obj;
+    Exit;
+  end;
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      P := Obj.GetOwnProperty(Key);
+      if P = nil then
+        Continue;
+      if P.Kind = jpkData then
+      begin
+        if not Obj.DefineDataPropertyEx(Key, FHeap.Undefined, False, False,
+          True, False, False, False, True) then
+          DefineTypeError('cannot freeze object');
+      end
+      else if not Obj.DefineAccessorPropertyEx(Key, FHeap.Undefined,
+        FHeap.Undefined, False, False, False, False, False, True) then
+        DefineTypeError('cannot freeze object');
+    end;
+  finally
+    Names.Free;
   end;
   Result := Obj;
 end;
@@ -7945,15 +10664,30 @@ function TJSStdlib.ObjectIsSealed(const AThis: TJSValue;
 var
   Obj: TJSObject;
   I: Integer;
+  P: TJSProperty;
+  Names: TJSStringList;
+  Key: UnicodeString;
 begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(FHeap.TrueValue);
   Obj := TJSObject(AArgs.ValueAt(0));
   if Obj.IsExtensible then
     Exit(FHeap.FalseValue);
-  for I := 0 to Obj.Properties.Count - 1 do
-    if Obj.Properties.PropAt(I).Configurable then
-      Exit(FHeap.FalseValue);
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      P := Obj.GetOwnProperty(Key);
+      if P = nil then
+        Continue;
+      if P.Configurable then
+        Exit(FHeap.FalseValue);
+    end;
+  finally
+    Names.Free;
+  end;
   Result := FHeap.TrueValue;
 end;
 
@@ -7963,6 +10697,9 @@ var
   Obj: TJSObject;
   I: Integer;
   P: TJSProperty;
+  Names: TJSStringList;
+  Key: UnicodeString;
+  Frozen: Boolean;
 begin
   if (AArgs.Count = 0) or (not AArgs.ValueAt(0).IsObject) then
     Exit(FHeap.TrueValue);
@@ -7971,15 +10708,52 @@ begin
     Exit(FHeap.FalseValue);
   if (Obj is TJSArray) and TJSArray(Obj).LengthWritable then
     Exit(FHeap.FalseValue);
-  for I := 0 to Obj.Properties.Count - 1 do
+  if Obj.UsesExoticDefineOwnProperty and (Obj.ClassName = 'Module') then
   begin
-    P := Obj.Properties.PropAt(I);
-    if P.Configurable then
-      Exit(FHeap.FalseValue);
-    if (P.Kind = jpkData) and P.Writable then
+    Frozen := True;
+    Names := TJSStringList.Create;
+    try
+      Obj.CollectOwnKeys(Names);
+      for I := 0 to Names.Count - 1 do
+      begin
+        Key := Names.NameAt(I);
+        P := Obj.GetOwnProperty(Key);
+        if P = nil then
+          Continue;
+        if P.Configurable or ((P.Kind = jpkData) and P.Writable) then
+        begin
+          Frozen := False;
+          Break;
+        end;
+      end;
+    finally
+      Names.Free;
+    end;
+    if Frozen then
+      Exit(FHeap.TrueValue)
+    else
       Exit(FHeap.FalseValue);
   end;
-  Result := FHeap.TrueValue;
+  Frozen := True;
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      P := Obj.GetOwnProperty(Key);
+      if P = nil then
+        Continue;
+      if P.Configurable or ((P.Kind = jpkData) and P.Writable) then
+      begin
+        Frozen := False;
+        Break;
+      end;
+    end;
+  finally
+    Names.Free;
+  end;
+  Result := FHeap.NewBoolean(Frozen);
 end;
 
 function TJSStdlib.EvalFunction(const AThis: TJSValue;
@@ -7997,6 +10771,8 @@ function TJSStdlib.FunctionConstructor(const AThis: TJSValue;
 var
   I: Integer;
   Params, BodyText, Sep: UnicodeString;
+  Fn: TJSFunction;
+  Proto: TJSObject;
 begin
   Params := '';
   BodyText := '';
@@ -8011,6 +10787,17 @@ begin
     BodyText := AArgs.ValueAt(AArgs.Count - 1).ToString;
   end;
   Result := FVM.CreateFunctionFromSource(Params, BodyText);
+  // prototype читается только после успешного парсинга (DeferPrototypeLookup
+  // на конструкторе) и учитывает subclass newTarget.
+  // EN: prototype is read only after successful parsing (DeferPrototypeLookup
+  // on the constructor) and honors a subclass newTarget.
+  if FHeap.NativeConstructing and (Result is TJSFunction) then
+  begin
+    Fn := TJSFunction(Result);
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.FunctionPrototype);
+    Fn.Prototype := Proto;
+  end;
 end;
 
 function TJSStdlib.GlobalParseInt(const AThis: TJSValue;
@@ -8018,6 +10805,7 @@ function TJSStdlib.GlobalParseInt(const AThis: TJSValue;
 var
   S: UnicodeString;
   I, Radix, Digit, Sign: Integer;
+  R64: Int64;
   Value: Double;
   HasDigit, Neg: Boolean;
 begin
@@ -8033,9 +10821,16 @@ begin
   end;
   Radix := 0;
   if AArgs.Count > 1 then
-    Radix := Integer(ToIntValue(AArgs.ValueAt(1)));
-  if (Radix <> 0) and ((Radix < 2) or (Radix > 36)) then
-    Exit(FHeap.NewNumber(NaN));
+  begin
+    // Radix приводится по ToInt32: NaN/Infinity -> 0, огромные значения
+    // редуцируются по модулю 2^32 (parseInt("11", Infinity) -> radix 10).
+    // EN: Radix uses ToInt32: NaN/Infinity -> 0, huge values wrap modulo
+    // 2^32 (parseInt("11", Infinity) -> radix 10).
+    R64 := JSStdToInt32(AArgs.ValueAt(1).ToNumber);
+    if (R64 <> 0) and ((R64 < 2) or (R64 > 36)) then
+      Exit(FHeap.NewNumber(NaN));
+    Radix := Integer(R64);
+  end;
   if (I + 1 <= Length(S)) and (S[I] = '0') and ((S[I + 1] = 'x') or (S[I + 1] = 'X')) then
   begin
     if Radix = 0 then
@@ -8074,7 +10869,7 @@ function TJSStdlib.GlobalParseFloat(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   S, T: UnicodeString;
-  I, Start: Integer;
+  I, Start, SaveI, ExpStart: Integer;
   FS: TFormatSettings;
   V: Double;
   HasDigit: Boolean;
@@ -8111,11 +10906,19 @@ begin
   end;
   if HasDigit and (I <= Length(S)) and ((S[I] = 'e') or (S[I] = 'E')) then
   begin
+    // Экспонента поглощается только при наличии хотя бы одной цифры после
+    // необязательного знака; иначе позиция откатывается к 'e' (parseFloat("1ex") = 1).
+    // EN: The exponent is consumed only when at least one digit follows the
+    // optional sign; otherwise roll back to 'e' (parseFloat("1ex") = 1).
+    SaveI := I;
     Inc(I);
     if (I <= Length(S)) and ((S[I] = '+') or (S[I] = '-')) then
       Inc(I);
+    ExpStart := I;
     while (I <= Length(S)) and (S[I] >= '0') and (S[I] <= '9') do
       Inc(I);
+    if I = ExpStart then
+      I := SaveI;
   end;
   if not HasDigit then
     Exit(FHeap.NewNumber(NaN));
@@ -8176,7 +10979,7 @@ begin
     Exit(0);
   if IsInfinite(N) then
     Exit(9007199254740991);
-  D := Floor(N);
+  D := ESFloor(N);
   if D > 9007199254740991.0 then
     D := 9007199254740991.0;
   Result := Int64(Trunc(D));
@@ -8240,6 +11043,20 @@ var
 begin
   if ALen <= 1000000 then
     Exit(ALen);
+  // Proxy не хранит собственные Properties (они на target), поэтому
+  // спарсенная эвристика к нему неприменима: длина должна пройти через
+  // ToLength, иначе map/slice/reverse получат Len=0 и не дойдут до trap-ов.
+  // EN: A Proxy has no own Properties (they live on the target), so the sparse
+  // EN: heuristic does not apply: length must go through ToLength, otherwise
+  // EN: map/slice/reverse get Len=0 and never reach the traps.
+  if AObject.IsProxyObject then
+    Exit(ALen);
+  // Dense-элементы не видны в Properties: материализуем их перед скан-ом
+  // (только для объектов с length > 1e6, поэтому обычные массивы не затронуты).
+  // EN: Dense elements are invisible in Properties: materialize them before
+  // scanning (only for objects with length > 1e6, so normal arrays are unaffected).
+  if (AObject is TJSArray) and TJSArray(AObject).DenseStorage then
+    TJSArray(AObject).DisableDenseStorage;
   MaxIdx := -1;
   O := AObject;
   while O <> nil do
@@ -8275,9 +11092,13 @@ var
   Args: TJSValueList;
 begin
   if not AObject.IsArrayObject then
+  begin
+    if ALength > 4294967295 then
+      raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
     Exit(FHeap.NewArray(FHeap.ArrayPrototype));
+  end;
   C := AObject.Get('constructor');
-  if (C is TJSFunction) and TJSFunction(C).IsConstructor then
+  if C.IsObject then
   begin
     S := TJSObject(C).Get(FHeap.SymbolSpecies.StringValue);
     if S.IsNull then
@@ -8286,7 +11107,11 @@ begin
       C := S;
   end;
   if C.IsUndefined then
+  begin
+    if ALength > 4294967295 then
+      raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
     Exit(FHeap.NewArray(FHeap.ArrayPrototype));
+  end;
   if (not (C is TJSFunction)) or (not TJSFunction(C).IsConstructor) then
     raise EJSThrow.Create('TypeError: array species constructor is not a constructor',
       nil, 0, 0);
@@ -8303,12 +11128,130 @@ begin
   Result := TJSObject(V);
 end;
 
+// Собирает уникальные lower-индексы пар (i, Len-1-i) для разреженного
+// reverse: только пары, где у объекта/прототипа есть свойство хотя бы с одной
+// стороны. Список отсортирован по возрастанию lower.
+// EN: Collects unique lower indices of (i, Len-1-i) pairs for sparse reverse:
+// only pairs where the object/prototype has a property on at least one side.
+// The list is sorted by ascending lower.
+procedure TJSStdlib.CollectSparseReversePairs(AObject: TJSObject;
+  ALen: Int64; AList: TJSValueList);
+var
+  O: TJSObject;
+  I, K: Integer;
+  Idx, Lower: Int64;
+  P: TJSProperty;
+  Cur: Double;
+  V: TJSValue;
+begin
+  O := AObject;
+  while O <> nil do
+  begin
+    for I := 0 to O.Properties.Count - 1 do
+    begin
+      P := O.Properties.PropAt(I);
+      if not ParseIndexKey(P.Name, Idx) then
+        Continue;
+      if Idx >= ALen then
+        Continue;
+      Lower := Idx;
+      if ALen - 1 - Idx < Lower then
+        Lower := ALen - 1 - Idx;
+      if Lower >= ALen div 2 then
+        Continue;
+      K := 0;
+      while K < AList.Count do
+      begin
+        Cur := AList.ValueAt(K).NumberValue;
+        if Cur = Double(Lower) then
+          Break;
+        if Cur > Double(Lower) then
+        begin
+          V := FHeap.NewNumber(Lower);
+          AList.Insert(K, Pointer(V));
+          Break;
+        end;
+        Inc(K);
+      end;
+      if K = AList.Count then
+      begin
+        V := FHeap.NewNumber(Lower);
+        AList.AddValue(V);
+      end;
+    end;
+    O := O.GetPrototypeForTraversal;
+  end;
+end;
+
+procedure TJSStdlib.SetSpeciesResultLength(AObject: TJSObject; ALen: Int64);
+var
+  V, Fn, R: TJSValue;
+  State: TJSProxyState;
+  Args: TJSValueList;
+  P, P2: TJSProperty;
+begin
+  V := FHeap.NewNumber(ALen);
+  if AObject is TJSProxy then
+  begin
+    State := TJSProxy(AObject).State;
+    State.Check;
+    Fn := State.Trap('set');
+    if Fn is TJSFunction then
+    begin
+      Args := TJSValueList.Create;
+      try
+        Args.AddValue(State.Target);
+        Args.AddValue(FHeap.NewString('length'));
+        Args.AddValue(V);
+        Args.AddValue(AObject);
+        R := State.VM.CallScript(TJSFunction(Fn), State.Handler, Args);
+      finally
+        Args.Free;
+      end;
+      if not R.ToBoolean then
+        raise EJSThrow.Create('TypeError: proxy set returned false', nil, 0, 0);
+      P := State.TargetOwnProperty('length');
+      if (P <> nil) and (not P.Configurable) then
+      begin
+        if (P.Kind = jpkData) and (not P.Writable) then
+          raise EJSThrow.Create('TypeError: proxy set violates non-writable property',
+            nil, 0, 0);
+        if (P.Kind = jpkAccessor) and
+          ((P.Setter = nil) or P.Setter.IsUndefined) then
+          raise EJSThrow.Create('TypeError: proxy set violates accessor property',
+            nil, 0, 0);
+      end;
+      Exit;
+    end;
+    P := State.TargetOwnProperty('length');
+    if (P <> nil) and (P.Kind = jpkData) and P.Writable then
+    begin
+      P2 := AObject.GetOwnProperty('length');
+      if P2 = nil then
+      begin
+        if not AObject.DefineDataProperty('length', V, True, True, True) then
+          raise EJSThrow.Create('TypeError: cannot set array result length',
+            nil, 0, 0);
+      end
+      else if not AObject.DefineDataProperty('length', V, P2.Writable,
+        P2.Enumerable, P2.Configurable) then
+        raise EJSThrow.Create('TypeError: cannot set array result length',
+          nil, 0, 0);
+      Exit;
+    end;
+    State.Put('length', V, AObject, True);
+    Exit;
+  end;
+  AObject.Put('length', V, True);
+end;
+
 // CreateDataProperty для результата species; не задевает prototype setters.
 // EN: CreateDataProperty for a species result; bypasses prototype setters.
 procedure TJSStdlib.AddArrayLikeResult(AObject: TJSObject; AIndex: Int64;
   AValue: TJSValue);
 begin
-  if not AObject.DefineDataProperty(IntToStr(AIndex), AValue, True, True, True) then
+  if not AObject.DefineDataPropertyEx(IntToStr(AIndex), AValue, True,
+    True, True, True, True, True, True) then
     raise EJSThrow.Create('TypeError: cannot create array result property',
       nil, 0, 0);
 end;
@@ -8320,7 +11263,15 @@ var
   V: TJSValue;
   O: TJSObject;
 begin
-  if not ((AValue is TJSArray) and TJSObject(AValue).IsArrayObject) then
+  // depth=0 означает «не раскрывать»: элемент (даже массив) добавляется как есть.
+  // EN: depth=0 means "do not flatten": the element (even an array) is appended as-is.
+  if ADepth = 0 then
+  begin
+    AddArrayLikeResult(ATarget, AIndex, AValue);
+    Inc(AIndex);
+    Exit;
+  end;
+  if not (AValue.IsObject and TJSObject(AValue).IsArrayObject) then
   begin
     AddArrayLikeResult(ATarget, AIndex, AValue);
     Inc(AIndex);
@@ -8333,7 +11284,7 @@ begin
     if not O.HasProperty(IntToStr(I)) then
       Continue;
     V := O.Get(IntToStr(I));
-    if (ADepth > 0) and (V is TJSArray) and TJSObject(V).IsArrayObject then
+    if (ADepth > 0) and V.IsObject and TJSObject(V).IsArrayObject then
       Self.FlattenInto(V, ADepth - 1, ATarget, AIndex)
     else
     begin
@@ -8366,6 +11317,9 @@ var
   OutObj: TJSObject;
   OtherObj: TJSObject;
   OtherLen: Int64;
+  IterLen, SearchLen: Int64;
+  SparseList: TJSValueList;
+  SparseN: Integer;
   Fn, ThisArg, V, V2, Acc, Key: TJSValue;
   I, J, StartPos, EndPos, Len, OutCount, DelCount, ItemCount, NewLen: Int64;
   UndefinedCount, Depth: Int64;
@@ -8374,26 +11328,31 @@ var
   CallResult, M: TJSValue;
   SortVals: TJSValueList;
   TempVals: TJSValueList;
-  Cmp: Integer;
+  Cmp: Int64;
   S: UnicodeString;
   HasLower, HasUpper: Boolean;
 begin
   Op := TArrayOp(PtrInt(AUserData));
   if AThis.IsUndefined or AThis.IsNull then
     raise EJSThrow.Create('TypeError: array method on null/undefined', nil, 0, 0);
+  // comparefn валидируется до ToObject/LengthOfArrayLike (toSorted/comparefn-
+  // not-a-function ожидает TypeError раньше доступа к length).
+  // EN: comparefn is validated before ToObject/LengthOfArrayLike (toSorted's
+  // comparefn-not-a-function expects TypeError before length access).
+  if (Op in [aoSort, aoToSorted]) and (AArgs.Count > 0) and
+    (not AArgs.ValueAt(0).IsUndefined) and
+    (not (AArgs.ValueAt(0) is TJSFunction)) then
+    raise EJSThrow.Create('TypeError: comparator is not a function', nil, 0, 0);
   // Generic Array-методы применяют ToObject к примитивному this.
   // EN: Generic Array methods apply ToObject to a primitive this.
   Obj := ToObjectValue(AThis);
-  // Новые ES2015-методы используют ToLength; старые ES5-методы сохраняют
-  // историческое ToUint32-поведение (см. es5_conformance).
-  // EN: New ES2015 methods use ToLength; old ES5 methods keep the historical
-  // EN: ToUint32 behavior (see es5_conformance).
-  if Op in [aoFind, aoFindIndex, aoFill, aoCopyWithin, aoIncludes, aoAt,
-    aoFindLast, aoFindLastIndex, aoFlat, aoFlatMap, aoToSorted,
-    aoToReversed, aoToSpliced, aoWith, aoConcat] then
-    Len := ArrayLikeToLength(Obj)
-  else
-    Len := EffectiveArrayLikeLength(Obj, ArrayLikeLength(Obj));
+  Len := ArrayLikeToLength(Obj);
+  // Разреженная оптимизация только для не-proxy объектов: IterLen не меняет
+  // наблюдаемую длину Len, а ограничивает обход диапазоном до максимального
+  // существующего индекса.
+  // EN: Sparse optimization for non-proxy objects only: IterLen does not change
+  // the observable Len and bounds iteration by the highest existing index.
+  IterLen := EffectiveArrayLikeLength(Obj, Len);
   case Op of
     // ES2015 Array.prototype.find/findIndex: callback вызывается для каждого
     // индекса, включая holes (значение undefined), с thisArg.
@@ -8498,13 +11457,28 @@ begin
           StartPos := Len + StartPos;
         if StartPos < 0 then
           StartPos := 0;
+        if StartPos >= Len then
+        begin
+          Result := FHeap.FalseValue;
+          Exit;
+        end;
         V := ArgAt(AArgs, 0, FHeap.Undefined);
-        for I := StartPos to Len - 1 do
+        SearchLen := IterLen;
+        for I := StartPos to SearchLen - 1 do
           if JSSameValueZero(Obj.Get(IntToStr(I)), V) then
           begin
             Result := FHeap.TrueValue;
             Exit;
           end;
+        // За пределами IterLen у не-proxy нет свойств: дырка читается как
+        // undefined и совпадает с искомым undefined.
+        // EN: Beyond IterLen a non-proxy has no properties: a hole reads as
+        // undefined and matches a searched undefined.
+        if V.IsUndefined and (StartPos < Len) and (IterLen < Len) then
+        begin
+          Result := FHeap.TrueValue;
+          Exit;
+        end;
         Result := FHeap.FalseValue;
       end;
     // ES2019 flat/flatMap.
@@ -8518,10 +11492,9 @@ begin
           Depth := 0;
         OutObj := Self.ArraySpeciesCreate(Obj, 0);
         OutCount := 0;
-        for I := 0 to Len - 1 do
+        for I := 0 to IterLen - 1 do
           if Obj.HasProperty(IntToStr(I)) then
             Self.FlattenInto(Obj.Get(IntToStr(I)), Depth, OutObj, OutCount);
-        OutObj.Put('length', FHeap.NewNumber(OutCount), True);
         Result := OutObj;
       end;
     aoFlatMap:
@@ -8532,7 +11505,7 @@ begin
         ThisArg := ArgAt(AArgs, 1, FHeap.Undefined);
         OutObj := Self.ArraySpeciesCreate(Obj, 0);
         OutCount := 0;
-        for I := 0 to Len - 1 do
+        for I := 0 to IterLen - 1 do
         begin
           if not Obj.HasProperty(IntToStr(I)) then
             Continue;
@@ -8546,51 +11519,62 @@ begin
           finally
             CallArgs.Free;
           end;
-          if (V2 is TJSArray) and TJSObject(V2).IsArrayObject then
-            Self.FlattenInto(V2, 1, OutObj, OutCount)
-          else
-          begin
-            Self.AddArrayLikeResult(OutObj, OutCount, V2);
-            Inc(OutCount);
-          end;
+          Self.FlattenInto(V2, 1, OutObj, OutCount);
         end;
-        OutObj.Put('length', FHeap.NewNumber(OutCount), True);
         Result := OutObj;
       end;
     // ES2023 non-mutating array copies.
     aoToSorted:
       begin
+        // ArrayCreate(len): при len > 2^32-1 бросаем RangeError до обхода.
+        // EN: ArrayCreate(len): len > 2^32-1 throws RangeError before iteration.
+        if Len > 4294967295 then
+          raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
         OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
         for I := 0 to Len - 1 do
-          if Obj.HasProperty(IntToStr(I)) then
-            OutArr.Put(IntToStr(I), Obj.Get(IntToStr(I)), False);
+          Self.AddArrayLikeResult(OutArr, I, Obj.Get(IntToStr(I)));
         OutArr.SetLengthValue(FHeap.NewNumber(Len));
-        Self.ArrayCallback(OutArr, AArgs,
-          Pointer(PtrInt(Ord(aoSort))));
+        Self.ArrayCallback(OutArr, AArgs, Pointer(PtrInt(Ord(aoSort))));
         Result := OutArr;
       end;
     aoToReversed:
       begin
+        if Len > 4294967295 then
+          raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
         OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        // Get выполняется в убывающем порядке исходных индексов; holes дают
+        // undefined и становятся собственными свойствами результата.
+        // EN: Get runs in descending source index order; holes yield undefined
+        // and become own properties of the result.
         for I := 0 to Len - 1 do
-          if Obj.HasProperty(IntToStr(I)) then
-            OutArr.Put(IntToStr(Len - 1 - I), Obj.Get(IntToStr(I)), False);
+          Self.AddArrayLikeResult(OutArr, I,
+            Obj.Get(IntToStr(Len - 1 - I)));
         OutArr.SetLengthValue(FHeap.NewNumber(Len));
         Result := OutArr;
       end;
     aoToSpliced:
       begin
-        StartPos := ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0)));
-        if StartPos < 0 then
-          StartPos := Len + StartPos;
-        if StartPos < 0 then
+        if AArgs.Count = 0 then
+        begin
           StartPos := 0;
-        if StartPos > Len then
-          StartPos := Len;
-        if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
-          DelCount := ToIntValue(AArgs.ValueAt(1))
+          DelCount := 0;
+        end
         else
-          DelCount := Len - StartPos;
+        begin
+          StartPos := ToIntValue(AArgs.ValueAt(0));
+          if StartPos < 0 then
+            StartPos := Len + StartPos;
+          if StartPos < 0 then
+            StartPos := 0;
+          if StartPos > Len then
+            StartPos := Len;
+          if AArgs.Count = 1 then
+            DelCount := Len - StartPos
+          else
+            // Явный undefined -> ToInteger(undefined)=0 (не «отсутствие»).
+            // EN: Explicit undefined -> ToInteger(undefined)=0 (not "absent").
+            DelCount := ToIntValue(AArgs.ValueAt(1));
+        end;
         if DelCount < 0 then
           DelCount := 0;
         if DelCount > Len - StartPos then
@@ -8599,16 +11583,24 @@ begin
         if ItemCount < 0 then
           ItemCount := 0;
         NewLen := Len - DelCount + ItemCount;
+        if NewLen > 9007199254740991 then
+          raise EJSThrow.Create('TypeError: array length exceeds 2^53-1',
+            nil, 0, 0);
+        if NewLen > 4294967295 then
+          raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
         OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
+        // Копирование через Get/CreateDataProperty: holes -> undefined,
+        // результат не зависит от prototype setters.
+        // EN: Copy via Get/CreateDataProperty: holes -> undefined, result is
+        // independent of prototype setters.
         for I := 0 to StartPos - 1 do
-          if Obj.HasProperty(IntToStr(I)) then
-            OutArr.Put(IntToStr(I), Obj.Get(IntToStr(I)), False);
+          Self.AddArrayLikeResult(OutArr, I, Obj.Get(IntToStr(I)));
         for J := 0 to ItemCount - 1 do
-          OutArr.Put(IntToStr(StartPos + J), AArgs.ValueAt(J + 2), False);
+          Self.AddArrayLikeResult(OutArr, StartPos + J,
+            AArgs.ValueAt(J + 2));
         for I := StartPos + DelCount to Len - 1 do
-          if Obj.HasProperty(IntToStr(I)) then
-            OutArr.Put(IntToStr(I - DelCount + ItemCount),
-              Obj.Get(IntToStr(I)), False);
+          Self.AddArrayLikeResult(OutArr, I - DelCount + ItemCount,
+            Obj.Get(IntToStr(I)));
         OutArr.SetLengthValue(FHeap.NewNumber(NewLen));
         Result := OutArr;
       end;
@@ -8620,11 +11612,15 @@ begin
         if (I < 0) or (I >= Len) then
           raise EJSThrow.Create('RangeError: Array.prototype.with index out of range',
             nil, 0, 0);
+        if Len > 4294967295 then
+          raise EJSThrow.Create('RangeError: invalid array length', nil, 0, 0);
         OutArr := FHeap.NewArray(FHeap.ArrayPrototype);
         for J := 0 to Len - 1 do
-          if Obj.HasProperty(IntToStr(J)) then
-            OutArr.Put(IntToStr(J), Obj.Get(IntToStr(J)), False);
-        OutArr.Put(IntToStr(I), ArgAt(AArgs, 1, FHeap.Undefined), False);
+          if J = I then
+            Self.AddArrayLikeResult(OutArr, J,
+              ArgAt(AArgs, 1, FHeap.Undefined))
+          else
+            Self.AddArrayLikeResult(OutArr, J, Obj.Get(IntToStr(J)));
         OutArr.SetLengthValue(FHeap.NewNumber(Len));
         Result := OutArr;
       end;
@@ -8715,18 +11711,15 @@ begin
           V := Obj.Get(IntToStr(I));
           if V.IsUndefined or V.IsNull then
             Continue;
-          if V.IsObject then
-          begin
-            M := TJSObject(V).Get('toLocaleString');
-            if M is TJSFunction then
-            begin
-              CallArgs := TJSValueList.Create;
-              try
-                V := FVM.CallScript(TJSFunction(M), V, CallArgs);
-              finally
-                CallArgs.Free;
-              end;
-            end;
+          M := GetValueProperty(V, 'toLocaleString');
+          if not (M is TJSFunction) then
+            raise EJSThrow.Create('TypeError: toLocaleString is not callable',
+              nil, 0, 0);
+          CallArgs := TJSValueList.Create;
+          try
+            V := FVM.CallScript(TJSFunction(M), V, CallArgs);
+          finally
+            CallArgs.Free;
           end;
           S := S + V.ToString;
         end;
@@ -8734,13 +11727,30 @@ begin
       end;
     aoIndexOf:
       begin
+        // len=0 проверяется до ToInteger(fromIndex).
+        // EN: len=0 is checked before ToInteger(fromIndex).
+        if Len = 0 then
+        begin
+          Result := FHeap.NewNumber(-1);
+          Exit;
+        end;
         StartPos := 0;
         if AArgs.Count > 1 then
-          StartPos := Integer(ToIntValue(AArgs.ValueAt(1)));
-        if StartPos < 0 then StartPos := Len + StartPos;
-        if StartPos < 0 then StartPos := 0;
+          StartPos := ToIntValue(AArgs.ValueAt(1));
+        if StartPos >= Len then
+        begin
+          Result := FHeap.NewNumber(-1);
+          Exit;
+        end;
+        if StartPos < 0 then
+        begin
+          StartPos := Len + StartPos;
+          if StartPos < 0 then
+            StartPos := 0;
+        end;
         Result := FHeap.NewNumber(-1);
-        for I := StartPos to Len - 1 do
+        SearchLen := IterLen;
+        for I := StartPos to SearchLen - 1 do
           if Obj.HasProperty(IntToStr(I)) and
             StrictEq(Obj.Get(IntToStr(I)), ArgAt(AArgs, 0, FHeap.Undefined)) then
           begin
@@ -8750,11 +11760,36 @@ begin
       end;
     aoLastIndexOf:
       begin
+        if Len = 0 then
+        begin
+          Result := FHeap.NewNumber(-1);
+          Exit;
+        end;
         StartPos := Len - 1;
         if AArgs.Count > 1 then
-          StartPos := Integer(ToIntValue(AArgs.ValueAt(1)));
-        if StartPos >= Len then StartPos := Len - 1;
+        begin
+          StartPos := ToIntValue(AArgs.ValueAt(1));
+          if StartPos >= 0 then
+          begin
+            if StartPos >= Len then StartPos := Len - 1;
+          end
+          else
+          begin
+            // Отрицательный fromIndex отсчитывается от снимка Len до coercion.
+            // EN: Negative fromIndex counts from the pre-coercion Len snapshot.
+            Inc(StartPos, Len);
+            if StartPos < 0 then
+            begin
+              Result := FHeap.NewNumber(-1);
+              Exit;
+            end;
+          end;
+        end;
         Result := FHeap.NewNumber(-1);
+        if StartPos < 0 then Exit;
+        SearchLen := IterLen;
+        if SearchLen < StartPos + 1 then
+          StartPos := SearchLen - 1;
         if StartPos < 0 then Exit;
         for I := StartPos downto 0 do
           if Obj.HasProperty(IntToStr(I)) and
@@ -8768,10 +11803,10 @@ begin
       begin
         StartPos := 0;
         EndPos := Len;
-        if AArgs.Count > 0 then
-          StartPos := Integer(ToIntValue(ArgAt(AArgs, 0, FHeap.Undefined)));
-        if AArgs.Count > 1 then
-          EndPos := Integer(ToIntValue(AArgs.ValueAt(1)));
+        if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) then
+          StartPos := ToIntValue(AArgs.ValueAt(0));
+        if (AArgs.Count > 1) and (not AArgs.ValueAt(1).IsUndefined) then
+          EndPos := ToIntValue(AArgs.ValueAt(1));
         if StartPos < 0 then StartPos := Len + StartPos;
         if EndPos < 0 then EndPos := Len + EndPos;
         if StartPos < 0 then StartPos := 0;
@@ -8811,7 +11846,7 @@ begin
           Keep := False;
         CallArgs := TJSValueList.Create;
         try
-          for I := 0 to Len - 1 do
+          for I := 0 to IterLen - 1 do
           begin
             if not Obj.HasProperty(IntToStr(I)) then
               Continue;
@@ -8865,6 +11900,9 @@ begin
         // Lengths use ToLength.
         if IsConcatSpreadable(Obj) then
         begin
+          if Len > 9007199254740991 then
+            raise EJSThrow.Create('TypeError: concat result exceeds max safe integer',
+              nil, 0, 0);
           for I := 0 to Len - 1 do
           begin
             if Obj.HasProperty(IntToStr(I)) then
@@ -8884,6 +11922,9 @@ begin
           begin
             OtherObj := TJSObject(V);
             OtherLen := ArrayLikeToLength(OtherObj);
+            if OutCount > 9007199254740991 - OtherLen then
+              raise EJSThrow.Create('TypeError: concat result exceeds max safe integer',
+                nil, 0, 0);
             for J := 0 to OtherLen - 1 do
             begin
               if OtherObj.HasProperty(IntToStr(J)) then
@@ -8894,6 +11935,9 @@ begin
           end
           else
           begin
+            if OutCount >= 9007199254740991 then
+              raise EJSThrow.Create('TypeError: concat result exceeds max safe integer',
+                nil, 0, 0);
             Self.AddArrayLikeResult(OutObj, OutCount, V);
             Inc(OutCount);
           end;
@@ -8903,26 +11947,74 @@ begin
       end;
     aoReverse:
       begin
+        // Для разреженных не-proxy объектов с огромной длиной обрабатываем
+        // только пары, где хотя бы одна сторона существует (порядок lower по
+        // возрастанию сохраняется).
+        // EN: For sparse non-proxy objects with huge length process only pairs
+        // where at least one side exists (ascending lower order preserved).
+        if (Len > 1000000) and (not Obj.IsProxyObject) then
+        begin
+          SparseList := TJSValueList.Create;
+          try
+            Self.CollectSparseReversePairs(Obj, Len, SparseList);
+            for SparseN := 0 to SparseList.Count - 1 do
+            begin
+              I := Int64(Trunc(SparseList.ValueAt(SparseN).NumberValue));
+              J := Len - 1 - I;
+              HasLower := Obj.HasProperty(IntToStr(I));
+              if HasLower then
+                V := Obj.Get(IntToStr(I));
+              HasUpper := Obj.HasProperty(IntToStr(J));
+              if HasUpper then
+                V2 := Obj.Get(IntToStr(J));
+              if HasLower and HasUpper then
+              begin
+                Obj.Put(IntToStr(I), V2, True);
+                Obj.Put(IntToStr(J), V, True);
+              end
+              else if HasLower then
+              begin
+                Obj.DeleteProperty(IntToStr(I), True);
+                Obj.Put(IntToStr(J), V, True);
+              end
+              else if HasUpper then
+              begin
+                Obj.Put(IntToStr(I), V2, True);
+                Obj.DeleteProperty(IntToStr(J), True);
+              end;
+            end;
+          finally
+            SparseList.Free;
+          end;
+          Result := Obj;
+          Exit;
+        end;
         for I := 0 to (Len div 2) - 1 do
         begin
+          // Спековый порядок: Has/Get для lower, затем Has/Get для upper.
+          // EN: Spec order: Has/Get for lower, then Has/Get for upper.
           HasLower := Obj.HasProperty(IntToStr(I));
+          if HasLower then
+            V := Obj.Get(IntToStr(I));
           HasUpper := Obj.HasProperty(IntToStr(Len - 1 - I));
+          if HasUpper then
+            V2 := Obj.Get(IntToStr(Len - 1 - I));
           if HasLower and HasUpper then
           begin
-            V := Obj.Get(IntToStr(I));
-            V2 := Obj.Get(IntToStr(Len - 1 - I));
-            Obj.Put(IntToStr(I), V2, False);
-            Obj.Put(IntToStr(Len - 1 - I), V, False);
+            Obj.Put(IntToStr(I), V2, True);
+            Obj.Put(IntToStr(Len - 1 - I), V, True);
           end
           else if HasLower then
           begin
-            Obj.Put(IntToStr(Len - 1 - I), Obj.Get(IntToStr(I)), False);
-            Obj.DeleteProperty(IntToStr(I), False);
+            // По спеке Delete нижнего индекса выполняется до Set верхнего.
+            // EN: Per spec delete the lower index before setting the upper.
+            Obj.DeleteProperty(IntToStr(I), True);
+            Obj.Put(IntToStr(Len - 1 - I), V, True);
           end
           else if HasUpper then
           begin
-            Obj.Put(IntToStr(I), Obj.Get(IntToStr(Len - 1 - I)), False);
-            Obj.DeleteProperty(IntToStr(Len - 1 - I), False);
+            Obj.Put(IntToStr(I), V2, True);
+            Obj.DeleteProperty(IntToStr(Len - 1 - I), True);
           end;
         end;
         Result := Obj;
@@ -8938,17 +12030,25 @@ begin
         end;
         if Len = 0 then
         begin
-          Obj.Put('length', FHeap.NewNumber(0), False);
+          // Set(O,"length",+0,true) на non-writable/frozen array обязан упасть
+          // даже при совпадающем значении (OrdinarySet проверяет writable).
+          // EN: Set(O,"length",+0,true) on a non-writable/frozen array must fail
+          // even for the same value (OrdinarySet checks writable).
+          if (Obj is TJSArray) and TJSArray(Obj).IsArrayObject and
+            (not TJSArray(Obj).LengthWritable) then
+            raise EJSThrow.Create('TypeError: cannot assign to read only array length',
+              nil, 0, 0);
+          Obj.Put('length', FHeap.NewNumber(0), True);
           Exit(FHeap.Undefined);
         end;
         Result := Obj.Get('0');
-        for I := 1 to Len - 1 do
+        for I := 1 to IterLen - 1 do
           if Obj.HasProperty(IntToStr(I)) then
-            Obj.Put(IntToStr(I - 1), Obj.Get(IntToStr(I)), False)
+            Obj.Put(IntToStr(I - 1), Obj.Get(IntToStr(I)), True)
           else
-            Obj.DeleteProperty(IntToStr(I - 1), False);
-        Obj.DeleteProperty(IntToStr(Len - 1), False);
-        Obj.Put('length', FHeap.NewNumber(Len - 1), False);
+            Obj.DeleteProperty(IntToStr(I - 1), True);
+        Obj.DeleteProperty(IntToStr(Len - 1), True);
+        Obj.Put('length', FHeap.NewNumber(Len - 1), True);
       end;
     aoUnshift:
       begin
@@ -8959,57 +12059,72 @@ begin
           Result := FHeap.NewNumber(NewLen);
           Exit;
         end;
-        for I := Len - 1 downto 0 do
-          if Obj.HasProperty(IntToStr(I)) then
-            Obj.Put(IntToStr(I + AArgs.Count), Obj.Get(IntToStr(I)), False)
-          else
-            Obj.DeleteProperty(IntToStr(I + AArgs.Count), False);
-        for I := 0 to AArgs.Count - 1 do
-          Obj.Put(IntToStr(I), AArgs.ValueAt(I), False);
-        Obj.Put('length', FHeap.NewNumber(Len + AArgs.Count), False);
+        if AArgs.Count > 0 then
+        begin
+          if Len > 9007199254740991 - AArgs.Count then
+            raise EJSThrow.Create('TypeError: array length exceeds 2^53-1',
+              nil, 0, 0);
+          for I := IterLen - 1 downto 0 do
+            if Obj.HasProperty(IntToStr(I)) then
+              Obj.Put(IntToStr(I + AArgs.Count), Obj.Get(IntToStr(I)), True)
+            else
+              Obj.DeleteProperty(IntToStr(I + AArgs.Count), True);
+          for I := 0 to AArgs.Count - 1 do
+            Obj.Put(IntToStr(I), AArgs.ValueAt(I), True);
+        end;
+        if (Obj is TJSArray) and TJSArray(Obj).IsArrayObject and
+          (not TJSArray(Obj).LengthWritable) then
+          raise EJSThrow.Create('TypeError: cannot assign to read only array length',
+            nil, 0, 0);
+        Obj.Put('length', FHeap.NewNumber(Len + AArgs.Count), True);
         Result := FHeap.NewNumber(Len + AArgs.Count);
       end;
     aoSplice:
       begin
-        StartPos := Integer(ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0))));
+        StartPos := ToIntValue(ArgAt(AArgs, 0, FHeap.NewNumber(0)));
         if StartPos < 0 then StartPos := Len + StartPos;
         if StartPos < 0 then StartPos := 0;
         if StartPos > Len then StartPos := Len;
-        if AArgs.Count > 1 then
-          DelCount := Integer(ToIntValue(AArgs.ValueAt(1)))
+        if AArgs.Count = 0 then
+          DelCount := 0
+        else if AArgs.Count = 1 then
+          DelCount := Len - StartPos
         else
-          DelCount := Len - StartPos;
+          DelCount := ToIntValue(AArgs.ValueAt(1));
         if DelCount < 0 then DelCount := 0;
-        if StartPos + DelCount > Len then DelCount := Len - StartPos;
+        if DelCount > Len - StartPos then DelCount := Len - StartPos;
         ItemCount := AArgs.Count - 2;
         if ItemCount < 0 then ItemCount := 0;
+        if ItemCount > 9007199254740991 - (Len - DelCount) then
+          raise EJSThrow.Create('TypeError: array length exceeds 2^53-1',
+            nil, 0, 0);
         OutObj := Self.ArraySpeciesCreate(Obj, DelCount);
         for I := 0 to DelCount - 1 do
           if Obj.HasProperty(IntToStr(StartPos + I)) then
             Self.AddArrayLikeResult(OutObj, I, Obj.Get(IntToStr(StartPos + I)));
-        OutObj.Put('length', FHeap.NewNumber(DelCount), True);
+        Self.SetSpeciesResultLength(OutObj, DelCount);
         if ItemCount > DelCount then
         begin
           for I := Len - 1 downto StartPos + DelCount do
             if Obj.HasProperty(IntToStr(I)) then
-              Obj.Put(IntToStr(I + ItemCount - DelCount), Obj.Get(IntToStr(I)), False)
+              Obj.Put(IntToStr(I + ItemCount - DelCount), Obj.Get(IntToStr(I)), True)
             else
-              Obj.DeleteProperty(IntToStr(I + ItemCount - DelCount), False);
+              Obj.DeleteProperty(IntToStr(I + ItemCount - DelCount), True);
         end
         else if ItemCount < DelCount then
         begin
           for I := StartPos + DelCount to Len - 1 do
             if Obj.HasProperty(IntToStr(I)) then
-              Obj.Put(IntToStr(I + ItemCount - DelCount), Obj.Get(IntToStr(I)), False)
+              Obj.Put(IntToStr(I + ItemCount - DelCount), Obj.Get(IntToStr(I)), True)
             else
-              Obj.DeleteProperty(IntToStr(I + ItemCount - DelCount), False);
+              Obj.DeleteProperty(IntToStr(I + ItemCount - DelCount), True);
           for I := Len - (DelCount - ItemCount) to Len - 1 do
-            Obj.DeleteProperty(IntToStr(I), False);
+            Obj.DeleteProperty(IntToStr(I), True);
         end;
         for I := 0 to ItemCount - 1 do
-          Obj.Put(IntToStr(StartPos + I), AArgs.ValueAt(I + 2), False);
+          Obj.Put(IntToStr(StartPos + I), AArgs.ValueAt(I + 2), True);
         NewLen := Len - DelCount + ItemCount;
-        Obj.Put('length', FHeap.NewNumber(NewLen), False);
+        Obj.Put('length', FHeap.NewNumber(NewLen), True);
         Result := OutObj;
       end;
     aoReduce, aoReduceRight:
@@ -9082,14 +12197,20 @@ begin
       end;
     aoSort:
       begin
-        if (AArgs.Count > 0) and (not AArgs.ValueAt(0).IsUndefined) and
-          (not (AArgs.ValueAt(0) is TJSFunction)) then
-          raise EJSThrow.Create('TypeError: comparator is not a function',
-            nil, 0, 0);
+        // len<=1: спецификация не читает и не пишет элементы.
+        // EN: len<=1: the spec does not read or write elements.
+        if Len <= 1 then
+        begin
+          Result := Obj;
+          Exit;
+        end;
         SortVals := TJSValueList.Create;
         UndefinedCount := 0;
         try
-          for I := 0 to Len - 1 do
+          // Фаза чтения: HasProperty/Get для индексов 0..Len-1 по снимку len.
+          // EN: Read phase: HasProperty/Get for indices 0..Len-1 over the len snapshot.
+          SearchLen := IterLen;
+          for I := 0 to SearchLen - 1 do
             if Obj.HasProperty(IntToStr(I)) then
             begin
               V := Obj.Get(IntToStr(I));
@@ -9110,8 +12231,8 @@ begin
                 try
                   CallArgs.AddValue(SortVals.ValueAt(Integer(J)));
                   CallArgs.AddValue(Key);
-                  Cmp := Integer(ToIntValue(FVM.CallScript(TJSFunction(
-                    AArgs.ValueAt(0)), FHeap.Undefined, CallArgs)));
+                  Cmp := ToIntValue(FVM.CallScript(TJSFunction(
+                    AArgs.ValueAt(0)), FHeap.Undefined, CallArgs));
                 finally
                   CallArgs.Free;
                 end;
@@ -9129,23 +12250,26 @@ begin
             end;
             SortVals.SetValueAt(Integer(J + 1), Key);
           end;
+          // Фаза записи: Set(..., true), затем DeletePropertyOrThrow для хвоста.
+          // length не перезаписывается: getter/setter могли его изменить.
+          // EN: Write phase: Set(..., true), then DeletePropertyOrThrow for the
+          // tail. length is not overwritten: getters/setters may have changed it.
           OutCount := 0;
           for I := 0 to SortVals.Count - 1 do
           begin
-            Obj.Put(IntToStr(OutCount), SortVals.ValueAt(Integer(I)), False);
+            Obj.Put(IntToStr(OutCount), SortVals.ValueAt(Integer(I)), True);
             Inc(OutCount);
           end;
           for I := 1 to UndefinedCount do
           begin
-            Obj.Put(IntToStr(OutCount), FHeap.Undefined, False);
+            Obj.Put(IntToStr(OutCount), FHeap.Undefined, True);
             Inc(OutCount);
           end;
-          while OutCount < Len do
+          while OutCount < SearchLen do
           begin
-            Obj.DeleteProperty(IntToStr(OutCount), False);
+            Obj.DeleteProperty(IntToStr(OutCount), True);
             Inc(OutCount);
           end;
-          Obj.Put('length', FHeap.NewNumber(Len), False);
           Result := Obj;
         finally
           SortVals.Free;

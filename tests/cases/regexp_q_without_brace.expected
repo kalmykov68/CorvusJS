@@ -1,0 +1,9 @@
+bare-u SyntaxError
+bare-v SyntaxError
+bare-v-class SyntaxError
+bare-u-class SyntaxError
+q-in-q SyntaxError
+bare-non-u true
+bare-non-u-class true
+q-valid true
+q-unterminated SyntaxError

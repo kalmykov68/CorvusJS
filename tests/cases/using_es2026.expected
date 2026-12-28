@@ -6,5 +6,6 @@ suppressed true dispose body
 nested A true B body
 empty ok
 bad true
+missing true
 loop body0,i0,body1,i1
 script object

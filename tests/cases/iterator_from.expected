@@ -1,0 +1,26 @@
+primitives TypeError TypeError TypeError TypeError TypeError TypeError
+array-from-number 0,1,2,3,4
+from-number-primitive TypeError
+from-number-object 0,1,2,3,4
+from-string a,b
+string-receiver string,object
+fallback-null 0,1
+fallback-undefined 0,1
+iterator-noncallable TypeError
+next-getter-throws RangeError
+wrap-proto true true true true
+sub-proto true
+identity true true
+cache-create 1 0
+cache-run 1,2 1 3
+raw-next 7 0
+raw-undefined undefined
+return-raw true 42 0
+return-null true undefined
+return-modified 7
+return-noncallable TypeError
+return-missing true undefined
+bad-this TypeError TypeError
+call-this true
+proxy-log get:sym,get:next,getPrototypeOf
+proxy-after-next get:sym,get:next,getPrototypeOf

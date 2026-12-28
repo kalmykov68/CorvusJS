@@ -1,7 +1,7 @@
 globalThis true
 at 1 4 undefined
 findLast 3 2
-flat 1|2|3|4|5 1|2|3|4|5
+flat 1|2|3,4|5 1|2|3|4|5
 flatMap 1,2,2,4,3,6
 toSorted 1,2,3 3,1,2
 toReversed 3,2,1 1,2,3
@@ -18,7 +18,7 @@ replaceAll bbb -a-b-c- a-b
 replaceAllErr TypeError
 matchAll 1,2 4 symbol
 matchAllErr TypeError
-escape a\.b\*c\(d\) a\-b
+escape \x61\.b\*c\(d\) \x61\x2db
 regexpS true false true s
 named 2026 12 0-4 0-4 true
 flagsD true d false
@@ -27,10 +27,10 @@ errorCause m 42 true false true
 aggregate AggregateError agg 1,2 3 true [object Error]
 aggregateErr TypeError
 f16 1.3369140625 65504 Infinity
-sumPrecise 6 0.6000000000000001 0
+sumPrecise 6 0.6 0
 set 4 1 2 3
 setPred false true true true false
-json "\uD800" "𐀀" 3 3
+json "\ud800" "𐀀" 3 3
 iterator function function 2,3,4 2,4 1,2 3,4 1,2,2,4 4,5 6
 tryType TypeError
 finallyFulfilled

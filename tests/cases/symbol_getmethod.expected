@@ -1,0 +1,13 @@
+replace-noncallable TypeError
+match-noncallable TypeError
+search-noncallable TypeError
+split-noncallable TypeError
+matchAll-noncallable TypeError
+replaceAll-noncallable TypeError
+replace-null aXc
+match-null b 1
+search-null 1
+split-null a|c
+matchAll-null b 1
+replaceAll-null aXc
+replace-custom custom:abc:x

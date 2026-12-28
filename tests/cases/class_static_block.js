@@ -10,10 +10,10 @@ class C {
 }
 print(C.x, C.z, C.w, typeof y);
 
-class D {
+class D0 {
   static { this.a = 10; }
 }
-print(D.a, D.hasOwnProperty('a'));
+print(D0.a, D0.hasOwnProperty('a'));
 
 class B {
   static s() { return 5; }

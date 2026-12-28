@@ -195,6 +195,7 @@ type
     procedure CollectOwnKeys(AList: TJSStringList); override;
     function UsesExoticDefineOwnProperty: Boolean; override;
     function IsIntegerIndexedObject: Boolean; override;
+    function PreventExtensions: Boolean; override;
     function IteratorLength: Int64; override;
     function IteratorOutOfBounds: Boolean; override;
     function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
@@ -257,6 +258,11 @@ type
     function ToIntegerValue(const AValue: TJSValue): Int64;
     function ArgAt(AArgs: TJSValueList; AIndex: Integer;
       const ADefault: TJSValue): TJSValue;
+    // ToObject для примитивов (null/undefined → TypeError); обёртки создаются
+    // с соответствующими встроенными прототипами.
+    // EN: ToObject for primitives (null/undefined → TypeError); wrappers use
+    // EN: the matching built-in prototypes.
+    function ToObjectValue(const AValue: TJSValue): TJSObject;
     function CallbackFunction(const AValue: TJSValue): TJSFunction;
     function ConstructFromIterable(APrototype: TJSObject;
       AKind: TJSTypedArrayKind; const AValue: TJSValue): TJSTypedArray;
@@ -321,6 +327,11 @@ type
   public
     constructor Create(AHeap: TJSHeap; AGlobal: TJSObject; AVM: TJSVM);
     procedure Setup;
+    // GC-корни прототипов/конструкторов ArrayBuffer/SharedArrayBuffer/
+    // DataView/TypedArrays, используемых support-ом после удаления глобалов.
+    // EN: GC roots for ArrayBuffer/SharedArrayBuffer/DataView/TypedArrays
+    // prototypes/constructors used by support after globals are deleted.
+    procedure MarkRoots(AHeap: TJSHeap);
   end;
 
 implementation
@@ -1838,7 +1849,7 @@ begin
   PM := inherited GetProperties;
   P := PM.Find(Name);
   if P = nil then
-    inherited DefineDataProperty(Name, GetElement(AIndex), True, True, True)
+    inherited DefineDataPropertyDirect(Name, GetElement(AIndex), True, True, True)
   else
     P.Value := GetElement(AIndex);
 end;
@@ -1907,6 +1918,32 @@ end;
 function TJSTypedArray.IsIntegerIndexedObject: Boolean;
 begin
   Result := True;
+end;
+
+// ES2024 Integer-Indexed Exotic [[PreventExtensions]]: view на resizable
+// ArrayBuffer нельзя сделать нерасширяемым; у growable SharedArrayBuffer
+// запрещён только length-tracking view.
+// EN: ES2024 Integer-Indexed Exotic [[PreventExtensions]]: a view over a
+// resizable ArrayBuffer cannot become non-extensible; on a growable
+// SharedArrayBuffer only a length-tracking view is rejected.
+function TJSTypedArray.PreventExtensions: Boolean;
+begin
+  if FBuffer <> nil then
+  begin
+    if FBuffer.SharedData = nil then
+    begin
+      // Resizable ArrayBuffer: preventExtensions запрещён для всех view.
+      if FBuffer.CreatedResizable then
+        Exit(False);
+    end
+    else
+    begin
+      // Growable SharedArrayBuffer: только length-tracking view запрещён.
+      if FBuffer.Growable and FAutoLength then
+        Exit(False);
+    end;
+  end;
+  Result := inherited PreventExtensions;
 end;
 
 function TJSTypedArray.IteratorLength: Int64;
@@ -2157,6 +2194,24 @@ begin
     Result := AArgs.ValueAt(AIndex)
   else
     Result := ADefault;
+end;
+
+function TJSTypedArrays.ToObjectValue(const AValue: TJSValue): TJSObject;
+begin
+  if AValue.IsObject then
+    Exit(TJSObject(AValue));
+  if AValue.IsString then
+    Exit(FHeap.NewStringObject(AValue.StringValue));
+  if AValue.IsNumber then
+    Exit(FHeap.NewNumberObject(AValue.NumberValue));
+  if AValue.IsBigInt then
+    Exit(FHeap.NewBigIntObject(AValue.StringValue));
+  if AValue.IsBoolean then
+    Exit(FHeap.NewBooleanObject(AValue.BoolValue));
+  if AValue.IsSymbol then
+    Exit(FHeap.NewSymbolObject(AValue));
+  raise EJSThrow.Create('TypeError: cannot convert null or undefined to object',
+    nil, 0, 0);
 end;
 
 function TJSTypedArrays.CallbackFunction(const AValue: TJSValue): TJSFunction;
@@ -2427,6 +2482,12 @@ begin
         if (AArgs <> nil) and (AArgs.Count > 1) and
           (not AArgs.ValueAt(1).IsUndefined) then
           EndPos := ToIntegerValue(AArgs.ValueAt(1));
+        // valueOf(start/end) может отсоединить buffer: после коэрции обязательна
+        // повторная проверка (spec: IsDetachedBuffer после ToIntegerOrInfinity).
+        // EN: valueOf(start/end) may detach the buffer: re-check after coercion
+        // EN: (spec: IsDetachedBuffer after ToIntegerOrInfinity).
+        if B.Detached then
+          raise EJSThrow.Create('TypeError: ArrayBuffer is detached', nil, 0, 0);
         if StartPos < 0 then
           Inc(StartPos, B.ByteLength);
         if EndPos < 0 then
@@ -2442,6 +2503,10 @@ begin
         if EndPos < StartPos then
           EndPos := StartPos;
         N := ArrayBufferSpecies(B, EndPos - StartPos);
+        // Species-конструктор также мог отсоединить/переместить исходник.
+        // EN: The species constructor could also detach/resize the source.
+        if B.Detached then
+          raise EJSThrow.Create('TypeError: ArrayBuffer is detached', nil, 0, 0);
         if N.ByteLength > 0 then
           Move(B.Bytes[StartPos], N.Bytes[0], EndPos - StartPos);
         Result := N;
@@ -2897,12 +2962,13 @@ var
   Kind: TJSTypedArrayKind;
   P: TJSObject;
   Src, V, MapFn, ThisArg, M, Iter: TJSValue;
+  SourceMethod, NextMethod, ResultObj: TJSValue;
   Fn: TJSFunction;
   Values, CallArgs: TJSValueList;
   I: Integer;
   IsIterable, Done: Boolean;
   Len: Int64;
-  Obj: TJSObject;
+  SrcObj: TJSObject;
 begin
   Tag := PtrInt(AUserData);
   KindCode := Tag div 2;
@@ -2931,30 +2997,87 @@ begin
     else
     begin
       Src := ArgAt(AArgs, 0, FHeap.Undefined);
-      IsIterable := Src.IsString;
-      if Src.IsObject then
+      // GetMethod(source, @@iterator) через GetV: примитивы читают метод с
+      // прототипа, null/undefined бросают TypeError; не-callable — TypeError.
+      // EN: GetMethod(source, @@iterator) through GetV: primitives read the
+      // EN: method from the prototype, null/undefined throw TypeError;
+      // EN: a non-callable value also throws TypeError.
+      SourceMethod := FVM.GetValueProperty(Src,
+        FHeap.SymbolIterator.StringValue);
+      IsIterable := False;
+      if not (SourceMethod.IsUndefined or SourceMethod.IsNull) then
       begin
-        M := TJSObject(Src).Get(FHeap.SymbolIterator.StringValue);
-        IsIterable := M is TJSFunction;
+        if not (SourceMethod is TJSFunction) then
+          raise EJSThrow.Create('TypeError: @@iterator is not a function', nil,
+            0, 0);
+        IsIterable := True;
       end;
       if IsIterable then
       begin
-        Iter := FVM.GetIteratorValue(Src);
+        // GetIteratorFromMethod: iterator.next читается один раз; шаг
+        // использует закэшированный метод и требует объектный result.
+        // EN: GetIteratorFromMethod: iterator.next is read once; each step
+        // EN: uses the cached method and requires an object result.
+        Iter := FVM.CallScript(TJSFunction(SourceMethod), Src, nil);
+        if not Iter.IsObject then
+          raise EJSThrow.Create('TypeError: iterator is not object', nil, 0, 0);
+        NextMethod := TJSObject(Iter).Get('next');
+        if not (NextMethod is TJSFunction) then
+          raise EJSThrow.Create('TypeError: iterator.next is not a function',
+            nil, 0, 0);
         repeat
-          V := FVM.IteratorStepValue(Iter, Done);
+          ResultObj := FVM.CallScript(TJSFunction(NextMethod), Iter, nil);
+          if not ResultObj.IsObject then
+            raise EJSThrow.Create('TypeError: iterator result is not object',
+              nil, 0, 0);
+          Done := TJSObject(ResultObj).Get('done').ToBoolean;
           if not Done then
-            Values.AddValue(V);
+            Values.AddValue(TJSObject(ResultObj).Get('value'));
         until Done;
       end
-      else if Src.IsObject then
-      begin
-        Obj := TJSObject(Src);
-        Len := ToLengthValue(Obj.Get('length'));
-        for I := 0 to Len - 1 do
-          Values.AddValue(Obj.Get(UnicodeString(IntToStr(I))));
-      end
       else
-        raise EJSThrow.Create('TypeError: invalid typed array source', nil, 0, 0);
+      begin
+        // Array-like путь: ToObject(source) даёт обёртку для примитивов;
+        // targetObj создаётся до чтения элементов (наблюдаемый порядок).
+        // EN: Array-like path: ToObject(source) boxes primitives; targetObj
+        // EN: is created before reading elements (observable order).
+        SrcObj := ToObjectValue(Src);
+        Len := ToLengthValue(SrcObj.Get('length'));
+        CallArgs := TJSValueList.Create;
+        try
+          CallArgs.AddValue(FHeap.NewNumber(Len));
+          M := FVM.ConstructScriptFunction(TJSFunction(AThis), CallArgs);
+        finally
+          CallArgs.Free;
+        end;
+        if not (M is TJSTypedArray) then
+          raise EJSThrow.Create('TypeError: typed array constructor returned invalid object',
+            nil, 0, 0);
+        if TJSTypedArray(M).LengthValue < Len then
+          raise EJSThrow.Create('TypeError: typed array constructor returned too short array',
+            nil, 0, 0);
+        if not MapFn.IsUndefined then
+          ThisArg := ArgAt(AArgs, 2, FHeap.Undefined);
+        CallArgs := TJSValueList.Create;
+        try
+          for I := 0 to Len - 1 do
+          begin
+            V := SrcObj.Get(UnicodeString(IntToStr(I)));
+            if not MapFn.IsUndefined then
+            begin
+              CallArgs.Clear;
+              CallArgs.AddValue(V);
+              CallArgs.AddValue(FHeap.NewNumber(I));
+              V := FVM.CallScript(Fn, ThisArg, CallArgs);
+            end;
+            TJSTypedArray(M).SetElement(I, V);
+          end;
+        finally
+          CallArgs.Free;
+        end;
+        Result := M;
+        Exit;
+      end;
     end;
     // targetObj создаётся до mapper-а; Set после mapper-а игнорирует
     // out-of-bounds/detached индексы (mapper может изменить target).
@@ -3072,30 +3195,6 @@ var
   Cmp: Integer;
   N1, N2: Double;
 
-  function SourceLength: Int64;
-  begin
-    if Source is TJSTypedArray then
-      Exit(TJSTypedArray(Source).LengthValue);
-    if Source.IsString then
-      Exit(Length(Source.StringValue));
-    if Source.IsObject then
-      Exit(ToLengthValue(TJSObject(Source).Get('length')));
-    if Source.IsUndefined or Source.IsNull then
-      raise EJSThrow.Create('TypeError: invalid typed array source', nil, 0, 0);
-    Exit(0);
-  end;
-
-  function SourceValue(AIndex: Int64): TJSValue;
-  begin
-    if Source is TJSTypedArray then
-      Exit(TJSTypedArray(Source).GetElement(AIndex));
-    if Source.IsString then
-      Exit(FHeap.NewString(Copy(Source.StringValue, AIndex + 1, 1)));
-    if Source.IsObject then
-      Exit(TJSObject(Source).Get(UnicodeString(IntToStr(AIndex))));
-    raise EJSThrow.Create('TypeError: invalid typed array source', nil, 0, 0);
-  end;
-
   function CompareElements(const A, B: TJSValue): Integer;
   var
     C: Double;
@@ -3139,19 +3238,59 @@ var
 
   procedure SortValues;
   var
-    X: TJSValue;
-    P, Q: Integer;
-  begin
-    for P := 1 to Values.Count - 1 do
+    Tmp: TJSValueList;
+    P: Integer;
+
+    procedure MergeSort(ALo, AHi: Integer);
+    var
+      Mid, I, J, K: Integer;
     begin
-      X := Values.ValueAt(P);
-      Q := P - 1;
-      while (Q >= 0) and (CompareElements(Values.ValueAt(Q), X) > 0) do
+      if ALo >= AHi then
+        Exit;
+      Mid := (ALo + AHi) div 2;
+      MergeSort(ALo, Mid);
+      MergeSort(Mid + 1, AHi);
+      I := ALo;
+      J := Mid + 1;
+      K := ALo;
+      while (I <= Mid) and (J <= AHi) do
       begin
-        Values.SetValueAt(Q + 1, Values.ValueAt(Q));
-        Dec(Q);
+        if CompareElements(Values.ValueAt(I), Values.ValueAt(J)) <= 0 then
+        begin
+          Tmp.SetValueAt(K, Values.ValueAt(I));
+          Inc(I);
+        end
+        else
+        begin
+          Tmp.SetValueAt(K, Values.ValueAt(J));
+          Inc(J);
+        end;
+        Inc(K);
       end;
-      Values.SetValueAt(Q + 1, X);
+      while I <= Mid do
+      begin
+        Tmp.SetValueAt(K, Values.ValueAt(I));
+        Inc(I); Inc(K);
+      end;
+      while J <= AHi do
+      begin
+        Tmp.SetValueAt(K, Values.ValueAt(J));
+        Inc(J); Inc(K);
+      end;
+      for K := ALo to AHi do
+        Values.SetValueAt(K, Tmp.ValueAt(K));
+    end;
+
+  begin
+    if Values.Count <= 1 then
+      Exit;
+    Tmp := TJSValueList.Create;
+    try
+      for P := 0 to Values.Count - 1 do
+        Tmp.AddValue(nil);
+      MergeSort(0, Values.Count - 1);
+    finally
+      Tmp.Free;
     end;
   end;
 
@@ -3187,11 +3326,13 @@ begin
       nil, 0, 0);
   T := TJSTypedArray(AThis);
   Op := TTypedArrayOp(PtrInt(AUserData));
-  // ValidateTypedArray для всех методов, кроме subarray: он допускает
-  // out-of-bounds источник (length 0) и проверяет новые границы сам.
-  // EN: ValidateTypedArray for all methods except subarray: it allows an
-  // EN: out-of-bounds source (length 0) and validates the new bounds itself.
-  if Op <> taoSubarray then
+  // ValidateTypedArray для всех методов, кроме subarray и set: subarray
+  // допускает out-of-bounds источник (length 0), а set сначала коэрцит
+  // offset/source и только затем проверяет detached target.
+  // EN: ValidateTypedArray for all methods except subarray and set: subarray
+  // allows an out-of-bounds source (length 0), while set coerces offset/source
+  // first and only then checks the detached target.
+  if (Op <> taoSubarray) and (Op <> taoSet) then
     CapLen := T.RequireValidLength
   else
     CapLen := T.LengthValue;
@@ -3205,11 +3346,18 @@ begin
         Offset := 0;
         if (AArgs <> nil) and (AArgs.Count > 1) and
           (not AArgs.ValueAt(1).IsUndefined) then
-          Offset := ToIndexValue(AArgs.ValueAt(1));
-        // Detached-check target/source — после ToInteger(offset).
-        // EN: Target/source detached check follows ToInteger(offset).
-        if T.Buffer.Detached then
-          raise EJSThrow.Create('TypeError: target buffer is detached', nil, 0, 0);
+          Offset := ToIntegerValue(AArgs.ValueAt(1));
+        // Порядок по спеке: ToInteger(offset) → RangeError(<0) →
+        // ValidateTypedArray(target) → ToObject(source)/LengthOfArrayLike →
+        // проверка detached source typed array → границы → копирование.
+        // EN: Spec order: ToInteger(offset) → RangeError(<0) →
+        // EN: ValidateTypedArray(target) → ToObject(source)/LengthOfArrayLike →
+        // EN: detached source typed array check → bounds → copy.
+        if Offset < 0 then
+          raise EJSThrow.Create('RangeError: typed array set offset is negative',
+            nil, 0, 0);
+        CapLen := T.RequireValidLength;
+        SrcObj := nil;
         if Source is TJSTypedArray then
         begin
           if TJSTypedArray(Source).IsOutOfBounds then
@@ -3218,8 +3366,11 @@ begin
           SrcLen := TJSTypedArray(Source).LengthValue;
         end
         else
-          SrcLen := SourceLength;
-        if (Offset < 0) or (Offset > CapLen - SrcLen) then
+        begin
+          SrcObj := ToObjectValue(Source);
+          SrcLen := ToLengthValue(SrcObj.Get('length'));
+        end;
+        if Offset > CapLen - SrcLen then
           raise EJSThrow.Create('RangeError: typed array set is out of bounds',
             nil, 0, 0);
         if Source is TJSTypedArray then
@@ -3227,7 +3378,7 @@ begin
           Values := TJSValueList.Create;
           try
             for I := 0 to SrcLen - 1 do
-              Values.AddValue(SourceValue(I));
+              Values.AddValue(TJSTypedArray(Source).GetElement(I));
             for I := 0 to SrcLen - 1 do
               T.SetElement(Offset + I, Values.ValueAt(I));
           finally
@@ -3236,7 +3387,8 @@ begin
         end
         else
           for I := 0 to SrcLen - 1 do
-            T.SetElement(Offset + I, SourceValue(I));
+            T.SetElement(Offset + I,
+              SrcObj.Get(UnicodeString(IntToStr(I))));
         Result := FHeap.Undefined;
       end;
     taoSubarray:
@@ -4227,6 +4379,22 @@ begin
     Pointer(PtrInt(Ord(u8SetFromBase64))));
   DefineNative(P, 'setFromHex', @Uint8ArrayCallback, 1,
     Pointer(PtrInt(Ord(u8SetFromHex))));
+end;
+
+procedure TJSTypedArrays.MarkRoots(AHeap: TJSHeap);
+var
+  Kind: TJSTypedArrayKind;
+begin
+  AHeap.MarkValue(FArrayBufferPrototype);
+  AHeap.MarkValue(FSharedArrayBufferPrototype);
+  AHeap.MarkValue(FDataViewPrototype);
+  AHeap.MarkValue(FTypedArrayPrototype);
+  AHeap.MarkValue(FTypedArrayCtor);
+  for Kind := Low(TJSTypedArrayKind) to High(TJSTypedArrayKind) do
+  begin
+    AHeap.MarkValue(FPrototypes[Kind]);
+    AHeap.MarkValue(FConstructors[Kind]);
+  end;
 end;
 
 procedure TJSTypedArrays.Setup;

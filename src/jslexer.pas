@@ -11,13 +11,36 @@ unit jslexer;
   флаг NewlineBefore используется для ASI. Поддерживаются ES2015-литералы
   0b/0o, code point escapes \u{...} (в строках и идентификаторах), пунктуатор ** и BigInt-суффикс `n`;
   ES2019–ES2021: numeric separators `_`, `??`/`??=`/`?.`, `||=`/`&&=` и
-  hashbang в позиции 0.
+  hashbang в позиции 0; ранние ошибки inline-модификаторов regexp-литерала
+  (`ValidateRegExpModifiers`). Идентификаторы без escape проверяются по
+  Unicode-таблицам ID_Start/ID_Continue (с допуском ещё не назначенных
+  кодпойнтов новее Unicode 15.1); строки учитывают NonOctalDecimalEscapeSequence
+  `\8`/`\9` и ограничение цифр LegacyOctalEscapeSequence; шаблоны отвергают
+  legacy octal и `\8`/`\9` (кроме `\0` без следующей цифры) и сохраняют
+  TV/TRV для CR/CRLF/LS/PS; invalid template escapes помечаются флагом токена
+  (SyntaxError для untagged и cooked=undefined для tagged решает парсер);
+  Script/Module goal передаётся в Create: в Script goal распознаются Annex B
+  HTML-комментарии `<!--` (в любой позиции) и `-->` (в начале ввода/строки или
+  после MultiLineComment с LineTerminator, включая U+2028/U+2029), в Module
+  goal они отвергаются; после `yield` лексер не считает `/` началом regexp
+  (парсер пересканирует его в позиции выражения).
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
   EN: per-instance keyword table, regex rescanning via context, NewlineBefore for ASI.
   EN: Supports ES2019–ES2021 numeric separators, `??`/`??=`/`?.`, `||=`/`&&=`
-  EN: and a position-0 hashbang.
+  EN: and a position-0 hashbang; validates inline regexp modifiers early.
+  EN: Non-escaped identifiers use Unicode ID_Start/ID_Continue tables (accepting
+  EN: code points not yet assigned in Unicode 15.1); strings handle `\8`/`\9` and
+  EN: LegacyOctalEscapeSequence digit limits; templates reject legacy octal and
+  EN: `\8`/`\9` (except `\0` without a following digit) and preserve TV/TRV
+  EN: for CR/CRLF/LS/PS; invalid template escapes are flagged on the token (the
+  EN: parser raises SyntaxError for untagged and marks cooked undefined for
+  EN: tagged templates); Script/Module goal is passed to Create: Script goal
+  EN: recognizes Annex B HTML comments `<!--` (any position) and `-->` (start
+  EN: of input/line or after a MultiLineComment with a LineTerminator, including
+  EN: U+2028/U+2029), while Module goal rejects them; `/` after `yield` is not
+  EN: scanned as regexp (the parser rescans in expression position).
   EN: Links: consumed by jsparser; errors are EJSSyntaxError.
 
   EN: jslexer — ECMAScript 5.1 lexer.
@@ -32,7 +55,7 @@ unit jslexer;
 interface
 
 uses
-  SysUtils, Classes, Math;
+  SysUtils, Classes, Math, jsunicode;
 
 type
   TTokenKind = (tkEOF, tkIdentifier, tkKeyword, tkNumber, tkString,
@@ -51,7 +74,9 @@ type
     IsBigInt: Boolean;
     HasEscape: Boolean;
     HasOctalEscape: Boolean;
+    HasInvalidTemplateEscape: Boolean;
     StartIndex: Integer;
+    EndIndex: Integer;
     StartLine: Integer;
     StartColumn: Integer;
     NewlineBefore: Boolean;
@@ -110,6 +135,8 @@ type
     FSourceName: UnicodeString;
     FRegexAllowed: Boolean;
     FNewlineBefore: Boolean;
+    FAllowHTMLComments: Boolean;
+    FAtLineStart: Boolean;
     FKeywords: TJSKeywordMap;
     procedure InitKeywords;
     function PeekChar(AOffset: Integer): WideChar;
@@ -119,6 +146,7 @@ type
     procedure ScanNumber(AToken: TToken);
     procedure ScanString(AToken: TToken);
     procedure ScanRegExp(AToken: TToken);
+    procedure ValidateRegExpModifiers(const APattern: UnicodeString);
     procedure ScanTemplate(AToken: TToken; AContinuation: Boolean);
     procedure ScanPunctuator(AToken: TToken);
     procedure UpdateRegexAllowed(AToken: TToken);
@@ -128,7 +156,7 @@ type
     function OctalDigit(C: WideChar; out AValue: Integer): Boolean;
   public
     constructor Create(const ASource: UnicodeString;
-      const ASourceName: UnicodeString = '');
+      const ASourceName: UnicodeString = ''; AIsModule: Boolean = False);
     destructor Destroy; override;
     function KeywordText(const AText: UnicodeString): TJSKeyword;
     function IsKeywordText(const AText: UnicodeString): Boolean;
@@ -170,27 +198,75 @@ begin
   end;
 end;
 
-// Упрощённая проверка IdentifierStart: латиница, _/$ и любые кодовые
-// единицы >= 128. Полный Unicode ID_Start намеренно не реализован.
-// EN: Simplified IdentifierStart check: Latin letters, _/$ and any code units >= 128. Full
-// EN: Unicode ID_Start is intentionally not implemented.
-// EN: Simplified IdentifierStart check: Latin letters, _/$ and any code units >= 128. Full
-// EN: Unicode ID_Start is intentionally not implemented.
-function JSIsIdentifierStart(C: WideChar): Boolean;
+// Проверяет code point как Unicode ID_Start с тем же правилом для новых
+// версий Unicode, что и escaped-идентификаторы: назначенные, но отсутствующие
+// в таблицах 15.1 кодпойнты допускаются, не-ID — отвергаются.
+// EN: Checks a code point as Unicode ID_Start with the same rule for newer
+// Unicode versions as escaped identifiers: code points assigned after the
+// 15.1 tables are accepted, non-ID ones are rejected.
+function JSIsIDStartCodePoint(ACode: LongWord): Boolean;
+var
+  SetId: Integer;
 begin
-  if JSIsWhitespace(C) or JSIsLineTerminator(C) then
-    Exit(False);
-  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
-    (C = '_') or (C = '$') or (C = '#') or (Ord(C) >= 128);
+  if ACode < 128 then
+    Exit(((ACode >= Ord('a')) and (ACode <= Ord('z'))) or
+      ((ACode >= Ord('A')) and (ACode <= Ord('Z'))) or
+      (ACode = Ord('_')) or (ACode = Ord('$')));
+  if JSUnicodeResolveProperty('ID_Start', '', SetId) and
+    JSUnicodeSetHas(SetId, ACode) then
+    Exit(True);
+  if JSUnicodeResolveProperty('Assigned', '', SetId) then
+    Result := not JSUnicodeSetHas(SetId, ACode)
+  else
+    Result := False;
 end;
 
+// Проверяет code point как Unicode ID_Continue; ZWNJ/ZWJ разрешены
+// только в продолжении идентификатора.
+// EN: Checks a code point as Unicode ID_Continue; ZWNJ/ZWJ are allowed
+// only in identifier continuation.
+function JSIsIDContinueCodePoint(ACode: LongWord): Boolean;
+var
+  SetId: Integer;
+begin
+  if ACode < 128 then
+    Exit(((ACode >= Ord('a')) and (ACode <= Ord('z'))) or
+      ((ACode >= Ord('A')) and (ACode <= Ord('Z'))) or
+      ((ACode >= Ord('0')) and (ACode <= Ord('9'))) or
+      (ACode = Ord('_')) or (ACode = Ord('$')));
+  if (ACode = $200C) or (ACode = $200D) then
+    Exit(True);
+  if JSUnicodeResolveProperty('ID_Continue', '', SetId) and
+    JSUnicodeSetHas(SetId, ACode) then
+    Exit(True);
+  if JSUnicodeResolveProperty('Assigned', '', SetId) then
+    Result := not JSUnicodeSetHas(SetId, ACode)
+  else
+    Result := False;
+end;
+
+// IdentifierStart для BMP-кодовой единицы: латиница, _/$, а также
+// Unicode ID_Start по таблицам. Суррогатные половины сюда не входят:
+// astral-идентификаторы сканируются попарно в ScanIdentifier.
+// EN: IdentifierStart for a BMP code unit: Latin letters, _/$, and Unicode
+// ID_Start per tables. Surrogate halves are excluded; astral identifiers are
+// scanned as pairs in ScanIdentifier.
+function JSIsIdentifierStart(C: WideChar): Boolean;
+begin
+  if (Ord(C) >= $D800) and (Ord(C) <= $DFFF) then
+    Exit(False);
+  Result := JSIsIDStartCodePoint(Ord(C));
+end;
+
+// IdentifierPart для BMP-кодовой единицы, включая ZWNJ/ZWJ и Unicode
+// ID_Continue; суррогатные половины обрабатываются в ScanIdentifier.
+// EN: IdentifierPart for a BMP code unit, including ZWNJ/ZWJ and Unicode
+// ID_Continue; surrogate halves are handled in ScanIdentifier.
 function JSIsIdentifierPart(C: WideChar): Boolean;
 begin
-  if JSIsWhitespace(C) or JSIsLineTerminator(C) then
+  if (Ord(C) >= $D800) and (Ord(C) <= $DFFF) then
     Exit(False);
-  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
-    ((C >= '0') and (C <= '9')) or (C = '_') or (C = '$') or
-    (Ord(C) >= 128);
+  Result := JSIsIDContinueCodePoint(Ord(C));
 end;
 
 function TJSKeywordMap.Lookup(const AText: UnicodeString): TJSKeyword;
@@ -247,7 +323,7 @@ begin
 end;
 
 constructor TJSLexer.Create(const ASource: UnicodeString;
-  const ASourceName: UnicodeString);
+  const ASourceName: UnicodeString; AIsModule: Boolean);
 begin
   inherited Create;
   FSource := ASource;
@@ -258,6 +334,8 @@ begin
   FSourceName := ASourceName;
   FRegexAllowed := True;
   FNewlineBefore := False;
+  FAllowHTMLComments := not AIsModule;
+  FAtLineStart := True;
   InitKeywords;
 end;
 
@@ -418,7 +496,7 @@ end;
 procedure TJSLexer.SkipWhitespaceAndComments;
 var
   C, N: WideChar;
-  Closed: Boolean;
+  Closed, HadLT: Boolean;
 begin
   while FIndex <= FLength do
   begin
@@ -427,6 +505,7 @@ begin
     if JSIsLineTerminator(C) then
     begin
       FNewlineBefore := True;
+      FAtLineStart := True;
       AdvanceChar;
       Continue;
     end;
@@ -448,6 +527,7 @@ begin
       AdvanceChar;
       AdvanceChar;
       Closed := False;
+      HadLT := False;
       while FIndex <= FLength do
       begin
         if (PeekChar(0) = '*') and (PeekChar(1) = '/') then
@@ -458,12 +538,54 @@ begin
           Break;
         end;
         if JSIsLineTerminator(PeekChar(0)) then
+        begin
           FNewlineBefore := True;
+          HadLT := True;
+        end;
         AdvanceChar;
       end;
       if not Closed and (FIndex > FLength) then
         Error('unterminated comment');
+      // MultiLineComment с LineTerminator открывает позицию для
+      // HTMLCloseComment даже после токена на предыдущей строке.
+      // EN: A MultiLineComment containing a LineTerminator enables
+      // HTMLCloseComment even after a token earlier on that line.
+      if HadLT then
+        FAtLineStart := True;
       Continue;
+    end;
+    // Annex B HTML-комментарии допустимы только в Script goal.
+    // EN: Annex B HTML comments are allowed only in Script goal.
+    if FAllowHTMLComments then
+    begin
+      // SingleLineHTMLOpenComment: <!-- ... до LineTerminator, в любой позиции.
+      // EN: SingleLineHTMLOpenComment: <!-- ... to LineTerminator, any position.
+      if (C = '<') and (N = '!') and (PeekChar(2) = '-') and
+        (PeekChar(3) = '-') then
+      begin
+        AdvanceChar;
+        AdvanceChar;
+        AdvanceChar;
+        AdvanceChar;
+        while (FIndex <= FLength) and (not JSIsLineTerminator(PeekChar(0))) do
+          AdvanceChar;
+        Continue;
+      end;
+      // SingleLineHTMLCloseComment: --> допустим в начале ввода/строки или
+      // после MultiLineComment с LineTerminator; после обычного токена на
+      // той же строке (например `;-->`) — нет.
+      // EN: SingleLineHTMLCloseComment: --> is allowed at start of input/line
+      // or after a MultiLineComment with a LineTerminator; not after an
+      // ordinary token on the same line (e.g. `;-->`).
+      if FAtLineStart and (C = '-') and (N = '-') and (PeekChar(2) = '>') then
+      begin
+        AdvanceChar;
+        AdvanceChar;
+        AdvanceChar;
+        while (FIndex <= FLength) and (not JSIsLineTerminator(PeekChar(0))) do
+          AdvanceChar;
+        Continue;
+      end;
     end;
     Break;
   end;
@@ -505,6 +627,7 @@ begin
     Result.Line := L;
     Result.Column := Col;
     Result.StartIndex := FIndex;
+    Result.EndIndex := FIndex - 1;
     Result.StartLine := L;
     Result.StartColumn := Col;
     Exit;
@@ -517,7 +640,14 @@ begin
   Result.StartLine := L;
   Result.StartColumn := Col;
   C := PeekChar(0);
-  if JSIsIdentifierStart(C) or ((C = '\') and (PeekChar(1) = 'u')) then
+  // Astral-идентификатор начинается с корректной суррогатной пары; её
+  // code point проверит ScanIdentifier по таблице ID_Start.
+  // EN: An astral identifier starts with a valid surrogate pair; its code
+  // point is validated by ScanIdentifier against ID_Start.
+  if JSIsIdentifierStart(C) or (C = '#') or
+    ((C = '\') and (PeekChar(1) = 'u')) or
+    ((Ord(C) >= $D800) and (Ord(C) <= $DBFF) and
+     (Ord(PeekChar(1)) >= $DC00) and (Ord(PeekChar(1)) <= $DFFF)) then
     ScanIdentifier(Result)
   else if ((C >= '0') and (C <= '9')) or
     ((C = '.') and (PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
@@ -530,25 +660,72 @@ begin
     ScanRegExp(Result)
   else
     ScanPunctuator(Result);
+  Result.EndIndex := FIndex - 1;
+  FAtLineStart := False;
   UpdateRegexAllowed(Result);
 end;
 
-// Идентификатор или ключевое слово; Unicode-часть пока принимается широко.
-// EN: Identifier or keyword; Unicode part is currently accepted broadly.
-// EN: Identifier or keyword; Unicode part is currently accepted broadly.
-// Идентификатор поддерживает \uXXXX и ES6 code point escape \u{...};
-// astral code points кодируются surrogate pair-ом.
-// EN: Identifier supports \uXXXX and ES6 code point escape \u{...};
-// astral code points are encoded as a surrogate pair.
+// Идентификатор или ключевое слово. Неescaped-часть проверяется по
+// Unicode ID_Start/ID_Continue с декодированием суррогатных пар (astral);
+// поддерживаются \uXXXX и ES6 code point escape \u{...}.
+// EN: Identifier or keyword. Non-escaped characters are checked against
+// Unicode ID_Start/ID_Continue with surrogate-pair (astral) decoding; \uXXXX
+// and ES6 code point escape \u{...} are supported.
 procedure TJSLexer.ScanIdentifier(AToken: TToken);
 var
   C: WideChar;
   Value: UnicodeString;
-  Code, Digit, I: Integer;
-  FirstChar: Boolean;
+  Code, Digit, I, Units: Integer;
+  CodePoint: LongWord;
+  HasStart, IsPrivateHash, Ok: Boolean;
+
+  // Декодирует текущий символ (BMP или суррогатную пару) в code point;
+  // одиночная суррогатная половина не является допустимым идентификатором.
+  // EN: Decodes the current character (BMP or surrogate pair) into a code
+  // point; a lone surrogate half is not a valid identifier character.
+  function NextCodePoint(out ACode: LongWord; out AUnits: Integer): Boolean;
+  var
+    Ch, Low: WideChar;
+  begin
+    Ch := PeekChar(0);
+    if (Ord(Ch) >= $D800) and (Ord(Ch) <= $DBFF) then
+    begin
+      Low := PeekChar(1);
+      if (Ord(Low) >= $DC00) and (Ord(Low) <= $DFFF) then
+      begin
+        ACode := $10000 + LongWord((Ord(Ch) - $D800) shl 10) +
+          LongWord(Ord(Low) - $DC00);
+        AUnits := 2;
+        Exit(True);
+      end;
+      ACode := 0;
+      AUnits := 0;
+      Exit(False);
+    end;
+    if (Ord(Ch) >= $DC00) and (Ord(Ch) <= $DFFF) then
+    begin
+      ACode := 0;
+      AUnits := 0;
+      Exit(False);
+    end;
+    ACode := Ord(Ch);
+    AUnits := 1;
+    Result := True;
+  end;
+
 begin
   Value := '';
+  HasStart := False;
+  IsPrivateHash := False;
   AToken.HasEscape := False;
+  // PrivateName начинается с лексемного '#', но не с escaped \u0023.
+  // EN: PrivateName starts with a lexical '#', not with escaped \u0023.
+  if PeekChar(0) = '#' then
+  begin
+    Value := '#';
+    IsPrivateHash := True;
+    AdvanceChar;
+  end;
   while FIndex <= FLength do
   begin
     C := PeekChar(0);
@@ -585,24 +762,18 @@ begin
           AdvanceChar;
         end;
       end;
-      FirstChar := Value = '';
-      if Code <= $FFFF then
+      if not HasStart then
       begin
-        if FirstChar then
-        begin
-          if not JSIsIdentifierStart(WideChar(Code)) then
-            Error('invalid unicode escape in identifier');
-        end
-        else if not JSIsIdentifierPart(WideChar(Code)) then
+        if not JSIsIDStartCodePoint(LongWord(Code)) then
           Error('invalid unicode escape in identifier');
-        Value := Value + WideChar(Code);
+        HasStart := True;
       end
+      else if not JSIsIDContinueCodePoint(LongWord(Code)) then
+        Error('invalid unicode escape in identifier');
+      if Code <= $FFFF then
+        Value := Value + WideChar(Code)
       else
       begin
-        // Все astral code points принимаются широкой Unicode-проверкой;
-        // кодируем их surrogate pair-ом.
-        // EN: All astral code points pass the broad Unicode check; encode
-        // them as a surrogate pair.
         Dec(Code, $10000);
         Value := Value + WideChar($D800 + (Code shr 10));
         Value := Value + WideChar($DC00 + (Code and $3FF));
@@ -610,17 +781,45 @@ begin
       AToken.HasEscape := True;
       Continue;
     end;
-    if Value = '' then
+    // Быстрый путь для ASCII без вызовов Unicode-таблиц.
+    if Ord(C) < 128 then
     begin
-      if not JSIsIdentifierStart(C) then
+      if not HasStart then
+        Ok := ((C >= 'a') and (C <= 'z')) or
+          ((C >= 'A') and (C <= 'Z')) or (C = '_') or (C = '$')
+      else
+        Ok := ((C >= 'a') and (C <= 'z')) or
+          ((C >= 'A') and (C <= 'Z')) or ((C >= '0') and (C <= '9')) or
+          (C = '_') or (C = '$');
+      if not Ok then
         Break;
-    end
-    else if not JSIsIdentifierPart(C) then
+      Value := Value + C;
+      HasStart := True;
+      AdvanceChar;
+      Continue;
+    end;
+    if not NextCodePoint(CodePoint, Units) then
       Break;
-    Value := Value + C;
-    AdvanceChar;
+    if not HasStart then
+      Ok := JSIsIDStartCodePoint(CodePoint)
+    else
+      Ok := JSIsIDContinueCodePoint(CodePoint);
+    if not Ok then
+      Break;
+    if Units = 2 then
+    begin
+      Value := Value + C + PeekChar(1);
+      AdvanceChar;
+      AdvanceChar;
+    end
+    else
+    begin
+      Value := Value + C;
+      AdvanceChar;
+    end;
+    HasStart := True;
   end;
-  if Value = '' then
+  if (not HasStart) or (IsPrivateHash and (Length(Value) < 2)) then
     Error('invalid identifier');
   AToken.Text := Value;
   if IsKeywordText(AToken.Text) then
@@ -927,17 +1126,18 @@ begin
     AToken.IsLegacyOctal := True;
 end;
 
-// Строковый литерал с escapes x/u/octal и line continuation; флаги
-// HasEscape/HasOctalEscape нужны strict-валидации.
-// EN: String literal with x/u/octal escapes and line continuation; HasEscape/HasOctalEscape
-// EN: flags are needed for strict validation.
-// EN: String literal with x/u/octal escapes and line continuation; HasEscape/HasOctalEscape
-// EN: flags are needed for strict validation.
+// Строковый литерал с escapes x/u/octal/\8/\9 и line continuation; флаги
+// HasEscape/HasOctalEscape нужны strict-валидации. LegacyOctalEscapeSequence
+// ограничен по первой цифре: 0..3 — до трёх octal-цифр, 4..7 — до двух.
+// EN: String literal with x/u/octal/\8/\9 escapes and line continuation;
+// HasEscape/HasOctalEscape flags are needed for strict validation.
+// LegacyOctalEscapeSequence is bounded by its first digit: 0..3 take up to
+// three octal digits, 4..7 take at most two.
 procedure TJSLexer.ScanString(AToken: TToken);
 var
   Quote, C: WideChar;
   Value: UnicodeString;
-  Code, Digit, I: Integer;
+  Code, Digit, I, MaxDigits: Integer;
 begin
   Quote := PeekChar(0);
   AdvanceChar;
@@ -1037,19 +1237,36 @@ begin
           begin
             // \0 без следующей десятичной цифры — допустимый NUL даже в strict.
             // EN: \0 without a following decimal digit is a valid NUL even in strict mode.
-            // EN: \0 without a following decimal digit is a valid NUL even in strict mode.
             if (C <> '0') or
               ((PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
               AToken.HasOctalEscape := True;
+            // LegacyOctalEscapeSequence: после 4..7 допустимы только две
+            // цифры (например \400 = " 0"), после 0..3 — до трёх.
+            // EN: LegacyOctalEscapeSequence: 4..7 allow only two digits
+            // (e.g. \400 = " 0"), 0..3 allow up to three.
+            if (C >= '0') and (C <= '3') then
+              MaxDigits := 3
+            else
+              MaxDigits := 2;
             Code := 0;
             I := 0;
-            while (I < 3) and OctalDigit(PeekChar(0), Digit) do
+            while (I < MaxDigits) and OctalDigit(PeekChar(0), Digit) do
             begin
               Code := Code * 8 + Digit;
               AdvanceChar;
               Inc(I);
             end;
             Value := Value + WideChar(Code);
+          end;
+        '8', '9':
+          begin
+            // NonOctalDecimalEscapeSequence: в sloppy даёт "8"/"9", в strict
+            // запрещён (поднимаем тот же HasOctalEscape-флаг).
+            // EN: NonOctalDecimalEscapeSequence yields "8"/"9" in sloppy mode
+            // and is forbidden in strict mode (same HasOctalEscape flag).
+            AToken.HasOctalEscape := True;
+            Value := Value + C;
+            AdvanceChar;
           end;
       else
         Value := Value + C;
@@ -1081,6 +1298,79 @@ end;
 // EN: class does not close the literal. Flags g/i/m/s/y.
 // EN: Regex literal is scanned as text: escapes and [...] classes are handled so '/' inside
 // EN: class does not close the literal. Flags g/i/m/s/y.
+// Ранние ошибки inline-модификаторов (?ims-ims:...) в regexp-литерале.
+// Проверяется на этапе лексирования: литерал с некорректными модификаторами
+// обязан дать SyntaxError до вычисления выражения ($DONOTEVALUATE).
+// EN: Early errors for inline modifiers (?ims-ims:...) in a regexp literal,
+// EN: enforced while lexing so invalid literals fail before evaluation.
+procedure TJSLexer.ValidateRegExpModifiers(const APattern: UnicodeString);
+var
+  I, J, Seen, Bit: Integer;
+  InClass, NegFlags: Boolean;
+  C: WideChar;
+begin
+  InClass := False;
+  I := 1;
+  while I <= Length(APattern) do
+  begin
+    C := APattern[I];
+    if C = '\' then
+    begin
+      Inc(I, 2);
+      Continue;
+    end;
+    if InClass then
+    begin
+      if C = ']' then
+        InClass := False;
+      Inc(I);
+      Continue;
+    end;
+    if C = '[' then
+    begin
+      InClass := True;
+      Inc(I);
+      Continue;
+    end;
+    if (C = '(') and (I + 2 <= Length(APattern)) and (APattern[I + 1] = '?') and
+      (not (APattern[I + 2] in [':', '=', '!', '<'])) then
+    begin
+      J := I + 2;
+      Seen := 0;
+      NegFlags := False;
+      while (J <= Length(APattern)) and (APattern[J] <> ':') do
+      begin
+        C := APattern[J];
+        if C = '-' then
+        begin
+          if NegFlags then
+            Error('invalid regular expression modifier');
+          NegFlags := True;
+        end
+        else if (C = 'i') or (C = 'm') or (C = 's') then
+        begin
+          if C = 'i' then Bit := 1
+          else if C = 'm' then Bit := 2
+          else Bit := 4;
+          if (Seen and Bit) <> 0 then
+            Error('duplicate regular expression modifier');
+          Seen := Seen or Bit;
+        end
+        else
+          Error('invalid regular expression modifier');
+        Inc(J);
+      end;
+      if J > Length(APattern) then
+        Error('unterminated regular expression modifier');
+      if NegFlags and (Seen = 0) then
+        Error('empty regular expression modifier');
+      I := J + 1;
+      Continue;
+    end;
+    Inc(I);
+  end;
+end;
+
 procedure TJSLexer.ScanRegExp(AToken: TToken);
 var
   Pattern, Flags: UnicodeString;
@@ -1195,6 +1485,7 @@ begin
   end;
   if SeenU and SeenV then
     Error('invalid regular expression flags');
+  ValidateRegExpModifiers(Pattern);
   AToken.Kind := tkRegExp;
   AToken.RegExpPattern := Pattern;
   AToken.RegExpFlags := Flags;
@@ -1204,18 +1495,22 @@ end;
 // Парсер вызывает это, когда в позиции выражения нужно перечитать '/.../'
 // как regexp вместо деления: курсор возвращается к StartIndex токена.
 // Шаблонный литерал: сканирует сегмент до ${ или `.
-// Text хранит raw-сегмент, StringValue — cooked (с раскрытыми escapes).
+// Text хранит raw-сегмент (TRV), StringValue — cooked (TV). Для обоих
+// значений CR/CRLF/LF нормализуются в LF, а LS/PS сохраняются как есть;
+// raw также включает нормализованные LineContinuation-последовательности.
 // EN: Parser calls this when '/.../' must be rescanned as regexp instead of
 // EN: division in expression position: cursor returns to token StartIndex.
-// EN: Template literal: scans segment up to ${ or `. Text stores raw segment,
-// EN: StringValue stores cooked (with resolved escapes).
+// EN: Template literal: scans segment up to ${ or `. Text stores raw (TRV),
+// EN: StringValue stores cooked (TV). Both normalize CR/CRLF/LF to LF and
+// EN: preserve LS/PS; raw also includes normalized LineContinuation sequences.
 procedure TJSLexer.ScanTemplate(AToken: TToken; AContinuation: Boolean);
 var
-  C, N: WideChar;
+  C: WideChar;
   Value, Raw: UnicodeString;
-  RawStart, RawEnd, Code, Digit, I, Count: Integer;
-  Closed: Boolean;
+  EscStart, Code, Digit, I, Count: Integer;
+  Closed, Valid: Boolean;
 begin
+  AToken.HasInvalidTemplateEscape := False;
   if AContinuation then
   begin
     if PeekChar(0) = '}' then
@@ -1230,15 +1525,14 @@ begin
     else
       Error('expected template literal');
   end;
-  RawStart := FIndex;
   Value := '';
+  Raw := '';
   Closed := False;
   while FIndex <= FLength do
   begin
     C := PeekChar(0);
     if C = '`' then
     begin
-      RawEnd := FIndex;
       AdvanceChar;
       if AContinuation then
         AToken.Kind := tkTemplateTail
@@ -1249,7 +1543,6 @@ begin
     end;
     if (C = '$') and (PeekChar(1) = '{') then
     begin
-      RawEnd := FIndex;
       AdvanceChar;
       AdvanceChar;
       if AContinuation then
@@ -1261,13 +1554,26 @@ begin
     end;
     if C = '\' then
     begin
+      EscStart := FIndex;
       AdvanceChar;
       if FIndex > FLength then
         Error('unterminated template literal');
       C := PeekChar(0);
       if JSIsLineTerminator(C) then
       begin
-        AdvanceChar;
+        // LineContinuation: cooked пуст, raw = '\' + TRV(LineTerminatorSequence).
+        // EN: LineContinuation: cooked is empty, raw = '\' + TRV(LineTerminatorSequence).
+        Raw := Raw + '\';
+        if (C = #13) or (C = #10) then
+        begin
+          AdvanceChar;
+          Raw := Raw + #10;
+        end
+        else
+        begin
+          Raw := Raw + C;
+          AdvanceChar;
+        end;
         Continue;
       end;
       case C of
@@ -1284,93 +1590,135 @@ begin
           begin
             AdvanceChar;
             if not HexDigit(PeekChar(0), Code) then
-              Error('invalid hexadecimal escape');
-            AdvanceChar;
-            if not HexDigit(PeekChar(0), Digit) then
-              Error('invalid hexadecimal escape');
-            AdvanceChar;
-            Value := Value + WideChar(Code shl 4 or Digit);
+              AToken.HasInvalidTemplateEscape := True
+            else
+            begin
+              AdvanceChar;
+              if not HexDigit(PeekChar(0), Digit) then
+                AToken.HasInvalidTemplateEscape := True
+              else
+              begin
+                AdvanceChar;
+                Value := Value + WideChar(Code shl 4 or Digit);
+              end;
+            end;
           end;
         'u':
           begin
             AdvanceChar;
-            Code := 0;
             if PeekChar(0) = '{' then
             begin
               AdvanceChar;
+              Code := 0;
               Count := 0;
+              Valid := True;
               while (FIndex <= FLength) and (PeekChar(0) <> '}') do
               begin
                 if not HexDigit(PeekChar(0), Digit) then
-                  Error('invalid unicode escape');
+                begin
+                  Valid := False;
+                  Break;
+                end;
                 Code := Code * 16 + Digit;
                 if Code > $10FFFF then
-                  Error('invalid unicode code point');
+                begin
+                  Valid := False;
+                  Break;
+                end;
                 Inc(Count);
                 AdvanceChar;
               end;
-              if (Count = 0) or (PeekChar(0) <> '}') then
-                Error('invalid unicode escape');
-              AdvanceChar;
-              if Code <= $FFFF then
-                Value := Value + WideChar(Code)
+              if (not Valid) or (Count = 0) or (PeekChar(0) <> '}') then
+                AToken.HasInvalidTemplateEscape := True
               else
               begin
-                Dec(Code, $10000);
-                Value := Value + WideChar($D800 + (Code shr 10));
-                Value := Value + WideChar($DC00 + (Code and $3FF));
+                AdvanceChar;
+                if Code <= $FFFF then
+                  Value := Value + WideChar(Code)
+                else
+                begin
+                  Dec(Code, $10000);
+                  Value := Value + WideChar($D800 + (Code shr 10));
+                  Value := Value + WideChar($DC00 + (Code and $3FF));
+                end;
               end;
             end
             else
             begin
+              Code := 0;
+              Valid := True;
               for I := 1 to 4 do
               begin
                 if not HexDigit(PeekChar(0), Digit) then
-                  Error('invalid unicode escape');
+                begin
+                  Valid := False;
+                  Break;
+                end;
                 Code := Code * 16 + Digit;
                 AdvanceChar;
               end;
-              Value := Value + WideChar(Code);
+              if Valid then
+                Value := Value + WideChar(Code)
+              else
+                AToken.HasInvalidTemplateEscape := True;
             end;
           end;
-        '0'..'7':
+        '0':
           begin
-            Code := Ord(C) - Ord('0');
-            Count := 1;
+            // TemplateEscapeSequence допускает \0 только без следующей
+            // десятичной цифры; \00, \08 и \09 — invalid escape.
+            // EN: TemplateEscapeSequence allows \0 only without a following
+            // decimal digit; \00, \08, and \09 are invalid escapes.
             AdvanceChar;
-            while (Count < 3) and (PeekChar(0) >= '0') and
-              (PeekChar(0) <= '7') do
-            begin
-              Code := Code * 8 + (Ord(PeekChar(0)) - Ord('0'));
-              AdvanceChar;
-              Inc(Count);
-            end;
-            Value := Value + WideChar(Code);
+            if (PeekChar(0) >= '0') and (PeekChar(0) <= '9') then
+              AToken.HasInvalidTemplateEscape := True
+            else
+              Value := Value + #0;
+          end;
+        '1'..'9':
+          begin
+            // LegacyOctalEscapeSequence (\1..\7) и
+            // NonOctalDecimalEscapeSequence (\8/\9) не входят в
+            // TemplateCharacter; tagged template получает cooked=undefined.
+            // EN: LegacyOctalEscapeSequence (\1..\7) and
+            // NonOctalDecimalEscapeSequence (\8/\9) are not TemplateCharacter;
+            // tagged templates get cooked=undefined.
+            AToken.HasInvalidTemplateEscape := True;
+            AdvanceChar;
           end;
       else
         Value := Value + C;
         AdvanceChar;
       end;
+      // TRV обычного escape сохраняет исходное написание (включая '\').
+      // EN: TRV of a regular escape preserves the source spelling (including '\').
+      Raw := Raw + Copy(FSource, EscStart, FIndex - EscStart);
       Continue;
     end;
     if JSIsLineTerminator(C) then
     begin
-      // Cooked-значение нормализует CR/CRLF/LS/PS к LF; raw ниже берётся
-      // из исходного диапазона.
-      // EN: Cooked value normalizes CR/CRLF/LS/PS to LF; raw below is taken from the original source
-      // EN: range.
-      // EN: Cooked value normalizes CR/CRLF/LS/PS to LF; raw below is taken from the original source
-      // EN: range.
-      AdvanceChar;
-      Value := Value + #10;
+      // TV/TRV: CR, CRLF и LF дают один LF; LS/PS сохраняются как есть.
+      // EN: TV/TRV: CR, CRLF, and LF produce one LF; LS/PS are preserved.
+      if (C = #13) or (C = #10) then
+      begin
+        AdvanceChar;
+        Value := Value + #10;
+        Raw := Raw + #10;
+      end
+      else
+      begin
+        Value := Value + C;
+        Raw := Raw + C;
+        AdvanceChar;
+      end;
       Continue;
     end;
     Value := Value + C;
+    Raw := Raw + C;
     AdvanceChar;
   end;
   if not Closed then
     Error('unterminated template literal');
-  Raw := Copy(FSource, RawStart, RawEnd - RawStart);
   AToken.StringValue := Value;
   AToken.Text := Raw;
 end;
@@ -1387,6 +1735,8 @@ begin
   Result.StartLine := FLine;
   Result.StartColumn := FColumn;
   ScanTemplate(Result, True);
+  Result.EndIndex := FIndex - 1;
+  FAtLineStart := False;
   UpdateRegexAllowed(Result);
 end;
 
@@ -1402,6 +1752,8 @@ begin
   Result.StartLine := FLine;
   Result.StartColumn := FColumn;
   ScanRegExp(Result);
+  Result.EndIndex := FIndex - 1;
+  FAtLineStart := False;
   UpdateRegexAllowed(Result);
 end;
 
@@ -1570,10 +1922,13 @@ end;
 
 // После литерала/идентификатора '/' означает деление; после операторов и
 // ')' ']' '}' '++' '--' — тоже деление, иначе допускается regexp.
+// `yield` в sloppy-коде является идентификатором, поэтому '/' после него —
+// деление; в генераторе парсер сам пересканирует '/' как regexp в позиции
+// выражения (RescanRegExp).
 // EN: After literal/identifier '/' means division; after operators and ')' ']' '}' '++' '--' it
 // EN: is also division, otherwise regexp is allowed.
-// EN: After literal/identifier '/' means division; after operators and ')' ']' '}' '++' '--' it
-// EN: is also division, otherwise regexp is allowed.
+// EN: In sloppy code `yield` is an identifier, so '/' after it is division;
+// EN: inside generators the parser rescans '/' as regexp in expression position.
 procedure TJSLexer.UpdateRegexAllowed(AToken: TToken);
 begin
   case AToken.Kind of
@@ -1585,7 +1940,7 @@ begin
     tkKeyword:
       FRegexAllowed := not (AToken.Text = 'this') and
         not (AToken.Text = 'true') and not (AToken.Text = 'false') and
-        not (AToken.Text = 'null');
+        not (AToken.Text = 'null') and not (AToken.Text = 'yield');
     tkPunctuator:
       FRegexAllowed := not ((AToken.Text = ')') or (AToken.Text = ']') or
         (AToken.Text = '}') or (AToken.Text = '++') or (AToken.Text = '--'));

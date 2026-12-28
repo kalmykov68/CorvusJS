@@ -1,0 +1,5 @@
+new-import-direct SyntaxError
+new-import-member SyntaxError
+trailing-comma-second no-throw
+in-for-init no-throw
+parenthesized-new no-throw

@@ -19,7 +19,11 @@ unit jsmodules;
   создаёт synthetic JSON-record с default export. Dynamic import возвращает Promise и
   загружает/evaluates модуль в микрозадаче, используя тот же кэш и graph;
   ошибки доставки превращает в rejected Promise; import.meta —
-  стабильный объект record-а, наполняемый host-ом.
+  стабильный объект record-а, наполняемый host-ом. ResolveExport разрешает
+  import/re-export binding-ы канонически (включая namespace-объекты и
+  `export * as`), а DFS/TLA-порядок учитывает CycleRoot/DFS-индекс.
+  Namespace реализует exotic [[Get]]/[[Set]]/[[DefineOwnProperty]]/[[Delete]]
+  и Symbol.toStringTag; `export {} from` регистрирует ModuleRequest.
   Связи: использует jsparser/jscompiler/jsvm/jscore; вызывается из jsengine.
   EN: jsmodules — ES2015 modules (MOD-1/MOD-2/MOD-4).
   Purpose: module-goal parsing/compilation, module records, static
@@ -40,7 +44,11 @@ unit jsmodules;
   Dynamic import returns a
   Promise and loads/evaluates the module in a microtask using the same
   cache/graph; delivery errors become rejected Promises;
-  import.meta is a stable host-populated object per record.
+  import.meta is a stable host-populated object per record. ResolveExport
+  canonicalizes import/re-export bindings (including namespace objects and
+  `export * as`), and DFS/TLA ordering honors CycleRoot/DFS indices. Namespace
+  implements exotic [[Get]]/[[Set]]/[[DefineOwnProperty]]/[[Delete]] and
+  Symbol.toStringTag; `export {} from` registers a ModuleRequest.
   Links: uses jsparser/jscompiler/jsvm/jscore; called from jsengine. }
 
 interface
@@ -83,6 +91,8 @@ type
     destructor Destroy; override;
     function NameAt(AIndex: Integer): UnicodeString;
     function AddName(const AName: UnicodeString): Integer;
+    function AddNameRaw(const AName: UnicodeString): Integer;
+    function Clone: TJSModuleNameList;
     function HasName(const AName: UnicodeString): Boolean;
     procedure Clear; override;
     procedure Sort;
@@ -133,6 +143,7 @@ type
     ImportName: UnicodeString;
     LocalName: UnicodeString;
     LocalNameId: Integer;
+    IsNamespace: Boolean;
     TargetModule: TJSModuleRecord;
     TargetBinding: TJSBinding;
     TargetEnv: TJSEnv;
@@ -178,6 +189,7 @@ type
     Proto: TJSFunctionProto;
     Env: TJSEnv;
     Namespace: TJSModuleNamespace;
+    NamespaceBinding: TJSBinding;
     ImportMeta: TJSValue;
     JsonValue: TJSValue;
     Bindings: TJSModuleBindingInfoList;
@@ -193,6 +205,9 @@ type
     EvalErrorValue: TJSValue;
     Waiters: TJSModuleRecordList;
     WaitCount: Integer;
+    CycleRoot: TJSModuleRecord;
+    DfsIndex: Integer;
+    BodyStarted: Boolean;
     Instantiated: Boolean;
     Resolved: Boolean;
     constructor Create(const ASpecifier, AModuleType: UnicodeString);
@@ -249,11 +264,21 @@ type
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
     procedure Put(const AName: UnicodeString; AValue: TJSValue;
       AThrow: Boolean); override;
+    function SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
+      const AReceiver: TJSValue; AThrow: Boolean): Boolean; override;
+    function UsesExoticDefineOwnProperty: Boolean; override;
     function DefineDataProperty(const AName: UnicodeString; AValue: TJSValue;
       AWritable, AEnumerable, AConfigurable: Boolean): Boolean; override;
+    function DefineDataPropertyEx(const AName: UnicodeString; AValue: TJSValue;
+      AHasValue, AWritable, AHasWritable, AEnumerable, AHasEnumerable,
+      AConfigurable, AHasConfigurable: Boolean): Boolean; override;
     function DefineAccessorProperty(const AName: UnicodeString;
       AGetter, ASetter: TJSValue; AEnumerable,
       AConfigurable: Boolean): Boolean; override;
+    function DefineAccessorPropertyEx(const AName: UnicodeString;
+      AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+      AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+      override;
     function DeleteProperty(const AName: UnicodeString;
       AThrow: Boolean): Boolean; override;
     function VisiblePrototype: TJSObject; override;
@@ -269,8 +294,10 @@ type
   TJSImportJob = class
   public
     Specifier: UnicodeString;
+    SpecifierValue: TJSValue;
     Referrer: UnicodeString;
     Options: TJSValue;
+    ModuleType: UnicodeString;
     Promise: TJSValue;
     EvalPromise: TJSValue;
     constructor Create(const ASpecifier, AReferrer: UnicodeString;
@@ -293,6 +320,9 @@ type
     FHost: TJSModuleHost;
     FModules: TJSModuleRecordList;
     FImportJobs: TJSImportJobList;
+    FReady: TJSModuleRecordList;
+    FNotifying: Boolean;
+    FNextDfsIndex: Integer;
     function FindModule(const ASpecifier, AModuleType: UnicodeString):
       TJSModuleRecord;
     function CreateRecord(const ASpecifier, AModuleType,
@@ -330,6 +360,7 @@ type
     procedure RejectRecord(ARecord: TJSModuleRecord; const AValue: TJSValue;
       const AText: UnicodeString);
     procedure NotifyWaiters(ARecord: TJSModuleRecord);
+    procedure ProcessReady;
     function ModuleError(const AMessage: UnicodeString;
       const ASpecifier: UnicodeString): EJSThrow;
     procedure RejectImportPromise(const APromise: TJSValue;
@@ -341,8 +372,10 @@ type
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function DynamicImportRejected(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
-    function DynamicImport(const ASpecifier, AReferrer: UnicodeString;
-      const AOptions: TJSValue): TJSValue;
+    procedure ParseDynamicImportOptions(const AOptions: TJSValue;
+      out AModuleType: UnicodeString);
+    function DynamicImport(const ASpecifierValue: TJSValue;
+      const AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
     function GetImportMeta(const AModuleSpecifier: UnicodeString): TJSValue;
   public
     constructor Create(AHeap: TJSHeap; AVM: TJSVM; AGlobalEnv: TJSEnv;
@@ -412,6 +445,28 @@ begin
   E := TJSStringEntry.Create;
   E.Name := AName;
   Result := inherited Add(Pointer(E));
+end;
+
+// Добавляет имя без дедупликации: нужно для early error duplicate exported
+// names внутри одного export-объявления.
+// EN: Adds a name without deduplication: needed for duplicate exported names
+// early error within one export declaration.
+function TJSModuleNameList.AddNameRaw(const AName: UnicodeString): Integer;
+var
+  E: TJSStringEntry;
+begin
+  E := TJSStringEntry.Create;
+  E.Name := AName;
+  Result := inherited Add(Pointer(E));
+end;
+
+function TJSModuleNameList.Clone: TJSModuleNameList;
+var
+  I: Integer;
+begin
+  Result := TJSModuleNameList.Create;
+  for I := 0 to Count - 1 do
+    Result.AddName(NameAt(I));
 end;
 
 // Небольшие списки экспортов; сортировка вставками сохраняет стабильный
@@ -534,6 +589,7 @@ begin
   ImportName := AImportName;
   LocalName := ALocalName;
   LocalNameId := ALocalNameId;
+  IsNamespace := False;
   TargetModule := nil;
   TargetBinding := nil;
   TargetEnv := nil;
@@ -613,6 +669,7 @@ begin
   Proto := nil;
   Env := nil;
   Namespace := nil;
+  NamespaceBinding := nil;
   ImportMeta := nil;
   JsonValue := nil;
   Bindings := TJSModuleBindingInfoList.Create;
@@ -628,6 +685,9 @@ begin
   EvalErrorValue := nil;
   Waiters := nil;
   WaitCount := 0;
+  CycleRoot := Self;
+  DfsIndex := -1;
+  BodyStarted := False;
   Instantiated := False;
   Resolved := False;
 end;
@@ -748,7 +808,7 @@ begin
   inherited Create(AHeap, nil, 'Module');
   FEntries := TJSModuleNamespaceEntryList.Create;
   inherited DefineDataProperty(AHeap.SymbolToStringTag.StringValue,
-    AHeap.NewString('Module'), False, False, True);
+    AHeap.NewString('Module'), False, False, False);
 end;
 
 destructor TJSModuleNamespace.Destroy;
@@ -843,24 +903,138 @@ begin
     raise EJSThrow.Create('TypeError: module namespace is read-only', nil, 0, 0);
 end;
 
+// Module namespace exotic [[Set]] всегда возвращает false (и бросает TypeError
+// в strict-режиме), даже если присваивается то же значение.
+// EN: Module namespace exotic [[Set]] always returns false (and throws
+// TypeError in strict mode), even when assigning the same value.
+function TJSModuleNamespace.SetWithReceiver(const AName: UnicodeString;
+  AValue: TJSValue; const AReceiver: TJSValue; AThrow: Boolean): Boolean;
+begin
+  if AThrow then
+    raise EJSThrow.Create('TypeError: module namespace is read-only', nil, 0, 0);
+  Result := False;
+end;
+
+function TJSModuleNamespace.UsesExoticDefineOwnProperty: Boolean;
+begin
+  Result := True;
+end;
+
+// SameValue для дескрипторов namespace (NaN равен NaN, -0 не равен +0).
+// EN: SameValue for namespace descriptors (NaN equals NaN, -0 differs from +0).
+function ModuleValueSame(const A, B: TJSValue): Boolean;
+var
+  DA, DB: Double;
+  IA, IB: Int64;
+begin
+  if (A = nil) or (B = nil) then
+    Exit(A = B);
+  if A.Kind <> B.Kind then
+    Exit(False);
+  case A.Kind of
+    jvkUndefined, jvkNull: Result := True;
+    jvkBoolean: Result := A.BoolValue = B.BoolValue;
+    jvkNumber:
+      begin
+        DA := A.NumberValue;
+        DB := B.NumberValue;
+        if DA <> DA then
+          Result := DB <> DB
+        else if (DA = 0) and (DB = 0) then
+        begin
+          Move(DA, IA, SizeOf(Int64));
+          Move(DB, IB, SizeOf(Int64));
+          Result := (IA < 0) = (IB < 0);
+        end
+        else
+          Result := DA = DB;
+      end;
+    jvkString, jvkBigInt, jvkSymbol: Result := A.StringValue = B.StringValue;
+    jvkObject: Result := Pointer(A) = Pointer(B);
+  else
+    Result := False;
+  end;
+end;
+
+// Module Namespace exotic [[DefineOwnProperty]]: символические свойства идут
+// обычным путём (OrdinaryDefineOwnProperty), строковые — только no-op
+// совместимые изменения существующего export-свойства.
+// EN: Module Namespace exotic [[DefineOwnProperty]]: symbol properties use
+// ordinary define-own-property; string properties only allow compatible no-op
+// changes to existing exports.
+function TJSModuleNamespace.DefineDataPropertyEx(const AName: UnicodeString;
+  AValue: TJSValue; AHasValue, AWritable, AHasWritable, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  E: TJSModuleNamespaceEntry;
+begin
+  if JSIsSymbolKey(AName) then
+    Exit(inherited DefineDataPropertyEx(AName, AValue, AHasValue, AWritable,
+      AHasWritable, AEnumerable, AHasEnumerable, AConfigurable,
+      AHasConfigurable));
+  E := FEntries.Find(AName);
+  if E = nil then
+    Exit(False);
+  if AHasConfigurable and AConfigurable then
+    Exit(False);
+  if AHasEnumerable and (not AEnumerable) then
+    Exit(False);
+  if AHasWritable and (not AWritable) then
+    Exit(False);
+  if AHasValue and (not ModuleValueSame(ReadEntry(E), AValue)) then
+    Exit(False);
+  Result := True;
+end;
+
+function TJSModuleNamespace.DefineAccessorPropertyEx(const AName: UnicodeString;
+  AGetter, ASetter: TJSValue; AHasGetter, AHasSetter, AEnumerable,
+  AHasEnumerable, AConfigurable, AHasConfigurable: Boolean): Boolean;
+var
+  E: TJSModuleNamespaceEntry;
+begin
+  if JSIsSymbolKey(AName) then
+    Exit(inherited DefineAccessorPropertyEx(AName, AGetter, ASetter,
+      AHasGetter, AHasSetter, AEnumerable, AHasEnumerable, AConfigurable,
+      AHasConfigurable));
+  E := FEntries.Find(AName);
+  if E = nil then
+    Exit(False);
+  // Accessor descriptor (даже пустой) не может быть применён к export-свойству.
+  // EN: An accessor descriptor (even empty) cannot apply to an export property.
+  Result := (not AHasGetter) and (not AHasSetter) and
+    not (AHasConfigurable and AConfigurable) and
+    not (AHasEnumerable and (not AEnumerable));
+end;
+
 function TJSModuleNamespace.DefineDataProperty(const AName: UnicodeString;
   AValue: TJSValue; AWritable, AEnumerable, AConfigurable: Boolean): Boolean;
 begin
-  Result := False;
+  Result := DefineDataPropertyEx(AName, AValue, True, AWritable, True,
+    AEnumerable, True, AConfigurable, True);
 end;
 
 function TJSModuleNamespace.DefineAccessorProperty(const AName: UnicodeString;
   AGetter, ASetter: TJSValue; AEnumerable, AConfigurable: Boolean): Boolean;
 begin
-  Result := False;
+  Result := DefineAccessorPropertyEx(AName, AGetter, ASetter, True, True,
+    AEnumerable, True, AConfigurable, True);
 end;
 
 function TJSModuleNamespace.DeleteProperty(const AName: UnicodeString;
   AThrow: Boolean): Boolean;
 begin
-  if AThrow then
-    raise EJSThrow.Create('TypeError: module namespace is read-only', nil, 0, 0);
-  Result := False;
+  if JSIsSymbolKey(AName) then
+    Exit(inherited DeleteProperty(AName, AThrow));
+  if FEntries.Find(AName) <> nil then
+  begin
+    if AThrow then
+      raise EJSThrow.Create('TypeError: module namespace export is not deletable',
+        nil, 0, 0);
+    Exit(False);
+  end;
+  // Не-export строковые свойства (включая отсутствующие) удаляются успешно.
+  // EN: Non-export string properties (including absent ones) delete successfully.
+  Result := True;
 end;
 
 function TJSModuleNamespace.VisiblePrototype: TJSObject;
@@ -887,8 +1061,10 @@ constructor TJSImportJob.Create(const ASpecifier, AReferrer: UnicodeString;
 begin
   inherited Create;
   Specifier := ASpecifier;
+  SpecifierValue := nil;
   Referrer := AReferrer;
   Options := AOptions;
+  ModuleType := '';
   Promise := APromise;
   EvalPromise := nil;
 end;
@@ -934,6 +1110,9 @@ begin
   FHost := AHost;
   FModules := TJSModuleRecordList.Create;
   FImportJobs := TJSImportJobList.Create;
+  FReady := TJSModuleRecordList.Create;
+  FNotifying := False;
+  FNextDfsIndex := 0;
   // VM не зависит от jsmodules: менеджер сам реализует dynamic import и
   // import.meta через эти хуки.
   // EN: jsvm does not depend on jsmodules: the manager implements dynamic
@@ -950,6 +1129,7 @@ begin
     FModules.RecordAt(I).Free;
   FModules.Free;
   FImportJobs.Free;
+  FReady.Free;
   inherited Destroy;
 end;
 
@@ -965,10 +1145,12 @@ begin
   ARecord.Requested.AddRequest(ASpecifier, AModuleType);
 end;
 
-// Регистрирует имя модуля; lexical/import duplicate — early error, var/function
-// могут сосуществовать в пределах module top-level.
-// EN: Registers a module name; lexical/import duplicates are early errors,
-// var/function may coexist at module top level.
+// Регистрирует имя модуля. На module top-level function-декларации
+// лексические (как let/const/class/import), поэтому они конфликтуют с var
+// и друг с другом; var/var сосуществуют.
+// EN: Registers a module name. At module top level function declarations are
+// lexical (like let/const/class/import), so they conflict with var and each
+// other; var/var may coexist.
 procedure TJSModuleManager.AddBinding(ARecord: TJSModuleRecord;
   const AName: UnicodeString; AIsVar, AIsFunction, AIsConst, AIsImport,
   AIsDefaultExpr: Boolean; ALine, AColumn: Integer);
@@ -981,8 +1163,8 @@ begin
   Existing := ARecord.FindBindingInfo(AName);
   if Existing <> nil then
   begin
-    ExistingLexical := (not Existing.IsVar) and (not Existing.IsFunction);
-    NewLexical := (not AIsVar) and (not AIsFunction);
+    ExistingLexical := not Existing.IsVar;
+    NewLexical := not AIsVar;
     if ExistingLexical or NewLexical or Existing.IsImport or AIsImport then
       raise EJSCompileError.Create('duplicate declaration ' +
         AnsiString(AName), ALine, AColumn);
@@ -1139,7 +1321,7 @@ var
       Exit;
     case APattern.Kind of
       nkIdentifier:
-        ANames.AddName(TJSIdentifier(APattern).Name);
+        ANames.AddNameRaw(TJSIdentifier(APattern).Name);
       nkSpread:
         AddPatternNames(TJSSpreadExpression(APattern).Argument);
       nkAssignment:
@@ -1167,14 +1349,14 @@ begin
         if D.Target <> nil then
           AddPatternNames(D.Target)
         else
-          ANames.AddName(D.Name);
+          ANames.AddNameRaw(D.Name);
       end;
     nkFunction:
       if TJSFunctionNode(ANode).IsDeclaration then
-        ANames.AddName(TJSFunctionNode(ANode).Name);
+        ANames.AddNameRaw(TJSFunctionNode(ANode).Name);
     nkClass:
       if TJSClassNode(ANode).IsDeclaration then
-        ANames.AddName(TJSClassNode(ANode).Name);
+        ANames.AddNameRaw(TJSClassNode(ANode).Name);
   end;
 end;
 
@@ -1191,6 +1373,7 @@ var
   Spec: TJSImportSpecifier;
   ES: TJSExportSpecifier;
   Names: TJSModuleNameList;
+  Synth: UnicodeString;
 begin
   if ANode = nil then
     Exit;
@@ -1208,14 +1391,24 @@ begin
             TJSImportDeclaration(ANode).Source,
             TJSImportDeclaration(ANode).ModuleType, Spec.ImportedName,
             Spec.LocalName, FHeap.Names.InternName(Spec.LocalName)));
+          ARecord.Imports.EntryAt(ARecord.Imports.Count - 1).IsNamespace :=
+            Spec.IsNamespace;
         end;
       end;
     nkExportAll:
-      AddExport(ARecord, '', '', TJSExportDeclaration(ANode).Source,
-        TJSExportDeclaration(ANode).ModuleType, '', True);
+      begin
+        Decl := TJSExportDeclaration(ANode);
+        if Decl.StarExportName <> '' then
+          AddExport(ARecord, Decl.StarExportName, '', Decl.Source,
+            Decl.ModuleType, '*', False)
+        else
+          AddExport(ARecord, '', '', Decl.Source, Decl.ModuleType, '', True);
+      end;
     nkExportNamed, nkExportDefault:
       begin
         Decl := TJSExportDeclaration(ANode);
+        if Decl.Source <> '' then
+          AddRequest(ARecord, Decl.Source, Decl.ModuleType);
         if Decl.Declaration <> nil then
         begin
           CollectTopLevel(ARecord, Decl.Declaration);
@@ -1432,6 +1625,14 @@ begin
   ARecord.Status := jmsInstantiating;
   ARecord.Env := TJSEnv.CreateDeclarative(FHeap, FGlobalEnv);
   FHeap.RegisterEnv(ARecord.Env);
+  // Канонический binding для namespace модуля: через него ResolveExport
+  // отдаёт одинаковую identity для всех `export * as`/namespace re-export.
+  // EN: Canonical namespace binding for the module: ResolveExport returns the
+  // same identity for all `export * as`/namespace re-exports.
+  ARecord.NamespaceBinding := ARecord.Env.CreateMutableBindingId(
+    FHeap.Names.InternName('#namespace'), False);
+  ARecord.NamespaceBinding.Mutable := False;
+  ARecord.NamespaceBinding.Initialized := False;
   if ARecord.ModuleType = 'json' then
   begin
     Info := ARecord.FindBindingInfo('*default*');
@@ -1478,9 +1679,12 @@ var
   I: Integer;
   Key: UnicodeString;
   E: TJSModuleExportEntry;
+  Imp: TJSModuleImportEntry;
   Target: TJSModuleRecord;
   Candidate: TJSModuleExportEntry;
+  ChildSeen: TJSModuleNameList;
   B: TJSBinding;
+  Env: TJSEnv;
 begin
   Key := ARecord.Specifier + #1 + ARecord.ModuleType + #1 + AName;
   if ASeen.HasName(Key) then
@@ -1492,12 +1696,60 @@ begin
   begin
     if E.LocalName <> '' then
     begin
+      // export { foo } where foo is imported = indirect re-export through
+      // the import's target module (does not depend on alias linking order).
+      // EN: export { foo } where foo is imported is an indirect re-export via
+      // the import's target module (independent of alias linking order).
+      Imp := ARecord.FindImport(E.LocalName);
+      if Imp <> nil then
+      begin
+        Target := Imp.TargetModule;
+        if Target = nil then
+        begin
+          Target := FindModule(Imp.ModuleSpecifier, Imp.ModuleType);
+          Imp.TargetModule := Target;
+        end;
+        if Target = nil then
+          raise ModuleError('module not found: ' + Imp.ModuleSpecifier,
+            ARecord.Specifier);
+        if Imp.IsNamespace then
+        begin
+          if Target.NamespaceBinding = nil then
+            raise ModuleError('namespace binding not found: ' +
+              Target.Specifier, ARecord.Specifier);
+          E.Binding := Target.NamespaceBinding;
+          E.BindingEnv := Target.Env;
+          Exit(E);
+        end;
+        ChildSeen := ASeen.Clone;
+        try
+          Result := ResolveExport(Target, Imp.ImportName, ChildSeen);
+        finally
+          ChildSeen.Free;
+        end;
+        if Result = nil then
+          Exit(nil);
+        E.Binding := Result.Binding;
+        E.BindingEnv := Result.BindingEnv;
+        Exit(Result);
+      end;
       B := ARecord.FindLocalBinding(E.LocalName);
       if B = nil then
         raise ModuleError('exported binding not found: ' + E.LocalName,
           ARecord.Specifier);
+      // Local export of an imported binding resolves to the canonical target
+      // binding so two star re-exports of the same binding are not ambiguous.
+      // EN: Local export of an imported binding resolves to the canonical
+      // target binding so two star re-exports of the same binding are not
+      // ambiguous.
+      Env := ARecord.Env;
+      while B.AliasBinding <> nil do
+      begin
+        Env := B.AliasEnv;
+        B := B.AliasBinding;
+      end;
       E.Binding := B;
-      E.BindingEnv := ARecord.Env;
+      E.BindingEnv := Env;
       Exit(E);
     end;
     Target := E.TargetModule;
@@ -1509,10 +1761,23 @@ begin
     if Target = nil then
       raise ModuleError('module not found: ' + E.ModuleSpecifier,
         ARecord.Specifier);
-    Result := ResolveExport(Target, E.ImportName, ASeen);
+    if E.ImportName = '*' then
+    begin
+      if Target.NamespaceBinding = nil then
+        raise ModuleError('namespace binding not found: ' + Target.Specifier,
+          ARecord.Specifier);
+      E.Binding := Target.NamespaceBinding;
+      E.BindingEnv := Target.Env;
+      Exit(E);
+    end;
+    ChildSeen := ASeen.Clone;
+    try
+      Result := ResolveExport(Target, E.ImportName, ChildSeen);
+    finally
+      ChildSeen.Free;
+    end;
     if Result = nil then
-      raise ModuleError('export not found: ' + E.ImportName,
-        ARecord.Specifier);
+      Exit(nil);
     E.Binding := Result.Binding;
     E.BindingEnv := Result.BindingEnv;
     Exit(Result);
@@ -1535,7 +1800,12 @@ begin
     if Target = nil then
       raise ModuleError('module not found: ' + E.ModuleSpecifier,
         ARecord.Specifier);
-    Candidate := ResolveExport(Target, AName, ASeen);
+    ChildSeen := ASeen.Clone;
+    try
+      Candidate := ResolveExport(Target, AName, ChildSeen);
+    finally
+      ChildSeen.Free;
+    end;
     if Candidate = nil then
       Continue;
     if Result = nil then
@@ -1624,12 +1894,14 @@ begin
       if E.IsStar then
         Continue;
       Seen.Clear;
-      ResolveExport(ARecord, E.ExportName, Seen);
+      if ResolveExport(ARecord, E.ExportName, Seen) = nil then
+        raise ModuleError('export not found: ' + E.ExportName,
+          ARecord.Specifier);
     end;
     for I := 0 to ARecord.Imports.Count - 1 do
     begin
       Imp := ARecord.Imports.EntryAt(I);
-      if Imp.ImportName = '*' then
+      if Imp.IsNamespace then
         Continue;
       Target := Imp.TargetModule;
       if Target = nil then
@@ -1679,6 +1951,11 @@ begin
     Names.Sort;
     ARecord.Namespace := TJSModuleNamespace.Create(FHeap);
     FHeap.Register(ARecord.Namespace);
+    if ARecord.NamespaceBinding <> nil then
+    begin
+      ARecord.NamespaceBinding.Value := ARecord.Namespace;
+      ARecord.NamespaceBinding.Initialized := True;
+    end;
     for I := 0 to Names.Count - 1 do
     begin
       Seen.Clear;
@@ -1714,7 +1991,7 @@ begin
     for J := 0 to Rec.Imports.Count - 1 do
     begin
       Imp := Rec.Imports.EntryAt(J);
-      if Imp.ImportName <> '*' then
+      if not Imp.IsNamespace then
         Continue;
       Target := Imp.TargetModule;
       if Target = nil then
@@ -1750,10 +2027,28 @@ procedure TJSModuleManager.StartEvaluation(ARecord: TJSModuleRecord;
   AStack: TJSModuleRecordList);
 var
   I: Integer;
-  Dep: TJSModuleRecord;
+  Dep, WaitTarget: TJSModuleRecord;
 begin
   if ARecord.Status in [jmsEvaluated, jmsErrored, jmsEvaluating] then
+  begin
+    // Уже завершённый член errored-цикла сохраняет свой CycleRoot с
+    // [[EvaluationError]]: повторный Evaluate/import должен отклониться той же
+    // ошибкой (Evaluate шаг 1: перейти к CycleRoot).
+    // EN: An already finished member of an errored cycle keeps its CycleRoot
+    // with [[EvaluationError]]: a later Evaluate/import must reject with the
+    // same error (Evaluate step 1: redirect to CycleRoot).
+    if (ARecord.Status = jmsEvaluated) and
+      (ARecord.CycleRoot <> nil) and (ARecord.CycleRoot <> ARecord) and
+      ARecord.CycleRoot.EvalRejected then
+    begin
+      if ARecord.CycleRoot.EvalErrorValue <> nil then
+        raise EJSThrow.Create(AnsiString(ARecord.CycleRoot.ErrorText),
+          ARecord.CycleRoot.EvalErrorValue, 0, 0)
+      else
+        raise ModuleError(ARecord.CycleRoot.ErrorText, ARecord.Specifier);
+    end;
     Exit;
+  end;
   if ARecord.ModuleType = 'json' then
   begin
     if (ARecord.Env = nil) or (ARecord.Namespace = nil) then
@@ -1788,15 +2083,35 @@ begin
   ARecord.EvalRejected := False;
   ARecord.EvalErrorValue := nil;
   ARecord.WaitCount := 0;
+  ARecord.BodyStarted := False;
+  if ARecord.DfsIndex < 0 then
+  begin
+    ARecord.DfsIndex := FNextDfsIndex;
+    Inc(FNextDfsIndex);
+  end;
+  ARecord.CycleRoot := ARecord;
   AStack.AddRecord(ARecord);
   try
     for I := 0 to ARecord.Dependencies.Count - 1 do
     begin
       Dep := ARecord.Dependencies.RecordAt(I);
-      // Cycle edge: не ждём модуль, который уже находится в текущем DFS.
+      // Cycle edge (dependency уже в текущем DFS): не ждём его и наследуем
+      // корень цикла, чтобы более поздние импортёры ждали именно его.
+      // EN: Cycle edge (dependency is already in the current DFS): do not wait
+      // for it, and inherit the cycle root so later importers wait on it.
       if AStack.IndexOf(Dep) >= 0 then
+      begin
+        ARecord.CycleRoot := Dep.CycleRoot;
         Continue;
+      end;
       StartEvaluation(Dep, AStack);
+      // Если зависимость — часть того же SCC (её CycleRoot на нашем стеке),
+      // текущий модуль тоже относится к этому SCC.
+      // EN: If the dependency is part of the same SCC (its CycleRoot is on our
+      // stack), the current module also belongs to that SCC.
+      if (Dep.CycleRoot <> Dep) and
+        (AStack.IndexOf(Dep.CycleRoot) >= 0) then
+        ARecord.CycleRoot := Dep.CycleRoot;
       if Dep.Status = jmsErrored then
       begin
         if Dep.EvalPromise = nil then
@@ -1805,21 +2120,32 @@ begin
           RejectRecord(ARecord, Dep.EvalErrorValue, Dep.ErrorText);
         Exit;
       end;
-      if not Dep.EvalSettled then
+      WaitTarget := Dep;
+      // Импортёр async-модуля из цикла ждёт CycleRoot этого цикла, а не
+      // отдельный leaf (InnerModuleEvaluation step 11.c.iv).
+      // EN: An importer of an async module from a cycle waits for that cycle's
+      // CycleRoot, not the individual leaf (InnerModuleEvaluation step 11.c.iv).
+      if (not Dep.EvalSettled) and
+        (Dep.CycleRoot <> ARecord.CycleRoot) then
+        WaitTarget := Dep.CycleRoot;
+      if WaitTarget.EvalSettled then
+      begin
+        if WaitTarget.EvalRejected then
+        begin
+          RejectRecord(ARecord, WaitTarget.EvalErrorValue, WaitTarget.ErrorText);
+          Exit;
+        end;
+      end
+      else if WaitTarget <> ARecord then
       begin
         Inc(ARecord.WaitCount);
-        if Dep.Waiters = nil then
-          Dep.Waiters := TJSModuleRecordList.Create;
-        Dep.Waiters.AddRecord(ARecord);
-      end
-      else if Dep.EvalRejected then
-      begin
-        RejectRecord(ARecord, Dep.EvalErrorValue, Dep.ErrorText);
-        Exit;
+        if WaitTarget.Waiters = nil then
+          WaitTarget.Waiters := TJSModuleRecordList.Create;
+        WaitTarget.Waiters.AddRecord(ARecord);
       end;
     end;
     if (ARecord.Status = jmsEvaluating) and (not ARecord.EvalSettled) and
-      (ARecord.WaitCount = 0) then
+      (ARecord.WaitCount = 0) and (not ARecord.BodyStarted) then
       StartBody(ARecord);
   finally
     I := AStack.IndexOf(ARecord);
@@ -1835,6 +2161,9 @@ end;
 // top-level await.
 procedure TJSModuleManager.StartBody(ARecord: TJSModuleRecord);
 begin
+  if ARecord.BodyStarted or ARecord.EvalSettled then
+    Exit;
+  ARecord.BodyStarted := True;
   FVM.CreateAsyncModuleEvaluation(ARecord.Proto, ARecord.Env,
     ARecord.EvalPromise, ARecord.Namespace, ARecord, @EvaluationSettled);
 end;
@@ -1890,11 +2219,13 @@ begin
 end;
 
 // Будит зависимые записи после settle. При rejection первый же waiter
-// отклоняется с тем же error value; успешный waiter стартует тело только
-// после всех зависимостей.
+// отклоняется с тем же error value; готовые к исполнению тела ставятся в
+// FReady и запускаются ProcessReady в порядке DFS-индекса (DFS-инвариант
+// async-модулей), а не рекурсивно из середины списка waiters.
 // EN: Notifies dependent records after settlement. On rejection the first
-// waiter is rejected with the same error value; a successful waiter starts its
-// body only after all dependencies have settled.
+// waiter is rejected with the same error value; ready bodies are queued in
+// FReady and started by ProcessReady in DFS-index order (async module DFS
+// invariant), not recursively from the middle of the waiter list.
 procedure TJSModuleManager.NotifyWaiters(ARecord: TJSModuleRecord);
 var
   I: Integer;
@@ -1911,8 +2242,48 @@ begin
       Dec(W.WaitCount);
     if ARecord.EvalRejected then
       RejectRecord(W, ARecord.EvalErrorValue, ARecord.ErrorText)
-    else if (W.Status = jmsEvaluating) and (W.WaitCount = 0) then
-      StartBody(W);
+    else if (W.Status = jmsEvaluating) and (W.WaitCount = 0) and
+      (not W.BodyStarted) then
+      FReady.AddRecord(W);
+  end;
+  ProcessReady;
+end;
+
+// Запускает готовые тела модулей в порядке DFS-индекса. Повторный вход во
+// время синхронного settle вложенного модуля не запускает второй цикл: новый
+// ready-элемент подхватывает внешний ProcessReady.
+// EN: Starts ready module bodies in DFS-index order. Re-entering during a
+// nested module's synchronous settle does not start a second loop: newly ready
+// entries are picked up by the outer ProcessReady.
+procedure TJSModuleManager.ProcessReady;
+var
+  I, BestIdx: Integer;
+  Rec, Best: TJSModuleRecord;
+begin
+  if FNotifying then
+    Exit;
+  FNotifying := True;
+  try
+    while FReady.Count > 0 do
+    begin
+      BestIdx := 0;
+      Best := FReady.RecordAt(0);
+      for I := 1 to FReady.Count - 1 do
+      begin
+        Rec := FReady.RecordAt(I);
+        if Rec.DfsIndex < Best.DfsIndex then
+        begin
+          BestIdx := I;
+          Best := Rec;
+        end;
+      end;
+      FReady.Delete(BestIdx);
+      if (Best.Status = jmsEvaluating) and (not Best.EvalSettled) and
+        (Best.WaitCount = 0) and (not Best.BodyStarted) then
+        StartBody(Best);
+    end;
+  finally
+    FNotifying := False;
   end;
 end;
 
@@ -2027,38 +2398,12 @@ var
   Rec: TJSModuleRecord;
   Stack: TJSModuleRecordList;
   Fulfilled, Rejected: TJSFunction;
-  Opts, WithVal, TypeVal: TJSValue;
 begin
   Result := FHeap.Undefined;
   Job := TJSImportJob(AUserData);
   Rec := nil;
   try
-    ReqType := '';
-    if (Job.Options <> nil) and (not Job.Options.IsUndefined) and
-      (not Job.Options.IsNull) then
-    begin
-      if not Job.Options.IsObject then
-        raise EJSThrow.Create('TypeError: import options must be an object',
-          nil, 0, 0);
-      Opts := TJSObject(Job.Options).Get('with');
-      if (Opts <> nil) and (not Opts.IsUndefined) and (not Opts.IsNull) then
-      begin
-        if not Opts.IsObject then
-          raise EJSThrow.Create('TypeError: import with option must be an object',
-            nil, 0, 0);
-        TypeVal := TJSObject(Opts).Get('type');
-        if (TypeVal <> nil) and (not TypeVal.IsUndefined) then
-        begin
-          if not TypeVal.IsString then
-            raise EJSThrow.Create('TypeError: import type must be a string',
-              nil, 0, 0);
-          ReqType := TypeVal.StringValue;
-          if ReqType <> 'json' then
-            raise EJSThrow.Create('TypeError: unsupported module type: ' +
-              AnsiString(ReqType), nil, 0, 0);
-        end;
-      end;
-    end;
+    ReqType := Job.ModuleType;
     Resolved := FHost.Resolve(Job.Specifier, Job.Referrer);
     if Resolved = '' then
       raise ModuleError('cannot resolve module: ' + Job.Specifier,
@@ -2152,24 +2497,122 @@ begin
   Result := FHeap.Undefined;
 end;
 
-// Dynamic import синхронно возвращает Promise, а загрузку/линковку/evaluation
-// выполняет в микрозадаче. Это сохраняет порядок «текущий script/module —
-// затем импортированный модуль» и не блокирует вызывающий JS.
-// EN: Dynamic import synchronously returns a Promise and performs
-// loading/linking/evaluation in a microtask. This preserves "current
-// script/module first, imported module next" ordering and never blocks JS.
-function TJSModuleManager.DynamicImport(const ASpecifier,
-  AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
+// EvaluateImportCall options processing: синхронно проверяет options и
+// перечисляет import attributes через EnumerableOwnPropertyNames (только
+// собственные enumerable string-ключи; для Proxy это ровно один
+// getOwnPropertyDescriptor на ключ и Get для значения). Невалидные
+// options/with/значения дают TypeError; исключения getter-ов/ownKeys
+// пробрасываются вызывающему для reject Promise.
+// EN: EvaluateImportCall options processing: synchronously validates options
+// and enumerates import attributes via EnumerableOwnPropertyNames (own
+// enumerable string keys only; for a Proxy exactly one
+// getOwnPropertyDescriptor per key and Get for the value). Invalid
+// options/with/values raise TypeError; getter/ownKeys exceptions propagate to
+// the caller for Promise rejection.
+procedure TJSModuleManager.ParseDynamicImportOptions(const AOptions: TJSValue;
+  out AModuleType: UnicodeString);
+var
+  Obj: TJSObject;
+  Names: TJSStringList;
+  WithVal, Val: TJSValue;
+  P: TJSProperty;
+  I: Integer;
+  Key: UnicodeString;
+begin
+  AModuleType := '';
+  if (AOptions = nil) or AOptions.IsUndefined then
+    Exit;
+  if not AOptions.IsObject then
+    raise EJSThrow.Create('TypeError: import options must be an object',
+      nil, 0, 0);
+  WithVal := TJSObject(AOptions).Get('with');
+  if (WithVal = nil) or WithVal.IsUndefined then
+    Exit;
+  if not WithVal.IsObject then
+    raise EJSThrow.Create('TypeError: import with option must be an object',
+      nil, 0, 0);
+  Obj := TJSObject(WithVal);
+  Names := TJSStringList.Create;
+  try
+    Obj.CollectOwnKeys(Names);
+    for I := 0 to Names.Count - 1 do
+    begin
+      Key := Names.NameAt(I);
+      if JSIsSymbolKey(Key) then
+        Continue;
+      P := Obj.GetOwnProperty(Key);
+      if (P = nil) or (not P.Enumerable) then
+        Continue;
+      Val := Obj.Get(Key);
+      if not Val.IsString then
+        raise EJSThrow.Create('TypeError: import attribute value must be a string',
+          nil, 0, 0);
+      if Key = 'type' then
+      begin
+        AModuleType := Val.StringValue;
+        if AModuleType <> 'json' then
+          raise EJSThrow.Create('TypeError: unsupported module type: ' +
+            AnsiString(AModuleType), nil, 0, 0);
+      end;
+    end;
+  finally
+    Names.Free;
+  end;
+end;
+
+// Dynamic import синхронно создаёт и возвращает Promise, затем конвертирует
+// specifier (ToString) и синхронно обрабатывает options/import attributes
+// (EvaluateImportCall); ошибка конверсии/валидации отклоняет этот Promise, а
+// не бросается синхронно (IfAbruptRejectPromise). Загрузка/линковка/evaluation
+// выполняются в микрозадаче, чтобы сохранить порядок «текущий module — затем
+// импортированный».
+// EN: Dynamic import synchronously creates and returns a Promise, then converts
+// the specifier (ToString) and synchronously processes options/import
+// attributes (EvaluateImportCall); conversion/validation errors reject the
+// Promise instead of throwing synchronously (IfAbruptRejectPromise).
+// Loading/linking/evaluation run in a microtask to preserve "current module
+// first, imported next" order.
+function TJSModuleManager.DynamicImport(const ASpecifierValue: TJSValue;
+  const AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
 var
   Job: TJSImportJob;
+  Promise: TJSValue;
   Fn: TJSFunction;
+  ReqType: UnicodeString;
 begin
-  Job := TJSImportJob.Create(ASpecifier, AReferrer, AOptions,
-    FVM.AsyncHost.AsyncNewPromise);
+  Promise := FVM.AsyncHost.AsyncNewPromise;
+  Job := TJSImportJob.Create('', AReferrer, AOptions, Promise);
+  Job.SpecifierValue := ASpecifierValue;
   FImportJobs.AddJob(Job);
+  try
+    if ASpecifierValue.IsSymbol then
+      raise EJSThrow.Create('TypeError: cannot convert Symbol to string',
+        nil, 0, 0);
+    Job.Specifier := ASpecifierValue.ToString;
+    ParseDynamicImportOptions(AOptions, ReqType);
+    Job.ModuleType := ReqType;
+    Job.Options := nil;
+  except
+    on E: Exception do
+    begin
+      Job.SpecifierValue := nil;
+      Job.Options := nil;
+      if (E is EJSBudgetExceeded) or (E is EJSMemoryLimitExceeded) or
+        (E is EJSValueLifetimeError) then
+      begin
+        FinishImportJob(Job);
+        raise;
+      end;
+      RejectImportPromise(Promise, E);
+      FinishImportJob(Job);
+      Result := Promise;
+      Exit;
+    end;
+  end;
+  Job.SpecifierValue := nil;
   Fn := FHeap.NewNativeFunction('', 0, @RunDynamicImportJob, Job);
   FHeap.EnqueueMicrotask(Fn, FHeap.Undefined, nil);
-  Result := Job.Promise;
+  Result := Promise;
 end;
 
 function TJSModuleManager.GetImportMeta(
@@ -2221,6 +2664,10 @@ begin
   for I := 0 to FImportJobs.Count - 1 do
   begin
     Job := FImportJobs.JobAt(I);
+    if Job.SpecifierValue <> nil then
+      AHeap.MarkValue(Job.SpecifierValue);
+    if Job.Options <> nil then
+      AHeap.MarkValue(Job.Options);
     if Job.Promise <> nil then
       AHeap.MarkValue(Job.Promise);
     if Job.EvalPromise <> nil then

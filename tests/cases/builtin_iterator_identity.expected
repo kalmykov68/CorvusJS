@@ -1,0 +1,5 @@
+array-identity true
+array-name values 0
+string-name [Symbol.iterator] 0
+regexp-names [Symbol.match] [Symbol.replace] [Symbol.search] [Symbol.split] [Symbol.matchAll]
+regexp-lengths 1 2 1 2 1
