@@ -7,10 +7,10 @@ symbols, Reflect, ES2015–2017 statics, exponentiation, binary/octal literals,
 RegExp sticky/flags) plus ASY-1 generators, ASY-2 async/await, ASY-3a async
 iteration (`for await...of`/`Symbol.asyncIterator`) and ASY-3b async
 generators (`async function*`/async `yield`), and deliberately skips tests
-that require modules, Intl, normalize, heavy Unicode RegExp generated tests
-(R-1: long-subject simple patterns are handled iteratively; complex grouped
-patterns are protected by a catchable RangeError), immutable ArrayBuffer or
-cross-realm/realm harness helpers. BigInt, BigInt
+that require modules, full Intl (`intl402`), heavy Unicode RegExp generated
+property tests (R-1: long-subject simple patterns are handled iteratively;
+complex grouped patterns are protected by a catchable RangeError), immutable
+ArrayBuffer or cross-realm/realm harness helpers. BigInt, BigInt
 literals, ArrayBuffer, DataView, typed arrays (including integer-indexed
 descriptor internals), Float16Array, base64/hex, detached/resizable/transfer
 suites, Proxy, WeakRef/FinalizationRegistry, fixed-length and growable

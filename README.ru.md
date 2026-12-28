@@ -37,6 +37,11 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `host-required` в обычном режиме (без `--include-all`); точечный прогон
   `--feature IsHTMLDDA` — 42 файла / 84 runs, **84/84 passed**, 0 failed,
   0 excluded. Полный baseline rep51 не менялся.
+- Повторный полный Test262 (2026-12-28, rep54) подтвердил те же числа:
+  **86 165 passed / 17 587 failed / 103 752 run = 83.049%**, timeout 0,
+  crash 0, parse-error 581, 294 fixture; артефакты —
+  `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`; дельта к rep51
+  нулевая (0 отличий по статусам).
 - Последние добавления (2026-12-23): post-C closeout Волн 1–3 — раздельные
   parameter/body environments, early errors `super`, name inference, named
   function expression binding, `extends null`; iterator destructuring с
@@ -49,10 +54,11 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   snapshot, host profiler API, UI persistent breakpoints, Intl
   plural/collation/`currencyDisplay:"name"`, non-BMP simple case folding,
   inherited-property IC/shape epoch и direct-stack call fast path.
-- Этапы 1–4 `docs/PLAN.txt`: dense fast-path `Array.push/pop/shift/unshift`,
-  tombstones+MRU в property map, лёгкий `RegExpResult` и property/call
-  superinstructions. OrderBook ES5 — основной прикладной benchmark
-  (2026-12-23: 8 472 ticks/sec median; см. `docs/CROSS_ENGINE_BENCHMARKS.md`).
+- Этапы 1–4 post-C perf-плана (ARCHITECTURE §24.10.6): dense fast-path
+  `Array.push/pop/shift/unshift`, tombstones+MRU в property map, лёгкий
+  `RegExpResult` и property/call superinstructions. OrderBook ES5 — основной
+  прикладной benchmark (2026-12-23: 8 472 ticks/sec median; см.
+  `docs/CROSS_ENGINE_BENCHMARKS.md`).
 - Добавления (2026-12-22): `TJSEngineRunner` (потоковая host-обёртка
   с `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/модули);
   `scripts/fuzz_compare.py` и `tests/cases/differential_regressions.js`;
@@ -93,6 +99,17 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `calendar`, `hourCycle`, `timeZone`, `currencyDisplay` включая `name`,
   `signDisplay`, `numeric`, `caseFirst`, `usage`), а JSON/программные локали
   могут задавать plural-правила и collation-метаданные.
+- Расширенный `Intl` API (stub-совместимость, en-US-данные для новых
+  форматтеров; набор локалей остаётся шесть): `Intl.Locale`,
+  `Intl.RelativeTimeFormat`, `Intl.ListFormat`, `Intl.DisplayNames`,
+  `Intl.Segmenter` (с итерируемым `Segments` и `containing`),
+  `Intl.DurationFormat` (staging), `Intl.supportedValuesOf`,
+  `Intl.__corvusStub`, `PluralRules.selectRange`, расширения `NumberFormat`
+  (`notation`/`compact`/`unit`/`currencySign`/significant digits/
+  `formatRange*`) и `DateTimeFormat` (`dateStyle`/`timeStyle`/
+  `fractionalSecondDigits`/`weekday`/`era`/2-digit year/`formatRange*`).
+  Ограничения: упрощённый `Segmenter`, `Locale.maximize/minimize` возвращают
+  `self`; полный CLDR/IANA tz вне плана.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -101,6 +118,10 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
   Set methods, Map/WeakMap `getOrInsert*`, RegExp `s`/named groups/lookbehind/
   `d`, `u`/`v`, `\p{...}`, inline modifiers и Symbol dispatch.
+- RegExp legacy-статики (`RegExp.input`/`lastMatch`/`leftContext`/
+  `rightContext`/`lastParen`/`$1..$9` и accessor-алиасы `$&`, `` $` ``, `$'`,
+  `$_`, `$+`), Annex B HTML-комментарии (Script goal) и source retention для
+  `Function.prototype.toString`.
 - Защита host-процесса: `StepLimit`, `TimeLimitMs`, `RequestCancel` и
   `MemoryLimit` (приблизительный лимит JS-heap), atomic cancel/pause в
   `TJSEngine`, а также `TJSEngineRunner` для отдельного потока движка.
@@ -296,18 +317,18 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 ```sh
 python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
   --jobs 16 --timeout 300 --include-all \
-  --out tmp/repro/full_after_scope.json \
-  --results-out tmp/repro/full_after_scope.jsonl \
-  --excluded-out tmp/repro/full_after_scope.excluded.csv \
-  --failures-out tmp/repro/full_after_scope.failures.csv \
-  --log-out tmp/repro/full_after_scope.log
+  --out tmp/repro/full_after_rep53.json \
+  --results-out tmp/repro/full_after_rep53.jsonl \
+  --excluded-out tmp/repro/full_after_rep53.excluded.csv \
+  --failures-out tmp/repro/full_after_rep53.failures.csv \
+  --log-out tmp/repro/full_after_rep53.log
 ```
 
-Актуальный baseline rep51 (2026-12-28): **86 165 passed / 17 587 failed /
-103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581, исключено 294
-fixture. Это полный корпус с `--include-all` (включая out-of-scope), а не
-100% ES2026; `$262.createRealm` остаётся `manual_review` (446 runs).
-Артефакты — `tmp/repro/full_after_scope.*`, отчёт — `bugs/rep51.txt`.
+Актуальный baseline rep54 (2026-12-28, подтверждает rep51): **86 165 passed /
+17 587 failed / 103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581,
+исключено 294 fixture. Это полный корпус с `--include-all` (включая
+out-of-scope), а не 100% ES2026; `$262.createRealm` остаётся `manual_review`.
+Артефакты — `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`.
 
 Точечная проверка `$262.IsHTMLDDA` в обычном режиме (без `--include-all`):
 
@@ -318,6 +339,29 @@ python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
 
 Ожидается 42 файла / 84 runs (sloppy + strict), **84/84 passed**, 0 excluded,
 0 failed. Это feature-срез, не полный Test262.
+
+RegExp inline modifiers (`(?ims-ims:...)`, включая ранние ошибки, изоляцию
+от флагов конструктора и `i`-зависимые `\b`/`\B`/`\w`/`\W`) проверены на
+отдельном срезе Test262 (230 файлов, 460 запусков, **460/460 passed**;
+Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
+
+```sh
+python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
+  --feature regexp-modifiers --jobs 8 --timeout 10
+```
+
+Это feature-срез, а не полный Test262.
+
+Module-goal-тесты (`flags: [module]`) проверены на срезе:
+100 файлов smoke — 79/79 запусков passed, 0 failed (21 excluded: 8
+`host-required`, 13 `feature-not-implemented`); полный `--flag module` —
+843 matched files, 712/712 запусков passed, 0 failed, 131 excluded
+(11 `host-required`, 120 `feature-not-implemented`: `import-defer`,
+`import-text`/`import-bytes`, `ShadowRealm`, `source-phase-imports`,
+`nonextensible-applies-to-private`). Реализованы `dynamic-import`,
+`import.meta`, `import-attributes`, `json-modules`, `top-level-await`,
+`arbitrary-module-namespace-names`, `export-star-as-namespace-from-module`.
+Это goal-срез, а не полный Test262.
 
 Differential-фаззинг против Node (пропускается при отсутствии `node`):
 
@@ -403,8 +447,6 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.md` — публичный API и интеграция.
 - `docs/ARCHITECTURE.md` — архитектура, решения, текущее состояние и план.
-- `docs/BINDING_LOOKUP_PERFORMANCE.md` — исследование производительности
-  bindings и актуальные ограничения lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.md` — журнал профилирования и найденные hotspots.
 - `docs/FUTURE_ES_FEATURES.md` — план/backlog за пределами реализованного подмножества.

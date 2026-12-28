@@ -7,7 +7,8 @@
 генераторы/`yield`/`yield*`, template literals, `Map`/`Set`/`WeakMap`/
 `WeakSet`, `WeakRef`/`FinalizationRegistry` с post-GC cleanup-очередью,
 host-driven worker runtime (`TJSWorker`), `SharedArrayBuffer`/`Atomics`,
-`String.prototype.normalize`, практическое `Intl`, `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y` и
+`String.prototype.normalize`, практическое `Intl` + расширенный stub-совместимый
+`Intl` (см. §15.81), `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y` и
 ES2015–ES2017 statics), а также реализованные ES2019–ES2026
 syntax/library-возможности (`?.`, `??`, логические присваивания, numeric
 separators, optional catch binding, hashbang, `globalThis`,
@@ -19,16 +20,20 @@ Unicode RegExp (`s`, named groups, lookbehind, `d`, `u`, `v`, `\p{...}`),
 `Proxy`/`Proxy.revocable` (full traps and invariant matrix), ES2025 Set
 methods, Promise.try/withResolvers, explicit-resource-management (`using`/
 `await using`, `DisposableStack`/`AsyncDisposableStack`), `Array.fromAsync`,
-console/source maps/heap snapshot); сборка и тесты зелёные.
+REPL/CLI-модули, console/source maps/heap snapshot, RegExp legacy-статики,
+Annex B HTML-комментарии в Script goal и source retention для
+`Function.prototype.toString`; сборка и тесты зелёные.
 Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков), полный курируемый
 ES2015–ES2026 supported-subset — 7306/7306 файлов (14419/14419 запусков).
 Полный Test262 с `$262`-harness (`run_full.py --include-all`, Test262 commit
 `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28):
 **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0, crash 0,
 parse-error 581, исключено 294 fixture (0 non-fixture). Это измерение всего
-корпуса, а не заявление о 100% ES2026; `$262.createRealm` (446 runs / 284
-файла) — `manual_review`, запланирован отдельной multi-realm сессией; остаток
-out-of-scope/accepted debt перечислен в §24.10.7.
+корпуса, а не заявление о 100% ES2026; `$262.createRealm` — `manual_review`,
+запланирован отдельной multi-realm сессией (по сканированию classify_exclusion
+rep54 в обычном режиме 275 файлов / 533 expected run; в полном прогоне
+551 failed run с createRealm в source/features); остаток
+out-of-scope/accepted debt перечислен в §24.10 и §24.10.0.
 Публичный API движка — `TJSEngine` (`src/jsengine.pas`), worker host-API —
 `TJSWorker` (`src/jsworker.pas`). W3-0: Proxy/typed-array/Set/Promise-долги
 закрыты; HOST-4 (`WeakRef`/`FinalizationRegistry`) и F12 (host worker runtime)
@@ -53,8 +58,8 @@ pipe-сессии REPL/debug_cli, differential-фаззинг против Node 
 (курируемый ES2015–ES2026 supported-subset; отчёты — `tests/test262/report-es5.json`,
 `report-es2015.json`). Полный Test262 — только milestone:
 `python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262
---jobs 16 --timeout 300 --include-all` (артефакты — `tmp/repro/full_after_scope.*`,
-отчёт — `bugs/rep51.txt`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
+--jobs 16 --timeout 300 --include-all` (артефакты — `tmp/repro/full_after_rep53.*`,
+отчёт — `bugs/rep54.txt`). Релиз: `./scripts/package_release.sh`. Микробенчмарки:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
 Практический perf-ориентир — application-level сценарий и отставание от BESEN;
@@ -76,10 +81,14 @@ pipe-сессии REPL/debug_cli, differential-фаззинг против Node 
 
 Этапы C закрыты (C3a/C3b — host async, C4a/C4b — Intl, C0/R-1a/R-1b/C1/C2 —
 RegExp и SAB); C4b реализовал embedded Intl-данные для
-en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY. Полный CLDR в план не входит.
+en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; 2026-12-27 добавлен расширенный
+stub-совместимый `Intl` API (`Locale`/`RelativeTimeFormat`/`ListFormat`/
+`DisplayNames`/`Segmenter`/`DurationFormat`/`supportedValuesOf`/`selectRange`
+и расширения NumberFormat/DateTimeFormat, данные en-US, набор локалей — шесть;
+§15.81). Полный CLDR в план не входит.
 Этап D (Temporal/decorators/source phase imports/browser
 Worker/importScripts) — внешний блокер; `$262.createRealm` — отдельная
-запланированная multi-realm сессия (§24.10.7), не Stage D. Post-C closeout
+запланированная multi-realm сессия (§24.10, §24.10.7), не Stage D. Post-C closeout
 2026-12-23 закрыл Waves 1–3 (function/parser, destructuring, RegExp),
 W4–W7 (residual correctness, GC/weak+host, tooling/Intl, further perf);
 `Array.fromAsync`, `DisposableStack`/`AsyncDisposableStack`, `console`,
@@ -207,7 +216,6 @@ bench/
 docs/
   ARCHITECTURE.md           архитектура и план
   USER_API_MANUAL.md        руководство по публичному API для хоста
-  BINDING_LOOKUP_PERFORMANCE.md  исследование поиска binding-ов и NameId
   CROSS_ENGINE_BENCHMARKS.md     сравнение с внешними движками
   PERFORMANCE_PROFILING.md       журнал профилирования и hotspots
   FUTURE_ES_FEATURES.md          backlog крупных ES-возможностей (вне плана)
@@ -2137,7 +2145,7 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
   вместо 2437 мс.
 - Property lookup, global/with и строковые динамические ключи остаются
   строковыми; числовые array-index ключи оптимизированы отдельно (§15.49).
-- Подробные таблицы, методика и ограничения — `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+  Методика и ограничения замеров — §22.2 п. 3 и `docs/PERFORMANCE_PROFILING.md`.
 
 ### 15.49. Числовой PropertyKey (реализовано)
 
@@ -3143,10 +3151,15 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   normalize` входят в курируемый срез. Данные Unicode 15.0.0; при обновлении
   до 15.1 нужно перегенерировать таблицы.
 
-### 15.81. Intl (HOST-1, реализовано практическое подмножество)
+### 15.81. Intl (HOST-1: практическое подмножество + расширенный stub API)
 
 - `src/jsintl.pas` даёт `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-  `Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`.
+  `Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`, а также
+  расширенный stub-совместимый API `Intl.Locale`, `Intl.RelativeTimeFormat`,
+  `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter` (+ `Segments`/
+  `containing`), `Intl.DurationFormat` (staging), `Intl.supportedValuesOf`,
+  `Intl.__corvusStub`, `PluralRules.selectRange` и расширения
+  `NumberFormat`/`DateTimeFormat` (подробности ниже).
 - Поддерживаемые локали — `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; `root` и
   canonicalization `en`/`ru`/`de`/`fr`/`tr`/`be` приводят к выбранным формам.
   Данные встроены в `src/jsintldata.pas` (CLDR 44/Unicode 15.1, генератор
@@ -3235,10 +3248,14 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `year: "2-digit"`, `formatRange`/`formatRangeToParts`.
 - `PluralRules.selectRange(start,end)` — отдельный callback; равные значения
   дают `select(start)`, иначе stub-категория `'other'`.
-- Intl-тесты из `feature-not-implemented` **не убирались**: исключения
-  остаются прежними (10007 файлов / 19210 expected runs; 9262
-  feature-not-implemented, 441 host-required, 9 harness-limitation, 295
-  fixture).
+- Intl-тесты из `feature-not-implemented` **не убирались**: `intl402` остаётся
+  вне курируемого среза (в обычном режиме `run_full.py` после rep53 исключает
+  3 421 файл / 6 842 expected run `intl402`; суммарное сканирование normal-mode
+  без `--include-all` — 9 644 non-fixture файла / 19 074 run: 9 236
+  feature-not-implemented, 399 host-required, 9 harness-limitation; плюс
+  294 fixture). Локальных тестов `tests/` на новые Intl-классы (`Locale`/
+  `RelativeTimeFormat`/`ListFormat`/`DisplayNames`/`Segmenter`/`DurationFormat`)
+  нет — они покрываются только наличием в `src/jsintl.pas` и ручной проверкой.
 
 ### 15.82. UI-пример: редактор и отладчик (`ui/`)
 
@@ -3932,7 +3949,7 @@ JScript -h | --help
   это улучшило source/line для breakpoint-ов и исключений.
 
 - 2026-12-12 — ES5.1-срез Test262 полностью зелёный: 8087/8087 файлов
-  (15269/15269 запусков, отчёт `tests/test262/report-es5-round25.json`).
+  (15269/15269 запусков; см. `tests/test262/report-es5.json`).
   Исправлены: выбор innermost try-обработчика по `TryStart` и глубина стека
   try; вложенные catch-окружения; `finally` с `return/continue`; `for-in`
   (затенение non-enumerable, удаление во время обхода); метки циклов;
@@ -3974,7 +3991,7 @@ JScript -h | --help
   `TJSBindingList` и ~128 нс для `env_get`; построение env — с ~655 мкс до
   ~72 мкс. JS-level `sum N=256` ускорился с 2437 мс до 384 мс. Test262
   остаётся зелёным (8087/8087 файлов, 15269/15269 запусков); детали —
-  `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+  `docs/PERFORMANCE_PROFILING.md`, §22.2 п. 3.
 
 - 2026-12-13 — Продуктовая обвязка: `README.md`, MIT `LICENSE`,
   `.gitignore`, GitHub Actions CI и `scripts/package_release.sh`
@@ -4076,8 +4093,7 @@ JScript -h | --help
   `jspromise.pas`, тесты `es6_builtins_1/2`, `collections_es6`,
   `promise_es6`; `gc_test` проверяет weak-pruning. `./compile.sh`,
   `./tests/run_tests.sh` и ES5.1 Test262 зелёные (8087/8087, 15269/15269).
-  Backlog крупных возможностей вынесен в `docs/FUTURE_ES_FEATURES.md`,
-  заметка RU/EN — `docs/FORUM_NOTE_ES6.md`.
+  Backlog крупных возможностей вынесен в `docs/FUTURE_ES_FEATURES.md`.
 - 2026-12-18 — Устранены зависания/OOM, найденные при прогоне ES2015 Test262:
   конструкторы коллекций используют adder и IteratorClose, `Promise.all`/
   `race` — `constructor.resolve`/`then` с закрытием итератора, установка
@@ -4272,7 +4288,7 @@ JScript -h | --help
   `currencyDisplay:"name"`, inherited-property IC/shape epoch и direct-stack
   call fast path. Полный `run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269)
   и ES2015–ES2026 7306/7306 (14419/14419) зелёные.
-- 2026-12-23 — `docs/PLAN.txt` stages 1–4: dense fast-path Array methods,
+- 2026-12-23 — post-C perf-этапы 1–4: dense fast-path Array methods,
   tombstones+MRU в `TJSPropertyMap`, лёгкий `TJSRegExpResult`, superinstructions
   `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn`. Полный `run_tests.sh`,
   ES5 8087/8087 и ES2015–ES2026 7306/7306 зелёные; OrderBook ES5 median
@@ -4315,7 +4331,7 @@ JScript -h | --help
   (7306/7306, 14419/14419) зелёные; `modules_test` зелёный.
 
 - 2026-12-24 — закрыты `R-01` и `R-02` (`docs/TEST262_REMEDIATION_PLAN.md`).
-  `R-01`: из `tests/test262/artifacts/failures-full.csv` извлечены все 82
+  `R-01`: из артефактов полного прогона извлечены все 82
   краш-прогона (44 файла: 68 `Access violation` + 14 `exit -11`), сгруппированы
   по подсистемам: RegExp symbol-methods (`@@match/@@replace/@@search/@@split`,
   29 файлов), nil-`AArgs` в native/VM-контракте (2), `opInstanceOf` затирал
@@ -4346,9 +4362,8 @@ JScript -h | --help
   `tests/cases/r01_crash_regressions.js`, `tests/cases/r02_date_overflow.js`.
   Проверки: `./tests/run_tests.sh` зелёный; ES5.1 Test262 8087/8087
   (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419). Полный
-  Test262 в этой сессии **не запускался**; исторический `report-full.json`
-  не перегенерирован, финальная проверка полного прогона остаётся этапом 5
-  плана `R-04`/`R-12`.
+  Test262 в этой сессии **не запускался**; финальная проверка полного
+  прогона остаётся этапом 5 плана `R-04`/`R-12`.
 - 2026-12-24 — `R-07`, первый (крупнейший actionable) кластер:
   `RangeError: regular expression too complex` в
   `regexp-unicode-property-escapes`/generated property tests (588 runs / 294
@@ -4692,7 +4707,7 @@ JScript -h | --help
   `tests/cases/class_parser_escapes.js` (+ `.expected`). Проверки:
   `run_tests.sh` зелёный; ES5.1 8087/8087 (15269/15269); curated
   ES2015–ES2026 7306/7306 (14419/14419) при `--timeout 60`. Полный Test262
-  не запускался. P1 audit MarkRoots: см. `SESSION_STATE_R07.md` §17.
+  не запускался. P1 audit MarkRoots выполнен в записи от 2026-12-25 ниже.
 - 2026-12-25 — `MarkRoots P1 закрыт`: добавлены `TJSCollections.MarkRoots`
   (FMapPrototype/FSetPrototype/FWeakMapPrototype/FWeakSetPrototype),
   `TJSIntlSupport.MarkRoots` (NumberFormat/DateTimeFormat/Collator/
@@ -4735,10 +4750,10 @@ JScript -h | --help
   prototype и `Symbol.replace`/replaceAll flags/`$)` literal; parenthesized
   arrow patterns vs destructuring early errors. Регрессия:
   `tests/cases/class_remainder.js` (+ `.expected`).
-- 2026-12-25 — `timeout investigation (rep4 76 → current 56)`: rep4
-  report-full.json был перезаписан последующими точечными прогонами;
-  использован свежий полный артефакт `tests/test262/artifacts/*` (56
-  timeout = 76 rep4 − 20 iterator-helpers hang, закрытых ранее). 28 файлов
+- 2026-12-25 — `timeout investigation (rep4 76 → current 56)`: исторический
+  полный отчёт был перезаписан последующими точечными прогонами;
+  использован свежий полный артефакт (56 timeout = 76 rep4 − 20
+  iterator-helpers hang, закрытых ранее). 28 файлов
   / 56 runs проверены при `--timeout 60`: 7 файлов / 14 runs закрыты
   исправлениями (Array concat overflow → 4.1s; 3× RegExp
   CharacterClassEscapes → ~11s; String/replace-math → 8.9s; TypedArray
@@ -4908,9 +4923,8 @@ JScript -h | --help
     `protoParent` (Object/Null, иначе TypeError) для `class extends Proxy`.
   - Смежные proxy-файлы (11): было 21 failed run, осталось 2
     (`staging/sm/Proxy/revoked-get-function-realm-typeerror.js`): все
-    реализованные конструкторы проходят, тест упирается в отсутствующий
-    `Intl.RelativeTimeFormat` (вне практического Intl-подмножества,
-    out-of-scope full Intl). Остальные 10 файлов/19 runs зелёные.
+    реализованные конструкторы проходят (актуальное состояние
+    `Intl.RelativeTimeFormat` — §15.81), остальные 10 файлов/19 runs зелёные.
   - Проверки: `./tests/run_tests.sh` зелёный; полный Test262/ES5/curated не
     запускался (только точечный `--feature Proxy` и adjacent `--only`).
 
@@ -5011,8 +5025,7 @@ JScript -h | --help
   - Остаток 75 runs — manual_review/conflict/accepted debt: HTML comments и
     tagged-template escapes (нужен goal/AST), source retention для
     Function.prototype.toString, VM caller/arguments stack, Annex B call
-    assignment/update, Unicode 16 fold tables, Error.stack staging,
-    Intl.RelativeTimeFormat (вне практического Intl), etc.
+    assignment/update, Unicode 16 fold tables, Error.stack staging, etc.
 
 - 2026-12-27 — `R-07/regression batch (35 регрессий после rep43)`:
   - Инвентарь `tmp/repro/regression_state/inventory.jsonl`: 35 регрессий
@@ -5112,8 +5125,7 @@ JScript -h | --help
   - Полный Test262 не запускался; итоговая оценка — projection: ожидается
     84333/84760 (~99.50%) passed (427 failed: 105 ACCEPTED_DEBT + 298 OOS_UCD
     + 24 OOS_TIMEOUT). Артефакты: `tmp/repro/inscope_state/{worklist.md,
-    resume_verify_110.jsonl,resume_final_*,resume_run_tests.log}`,
-    `bugs/rep46.txt`.
+    resume_verify_110.jsonl,resume_final_*,resume_run_tests.log}`.
 
 - 2026-12-28 — `scope_state: 9 in-scope багов + $262.IsHTMLDDA; $262.createRealm manual_review`:
   - C1 (`Function.prototype.toString` CR/CRLF, 4 runs): root cause — universal
@@ -5183,6 +5195,20 @@ JScript -h | --help
     синхронизированы с full baseline, `IsHTMLDDA` убран из host-required,
     `createRealm` отмечен как запланированная отдельная сессия; английские
     производные синхронизированы по затронутым разделам.
+  - 2026-12-28 — rep52/rep53: точечные docs-правки (парность baseline-сводок,
+    удаление дубля в §0, вывод `$262.createRealm` из Stage D) и синхронизация
+    классификатора `$262.IsHTMLDDA` в `tests/test262/run_full.py`
+    (`SUPPORTED_FEATURES`, удаление ветки `host-required`); точечный срез
+    `--feature IsHTMLDDA` — 42 файла / 84 runs, 84/84 passed.
+  - 2026-12-28 — rep54 и полная актуализация документации: повторный полный
+    Test262 подтвердил rep51 (86 165 / 17 587 / 103 752 = 83.049%, timeout 0,
+    crash 0, parse-error 581, 294 fixture; дельта 0); артефакты —
+    `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`. Удалены
+    упоминания отсутствующих файлов, обновлены baseline-ссылки, описан
+    расширенный Intl INT-CORE и legacy-RegExp/Annex B/source retention,
+    синхронизирован английский `ARCHITECTURE.en.md` (INT-CORE, журнал,
+    §22.2/§11, baseline). Полный список изменений —
+    `tmp/repro/docs_full_actualization_20261228_after.md`.
 
 ## 22. Текущее состояние реализации (обновлено 2026-12-28)
 
@@ -5211,6 +5237,16 @@ JScript -h | --help
   Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
   Set methods, JSON superset/well-formed; проверено
   `es2019_2026_library.js`; см. §15.57.
+- RegExp legacy-статики (`RegExp.input`/`lastMatch`/`leftContext`/
+  `rightContext`/`lastParen`/`$1..$9` и accessor-алиасы `$&`, `` $` ``, `$'`,
+  `$_`, `$+`), Annex B HTML-комментарии (Script goal) и source retention для
+  `Function.prototype.toString`; см. журнал 2026-12-27.
+- Intl: расширенный stub-совместимый API (`Locale`, `RelativeTimeFormat`,
+  `ListFormat`, `DisplayNames`, `Segmenter`, `DurationFormat`,
+  `supportedValuesOf`, `__corvusStub`, `selectRange`, расширения
+  `NumberFormat`/`DateTimeFormat`); данные новых форматтеров — en-US, набор
+  локалей остаётся шесть, `Segmenter` упрощён, `Locale.maximize/minimize`
+  возвращают `self`; локальных тестов на новые классы нет (§15.81).
 - RegExp ES2018/ES2022 subset: `s`/dotAll, named groups/groups, `d`/
   hasIndices/indices, lookbehind; проверено `es2019_2026_library.js`;
   см. §15.58.
@@ -5274,7 +5310,7 @@ JScript -h | --help
   `console`/source maps/`HeapSnapshotJSON`, host profiler API, UI persistent
   breakpoints, Intl plural/collation metadata/`currencyDisplay:"name"`,
   non-BMP simple case folding, inherited-property IC/shape epoch, direct-stack
-  call fast path) и PLAN stages 1–4 (dense Array fast paths, tombstones+MRU,
+  call fast path) и post-C perf-этапы 1–4 (dense Array fast paths, tombstones+MRU,
   лёгкий `RegExpResult`, property/call superinstructions). Тесты `wave1_*`,
   `wave2_*`, `regexp_wave3_named_groups`, `regexp_v_strings`,
   `regexp_nonbmp_fold_stress`, `regexp_r1_stress`, `regexp_w4_residual`,
@@ -5285,11 +5321,13 @@ JScript -h | --help
   актуальный отчёт `tests/test262/report-es5.json`. Курируемый
   supported-subset: 7306/7306 файлов, 14419/14419 запусков,
   `tests/test262/report-es2015.json`; W3-0 debt отсутствует.
-  Полный Test262 (rep51, 2026-12-28): **86 165 passed / 17 587 failed /
-  103 752 run (83.049%)**, timeout 0, crash 0, 294 fixture исключены;
-  `$262.IsHTMLDDA` реализован (84/84), `$262.createRealm` (446 runs) —
-  `manual_review`. Артефакты — `tmp/repro/full_after_scope.*`,
-  отчёт — `bugs/rep51.txt`, детали — §24.10.7. Дальнейшие работы —
+  Полный Test262 (rep54, 2026-12-28, подтверждает rep51): **86 165 passed /
+  17 587 failed / 103 752 run (83.049%)**, timeout 0, crash 0, parse-error 581,
+  294 fixture исключены; `$262.IsHTMLDDA` реализован (84/84),
+  `$262.createRealm` — `manual_review` (сканирование rep54: 275 файлов /
+  533 expected run в обычном режиме; 551 failed run с createRealm в полном
+  прогоне). Артефакты — `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`,
+  детали — §24.10.7. Дальнейшие работы —
   post-C стабилизация по §24.10, документационный аудит и отдельная
   multi-realm сессия для `$262.createRealm`.
 
@@ -5439,8 +5477,8 @@ JScript -h | --help
 - Память примитивов переиспользуется через ограниченный free-list; большие
   строки освобождаются при попадании в free-list.
 - Производительность bindings оптимизирована: `NameId`, инкрементальный
-  sorted-index, единый lookup и Reference-кэш (см.
-  `docs/BINDING_LOOKUP_PERFORMANCE.md`). Direct binding stores (§15.48),
+  sorted-index, единый lookup и Reference-кэш (см. §22.2 п. 3 и
+  `docs/PERFORMANCE_PROFILING.md`). Direct binding stores (§15.48),
   числовой array-index `PropertyKey` (§15.49), lazy `arguments`, frame-level
   SEH, прямой доступ к `TList`, inline-декодирование, dense Array (§15.51),
   superinstructions (§15.52), frame slots (§15.53) и MemoryLimit (§15.54)
@@ -5595,16 +5633,16 @@ JScript -h | --help
   отрицательными границами, `split` с пустым RegExp).
 - **[x] 5. ES6-конформанс.** `tests/test262/run_es2015.py` — курируемый
   supported-subset: **7306/7306 файлов, 14419/14419 запусков** (sloppy/strict,
-  harness, отчёт `report-es2015.json`; добавлены `BigInt`, BigInt-литералы,
-  ArrayBuffer/DataView/typed arrays).
-  Неподдерживаемые возможности
-  (integer-indexed exotic descriptor internals, immutable ArrayBuffer,
-  Intl, `String.prototype.normalize`, браузерный `Worker`
-  global/`importScripts` и неподдерживаемые property/string-возможности)
-  исключаются на этапе отбора и учитываются в отчёте, а не считаются ошибками
-  реализованного подмножества. Собственные регрессии M59–M61 —
-  `es6_builtins_1/2`, `collections_es6`, `promise_es6`, `es6_coverage`,
-  `es6_robustness`, `gc_test`.
+  harness, отчёт `report-es2015.json`; включены `BigInt`, BigInt-литералы,
+  ArrayBuffer/DataView/typed arrays, `Float16Array`, base64/hex,
+  detached/resizable/transfer, Proxy, WeakRef/FinalizationRegistry,
+  SharedArrayBuffer/Atomics, `String.prototype.normalize` и др.).
+  Исключаются на этапе отбора: `intl402`/полный CLDR-Intl, immutable
+  ArrayBuffer, тяжёлые generated property-тесты RegExp, кросс-realm/harness,
+  модули и неподдерживаемые features — они учитываются в отчёте, а не
+  считаются ошибками реализованного подмножества. Собственные регрессии
+  M59–M61 — `es6_builtins_1/2`, `collections_es6`, `promise_es6`,
+  `es6_coverage`, `es6_robustness`, `gc_test`.
 - **[x] 6a. Host thread wrapper.** `TJSEngineRunner` реализован (§15.83,
   USER §8.5): отдельный поток, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
   `Cancel`/`Pause`/debug-команды, модули/top-level await, deferred/таймеры,
@@ -5621,7 +5659,8 @@ JScript -h | --help
   `WeakRef`/`FinalizationRegistry` — HOST-4 (§15.77), host worker runtime —
   F12 (§15.78). `Proxy`/`Proxy.revocable` реализованы полностью (ловушки и
   invariant-матрица); практическое `Intl` закрыто (шесть локалей +
-  программные параметры/JSON/default locale; полный CLDR вне плана);
+  программные параметры/JSON/default locale; расширенный stub-совместимый
+  `Intl` API — §15.81; полный CLDR вне плана);
   не пытаться догонять весь ES2020.
 
 Правило для этого раздела: пункт переводится в `[x]` только после
@@ -5879,13 +5918,12 @@ inline-модификаторы `(?i:...)` и т.п.; `s`/`m`/`i`/`u`/`v`; ра�
 4. Перевести lookbehind на драйвер; сохранить lookaround-семантику.
 5. Добавить per-engine лимиты и `RangeError`-исключение; опубликовать
    свойства в `TJSEngine` и `docs/USER_API_MANUAL.md`.
-6. Добавить `tests/cases/regexp_large_subject.js` (+ `.expected`) на subject
-   10^6 code units: `.*`, `.*?`, `[^"]*`, `a*`, `(ab)*`, `(a|b)+`,
-   `(?:a+b)*`, `(?<=...)`, backrefs, named groups, `d`; проверить отсутствие
-   падения и корректные захваты/индексы.
-7. Добавить per-engine limit-тест (расширить `tests/budget_test.lpr` или
-   отдельный `tests/regexp_limit_test.lpr`): превышение лимита даёт
-   `RangeError`, а не падение.
+6. Добавить регрессионный тест на длинный subject 10^6 code units (фактически
+   `tests/cases/regexp_large_quantifier.js`): `.*`, `.*?`, `[^"]*`, `a*`,
+   `(ab)*`, `(a|b)+`, `(?:a+b)*`, `(?<=...)`, backrefs, named groups, `d`;
+   проверить отсутствие падения и корректные захваты/индексы.
+7. Добавить per-engine limit-тест (расширен `tests/budget_test.lpr`): превышение
+   лимита даёт `RangeError`, а не падение.
 8. Прогнать `./compile.sh`, `./tests/run_tests.sh`, ES5.1 и ES2015–ES2026
    Test262; проверить `bench/run_compare.py` на `regexp` и app-level, чтобы
    не допустить регрессии.
@@ -6027,9 +6065,10 @@ Iterator/Set и RegExp indices/backreference.
 
 План синхронизирован с `docs/FUTURE_ES_FEATURES.md` §11. W3-0, этап A,
 этап B, HOST-4, F12, BIN-3, HOST-1 и HOST-3 закрыты. Все этапы C
-(`C0`…`C4b`) закрыты; in-scope остаток Test262 после rep51 — только
-`$262.createRealm` (`manual_review`, запланирован отдельной multi-realm
-сессией), остальные failed runs относятся к out-of-scope/accepted debt.
+(`C0`…`C4b`) закрыты; in-scope остаток Test262 после rep54 (подтверждает
+rep51) — только `$262.createRealm` (`manual_review`, запланирован отдельной
+multi-realm сессией), остальные failed runs относятся к out-of-scope/accepted
+debt.
 Stage D остаётся внешне заблокированным. Каждый пункт завершается зелёными
 `./compile.sh`, `./tests/run_tests.sh`, релевантным Test262-срезом и
 обновлёнными `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/чек-листами.
@@ -6038,9 +6077,9 @@ Stage D остаётся внешне заблокированным. Кажды
 
 | Категория | Что относится | Правило |
 |---|---|---|
-| **Closed** | W3-0, этапы A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Wave 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, PLAN.txt stages 1–4, W4–W7 (практический объём), rep47–rep51 in-scope исправления и `$262.IsHTMLDDA` | не переоткрывать без регрессии; см. §22.2 и §24.10.0 |
-| **Planned / deferred (separate session)** | `$262.createRealm` — 284 файла / 446 runs: multi-realm `TJSRealm` refactor (отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`), L, 2–4 сессии | не подменять фейковым realm; не входит в текущий критический путь; до реализации 446 runs остаются `manual_review`/failing |
-| **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits; GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
+| **Closed** | W3-0, этапы A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Wave 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, post-C perf-этапы 1–4, W4–W7 (практический объём), rep47–rep51 in-scope исправления, `$262.IsHTMLDDA`, Intl INT-CORE (stub, 2026-12-27) и rep52–rep54 docs-only/классификатор | не переоткрывать без регрессии; см. §22.2 и §24.10.0 |
+| **Planned / deferred (separate session)** | `$262.createRealm`: multi-realm `TJSRealm` refactor (отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`), L, 2–4 сессии. По сканированию classify_exclusion rep54: 275 файлов / 533 expected run в обычном режиме; в полном `--include-all` 551 failed run с createRealm в source/features (394 с feature `cross-realm`) | не подменять фейковым realm; не входит в текущий критический путь; до реализации тесты остаются `manual_review`/failing |
+| **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits (включая stub-ограничения новых классов §15.81); GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
 | **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness кроме запланированного `$262.createRealm`), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
 
 #### 24.10.0. Закрытая база (не переоткрывать без регрессии)
@@ -6052,9 +6091,21 @@ Stage D остаётся внешне заблокированным. Кажды
   F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + программные параметры/JSON/default locale).
 - Базовая линия: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py`
-  7306/7306 (14419/14419), полный Test262 rep51 — **86 165 passed /
-  17 587 failed / 103 752 run (83.049%)**, timeout 0, crash 0, 294 fixture
-  исключены; локальные тесты зелёные.
+  7306/7306 (14419/14419), полный Test262 rep54 (подтверждает rep51) —
+  **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
+  crash 0, parse-error 581, 294 fixture исключены; локальные тесты зелёные.
+
+**Фактические числа out-of-scope/accepted debt (rep54, по
+`tmp/repro/full_after_rep53.failures.csv` + метаданным Test262):** Temporal —
+13 550 failed runs; полный CLDR/Intl — `intl402` в обычном режиме 3 421 файл /
+6 842 expected run, в полном прогоне 5 618 failed runs с path `test/intl402/`;
+emoji string properties — `generated property-escapes` 156 файлов / 312 failed
+runs (путь с `emoji` — 15 файлов / 30 runs); source-phase-imports — 193 failed
+runs; decorators — 42 failed runs; immutable ArrayBuffer — 131 failed run;
+Symbol.toPrimitive — 32 failed runs; UCD-fold (`Changes_When_*Casefolded`) —
+2 файла / 4 failed runs; `Atomics.wait` `CanBlockIsTrue` — 7 файлов / 14 failed
+runs; `$262.agent` — 112 файлов / 224 expected run в normal-mode exclude;
+`$262.AbstractModuleSource` — 12 файлов / 13 expected run.
 
 #### 24.10.1. Этап C — закрытый порядок (все пункты closed)
 
@@ -6181,7 +6232,7 @@ Stage D остаётся внешне заблокированным. Кажды
   локали, `IntlDefaultLocale` (per-engine default/fallback) и практические
   JS-опции (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`,
   `currencyDisplay`, `signDisplay`, `numeric`, `caseFirst`, `usage`).
-- Источник и версия фиксируются в генераторе и docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** (совместимо с текущими Unicode-таблицами Regex/normalize). Версия
+- Источник и версия фиксируются в генераторе и docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** для Intl-данных; RegExp-таблицы — Unicode 15.1, normalization-таблицы `jsunidata.pas` — Unicode 15.0.0 (см. §15.80). Версия
   является частью контракта; обновление — отдельное изменение с
   перегенерацией и тестами.
 - Объём: целевой предел сгенерированных данных для шести локалей —
@@ -6493,7 +6544,7 @@ catastrophic backtracking за линейное время, изменение R
 - Full cross-realm Test262/harness — **кроме запланированного
   `$262.createRealm`** (он — separate multi-realm session, §24.10 matrix; не Stage D и не OOS).
 
-#### 24.10.4. Post-C performance plan (источник: `docs/PLAN.txt`)
+#### 24.10.4. Post-C performance plan
 
 Цель — оптимизация горячего цикла `RunFrameCore`, вызовов и поиска свойств без
 изменения ECMAScript-семантики. Порядок выбран топологически: сначала
@@ -6559,7 +6610,7 @@ untested; true parallel FS backend; DAP/remote, UI run history/open tabs;
 source maps external `url` sections/Error.stack synthesis; Intl practical
 plural/CLDR limits; GC generations/incremental и shape transitions.
 
-#### 24.10.6. Performance plan `docs/PLAN.txt` (2026-12-23, закрыт)
+#### 24.10.6. Post-C performance plan, этапы 1–4 (2026-12-23, закрыт)
 
 Этапы 1–4 реализованы: dense fast-path `Array.push/pop/shift/unshift`,
 O(1) tombstones в `TJSPropertyMap` + MRU-кэш, облегчённый `TJSRegExpResult`
@@ -6596,15 +6647,18 @@ CLI) и `IsHTMLDDA` (через hidden-hook `__corvus_test262_ishtmldda__`,
 попадал в harness), затем тест, и прокручивает per-engine deferred/таймеры до
 пустой очереди или завершения async-теста. Обычный CLI-режим не меняется.
 
-**Классификация исключений.** Причины фиксируются в
-`tests/test262/report-full.json` (`exclusion_categories`,
-`exclusion_details`, `feature_not_implemented`, `known_failure_by_feature`)
-и в `tests/test262/excluded-full.csv`, `results-full.jsonl`,
-`failures-full.csv`: `fixture`, `path:intl402`,
-`flag:module`, `flag:CanBlockIsTrue/False`, `feature:<...>`,
-`harness:$262.createRealm`, `harness:$262.agent`,
-`harness:$262.IsHTMLDDA`, `harness:$262.AbstractModuleSource`, `decode`.
-Поддерживаемые фичи задаются явным списком в `run_full.py` по реализованному
+**Классификация исключений.** Причины фиксируются в JSON-отчёте `run_full.py`
+(поля `exclusion_categories`, `exclusion_details`, `feature_not_implemented`,
+`known_failure_by_feature`, `run_categories`, `failure_buckets`) и в
+артефактах `--results-out` (JSONL), `--excluded-out` (CSV), `--failures-out`
+(CSV), `--log-out` (LOG). Категории/причины: `fixture`; `host-required`
+(`$262.createRealm/cross-realm`, `$262.agent`, `$262.AbstractModuleSource`);
+`harness-limitation` (`flag:...`, `flag:raw+async`);
+`feature-not-implemented` (`feature:...`, `feature:Intl402/full-Intl`);
+`parse-error` (`decode:utf-8`). При `--include-all` снимаются все
+не-fixture исключения. `$262.IsHTMLDDA` реализован (rep50) и с rep53 входит в
+`SUPPORTED_FEATURES` (не `host-required`). Поддерживаемые фичи задаются явным
+списком в `run_full.py` по реализованному
 подмножеству; модульные/Intl/Temporal/decorators/новые iterator- и
 RegExp-proposals и прочие нереализованные фичи перечисляются в отчёте
 дословно. Module-goal тесты (`flags: [module]`) выполняются через
@@ -6619,68 +6673,22 @@ imports и `*_FIXTURE.js`/JSON разрешались от его каталог
 `ShadowRealm`, `nonextensible-applies-to-private` остаются
 `feature-not-implemented`, `$262.AbstractModuleSource` — `host-required`.
 
-**Статус (2026-12-24).** Приведённое выше описание — целевая схема;
-исторический полный прогон не дал полного комплекта артефактов, а часть
-заявленных ключей и module-goal поддержки отсутствовала. Аудит зафиксирован
-в `bugs/`, план устранения — в `docs/TEST262_REMEDIATION_PLAN.md`. Полный
-Test262 не считается пройденным до завершения плана и публикации
-`results-full.jsonl`, `excluded-full.csv`, `failures-full.csv`, `run-full.log`.
-Задача `R-03` (`regexp-modifiers`) закрыта: 230/230 файлов, 460/460 запусков
-без исключений и падений (`tests/test262/artifacts/run-full.log`, фильтр
-`--feature regexp-modifiers`); это выборочный срез, не полный прогон.
-Задача `R-08` (module-goal harness) закрыта 2026-12-24: smoke
-`--flag module --limit 100` — 79/79 запусков passed, 0 failed (21 excluded:
-8 `host-required`, 13 `feature-not-implemented`); полный `--flag module`
-(843 matched files) — 712/712 запусков passed, 0 failed, 131 excluded
-(11 `host-required`, 120 `feature-not-implemented`: `import-defer`,
-`import-text`/`import-bytes`, `ShadowRealm`, `source-phase-imports`,
-`nonextensible-applies-to-private`). Артефакты — `tests/test262/artifacts/*`;
-это выборочный module-срез, не полный Test262. `run_tests.sh`, ES5.1
-(8087/8087, 15269/15269) и curated ES2015–ES2026 (7306/7306, 14419/14419)
-зелёные. `R-01`/`R-02` закрыты 2026-12-24: точечный перегон всех 44
-crash-файлов дал 0 `crash`, все 7 файлов (14 запусков) `R-02` прошли;
-полный Test262 не перезапускался, исторический `report-full.json` остаётся
-историческим до финального этапа 5. `R-07` (крупнейший actionable кластер):
-`RangeError: regular expression too complex` — 588 runs / 294 файла → 0
-(точечный перегон; линейный fast-path простых квантификаторов в R-1a).
-`R-07/global-lexical-env` закрыт: 364 файла / 728 runs с `ReferenceError`
-из harness-include → 632 passed, 96 failed (30 known-failure, 66 documented
-parse-error); class 654→652, resizable-arraybuffer 384→26,
-regexp-unicode-property-escapes known 688→568; полный Test262 не
-перезапускался.
-
-**Статус (2026-12-26).** Полный Test262 (`--timeout 40`) завершён:
-79312 passed / 5282 failed (93.76% на selected, 41300/44313 файлов),
-timeout 31, class 0. `harness-limitation: 72 → 0` — это был артефакт
-параллельной пересборки `JScript` в 18:55, не регрессия раннера; полный
-Test262 нельзя запускать параллельно с `compile.sh`. Symbol family L
-(RegExp `@@match/@@replace/@@matchAll/@@split/@@search`) закрыт точечными
-`--feature` прогонами (все 0 failed). Полный Test262 13:39: 79873 passed /
-4721 failed (94.4% selected, 41582/44313 файлов); Symbol family:
-`Symbol` 122→90, `species` 128→82, `iterator` 78→62,
-`replace`/`match`/`matchAll`/`split`/`toPrimitive` вне top-20. После
-named/v S/M-фиксов полный Test262 не запускался — milestone после named/v.
-`--timeout 40` на curated ES2015–ES2026 даёт 3 известных медленных
-`TypedArray/copyWithin/*detached*` timeout, это не регрессия; для
-curated-прогонов использовать `--timeout 60`.
-
-**Статус (2026-12-28, rep51).** Полный Test262 (`--include-all --jobs 16
---timeout 300`, Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
-FPC 3.2.2, 2026-12-28 10:05→10:15 UTC, 634.9 с):
-**86 165 passed / 17 587 failed / 103 752 run = 83.049%**, timeout 0,
-crash 0, parse-error 581; исключено 294 fixture (0 non-fixture).
-Категории: `passed 86 165, known-failure 17 006, parse-error 581`; buckets:
-`runtime 14 143, assertion 2 754, parse/compile 581, async-failure 109`.
-Дельта к baseline rep48 (`86 102 / 17 650 / 103 752`): **+63 passed /
-−63 failed** (9 in-scope багов + 54 `IsHTMLDDA`), **0 регрессий**.
-`$262.IsHTMLDDA` — 84/84 (42 файла); `$262.createRealm` остаётся
-`manual_review` — 446 runs / 284 файла (231 missing path), запланирован
-отдельной multi-realm сессией. Out-of-scope/accepted debt не менялись.
-Артефакты: `tmp/repro/full_after_scope.{json,jsonl,excluded.csv,failures.csv,log}`;
-отчёт: `bugs/rep51.txt`. Примечание: в обычном (без `--include-all`) режиме
-`run_full.py` ещё содержит legacy-классификацию `$262.IsHTMLDDA` как
-`host-required`; исправление классификации — отдельная задача, не
-входившая в документационный аудит.
+**Статус (2026-12-28, rep53–rep54).** `tests/test262/run_full.py` в rep53
+убрал `$262.IsHTMLDDA` из `host-required` и добавил его в
+`SUPPORTED_FEATURES`; точечный `--feature IsHTMLDDA` — 42 файла / 84 runs,
+**84/84 passed**, 0 excluded, 0 failed. Полный прогон rep54
+(`--include-all --jobs 16 --timeout 300`, Test262 commit
+`e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28
+12:22→12:31 UTC, 585.7 с) дал: **86 165 passed /
+17 587 failed / 103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581,
+294 fixture (0 non-fixture); сравнение с историческим rep51 — 0 отличий по
+статусам (только временные метки в 4 сообщениях). Артефакты rep54:
+`tmp/repro/full_after_rep53.{json,jsonl,excluded.csv,failures.csv,log}`;
+дельта: `tmp/repro/full_after_rep53_diff_vs_rep51.md`; отчёт:
+`bugs/rep54.txt`. Числовые уточнения rep54: `$262.createRealm` — 275 файлов /
+533 expected run в normal-mode исключении и 551 failed run с createRealm в
+полном прогоне (394 с feature `cross-realm`); Temporal — 13 550 failed runs;
+`intl402` — 3 421 файл / 6 842 expected run в normal-mode исключении.
 
 #### 24.10.3. История закрытых планов (кратко)
 

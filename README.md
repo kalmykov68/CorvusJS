@@ -20,7 +20,10 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management,
   fixed-length and growable `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
   practical `Intl` for `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`, plus
-  programmatic locale parameters/JSON/default locale and practical JS options;
+  programmatic locale parameters/JSON/default locale and practical JS options,
+  and extended stub-compatible `Intl` (`Locale`, `RelativeTimeFormat`,
+  `ListFormat`, `DisplayNames`, `Segmenter`, `DurationFormat`,
+  `supportedValuesOf`, `selectRange`, NumberFormat/DateTimeFormat extensions);
   immutable buffers and full CLDR/Intl are excluded/out of plan and listed in
   `docs/ARCHITECTURE.md` §22.2).
 - Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
@@ -36,6 +39,11 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   longer marks `$262.IsHTMLDDA` as `host-required` in normal mode (without
   `--include-all`); the targeted `--feature IsHTMLDDA` run — 42 files / 84 runs,
   **84/84 passed**, 0 failed, 0 excluded. The rep51 full baseline is unchanged.
+- Repeat full Test262 (2026-12-28, rep54) confirmed the same numbers:
+  **86 165 passed / 17 587 failed / 103 752 runs = 83.049%**, timeout 0,
+  crash 0, parse-error 581, 294 fixtures; artifacts —
+  `tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`; delta to rep51 is
+  zero (0 status differences).
 - Recent additions (2026-12-23): post-C closeout Waves 1–3 — separate
   parameter/body environments, early `super` errors, name inference, named
   function expression binding, `extends null`; iterator destructuring with
@@ -49,10 +57,11 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   snapshot, host profiler API, UI persistent breakpoints, Intl
   plural/collation/`currencyDisplay:"name"`, non-BMP simple case folding,
   inherited-property IC/shape epoch and direct-stack call fast path.
-- `docs/PLAN.txt` stages 1–4: dense Array `push/pop/shift/unshift` fast paths,
-  property-map tombstones+MRU, lightweight `RegExpResult`, and property/call
-  superinstructions. The OrderBook ES5 benchmark is the primary
-  application-level reference (2026-12-23: 8 472 ticks/sec median; see
+- `docs/ARCHITECTURE.md` §24.10.6 post-C performance plan stages 1–4: dense
+  `Array` `push/pop/shift/unshift` fast paths, property-map tombstones+MRU,
+  lightweight `RegExpResult`, and property/call superinstructions. The
+  OrderBook ES5 benchmark is the primary application-level reference
+  (2026-12-23: 8 472 ticks/sec median; see
   `docs/CROSS_ENGINE_BENCHMARKS.md`).
 - Additions (2026-12-22): `TJSEngineRunner` (threaded host wrapper with
   `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/modules);
@@ -94,6 +103,16 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`
   (including `name`), `signDisplay`, `numeric`, `caseFirst`, and `usage`, and
   JSON/programmatic locales support plural rules and collation metadata.
+- Extended `Intl` API (stub compatibility, en-US data for new formatters; the
+  locale set stays at six): `Intl.Locale`, `Intl.RelativeTimeFormat`,
+  `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter` (with iterable
+  `Segments` and `containing`), `Intl.DurationFormat` (staging),
+  `Intl.supportedValuesOf`, `Intl.__corvusStub`, `PluralRules.selectRange`,
+  `NumberFormat` extensions (`notation`/`compact`/`unit`/`currencySign`/
+  significant digits/`formatRange*`) and `DateTimeFormat` extensions
+  (`dateStyle`/`timeStyle`/`fractionalSecondDigits`/`weekday`/`era`/2-digit
+  year/`formatRange*`). Limits: simplified `Segmenter`,
+  `Locale.maximize/minimize` return `self`; full CLDR/IANA tz is out of plan.
 - ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
   toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
   String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
@@ -102,6 +121,10 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   finally/allSettled/any/withResolvers/try, Set methods, Map/WeakMap
   `getOrInsert*`, RegExp `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`,
   inline modifiers and Symbol dispatch.
+- RegExp legacy statics (`RegExp.input`/`lastMatch`/`leftContext`/
+  `rightContext`/`lastParen`/`$1..$9` and accessor aliases `$&`, `` $` ``, `$'`,
+  `$_`, `$+`), Annex B HTML comments in Script goal, and source retention for
+  `Function.prototype.toString`.
 - Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
   `MemoryLimit` (approximate JS-heap limit), atomic cancel/pause in
   `TJSEngine`, and `TJSEngineRunner` for a separate engine thread.
@@ -298,19 +321,19 @@ every change; `--timeout 300` is needed for slow Date/Unicode tests):
 ```sh
 python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
   --jobs 16 --timeout 300 --include-all \
-  --out tmp/repro/full_after_scope.json \
-  --results-out tmp/repro/full_after_scope.jsonl \
-  --excluded-out tmp/repro/full_after_scope.excluded.csv \
-  --failures-out tmp/repro/full_after_scope.failures.csv \
-  --log-out tmp/repro/full_after_scope.log
+  --out tmp/repro/full_after_rep53.json \
+  --results-out tmp/repro/full_after_rep53.jsonl \
+  --excluded-out tmp/repro/full_after_rep53.excluded.csv \
+  --failures-out tmp/repro/full_after_rep53.failures.csv \
+  --log-out tmp/repro/full_after_rep53.log
 ```
 
-Current rep51 baseline (2026-12-28): **86 165 passed / 17 587 failed /
-103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures
-excluded. This is the whole corpus with `--include-all` (including
+Current rep54 baseline (2026-12-28, confirms rep51): **86 165 passed /
+17 587 failed / 103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581,
+294 fixtures excluded. This is the whole corpus with `--include-all` (including
 out-of-scope tests), not 100% ES2026; `$262.createRealm` remains
-`manual_review` (446 runs). Artifacts — `tmp/repro/full_after_scope.*`, report —
-`bugs/rep51.txt`.
+`manual_review`. Artifacts — `tmp/repro/full_after_rep53.*`, report —
+`bugs/rep54.txt`.
 
 Targeted `$262.IsHTMLDDA` check in normal mode (without `--include-all`):
 
@@ -437,8 +460,6 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.en.md` — public API and integration.
 - `docs/ARCHITECTURE.en.md` — architecture, decisions, current state and plan.
-- `docs/BINDING_LOOKUP_PERFORMANCE.en.md` — performance study of
-  bindings and current limits of lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.en.md` — comparison with Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.en.md` — profiling log and identified hotspots.
 

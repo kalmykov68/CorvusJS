@@ -93,7 +93,15 @@
 - `String.prototype.normalize` и практическое `Intl`
   (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; программные параметры локали, JSON,
   `IntlDefaultLocale`, практические JS-опции, plural/collation metadata для
-  JSON/программных локалей и `currencyDisplay:"name"`);
+  JSON/программных локалей и `currencyDisplay:"name"`); расширенный
+  stub-совместимый `Intl` API (`Locale`, `RelativeTimeFormat`, `ListFormat`,
+  `DisplayNames`, `Segmenter` с `Segments`/`containing`, `DurationFormat`,
+  `supportedValuesOf`, `__corvusStub`, `PluralRules.selectRange`,
+  расширения `NumberFormat`/`DateTimeFormat` на en-US-данных; §7.5);
+- RegExp legacy-статики (`RegExp.input`/`lastMatch`/`leftContext`/
+  `rightContext`/`lastParen`/`$1..$9` и accessor-алиасы `$&`, `` $` ``, `$'`,
+  `$_`, `$+`), Annex B HTML-комментарии в Script goal и source retention для
+  `Function.prototype.toString`;
 - host tooling: per-engine `console` (`log/info/warn/error/debug` через
   `print`), runtime profiler (`StartProfiler`/sampling callback), реестр
   Source Map v3 (`RegisterSourceMap`/`MapSourceLocation*`/`MapStackString`) и
@@ -182,6 +190,9 @@ function ExecuteFile(const FileName: UTF8String): TJSValue;
   (`EFOpenError` и т.п.).
 - Ошибки: `EJSSyntaxError`, `EJSCompileError`, `EJSThrow`; текст также
   доступен в `LastError`.
+- Сырые координаты последней ошибки: `LastErrorSource`, `LastErrorLine`,
+  `LastErrorColumn`; mapped-координаты — `LastErrorMappedSource`,
+  `LastErrorMappedLine`, `LastErrorMappedColumn` (§8.6).
 - Глобальные `var`/function declarations становятся свойствами глобального
   объекта и сохраняются между вызовами.
 - `SourceName` используется в сообщениях об ошибках, breakpoint-ах и
@@ -1161,10 +1172,18 @@ end;
 - Таблицы сгенерированы скриптом `scripts/gen_unicode_normalize.py`; для
   Unicode 15.1 их нужно перегенерировать.
 
-## 7.5. Intl (практическое подмножество)
+## 7.5. Intl (практическое подмножество + расширенный stub API)
 
 Поддерживаются `Intl.getCanonicalLocales`, `Intl.NumberFormat`,
-`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`. Встроенный набор
+`Intl.DateTimeFormat`, `Intl.Collator`, `Intl.PluralRules`, а также
+расширенный stub-совместимый API `Intl.Locale`, `Intl.RelativeTimeFormat`,
+`Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter` (с итерируемым
+`Segments` и `containing`), `Intl.DurationFormat` (staging),
+`Intl.supportedValuesOf`, `Intl.__corvusStub`, `PluralRules.selectRange`,
+расширения `NumberFormat` (`notation`/`compact`/`unit`/`currencySign`/
+`minimumSignificantDigits`/`maximumSignificantDigits`/`formatRange*`) и
+`DateTimeFormat` (`dateStyle`/`timeStyle`/`fractionalSecondDigits`/`weekday`/
+`era`/2-digit year/`formatRange*`). Встроенный набор
 данных — CLDR 44/Unicode 15.1 (ICU 74.2) для `en-US`, `ru-RU`, `de-DE`,
 `fr-FR`, `tr-TR`, `be-BY` (≤ 4 MiB, read-only Pascal-таблицы `jsintldata.pas`).
 `format`/`compare` — traced bound-функции, поэтому их можно сохранять в
@@ -1172,7 +1191,10 @@ JS-переменной. W6 дополнительно поддерживает 
 plural-правила (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/
 `not within`) и collation-метаданные (алфавит, дефолты `caseFirst`/`numeric`),
 а для `NumberFormat` — `currencyDisplay:"name"` (one/few/many/other с учётом
-видимых дробных разрядов и plural-метаданных локали).
+видимых дробных разрядов и plural-метаданных локали). Новые классы
+используют английские данные (`jsintldata`), набор локалей остаётся шесть,
+`Intl.Segmenter` упрощён, `Locale.maximize/minimize` возвращают `self`;
+локальных тестов `tests/` на новые классы пока нет.
 
 Полный CLDR в план не входит: фиксированного набора достаточно, а параметры
 конкретной локали можно задать программно (`RegisterIntlLocale`), загрузить
@@ -1279,6 +1301,7 @@ procedure TJSEngine.RegisterIntlLocale(const ALocale: UnicodeString;
   const AParams: TJSIntlLocaleParams);
 // Чтение/запись локальной локали по умолчанию для этого экземпляра.
 property TJSEngine.IntlDefaultLocale: UnicodeString;
+// чтение/запись через GetIntlDefaultLocale / SetIntlDefaultLocale
 ```
 
 ```pascal
@@ -1438,8 +1461,10 @@ print(JSON.stringify(new Intl.PluralRules('en-US', {
 timezone нет); `collation` сохраняется в `resolvedOptions`; для встроенных
 локалей сортировка использует root/en fallback (или metadata-алфавит из
 программных/JSON-параметров); plural-правила поддерживают практическое
-CLDR-подмножество условий; `RelativeTimeFormat` и полный набор locale-опций
-не входят в подмножество.
+CLDR-подмножество условий; полный набор данных/локальных опций вне
+подмножества, а расширенный stub API описан в начале §7.5 (`Segmenter`
+упрощён, `Locale.maximize/minimize` возвращают `self`, новые форматтеры —
+en-US-данные).
 
 ### 7.5.4. Загрузка дополнительных Intl-локалей из JSON
 
@@ -3575,7 +3600,7 @@ backend остаётся ответственностью host-а. Глобал�
   Ориентир внутреннего benchmark (`-O1`, машина разработки): lookup
   `TJSBindingList` на `N=256` — ~68 нс, `env_get` — ~128 нс, построение env —
   ~72 мкс, JS-level `sum N=256` — ~384 мс. Это не контракт API; подробности —
-  `docs/BINDING_LOOKUP_PERFORMANCE.md`.
+  `ARCHITECTURE.md` §22.2 п. 3 и `docs/PERFORMANCE_PROFILING.md`.
 - Остаточные ES5.1-нюансы: RegExp имеет отдельные legacy/Unicode-case
   ограничения; дробный `Number.toString` для radix ≠ 10 является
   implementation-defined и ограничен 32 разрядами; `Date.parse` не принимает
@@ -3595,7 +3620,9 @@ backend остаётся ответственностью host-а. Глобал�
   взаимоисключающие; simple case folding для `i` реализован, включая non-BMP
   (литералы, классы, property escapes, lookaround/backrefs и v-mode string
   classes). Forward named references, статическая проверка duplicate named
-  groups и `\q` с set-операциями/negated-классами реализованы.
+  groups и `\q` с set-операциями/negated-классами реализованы. RegExp
+  legacy-статики (`input`/`lastMatch`/`leftContext`/`rightContext`/`lastParen`/
+  `$1..$9` и accessor-алиасы) — Annex B-совместимость.
 - RegExp: R-1a/R-1b закрыты по ALG-3 (§8.1.1, `ARCHITECTURE.md` §24.10.1b).
   Pike VM обслуживает backref-free/lookaround-free/non-Unicode паттерны без
   nullable-quant; остальные случаи идут через R-1a с per-match лимитами и
@@ -3609,8 +3636,10 @@ backend остаётся ответственностью host-а. Глобал�
   Windows symlink runtime не проверялся (сборка win64 ok); true parallel FS
   I/O остаётся host backend; DAP/remote и UI run history/open tabs не
   реализованы; source maps не загружают внешние `url`-секции и не синтезируют
-  Error.stack; Intl practical plural/collation/CLDR limits; GC
-  generations/incremental и shape transitions — accepted debt.
+  Error.stack; Intl practical plural/collation/CLDR limits, расширенный Intl
+  API — stub (английские данные новых форматтеров, 6 локалей, упрощённый
+  `Segmenter`, `Locale.maximize/minimize` → `self`, локальных тестов на новые
+  классы нет); GC generations/incremental и shape transitions — accepted debt.
 - Браузерный `Worker` global/`importScripts` остаётся вне подмножества;
   полный CLDR/Intl в план не входит (используйте встроенные локали,
   `RegisterIntlLocale`/JSON и `IntlDefaultLocale`).
@@ -4530,6 +4559,60 @@ export const value = 3;
 specifier. Ошибки загрузки/link/evaluations dynamic import приходят rejection,
 статические — синхронными исключениями; top-level await продолжается через
 микрозадачи/`ProcessDeferred`. Подробности и полный host-код — раздел 2.
+
+### 12.10. Расширенный `Intl` API (stub-совместимость)
+
+Кроме базовых `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
+реализован stub-совместимый набор `Locale`/`RelativeTimeFormat`/`ListFormat`/
+`DisplayNames`/`Segmenter`/`DurationFormat`, `supportedValuesOf`,
+`Intl.__corvusStub`, `PluralRules.selectRange` и расширения
+`NumberFormat`/`DateTimeFormat`. Новые форматтеры используют английские
+данные, набор локалей остаётся шесть, `Segmenter` упрощён,
+`Locale.maximize/minimize` возвращают `self`; локальных тестов на эти классы
+в `tests/` пока нет.
+
+```js
+print(typeof Intl.Locale, typeof Intl.RelativeTimeFormat,
+  typeof Intl.ListFormat, typeof Intl.DisplayNames,
+  typeof Intl.Segmenter, typeof Intl.DurationFormat); // function × 6
+print(Intl.__corvusStub); // true
+print(Intl.supportedValuesOf('calendar').length > 0); // true
+var seg = new Intl.Segmenter('en-US', {granularity: 'word'}).segment('a b');
+print(seg.containing(0).segment); // a
+print(new Intl.Locale('en-US').maximize().toString()); // en-US
+print(new Intl.PluralRules('en-US').selectRange(1, 1)); // one
+```
+
+### 12.11. Координаты ошибки и RegExp legacy-статики
+
+Сырые координаты последней синхронной ошибки доступны в
+`LastErrorSource`/`LastErrorLine`/`LastErrorColumn`; при зарегистрированной
+source map — в `LastErrorMappedSource`/`LastErrorMappedLine`/
+`LastErrorMappedColumn`.
+
+```pascal
+try
+  E.Evaluate('var x = ;', 'bad.js');
+except
+  on Ex: EJSSyntaxError do
+  begin
+    WriteLn(Ex.Message);
+    WriteLn(E.LastErrorSource, ':', E.LastErrorLine, ':', E.LastErrorColumn);
+  end;
+end;
+```
+
+RegExp legacy-статики обновляются при `exec`/`test`:
+
+```js
+/a(b)/.exec('ab');
+print(RegExp.lastMatch, RegExp.$1); // ab b
+print(typeof RegExp.input, typeof RegExp.leftContext); // string string
+```
+
+Annex B HTML-комментарии (`<!--`, `-->`) разрешены только в Script goal;
+`Function.prototype.toString` возвращает исходный текст функции (source
+retention).
 
 ## 13. Ленивое разрешение неизвестных идентификаторов (`OnResolveUnknownIdentifier`)
 
