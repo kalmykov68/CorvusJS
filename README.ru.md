@@ -23,14 +23,6 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY` + программные параметры/JSON/
   default locale и практические JS-опции; immutable buffers и полный
   CLDR/Intl исключены/вне плана и перечислены в `docs/ARCHITECTURE.md` §22.2).
-- Полный Test262 с `$262`-harness (`run_full.py --include-all`, Test262 commit
-  `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28):
-  **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
-  crash 0, parse-error 581; исключено 294 fixture (0 non-fixture). Это
-  измерение всего корпуса, а не заявление о 100% ES2026-конформансе;
-  `$262.createRealm` (446 runs / 284 файла) остаётся `manual_review`
-  (multi-realm refactor, отдельная сессия), остальные out-of-scope пункты
-  перечислены в `docs/ARCHITECTURE.md` §24.10.
 - Сборка, `tests/run_tests.sh` и differential-фаззинг против Node зелёные;
   команда фаззера — в разделе **Проверка**.
 - Исправления и полная верификация (2026-12-28, rep50–rep51): закрыты 9
@@ -411,9 +403,6 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 
 - `docs/USER_API_MANUAL.md` — публичный API и интеграция.
 - `docs/ARCHITECTURE.md` — архитектура, решения, текущее состояние и план.
-- `docs/TEST262_REMEDIATION_PLAN.md` — исторический план remediation
-  (актуальный статус — `docs/ARCHITECTURE.md` §24.10 и `bugs/rep51.txt`).
-- `bugs/rep51.txt` — последний полный прогон Test262 и итоги rep51.
 - `docs/BINDING_LOOKUP_PERFORMANCE.md` — исследование производительности
   bindings и актуальные ограничения lookup/env.
 - `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.
