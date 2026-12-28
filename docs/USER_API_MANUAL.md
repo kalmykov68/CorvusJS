@@ -70,11 +70,11 @@
   Map/WeakMap `getOrInsert*`, well-formed JSON, `String.fromCodePoint` и RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers и Symbol dispatch;
-- top-level await в ES2015-модулях (ASY-4): module evaluation возвращает
+- top-level await в ES2015-модулях: module evaluation возвращает
   Promise<namespace>, продолжение — через микрозадачи/`ProcessDeferred`;
-- dynamic `import()` и `import.meta` (MOD-4): Promise<namespace>, referrer,
+- dynamic `import()` и `import.meta`: Promise<namespace>, referrer,
   rejected Promise на load/link/eval-ошибках и host-заполняемый metadata;
-- import attributes/JSON-модули (MOD-5): `with { type: "json" }`, dynamic
+- import attributes/JSON-модули: `with { type: "json" }`, dynamic
   options и default-export JSON-значения;
 - `0b…`/`0o…`, оператор `**`/`**=`, RegExp-флаг `y` (`sticky`/`flags`);
 - `BigInt` (литералы, арифметика/сравнения/битовые, `asIntN`/`asUintN`);
@@ -108,9 +108,9 @@
   `HeapSnapshotJSON`; подробности — §8.6.
 
 Пока **не реализованы**: браузерный `Worker` global/`importScripts` и
-immutable ArrayBuffer. Полный CLDR/Intl в план не входит (решение
-2026-12-22: достаточно встроенных локалей + программных параметров/JSON);
-остаточный accepted debt перечислен в §11 и `ARCHITECTURE.md` §24.10.
+immutable ArrayBuffer. Полный CLDR/Intl в план не входит: достаточно
+встроенных локалей + программных параметров/JSON; остаточный accepted debt
+перечислен в §11 и `ARCHITECTURE.md` §24.10.
 ES2015-модули (`import`/`export`)
 и top-level await реализованы; backlog крупных этапов —
 `docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
@@ -712,12 +712,17 @@ type
   TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
   TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
     AArgs: TJSValueList): TJSValue of object;
+  TJSHostIndexedGetter = function(AObject: TObject;
+    const AIndex: TJSValue): TJSValue of object;
+  TJSHostIndexedSetter = procedure(AObject: TObject; const AIndex,
+    AValue: TJSValue) of object;
 ```
 
 ```pascal
 function WrapObject(AObject: TObject): TJSObject;
 function HasLiveWrapperForObject(AObject: TObject): Boolean;
 procedure DetachObject(AWrapper: TJSObject);
+function DetachHostObject(AObject: TObject): Boolean;
 
 procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; AGetter: TJSHostGetter;
@@ -727,6 +732,10 @@ procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
 procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; ACallback: TJSHostMethod;
   ALength: Integer = 0);
+
+procedure BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+  ASetter: TJSHostIndexedSetter = nil);
 
 procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
 ```
@@ -786,7 +795,17 @@ myObj.add(10);
 
 - **Владение.** Хост не должен освобождать Pascal-объект, пока wrapper или
   извлечённый метод доступны из JS. Перед освобождением вызовите
-  `DetachObject(Wrapper)`: последующие обращения дадут `TypeError`.
+  `DetachObject(Wrapper)` или `DetachHostObject(Obj)`: последующие обращения
+  дадут `TypeError`.
+- **Кэш wrapper-ов.** Движок ведёт per-engine слабый кэш `TObject -> TJSObject`.
+  `WrapObject(Obj)` возвращает уже существующий живой не-detached wrapper или
+  создаёт новый; wrapper-ы живут по обычным правилам GC и не удерживаются
+  кэшем. `HasLiveWrapperForObject(Obj)` проверяет кэш; `DetachObject(Wrapper)`
+  снимает запись из кэша, `DetachHostObject(Obj)` находит живой wrapper по
+  Pascal-объекту, отцепляет его и возвращает `True`/`False`. Если хост хранит
+  указатель на wrapper в Pascal-поле между вызовами, по-прежнему нужен
+  `Protect`/`Unprotect`; при освобождении Pascal-объекта используйте
+  `DetachHostObject(Obj)`.
 - **`DetachObject` и `UserData`.** `UserData` относится к нативным функциям
   (`RegisterFunction`/callback-ам), а не к wrapper-у; движок его не
   трассирует, не освобождает и не очищает при `DetachObject`. Владелец
@@ -828,12 +847,19 @@ string/UnicodeString, enum. Методы через RTTI не подключаю
 `BindMethod`. Сложные типы (`TDateTime`, records, collections, `TObject`,
 `var/out`) оформляйте явными binding-ами.
 
-### Ленивое разрешение неизвестных идентификаторов
+### Ленивое разрешение неизвестных идентификаторов и свойств
 
 Если JS обращается к имени, которого нет в окружениях и глобальном объекте,
 можно создать wrapper Pascal-объекта по требованию через
-`TJSEngine.OnResolveUnknownIdentifier`. Полное описание хука, семантики,
-контракта callback-а, ограничений и комментированные примеры реестра — §13.
+`TJSEngine.OnResolveUnknownIdentifier`. Для отсутствующих обычных свойств
+host-wrapper-а используется `TJSEngine.OnResolveUnknownProperty`, а
+индексированные Pascal-свойства привязываются через `BindIndexedProperty`
+(синтаксис `obj.Name[index]`). Полное описание хуков, кэша wrapper-ов,
+семантики, контракта callback-ов, ограничений и примеры — §13 и §13.7.
+Совместное использование этих механизмов позволяет строить DOM-подобный API
+для пользовательских скриптов: wrapper-ы узлов создаются по требованию при
+обходе `document.body.children[0]`, а не регистрируются заранее; полный пример
+DOM-моста и сценария — §8.3.14.
 
 ## 7. Сборка мусора
 
@@ -1187,10 +1213,9 @@ end;
 данных — CLDR 44/Unicode 15.1 (ICU 74.2) для `en-US`, `ru-RU`, `de-DE`,
 `fr-FR`, `tr-TR`, `be-BY` (≤ 4 MiB, read-only Pascal-таблицы `jsintldata.pas`).
 `format`/`compare` — traced bound-функции, поэтому их можно сохранять в
-JS-переменной. W6 дополнительно поддерживает для JSON/программных локалей
-plural-правила (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/
+JS-переменной. JSON/программные локали поддерживают plural-правила (операнды `n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/
 `not within`) и collation-метаданные (алфавит, дефолты `caseFirst`/`numeric`),
-а для `NumberFormat` — `currencyDisplay:"name"` (one/few/many/other с учётом
+а `NumberFormat` поддерживает `currencyDisplay:"name"` (one/few/many/other с учётом
 видимых дробных разрядов и plural-метаданных локали). Новые классы
 используют английские данные (`jsintldata`), набор локалей остаётся шесть,
 `Intl.Segmenter` упрощён, `Locale.maximize/minimize` возвращают `self`;
@@ -1535,7 +1560,7 @@ E.RegisterIntlLocaleJSON(JsonText);
   загрузки из сети и глобального реестра нет. Ошибки чтения/JSON
   пробрасываются вызывающему.
 
-## 8. Очередь отложенных вызовов и timers (M13/M13.4/M17)
+## 8. Очередь отложенных вызовов и timers
 
 Очередь per-engine; движок не запускает фоновые потоки. Хост сам вызывает
 `ProcessDeferred` в своём event loop, когда движок свободен.
@@ -1579,7 +1604,7 @@ property DeferredErrorCount: Int64;
   исключении: будет `EInvalidOp`.
 - `PostMessage(callback, data)` эквивалентен отложенному вызову с одним
   аргументом `data`; возвращает token для `ClearDeferred`.
-- **M13.4 / cross-thread:** `PostCall`/`PostMessage` можно вызывать из
+- **Cross-thread:** `PostCall`/`PostMessage` можно вызывать из
   другого потока после того, как callback/this/args созданы и защищены
   (`Protect`) в потоке движка, а переданный `TJSValueList` больше не
   изменяется. Очередь защищена критической секцией; остальные методы
@@ -1817,7 +1842,7 @@ begin
 end;
 ```
 
-### 8.1.1. Лимиты RegExp (R-1a/ALG-3)
+### 8.1.1. Лимиты RegExp
 
 Per-engine лимиты сложности сопоставления RegExp (без глобального состояния):
 
@@ -1830,19 +1855,19 @@ property RegExpStepLimit: Int64;  // шаги матчера на один ExecA
   по умолчанию `RegExpStackLimit = 1000000`, `RegExpStepLimit = 100000000`.
 - Счётчики сбрасываются на каждый вызов `ExecAt` (в циклах `g`/`matchAll`
   каждый шаг получает собственный бюджет).
-- R-1a использует explicit-stack VM с undo-log и мемоизацией: нативный стек
-  не растёт с длиной subject, а типовые ветвящиеся backref-free кванторы
+- Explicit-stack backtracking VM с undo-log и мемоизацией не растит нативный
+  стек с длиной subject; типовые ветвящиеся backref-free кванторы
   (`(a|aa)*`, `b*b+`) считаются полиномиально и завершаются без ошибки.
 - Превышение лимита (на NP-трудном фрагменте с backreferences и в
-  fallback-случаях R-1a, включая очень большие backref-free ветвления вне
-  Pike VM) выбрасывает `EJSThrow` с `RangeError: regular expression too
-  complex` — это перехватываемое исключение JavaScript, а не падение
-  процесса/SIGSEGV (поведение V8/JSC/PCRE2).
-- R-1b выбирает tagged Pike VM для backref-free/lookaround-free/non-Unicode
-  паттернов без квантификаторов над nullable-телом: время O(m·n), память
+  fallback-случаях, включая очень большие backref-free ветвления вне Pike VM)
+  выбрасывает `EJSThrow` с `RangeError: regular expression too complex` — это
+  перехватываемое исключение JavaScript, а не падение процесса/SIGSEGV
+  (поведение V8/JSC/PCRE2).
+- Tagged Pike VM обслуживает backref-free/lookaround-free/non-Unicode
+  паттерны без квантификаторов над nullable-телом: время O(m·n), память
   O(m), без бюджета. Для Unicode, lookaround, backrefs и nullable-quant
-  используется R-1a; NP-трудные backref-фрагменты по-прежнему дают
-  перехватываемый `RangeError`.
+  используется explicit-stack VM; NP-трудные backref-фрагменты по-прежнему
+  дают перехватываемый `RangeError`.
 
 ### 8.1.2. Лимит памяти
 
@@ -2591,7 +2616,10 @@ wrapper `TJSHostObject`, ссылающийся на этот Pascal-объек�
 
 #### Полный пример: реестр документов
 
-Ниже — самодостаточный каркас моста. `TDocBridge` хранит соответствие
+Ниже — самодостаточный каркас моста. Начиная с текущей версии движок сам
+кэширует wrapper-ы (`WrapObject`/`DetachHostObject`), поэтому собственный кэш
+`TDocBridge` не обязателен; пример оставлен как иллюстрация ручного моста и
+явного контроля `Protect`/`DetachObject`. `TDocBridge` хранит соответствие
 `TDocument -> wrapper` и использует проверку, чтобы:
 1) не создавать второй wrapper, если старый ещё жив;
 2) безопасно закрывать документ, не разыменовывая его после освобождения;
@@ -2841,7 +2869,488 @@ end;
 - Метод не запускает GC и не меняет `MemoryUsed`; его можно вызывать между
   `Evaluate`, в host-callback-ах и при обработке `ProcessDeferred`.
 
-## 8.4. Worker runtime (F12)
+### 8.3.14. Пример: DOM-мост с ленивым созданием wrapper-ов
+
+Показанная выше связка `OnResolveUnknownIdentifier` +
+`OnResolveUnknownProperty` + `BindIndexedProperty` позволяет реализовать
+DOM-подобный API без предварительной регистрации всех узлов и свойств.
+Wrapper создаётся только в момент фактического обращения:
+
+```js
+document.body.children[0].textContent
+```
+
+1. `document` — неизвестный идентификатор; `OnResolveUnknownIdentifier`
+   создаёт wrapper только для `TDomDocument`.
+2. `document.body` — свойство `body` намеренно не привязано; чтение вызывает
+   `OnResolveUnknownProperty(owner=wrapper документа, ownerHost=TDomDocument,
+   name='body')`, который создаёт wrapper для `Body`.
+3. `.children[0]` — у wrapper-а элемента привязано индексированное свойство
+   `children`; getter вызывается только при обращении к `[0]` и создаёт wrapper
+   дочернего узла через `WrapObject`.
+4. `.parentNode` — отсутствующее обычное свойство; resolver возвращает wrapper
+   родителя, а кэш движка — тот же wrapper, что уже есть у `document.body`.
+5. Создание wrapper-а родителя не создаёт wrapper-ы детей; они появляются
+   только при обращении к `children[i]` или ленивому свойству.
+
+Минимальная модель DOM:
+
+```pascal
+uses
+  SysUtils, Classes, jscore, jsengine;
+
+type
+  TDomNode = class
+  public
+    Parent: TDomNode;
+    NodeType: Integer;
+  end;
+
+  TDomElement = class(TDomNode)
+  private
+    FChildren: TList; // содержит TDomElement
+    function GetChildCount: Integer;
+    function GetChild(AIndex: Integer): TDomElement;
+  public
+    TagName: string;
+    Id: string;
+    ClassName: string;
+    Text: string;
+    constructor Create(const ATagName: string);
+    destructor Destroy; override;
+    function AppendChild(AChild: TDomElement): TDomElement;
+    procedure RemoveChild(AChild: TDomElement);
+    property Children[AIndex: Integer]: TDomElement read GetChild;
+    property ChildCount: Integer read GetChildCount;
+  end;
+
+  TDomDocument = class(TDomNode)
+  private
+    FAllNodes: TList; // содержит TDomNode; владелец всех узлов документа
+    function FindById(ANode: TDomNode; const AId: string): TDomElement;
+  public
+    Body: TDomElement;
+    constructor Create;
+    destructor Destroy; override;
+    function CreateElement(const ATagName: string): TDomElement;
+    function GetElementById(const AId: string): TDomElement;
+    property AllNodes: TList read FAllNodes;
+  end;
+
+constructor TDomElement.Create(const ATagName: string);
+begin
+  inherited Create;
+  NodeType := 1;
+  TagName := ATagName;
+  FChildren := TList.Create;
+end;
+
+destructor TDomElement.Destroy;
+begin
+  FChildren.Free;
+  inherited Destroy;
+end;
+
+function TDomElement.GetChildCount: Integer;
+begin
+  Result := FChildren.Count;
+end;
+
+function TDomElement.GetChild(AIndex: Integer): TDomElement;
+begin
+  if (AIndex < 0) or (AIndex >= FChildren.Count) then
+    Result := nil
+  else
+    Result := TDomElement(FChildren[AIndex]);
+end;
+
+function TDomElement.AppendChild(AChild: TDomElement): TDomElement;
+begin
+  if AChild.Parent <> nil then
+    TDomElement(AChild.Parent).RemoveChild(AChild);
+  FChildren.Add(AChild);
+  AChild.Parent := Self;
+  Result := AChild;
+end;
+
+procedure TDomElement.RemoveChild(AChild: TDomElement);
+var
+  I: Integer;
+begin
+  for I := 0 to FChildren.Count - 1 do
+    if FChildren[I] = AChild then
+    begin
+      FChildren.Delete(I);
+      AChild.Parent := nil;
+      Exit;
+    end;
+end;
+
+constructor TDomDocument.Create;
+var
+  Root: TDomElement;
+begin
+  inherited Create;
+  NodeType := 9;
+  FAllNodes := TList.Create;
+  Body := CreateElement('body');
+  Body.Parent := Self;
+  Root := CreateElement('div');
+  Root.Id := 'root';
+  Body.AppendChild(Root);
+end;
+
+destructor TDomDocument.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FAllNodes.Count - 1 do
+    TObject(FAllNodes[I]).Free;
+  FAllNodes.Free;
+  inherited Destroy;
+end;
+
+function TDomDocument.CreateElement(const ATagName: string): TDomElement;
+begin
+  Result := TDomElement.Create(ATagName);
+  FAllNodes.Add(Result);
+end;
+
+function TDomDocument.FindById(ANode: TDomNode; const AId: string): TDomElement;
+var
+  I: Integer;
+  E: TDomElement;
+begin
+  Result := nil;
+  if not (ANode is TDomElement) then
+    Exit;
+  E := TDomElement(ANode);
+  if E.Id = AId then
+    Exit(E);
+  for I := 0 to E.ChildCount - 1 do
+  begin
+    Result := FindById(E.Children[I], AId);
+    if Result <> nil then
+      Exit;
+  end;
+end;
+
+function TDomDocument.GetElementById(const AId: string): TDomElement;
+begin
+  Result := FindById(Body, AId);
+end;
+```
+
+Мост создаёт wrapper-ы по требованию и привязывает свойства/методы только
+созданному узлу (без рекурсивного обхода детей):
+
+```pascal
+type
+  TDomBridge = class
+  public
+    Engine: TJSEngine;
+    Document: TDomDocument;
+    function WrapNode(ANode: TDomNode): TJSObject;
+    function NodeFromValue(const AValue: TJSValue): TDomNode;
+    function ResolveIdentifier(AEngine: TJSEngine;
+      const AName: UnicodeString; out AValue: TJSValue): Boolean;
+    function ResolveProperty(AEngine: TJSEngine; AOwner: TJSObject;
+      AOwnerHost: TObject; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+    function GetNodeType(AObject: TObject): TJSValue;
+    function GetTagName(AObject: TObject): TJSValue;
+    function GetId(AObject: TObject): TJSValue;
+    procedure SetId(AObject: TObject; const AValue: TJSValue);
+    function GetClassName(AObject: TObject): TJSValue;
+    procedure SetClassName(AObject: TObject; const AValue: TJSValue);
+    function GetTextContent(AObject: TObject): TJSValue;
+    procedure SetTextContent(AObject: TObject; const AValue: TJSValue);
+    function GetChildCount(AObject: TObject): TJSValue;
+    function GetChild(AObject: TObject; const AIndex: TJSValue): TJSValue;
+    function AppendChild(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function RemoveChild(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function CreateElement(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function GetElementById(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    procedure Close;
+  end;
+
+function TDomBridge.WrapNode(ANode: TDomNode): TJSObject;
+var
+  IsNew: Boolean;
+begin
+  IsNew := not Engine.HasLiveWrapperForObject(ANode);
+  Result := Engine.WrapObject(ANode);
+  if not IsNew then
+    Exit;
+  if ANode is TDomElement then
+  begin
+    Engine.BindProperty(Result, ANode, 'nodeType', @GetNodeType);
+    Engine.BindProperty(Result, ANode, 'tagName', @GetTagName);
+    Engine.BindProperty(Result, ANode, 'id', @GetId, @SetId);
+    Engine.BindProperty(Result, ANode, 'className', @GetClassName,
+      @SetClassName);
+    Engine.BindProperty(Result, ANode, 'textContent', @GetTextContent,
+      @SetTextContent);
+    Engine.BindProperty(Result, ANode, 'childCount', @GetChildCount);
+    Engine.BindIndexedProperty(Result, ANode, 'children', @GetChild);
+    Engine.BindMethod(Result, ANode, 'appendChild', @AppendChild, 1);
+    Engine.BindMethod(Result, ANode, 'removeChild', @RemoveChild, 1);
+  end
+  else if ANode is TDomDocument then
+  begin
+    Engine.BindProperty(Result, ANode, 'nodeType', @GetNodeType);
+    Engine.BindMethod(Result, ANode, 'createElement', @CreateElement, 1);
+    Engine.BindMethod(Result, ANode, 'getElementById', @GetElementById, 1);
+    // body намеренно не привязан: его разрешает OnResolveUnknownProperty
+  end;
+end;
+
+function TDomBridge.NodeFromValue(const AValue: TJSValue): TDomNode;
+var
+  I: Integer;
+  N: TDomNode;
+begin
+  Result := nil;
+  if (Document = nil) or (not AValue.IsObject) then
+    Exit;
+  for I := 0 to Document.AllNodes.Count - 1 do
+  begin
+    N := TDomNode(Document.AllNodes[I]);
+    if Engine.HasLiveWrapperForObject(N) and
+      (Engine.WrapObject(N) = AValue) then
+      Exit(N);
+  end;
+end;
+
+function TDomBridge.ResolveIdentifier(AEngine: TJSEngine;
+  const AName: UnicodeString; out AValue: TJSValue): Boolean;
+begin
+  if AName = 'document' then
+  begin
+    AValue := WrapNode(Document);
+    Exit(True);
+  end;
+  AValue := nil;
+  Result := False;
+end;
+
+function TDomBridge.ResolveProperty(AEngine: TJSEngine; AOwner: TJSObject;
+  AOwnerHost: TObject; const AName: UnicodeString;
+  out AValue: TJSValue): Boolean;
+begin
+  AValue := nil;
+  if (AName = 'body') and (AOwnerHost is TDomDocument) then
+  begin
+    AValue := WrapNode(TDomDocument(AOwnerHost).Body);
+    Exit(True);
+  end;
+  if (AName = 'parentNode') and (AOwnerHost is TDomNode) and
+    (TDomNode(AOwnerHost).Parent <> nil) then
+  begin
+    AValue := WrapNode(TDomNode(AOwnerHost).Parent);
+    Exit(True);
+  end;
+  if (AName = 'firstChild') and (AOwnerHost is TDomElement) and
+    (TDomElement(AOwnerHost).ChildCount > 0) then
+  begin
+    AValue := WrapNode(TDomElement(AOwnerHost).Children[0]);
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TDomBridge.GetNodeType(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewNumber(TDomNode(AObject).NodeType);
+end;
+
+function TDomBridge.GetTagName(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).TagName));
+end;
+
+function TDomBridge.GetId(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).Id));
+end;
+
+procedure TDomBridge.SetId(AObject: TObject; const AValue: TJSValue);
+begin
+  TDomElement(AObject).Id := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetClassName(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).ClassName));
+end;
+
+procedure TDomBridge.SetClassName(AObject: TObject;
+  const AValue: TJSValue);
+begin
+  TDomElement(AObject).ClassName := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetTextContent(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).Text));
+end;
+
+procedure TDomBridge.SetTextContent(AObject: TObject;
+  const AValue: TJSValue);
+begin
+  TDomElement(AObject).Text := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetChildCount(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewNumber(TDomElement(AObject).ChildCount);
+end;
+
+function TDomBridge.GetChild(AObject: TObject;
+  const AIndex: TJSValue): TJSValue;
+var
+  Idx: Integer;
+  Child: TDomElement;
+begin
+  if not AIndex.IsNumber then
+    raise EJSThrow.Create('TypeError: children index must be a number',
+      nil, 0, 0);
+  Idx := Trunc(AIndex.NumberValue);
+  Child := TDomElement(AObject).Children[Idx];
+  if Child = nil then
+    Result := Engine.UndefinedValue
+  else
+    Result := WrapNode(Child);
+end;
+
+function TDomBridge.AppendChild(AObject: TObject; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Child: TDomNode;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: appendChild(node)', nil, 0, 0);
+  Child := NodeFromValue(AArgs.ValueAt(0));
+  if not (Child is TDomElement) then
+    raise EJSThrow.Create('TypeError: appendChild expects an element',
+      nil, 0, 0);
+  TDomElement(AObject).AppendChild(TDomElement(Child));
+  Result := WrapNode(Child);
+end;
+
+function TDomBridge.RemoveChild(AObject: TObject; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Child: TDomNode;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: removeChild(node)', nil, 0, 0);
+  Child := NodeFromValue(AArgs.ValueAt(0));
+  if not (Child is TDomElement) then
+    raise EJSThrow.Create('TypeError: removeChild expects an element',
+      nil, 0, 0);
+  TDomElement(AObject).RemoveChild(TDomElement(Child));
+  Result := Engine.UndefinedValue;
+end;
+
+function TDomBridge.CreateElement(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  N: TDomElement;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: createElement(tagName)', nil, 0, 0);
+  N := Document.CreateElement(AnsiString(AArgs.ValueAt(0).ToString));
+  Result := WrapNode(N);
+end;
+
+function TDomBridge.GetElementById(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  N: TDomElement;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: getElementById(id)', nil, 0, 0);
+  N := Document.GetElementById(AnsiString(AArgs.ValueAt(0).ToString));
+  if N = nil then
+    Result := Engine.UndefinedValue
+  else
+    Result := WrapNode(N);
+end;
+
+procedure TDomBridge.Close;
+var
+  I: Integer;
+begin
+  Engine.OnResolveUnknownProperty := nil;
+  Engine.OnResolveUnknownIdentifier := nil;
+  for I := 0 to Document.AllNodes.Count - 1 do
+    Engine.DetachHostObject(Document.AllNodes[I]);
+  Engine.DetachHostObject(Document);
+end;
+```
+
+Подключение и сценарий:
+
+```pascal
+E := TJSEngine.Create;
+Doc := TDomDocument.Create;
+Bridge := TDomBridge.Create;
+Bridge.Engine := E;
+Bridge.Document := Doc;
+try
+  E.OnResolveUnknownIdentifier := @Bridge.ResolveIdentifier;
+  E.OnResolveUnknownProperty := @Bridge.ResolveProperty;
+  E.Evaluate(Script, 'dom-demo.js');
+finally
+  Bridge.Close;
+  Bridge.Free;
+  Doc.Free;
+  E.Free;
+end;
+```
+
+```js
+var root = document.getElementById('root');       // wrapper root создан здесь
+var p = document.createElement('p');              // wrapper p создан здесь
+p.id = 'greeting';
+p.className = 'note';
+p.textContent = 'Hello, DOM!';
+root.appendChild(p);
+
+print(root.children[0] === p);                    // true — кэш wrapper-ов
+print(root.children[0].id);                       // greeting
+print(root.children[0].textContent);              // Hello, DOM!
+print(document.body.children[0].children[0].textContent); // Hello, DOM!
+print(root.children[0].parentNode === root);      // true — parentNode ленивый
+root.children[0].textContent = 'Updated';
+print(p.textContent);                             // Updated
+```
+
+Ожидаемый вывод:
+
+```text
+true
+greeting
+Hello, DOM!
+Hello, DOM!
+true
+Updated
+```
+
+Здесь `document.body` и `parentNode` создают wrapper-ы через
+`OnResolveUnknownProperty` только при чтении, `children[0]` — через
+`BindIndexedProperty` только при индексации, а `root.children[0] === p`
+подтверждает, что кэш движка возвращает один и тот же wrapper для одного
+Pascal-объекта, пока он жив. При закрытии документа `Close` снимает хуки и
+отцепляет все созданные wrapper-ы через `DetachHostObject`; после этого
+Pascal-узлы можно безопасно освобождать.
+
+## 8.4. Worker runtime
 
 Модуль `jsworker` добавляет host-driven worker runtime: каждый
 `TJSWorker` владеет отдельным `TJSEngine` на собственном потоке. Значения
@@ -3250,7 +3759,7 @@ end;
   `deferredErrors`, `unhandledRejections`, `breakpoints`) без внутренних
   указателей; GC не запускает.
 
-## 9. Отладчик (M14/M57)
+## 9. Отладчик
 
 Готовый пример встраивания с редактором, breakpoint-ами, шагами, Call Stack,
 Locals, Watch и подсветкой строк — `ui/` (`ui/README.md`).
@@ -3490,7 +3999,7 @@ return/exception value.
 callback/`ProfilerSnapshotJSON`) встроен в `TJSEngine`; пауза по нативным
 исключениям вне VM не реализована.
 
-## 10. Файловое расширение (M16/M23)
+## 10. Файловое расширение
 
 Файловые операции не входят в ES5 и по умолчанию отсутствуют. Хост включает их
 явно и задаёт sandbox-каталог:
@@ -3543,7 +4052,7 @@ fs.readFileBinary('a.bin', function (err, buf) { /* buf — ArrayBuffer */ });
 fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 ```
 
-### 10.1. Контракт async-форм (C3a/C3b)
+### 10.1. Контракт async-форм
 
 - Async-форма — последний аргумент-функция: `callback(err, data)`, ровно один
   вызов. Успех — `err === null`/`undefined`, ошибка — Error-значение.
@@ -3559,7 +4068,7 @@ fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 
 Операция выполняется сразу, но callback ставится в per-engine deferred-очередь
 и вызывается только из `ProcessDeferred`. Это async API по контракту, но не
-параллельный I/O: F12 worker runtime не делает `fs` асинхронным.
+параллельный I/O: worker runtime не делает `fs` асинхронным.
 
 Ограничения текущей версии: текст по умолчанию UTF-8, бинарный API работает с
 сырыми байтами без декодирования; на Windows symlink/junction-компоненты
@@ -3600,7 +4109,7 @@ backend остаётся ответственностью host-а. Глобал�
   Ориентир внутреннего benchmark (`-O1`, машина разработки): lookup
   `TJSBindingList` на `N=256` — ~68 нс, `env_get` — ~128 нс, построение env —
   ~72 мкс, JS-level `sum N=256` — ~384 мс. Это не контракт API; подробности —
-  `ARCHITECTURE.md` §22.2 п. 3 и `docs/PERFORMANCE_PROFILING.md`.
+  `docs/PERFORMANCE_PROFILING.md`.
 - Остаточные ES5.1-нюансы: RegExp имеет отдельные legacy/Unicode-case
   ограничения; дробный `Number.toString` для radix ≠ 10 является
   implementation-defined и ограничен 32 разрядами; `Date.parse` не принимает
@@ -3623,15 +4132,15 @@ backend остаётся ответственностью host-а. Глобал�
   groups и `\q` с set-операциями/negated-классами реализованы. RegExp
   legacy-статики (`input`/`lastMatch`/`leftContext`/`rightContext`/`lastParen`/
   `$1..$9` и accessor-алиасы) — Annex B-совместимость.
-- RegExp: R-1a/R-1b закрыты по ALG-3 (§8.1.1, `ARCHITECTURE.md` §24.10.1b).
-  Pike VM обслуживает backref-free/lookaround-free/non-Unicode паттерны без
-  nullable-quant; остальные случаи идут через R-1a с per-match лимитами и
-  catchable `RangeError: regular expression too complex` вместо stack
-  overflow. `RangeError` остаётся на NP-трудных backref-фрагментах и
-  fallback-случаях. Отдельная «полная explicit-stack переработка» не
-  запланирована; тяжёлые generated property-тесты Test262 остаются вне
-  курируемого среза и требуют отдельного аудита.
-- Остаточные ограничения post-C: RegExp emoji string properties требуют
+- RegExp: tagged Pike VM обслуживает backref-free/lookaround-free/non-Unicode
+  паттерны (O(m·n) время, O(m) память); остальные случаи идут через
+  explicit-stack backtracking VM с undo-log/мемоизацией и per-match лимитами
+  (`RegExpStackLimit`/`RegExpStepLimit`). Превышение лимита на NP-трудных
+  backref-фрагментах и fallback-случаях даёт перехватываемый `RangeError:
+  regular expression too complex`, а не stack overflow. Тяжёлые generated
+  property-тесты Test262 остаются вне курируемого среза и требуют отдельного
+  аудита.
+- Остаточные ограничения: RegExp emoji string properties требуют
   отсутствующего UCD-пакета; lazy quantifiers внутри lookbehind ограничены;
   Windows symlink runtime не проверялся (сборка win64 ok); true parallel FS
   I/O остаётся host backend; DAP/remote и UI run history/open tabs не
@@ -4905,3 +5414,171 @@ print(Doc.title);                // via eval
   ответственность хоста.
 - Если глобальный объект не расширяемый, значение не кэшируется и хук будет
   вызываться при каждом чтении (пока свойство не появится другим путём).
+
+### 13.7. Ленивые host-свойства, индексированные свойства и кэш wrapper-ов
+
+#### `OnResolveUnknownProperty`
+
+```pascal
+type
+  // AOwner — wrapper-владелец (nil для корневого имени); AOwnerHost — его
+  // Pascal-объект (nil для корня). AValue — значение этого движка; nil при
+  // True трактуется как undefined.
+  TJSResolveUnknownPropertyEvent = function(AEngine: TJSEngine;
+    AOwner: TJSObject; AOwnerHost: TObject; const AName: UnicodeString;
+    out AValue: TJSValue): Boolean of object;
+
+  TJSEngine = class
+  ...
+    property OnResolveUnknownProperty: TJSResolveUnknownPropertyEvent
+      read FOnResolveUnknownProperty write FOnResolveUnknownProperty;
+  end;
+```
+
+Хук вызывается синхронно в потоке движка при чтении отсутствующего **обычного**
+свойства на host-wrapper-е (`TJSHostObject`), после проверки собственных,
+прототипных и индексированных свойств. Семантика:
+
+- `True` + `AValue` — свойство разрешено. Если callback сам создал свойство на
+  владельце (`BindProperty`/`BindMethod`), используется существующее свойство;
+  иначе движок материализует `AValue` как собственное data-свойство владельца с
+  `writable=true`, `enumerable=true`, `configurable=true`. `nil` при `True`
+  трактуется как `undefined`.
+- `False` — обычная семантика отсутствующего свойства (`undefined`); результат
+  не кэшируется.
+- Если владелец не расширяем, значение возвращается для текущего чтения без
+  кэширования; следующее чтение снова вызывает хук.
+- Материализованное свойство ведёт себя как обычное JS-свойство: сохраняет
+  identity, участвует в `in`/`Object.keys`/`delete`/IC и удерживает wrapper
+  через объект-владелец. Автоматической синхронизации с изменением
+  Pascal-объекта нет: динамические свойства и свойства с setter-ом привязывайте
+  через `BindProperty`/`BindIndexedProperty`.
+- `EJSThrow` пробрасывается как JS-исключение без частичной материализации;
+  реентрантный вызов во время callback-а возвращает `False`.
+- Внутри callback-а запрещены `Evaluate`/`ExecuteFile`/`EvaluateModule`/
+  `ProcessDeferred`/`CollectGarbage`; создавайте значения только в heap-е этого
+  движка.
+
+Если `OnResolveUnknownIdentifier` не назначен или вернул `False`, новый хук
+вызывается с `AOwner = nil` и `AOwnerHost = nil` для корневого неизвестного
+идентификатора. Это позволяет использовать один `OnResolveUnknownProperty` для
+всей цепочки, включая `MyDocument`.
+
+`OnResolveUnknownProperty` вызывается только при чтении; `set`/`delete`/`in`
+для отсутствующих имён не перехватываются.
+
+#### Кэш wrapper-ов
+
+Все wrapper-ы, созданные через `WrapObject` (в том числе возвращённые
+callback-ами и индексированными getter-ами), кэшируются движком в слабом
+per-engine кэше. Повторный `WrapObject(Obj)` возвращает тот же живой
+не-detached wrapper; после GC или `DetachObject`/`DetachHostObject` создаётся
+новый. Кэш не является GC-корнем: wrapper жив, пока на него есть JS-ссылка,
+`Protect` или свойство-владелец. Перед освобождением Pascal-объекта вызывайте
+`DetachHostObject(Obj)` (или `DetachObject(Wrapper)`); если хост хранит
+указатель на wrapper в Pascal-поле между вызовами, используйте `Protect`.
+
+#### Индексированные свойства
+
+```pascal
+type
+  TJSHostIndexedGetter = function(AObject: TObject;
+    const AIndex: TJSValue): TJSValue of object;
+  TJSHostIndexedSetter = procedure(AObject: TObject; const AIndex,
+    AValue: TJSValue) of object;
+
+procedure BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+  ASetter: TJSHostIndexedSetter = nil);
+```
+
+Индексированное свойство не создаёт обычного JS-свойства. Для него работает
+специальный синтаксис JS:
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+let text = MyDocument.Content.Page[12].Text;
+MyDocument.Content.Page[12] = otherPage;   // если задан setter
+let c = MyDocument.Content.Counter[1] += 2;
+let old = MyDocument.Content.Counter[1]++;
+let now = ++MyDocument.Content.Counter[1];
+```
+
+- `Content.Page` без индекса (включая `Content['Page']` и `var p = Content.Page`)
+  бросает `TypeError`.
+- `Content.Page[12]` вызывает getter с `AIndex`, равным исходному
+  `TJSValue`-значению (`number` 12, строка, boolean, `null`, объект, BigInt,
+  Symbol и т.д.). Getter возвращает значение/wrapper; обёртка кэшируется
+  движком.
+- `Content.Page[12] = otherPage` вызывает setter с тем же исходным индексом и
+  значением; если setter не задан, в strict-режиме бросается `TypeError`, в
+  sloppy присваивание игнорируется.
+- Составные операции (`+=`, `*=`, `&&=`, `||=`, `??=` и т.п.) и `++/--`
+  вычисляют базовый объект и индекс один раз, вызывают getter и setter по
+  одному разу. `delete Content.Page[12]` не поддерживается.
+- Обычные объекты и массивы сохраняют стандартную семантику: специальный путь
+  включается только для индексированного свойства host-wrapper-а.
+- `in`/`Object.keys`/`for-in`/дескрипторы не перечисляют индексированные
+  свойства; для перечислимого поведения используйте обычные свойства.
+- В FPC published-индексированные свойства не допускаются компилятором, поэтому
+  `BindPublished` не привязывает их автоматически — используйте
+  `BindIndexedProperty` явно.
+
+Пример host-моста с индексированным свойством `Page` приведён ниже; полный
+пример ленивого DOM-дерева (`document.body.children[0]`) — в §8.3.14.
+
+Пример host-моста:
+
+```pascal
+type
+  TPage = class
+  public
+    Text: string;
+  end;
+
+  TContent = class
+  private
+    FPages: TList; // содержит TPage
+  public
+    function PageAt(AIndex: Integer): TPage;
+    property Pages: TList read FPages;
+  end;
+
+  TBridge = class
+  public
+    Engine: TJSEngine;
+    function GetText(AObject: TObject): TJSValue;
+    procedure SetText(AObject: TObject; const AValue: TJSValue);
+    function GetPage(AObject: TObject; const AIndex: TJSValue): TJSValue;
+    procedure SetPage(AObject: TObject; const AIndex, AValue: TJSValue);
+    function ResolveProp(AEngine: TJSEngine; AOwner: TJSObject;
+      AOwnerHost: TObject; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+  end;
+
+function TBridge.GetPage(AObject: TObject; const AIndex: TJSValue): TJSValue;
+var
+  P: TPage;
+  W: TJSObject;
+begin
+  P := TContent(AObject).PageAt(Trunc(AIndex.ToNumber));
+  W := Engine.WrapObject(P);
+  Engine.BindProperty(W, P, 'Text', @GetText, @SetText);
+  Result := W;
+end;
+```
+
+```pascal
+// При создании wrapper-а Content:
+Engine.BindIndexedProperty(ContentWrapper, Content, 'Page',
+  @Bridge.GetPage, @Bridge.SetPage);
+
+// OnResolveUnknownProperty для Content:
+// AOwnerHost = TDocument => возвращаем wrapper TDocument.Content с уже
+// привязанным индексированным свойством Page.
+```
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+print(MyDocument.Content.Page[12].Text); // This is text
+```

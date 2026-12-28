@@ -65,7 +65,10 @@ unit jscore;
   EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
   Связи: используется всеми модулями движка; не зависит от CLI и VM.
-  EN: Links: used by all engine modules; does not depend on CLI or VM. }
+  EN: Links: used by all engine modules; does not depend on CLI or VM.
+  Host-wrapper cache is a per-heap weak list (pruned before sweep);
+  OnResolveUnknownProperty materializes missing ordinary properties;
+  jofHasIndexedProps/jofIsIndexedRef support indexed host-property tokens. }
 
 interface
 
@@ -97,6 +100,8 @@ const
   jofIsFunction = 8;
   jofIsArguments = 16;
   jofIsHTMLDDA = 32;
+  jofIsIndexedRef = 64;
+  jofHasIndexedProps = 128;
 
 type
   TJSObject = class;
@@ -165,6 +170,14 @@ type
   // the name was found and AValue holds a value from this heap (nil means
   // undefined); false applies ordinary missing-identifier semantics.
   TJSUnknownIdentifierCallback = function(const AName: UnicodeString;
+    out AValue: TJSValue): Boolean of object;
+
+  // Callback ленивого разрешения отсутствующего обычного свойства host-wrapper-а.
+  // AOwner — wrapper-владелец; AOwnerHost — его Pascal-объект (nil для корня).
+  // EN: Lazy missing ordinary-property resolver for a host wrapper. AOwner is
+  // the owner wrapper; AOwnerHost is its Pascal object (nil for the root).
+  TJSUnknownPropertyCallback = function(AOwner: TJSObject;
+    AOwnerHost: TObject; const AName: UnicodeString;
     out AValue: TJSValue): Boolean of object;
 
   TJSValueList = class(TList)
@@ -317,6 +330,23 @@ type
     // True для host-wrapper-а, который ссылается на AObject и не detached.
     // EN: True for a host wrapper that references AObject and is not detached.
     function MatchesHostObject(AObject: TObject): Boolean; virtual;
+    // Host-объект для lazy property resolver и кэша wrapper-ов; nil для
+    // обычных объектов и detached host-wrapper-ов.
+    // EN: Host object for the lazy property resolver and wrapper cache; nil
+    // for ordinary objects and detached host wrappers.
+    function GetResolvedHostObject: TObject; virtual;
+    function SupportsUnknownPropertyResolution: Boolean; virtual;
+    // Индексированное свойство host-wrapper-а: создаёт внутренний
+    // TJSIndexedPropertyRef (возвращает True) либо сообщает, что имя не
+    // является индексированным (False).
+    // EN: Indexed property of a host wrapper: creates the internal
+    // TJSIndexedPropertyRef (returns True) or reports that the name is not
+    // indexed (False).
+    function TryGetIndexedPropertyRef(const AName: UnicodeString;
+      out ARef: TJSValue): Boolean; virtual;
+    function GetIndexedRef(const AIndex: TJSValue): TJSValue; virtual;
+    procedure PutIndexedRef(const AIndex, AValue: TJSValue;
+      AThrow: Boolean); virtual;
     function IsArrayObject: Boolean; virtual;
     // Annex B [[IsHTMLDDA]] internal slot (host document.all-like object):
     // typeof -> "undefined", ToBoolean -> false, == null/undefined -> true.
@@ -549,6 +579,10 @@ type
   TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
   TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
     AArgs: TJSValueList): TJSValue of object;
+  TJSHostIndexedGetter = function(AObject: TObject;
+    const AIndex: TJSValue): TJSValue of object;
+  TJSHostIndexedSetter = procedure(AObject: TObject; const AIndex,
+    AValue: TJSValue) of object;
 
   // Box для lexical `this` производного конструктора: до super() this
   // неинициализирован, после super() значение обновляется для всех стрелок.
@@ -1004,6 +1038,26 @@ type
     procedure AddEntry(AEntry: TJSGlobalSymbolEntry);
   end;
 
+  // Слабая запись кэша host-wrapper-ов: ключ — Pascal-объект, значение —
+  // TJSObject без GC-корня (GC удаляет запись до sweep непомеченного wrapper-а).
+  // EN: Weak host-wrapper cache entry: Pascal object key, non-rooted wrapper
+  // value (GC removes entries before sweeping an unmarked wrapper).
+  TJSWeakHostEntry = class
+  public
+    HostObject: TObject;
+    Wrapper: TJSObject;
+    constructor Create(AHostObject: TObject; AWrapper: TJSObject);
+  end;
+
+  TJSWeakHostEntryList = class(TList)
+  public
+    function EntryAt(AIndex: Integer): TJSWeakHostEntry;
+    function FindWrapper(AObject: TObject): TJSObject;
+    procedure Register(AObject: TObject; AWrapper: TJSObject);
+    procedure Unregister(AWrapper: TJSObject);
+    procedure PruneUnmarked;
+  end;
+
   TJSHeap = class
   private
     FValues: TJSValueList;
@@ -1081,6 +1135,9 @@ type
     FOnMarkRoots: TJSGCMarkRootsEvent;
     FOnResolveUnknownIdentifier: TJSUnknownIdentifierCallback;
     FResolvingUnknownIdentifier: Boolean;
+    FOnResolveUnknownProperty: TJSUnknownPropertyCallback;
+    FResolvingUnknownProperty: Boolean;
+    FHostWrappers: TJSWeakHostEntryList;
     FMemoryLimit: Int64;
     FUsedMemory: Int64;
     FPeakMemory: Int64;
@@ -1207,6 +1264,9 @@ type
     // Безопасный O(N)-скан живых значений на host-wrapper для AObject.
     // EN: Safe O(N) scan of live values for a host wrapper of AObject.
     function HasLiveHostWrapper(AObject: TObject): Boolean;
+    function FindHostWrapper(AObject: TObject): TJSObject;
+    procedure RegisterHostWrapper(AObject: TObject; AWrapper: TJSObject);
+    procedure UnregisterHostWrapper(AWrapper: TJSObject);
     function CollectionCount: Int64;
     function LastCollectedCount: Int64;
     property AutoGC: Boolean read FAutoGC write FAutoGC;
@@ -1229,6 +1289,10 @@ type
     // materialized on the global object.
     property OnResolveUnknownIdentifier: TJSUnknownIdentifierCallback
       read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
+    // Callback ленивого разрешения отсутствующего свойства на host-wrapper-е.
+    // EN: Lazy resolver for a missing property on a host wrapper.
+    property OnResolveUnknownProperty: TJSUnknownPropertyCallback
+      read FOnResolveUnknownProperty write FOnResolveUnknownProperty;
     // Разрешает неизвестное имя: вызывает callback (если назначен и нет
     // рекурсивного входа), подставляет FUndefined для nil и материализует
     // значение как собственное свойство глобального объекта. Возвращает False,
@@ -1239,6 +1303,8 @@ type
     // negative result is not cached.
     function TryResolveUnknownIdentifier(const AName: UnicodeString;
       out AValue: TJSValue): Boolean;
+    function TryResolveUnknownProperty(AOwner: TJSObject;
+      const AName: UnicodeString; out AValue: TJSValue): Boolean;
 
     function NextShapeVersion: Cardinal;
     procedure BumpShapeEpoch; inline;
@@ -2914,6 +2980,34 @@ begin
   Result := False;
 end;
 
+function TJSObject.GetResolvedHostObject: TObject;
+begin
+  Result := nil;
+end;
+
+function TJSObject.SupportsUnknownPropertyResolution: Boolean;
+begin
+  Result := False;
+end;
+
+function TJSObject.TryGetIndexedPropertyRef(const AName: UnicodeString;
+  out ARef: TJSValue): Boolean;
+begin
+  ARef := nil;
+  Result := False;
+end;
+
+function TJSObject.GetIndexedRef(const AIndex: TJSValue): TJSValue;
+begin
+  raise EJSInternalError.Create('GetIndexedRef on non-indexed reference');
+end;
+
+procedure TJSObject.PutIndexedRef(const AIndex, AValue: TJSValue;
+  AThrow: Boolean);
+begin
+  raise EJSInternalError.Create('PutIndexedRef on non-indexed reference');
+end;
+
 function TJSObject.IsIntegerIndexedObject: Boolean;
 begin
   Result := False;
@@ -3299,6 +3393,9 @@ begin
     end;
     C := C.FPrototype;
   end;
+  if SupportsUnknownPropertyResolution and
+    FHeap.TryResolveUnknownProperty(Self, AName, V) then
+    Exit(V);
   Result := FHeap.Undefined;
 end;
 
@@ -3337,6 +3434,9 @@ begin
     end;
     C := C.FPrototype;
   end;
+  if SupportsUnknownPropertyResolution and
+    FHeap.TryResolveUnknownProperty(Self, AName, V) then
+    Exit(V);
   Result := FHeap.Undefined;
 end;
 
@@ -6522,6 +6622,89 @@ begin
     FShapeEpoch := 1;
 end;
 
+constructor TJSWeakHostEntry.Create(AHostObject: TObject; AWrapper: TJSObject);
+begin
+  inherited Create;
+  HostObject := AHostObject;
+  Wrapper := AWrapper;
+end;
+
+function TJSWeakHostEntryList.EntryAt(AIndex: Integer): TJSWeakHostEntry;
+begin
+  Result := TJSWeakHostEntry(Items[AIndex]);
+end;
+
+function TJSWeakHostEntryList.FindWrapper(AObject: TObject): TJSObject;
+var
+  I: Integer;
+  E: TJSWeakHostEntry;
+begin
+  Result := nil;
+  if AObject = nil then
+    Exit;
+  for I := 0 to Count - 1 do
+  begin
+    E := EntryAt(I);
+    if (E.HostObject = AObject) and (E.Wrapper <> nil) and
+      E.Wrapper.MatchesHostObject(AObject) then
+      Exit(E.Wrapper);
+  end;
+end;
+
+procedure TJSWeakHostEntryList.Register(AObject: TObject; AWrapper: TJSObject);
+var
+  I: Integer;
+  E: TJSWeakHostEntry;
+begin
+  if (AObject = nil) or (AWrapper = nil) then
+    Exit;
+  for I := 0 to Count - 1 do
+  begin
+    E := EntryAt(I);
+    if (E.HostObject = AObject) or (E.Wrapper = AWrapper) then
+    begin
+      E.HostObject := AObject;
+      E.Wrapper := AWrapper;
+      Exit;
+    end;
+  end;
+  Add(TJSWeakHostEntry.Create(AObject, AWrapper));
+end;
+
+procedure TJSWeakHostEntryList.Unregister(AWrapper: TJSObject);
+var
+  I: Integer;
+  E: TJSWeakHostEntry;
+begin
+  if AWrapper = nil then
+    Exit;
+  for I := Count - 1 downto 0 do
+  begin
+    E := EntryAt(I);
+    if E.Wrapper = AWrapper then
+    begin
+      Delete(I);
+      E.Free;
+    end;
+  end;
+end;
+
+procedure TJSWeakHostEntryList.PruneUnmarked;
+var
+  I: Integer;
+  E: TJSWeakHostEntry;
+begin
+  for I := Count - 1 downto 0 do
+  begin
+    E := EntryAt(I);
+    if (E.Wrapper = nil) or (not E.Wrapper.FMark) then
+    begin
+      Delete(I);
+      E.Free;
+    end;
+  end;
+end;
+
 constructor TJSHeap.Create;
 begin
   inherited Create;
@@ -6606,6 +6789,9 @@ begin
   FOnMarkRoots := nil;
   FOnResolveUnknownIdentifier := nil;
   FResolvingUnknownIdentifier := False;
+  FOnResolveUnknownProperty := nil;
+  FResolvingUnknownProperty := False;
+  FHostWrappers := TJSWeakHostEntryList.Create;
   FMemoryLimit := 0;
   FUsedMemory := 0;
   FPeakMemory := 0;
@@ -6657,12 +6843,24 @@ function TJSHeap.TryResolveUnknownIdentifier(const AName: UnicodeString;
   out AValue: TJSValue): Boolean;
 begin
   AValue := nil;
-  if (not Assigned(FOnResolveUnknownIdentifier)) or
-    FResolvingUnknownIdentifier then
+  if FResolvingUnknownIdentifier then
     Exit(False);
+  Result := False;
   FResolvingUnknownIdentifier := True;
   try
-    Result := FOnResolveUnknownIdentifier(AName, AValue);
+    if Assigned(FOnResolveUnknownIdentifier) then
+      Result := FOnResolveUnknownIdentifier(AName, AValue);
+    if (not Result) and Assigned(FOnResolveUnknownProperty) and
+      (not FResolvingUnknownProperty) then
+    begin
+      AValue := nil;
+      FResolvingUnknownProperty := True;
+      try
+        Result := FOnResolveUnknownProperty(nil, nil, AName, AValue);
+      finally
+        FResolvingUnknownProperty := False;
+      end;
+    end;
   finally
     FResolvingUnknownIdentifier := False;
   end;
@@ -6684,6 +6882,41 @@ begin
       // still returned to the caller for this read.
       FGlobal.DefineDataProperty(AName, AValue, True, True, True);
   end;
+end;
+
+// Ленивое разрешение отсутствующего обычного свойства host-wrapper-а.
+// Успешный результат материализуется как собственное data-свойство владельца
+// (writable/enumerable/configurable = true); существующее свойство callback-а
+// сохраняется; отрицательный результат не кэшируется.
+// EN: Lazy resolution of a missing ordinary property of a host wrapper. A
+// successful result is materialized as an own data property of the owner
+// (writable/enumerable/configurable = true); an existing callback-created
+// property is kept; a negative result is not cached.
+function TJSHeap.TryResolveUnknownProperty(AOwner: TJSObject;
+  const AName: UnicodeString; out AValue: TJSValue): Boolean;
+begin
+  AValue := nil;
+  if (not Assigned(FOnResolveUnknownProperty)) or
+    FResolvingUnknownProperty or (AOwner = nil) then
+    Exit(False);
+  FResolvingUnknownProperty := True;
+  try
+    Result := FOnResolveUnknownProperty(AOwner,
+      AOwner.GetResolvedHostObject, AName, AValue);
+  finally
+    FResolvingUnknownProperty := False;
+  end;
+  if not Result then
+  begin
+    AValue := nil;
+    Exit(False);
+  end;
+  if AValue = nil then
+    AValue := FUndefined;
+  if AOwner.HasProperty(AName) then
+    AValue := AOwner.Get(AName)
+  else
+    AOwner.DefineDataProperty(AName, AValue, True, True, True);
 end;
 
 destructor TJSHeap.Destroy;
@@ -6719,6 +6952,12 @@ begin
   while FFinalizationJobs.Count > 0 do
     FFinalizationJobs.TakeFirst.Free;
   FFinalizationJobs.Free;
+  while FHostWrappers.Count > 0 do
+  begin
+    FHostWrappers.EntryAt(FHostWrappers.Count - 1).Free;
+    FHostWrappers.Delete(FHostWrappers.Count - 1);
+  end;
+  FHostWrappers.Free;
   FNames.Free;
   inherited Destroy;
 end;
@@ -7496,6 +7735,9 @@ begin
       if V.FMark and (V.FKind = jvkObject) then
         TJSObject(V).PruneWeakEntries;
     end;
+    // Weak host-wrapper cache: remove entries for unmarked wrappers before
+    // Sweep frees them. EN: prune before freeing dead wrappers.
+    FHostWrappers.PruneUnmarked;
     Result := Sweep;
     FAllocSinceGC := 0;
     FGCRequested := False;
@@ -7519,21 +7761,23 @@ begin
 end;
 
 function TJSHeap.HasLiveHostWrapper(AObject: TObject): Boolean;
-var
-  I: Integer;
-  V: TJSValue;
 begin
-  Result := False;
-  if AObject = nil then
-    Exit;
-  // Только живые значения арены; карантин DebugValueLifetime в FValues не входит.
-  // EN: Only live arena values; the DebugValueLifetime quarantine is not in FValues.
-  for I := 0 to FValues.Count - 1 do
-  begin
-    V := FValues.ValueAt(I);
-    if V.IsObject and TJSObject(V).MatchesHostObject(AObject) then
-      Exit(True);
-  end;
+  Result := FindHostWrapper(AObject) <> nil;
+end;
+
+function TJSHeap.FindHostWrapper(AObject: TObject): TJSObject;
+begin
+  Result := FHostWrappers.FindWrapper(AObject);
+end;
+
+procedure TJSHeap.RegisterHostWrapper(AObject: TObject; AWrapper: TJSObject);
+begin
+  FHostWrappers.Register(AObject, AWrapper);
+end;
+
+procedure TJSHeap.UnregisterHostWrapper(AWrapper: TJSObject);
+begin
+  FHostWrappers.Unregister(AWrapper);
 end;
 
 function TJSHeap.LiveEnvCount: Integer;

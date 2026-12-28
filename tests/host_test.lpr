@@ -149,22 +149,23 @@ begin
       'unreachable wrapper is collected');
     TempObj.Free;
 
-    // Два wrapper-а на один объект: True, пока жив хотя бы один не-detached.
+    // Движок кэширует живой wrapper по Pascal-объекту.
     SecondObj := TTestHostObject.Create;
     SecondObj.Name := 'second';
     W1 := E.WrapObject(SecondObj);
     W2 := E.WrapObject(SecondObj);
+    Check(W1 = W2, 'live wrapper is reused from engine cache');
     Token1 := E.Protect(W1);
-    Token2 := E.Protect(W2);
-    Check(E.HasLiveWrapperForObject(SecondObj), 'two wrappers are live');
-    E.DetachObject(W1);
-    Check(E.HasLiveWrapperForObject(SecondObj),
-      'second wrapper keeps object live');
-    E.DetachObject(W2);
+    Check(E.HasLiveWrapperForObject(SecondObj), 'cached wrapper is live');
+    Check(E.DetachHostObject(SecondObj), 'DetachHostObject finds wrapper');
     Check(not E.HasLiveWrapperForObject(SecondObj),
-      'both wrappers detached');
+      'DetachHostObject removes cache entry');
+    Check(not E.DetachHostObject(SecondObj),
+      'DetachHostObject returns false without live wrapper');
+    W2 := E.WrapObject(SecondObj);
+    Check(W2 <> W1, 'detached object gets a new wrapper');
+    E.DetachObject(W2);
     E.Unprotect(Token1);
-    E.Unprotect(Token2);
 
     // Другой объект с собственным wrapper-ом не даёт ложного True.
     // SecondObj остаётся живым, чтобы сравнение указателей было корректным.

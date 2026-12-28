@@ -21,6 +21,10 @@ unit jsengine;
   Pascal-объекты): вызывается только при чтении неразрешённого имени, получает
   (AEngine, AName), возвращает Boolean + out TJSValue; успех материализует
   значение как глобальное свойство, реентрантность защищена флагом heap-а.
+  OnResolveUnknownProperty лениво разрешает отсутствующие обычные свойства
+  host-wrapper-ов; BindIndexedProperty привязывает индексированные свойства
+  (Page[12]), DetachHostObject отцепляет кэшированный wrapper по Pascal-объекту;
+  WrapObject использует слабый per-engine кэш wrapper-ов.
   Protect/Unprotect
   удерживают значения хоста, CollectGarbage запускает сборку вручную,
   свойства GC* отдают статистику, HeapSnapshotJSON — агрегатный JSON-снимок
@@ -48,7 +52,10 @@ unit jsengine;
   unknown-identifier host hook (DOM/Pascal objects): invoked only when reading
   an unresolved name, receives (AEngine, AName), returns Boolean + out TJSValue;
   success materializes the value as a global property, and a heap reentrancy
-  flag guards recursion. Protect/Unprotect retain host values, CollectGarbage
+  flag guards recursion. OnResolveUnknownProperty resolves missing ordinary
+  properties of host wrappers; BindIndexedProperty binds indexed properties
+  (Page[12]); DetachHostObject detaches a cached wrapper by Pascal object;
+  WrapObject uses a weak per-engine wrapper cache. Protect/Unprotect retain host values, CollectGarbage
   triggers manual collection, GC* properties expose stats and HeapSnapshotJSON
   returns aggregate JSON without internal pointers. W6 tooling adds a per-engine
   `console` routed through print, a per-engine Source Map v3 registry (regular
@@ -111,6 +118,17 @@ type
   // contract — USER_API_MANUAL §13.
   TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine;
     const AName: UnicodeString; out AValue: TJSValue): Boolean of object;
+  // Ленивое разрешение отсутствующего обычного свойства host-wrapper-а.
+  // AOwner — wrapper-владелец (nil для корневого имени), AOwnerHost — его
+  // Pascal-объект. True с AValue разрешает свойство и материализует его на
+  // владельце; False сохраняет обычную семантику отсутствующего свойства.
+  // EN: Lazy missing ordinary-property resolver for a host wrapper. AOwner is
+  // the owner wrapper (nil for a root name), AOwnerHost is its Pascal object.
+  // True with AValue resolves and materializes the property on the owner;
+  // False keeps ordinary missing-property semantics.
+  TJSResolveUnknownPropertyEvent = function(AEngine: TJSEngine;
+    AOwner: TJSObject; AOwnerHost: TObject; const AName: UnicodeString;
+    out AValue: TJSValue): Boolean of object;
   TJSDebugPauseReason = jsdebug.TJSDebugPauseReason;
   TJSDebugEvent = procedure(AEngine: TJSEngine;
     AReason: TJSDebugPauseReason) of object;
@@ -199,11 +217,15 @@ type
     FUnhandledRejectionCount: Int64;
     FOnProfileSample: TJSProfileEvent;
     FOnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent;
+    FOnResolveUnknownProperty: TJSResolveUnknownPropertyEvent;
     // Трамплин между TJSHeap-хуком (без зависимости от jsengine) и публичным
     // событием; инициализирует AValue := nil перед вызовом.
     // EN: Trampoline between the TJSHeap hook (independent of jsengine) and
     // the public event; initializes AValue := nil before the call.
     function ResolveUnknownIdentifierHook(const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+    function ResolveUnknownPropertyHook(AOwner: TJSObject;
+      AOwnerHost: TObject; const AName: UnicodeString;
       out AValue: TJSValue): Boolean;
     procedure VMProfileSample(const ASourceName: UnicodeString;
       ALine, AColumn: Integer; const AFunctionName: UnicodeString;
@@ -385,6 +407,7 @@ type
     function WrapObject(AObject: TObject): TJSObject;
     function HasLiveWrapperForObject(AObject: TObject): Boolean;
     procedure DetachObject(AWrapper: TJSObject);
+    function DetachHostObject(AObject: TObject): Boolean;
     procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
       const AName: UnicodeString; AGetter: TJSHostGetter;
       ASetter: TJSHostSetter = nil; AEnumerable: Boolean = True;
@@ -392,6 +415,9 @@ type
     procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
       const AName: UnicodeString; ACallback: TJSHostMethod;
       ALength: Integer = 0);
+    procedure BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+      const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+      ASetter: TJSHostIndexedSetter = nil);
     procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
 
     function Protect(const AValue: TJSValue): Int64;
@@ -480,6 +506,8 @@ type
     property UnhandledRejectionCount: Int64 read FUnhandledRejectionCount;
     property OnResolveUnknownIdentifier: TJSResolveUnknownIdentifierEvent
       read FOnResolveUnknownIdentifier write FOnResolveUnknownIdentifier;
+    property OnResolveUnknownProperty: TJSResolveUnknownPropertyEvent
+      read FOnResolveUnknownProperty write FOnResolveUnknownProperty;
 
     function PostCall(const ACallback: TJSValue; const AThis: TJSValue;
       AArgs: TJSValueList): Int64;
@@ -1146,8 +1174,10 @@ begin
   FOnDebugPause := nil;
   FFileSystem := nil;
   FOnResolveUnknownIdentifier := nil;
+  FOnResolveUnknownProperty := nil;
   FHeap := TJSHeap.Create;
   FHeap.OnResolveUnknownIdentifier := @ResolveUnknownIdentifierHook;
+  FHeap.OnResolveUnknownProperty := @ResolveUnknownPropertyHook;
   FGlobal := FHeap.NewObject(nil);
   FGlobalEnv := TJSEnv.CreateGlobal(FHeap, FGlobal);
   FHeap.RegisterEnv(FGlobalEnv);
@@ -1197,6 +1227,7 @@ var
 begin
   FHeap.OnMarkRoots := nil;
   FHeap.OnResolveUnknownIdentifier := nil;
+  FHeap.OnResolveUnknownProperty := nil;
   while FDeferred.Count > 0 do
   begin
     FDeferred.EntryAt(FDeferred.Count - 1).Free;
@@ -1246,6 +1277,22 @@ begin
   Result := False;
   if Assigned(FOnResolveUnknownIdentifier) then
     Result := FOnResolveUnknownIdentifier(Self, AName, AValue);
+end;
+
+// Трамплин к публичному событию OnResolveUnknownProperty. AValue обнуляется
+// до вызова; контракт callback-а совпадает с OnResolveUnknownIdentifier.
+// EN: Trampoline to the public OnResolveUnknownProperty event. AValue is
+// cleared before the call; the callback contract matches
+// OnResolveUnknownIdentifier.
+function TJSEngine.ResolveUnknownPropertyHook(AOwner: TJSObject;
+  AOwnerHost: TObject; const AName: UnicodeString;
+  out AValue: TJSValue): Boolean;
+begin
+  AValue := nil;
+  Result := False;
+  if Assigned(FOnResolveUnknownProperty) then
+    Result := FOnResolveUnknownProperty(Self, AOwner, AOwnerHost, AName,
+      AValue);
 end;
 
 procedure TJSEngine.SetLastError(const AMessage: UnicodeString);
@@ -2528,6 +2575,24 @@ begin
   jshost.DetachObject(AWrapper);
 end;
 
+// Отцепляет живой wrapper Pascal-объекта без хранения указателя на wrapper.
+// Возвращает True, если живой wrapper был найден и отцеплен.
+// EN: Detaches a live wrapper of a Pascal object without requiring a wrapper
+// pointer. Returns True when a live wrapper was found and detached.
+function TJSEngine.DetachHostObject(AObject: TObject): Boolean;
+var
+  W: TJSObject;
+begin
+  Result := False;
+  if AObject = nil then
+    Exit;
+  W := FHeap.FindHostWrapper(AObject);
+  if W = nil then
+    Exit;
+  jshost.DetachObject(W);
+  Result := True;
+end;
+
 procedure TJSEngine.BindProperty(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; AGetter: TJSHostGetter;
   ASetter: TJSHostSetter; AEnumerable: Boolean; AConfigurable: Boolean);
@@ -2540,6 +2605,13 @@ procedure TJSEngine.BindMethod(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; ACallback: TJSHostMethod; ALength: Integer);
 begin
   jshost.BindMethod(AWrapper, AObject, AName, ACallback, ALength);
+end;
+
+procedure TJSEngine.BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+  ASetter: TJSHostIndexedSetter);
+begin
+  jshost.BindIndexedProperty(AWrapper, AObject, AName, AGetter, ASetter);
 end;
 
 procedure TJSEngine.BindPublished(AWrapper: TJSObject; AObject: TObject);

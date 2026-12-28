@@ -14,167 +14,50 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
 
 - Base standard: **ECMA-262 5.1** is complete; ES5.1 Test262 slice:
   **8087/8087 files, 15269/15269 runs**.
-- ES2015–ES2026 is a **practical supported subset**, not a claim of full
-  conformance to every edition. Curated Test262 slice: **7306/7306 files,
-  14419/14419 runs** (typed arrays/base64/resizable, Proxy invariants,
-  `WeakRef`/`FinalizationRegistry`, Set methods, explicit resource management,
-  fixed-length and growable `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
-  practical `Intl` for `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`, plus
-  programmatic locale parameters/JSON/default locale and practical JS options,
-  and extended stub-compatible `Intl` (`Locale`, `RelativeTimeFormat`,
-  `ListFormat`, `DisplayNames`, `Segmenter`, `DurationFormat`,
-  `supportedValuesOf`, `selectRange`, NumberFormat/DateTimeFormat extensions);
-  immutable buffers and full CLDR/Intl are excluded/out of plan and listed in
-  `docs/ARCHITECTURE.md` §22.2).
+- ES2015–ES2026 is a **practical supported subset**: `let/const`, classes
+  (`extends/super`, fields, private `#names`, static blocks), arrow functions,
+  spread/destructuring, default/rest/pattern parameters, template literals,
+  `Symbol`/well-known symbols, iterator/`for...of`, generators, `async`/`await`,
+  `for await...of`, async generators and async iterator helpers, ES2015 modules
+  (`import`/`export`, dynamic `import()`, `import.meta`, import attributes/JSON,
+  top-level await), `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`,
+  `Reflect`, `Proxy`, `BigInt`, `ArrayBuffer`/`DataView`/typed arrays
+  (BigInt/Float16, base64/hex, resizable/transferable), `SharedArrayBuffer`/
+  `Atomics` (fixed-length and growable), `WeakRef`/`FinalizationRegistry`,
+  `using`/`await using`, `DisposableStack`/`AsyncDisposableStack`,
+  `String.prototype.normalize`, practical `Intl` (six locales + programmatic
+  parameters/JSON/default locale) and the extended stub-compatible `Intl` API,
+  RegExp (`s`, named groups, lookbehind, `d`, `u`/`v`, `\p{...}`, inline
+  modifiers, Symbol dispatch, legacy statics), ES2015–ES2026 syntax/library
+  additions, proper tail calls, `TJSEngineRunner`, host-driven worker runtime
+  (`TJSWorker`/`TJSWorkerManager`), CLI module mode, binary FS, host tooling
+  (`console`, source maps, heap snapshot, profiler). Host wrappers are cached
+  by the engine (weak per-engine cache), lazy property resolution uses
+  `OnResolveUnknownProperty`, and indexed Pascal properties (`Page[12]`,
+  getter/setter, compound operations) use `BindIndexedProperty`.
+- Curated ES2015–ES2026 Test262 slice: **7306/7306 files, 14419/14419 runs**.
+  Full Test262 with the explicit `$262` harness (`--include-all`, rep54,
+  2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
+  timeout 0, crash 0, parse-error 581, 294 fixtures excluded. This is a
+  whole-corpus measurement including out-of-scope tests, not a 100% ES2026
+  claim; `$262.createRealm` is `manual_review` (a separate multi-realm session).
+- Not implemented / out of plan: browser `Worker` global/`importScripts`,
+  immutable `ArrayBuffer`, full CLDR/Intl (out of plan: six built-in locales +
+  programmatic parameters/JSON/default locale), Stage D (`Temporal`,
+  decorators, source phase imports), the full cross-realm/async Test262 harness
+  and full ES2026 conformance. Unicode RegExp is implemented to the practical
+  UCD 15.1 scope without emoji string properties; `Intl` has stub limits
+  (`Segmenter` is simplified, `Locale.maximize/minimize` → `self`). RegExp uses
+  the tagged Pike VM for backref-free/lookaround-free/non-Unicode patterns and
+  an explicit-stack backtracking VM with undo log/memoization and per-match
+  limits; NP-hard backref fragments may raise a catchable `RangeError`.
+  Accepted debt: emoji string properties/lazy lookbehind/generated property
+  tests, true parallel FS backend, Windows symlink runtime untested, DAP/remote,
+  UI run history/open tabs, source maps external `url` sections/Error.stack
+  synthesis, Intl practical plural/CLDR limits, GC generations/incremental and
+  shape transitions.
 - Build, `tests/run_tests.sh` and differential fuzzing against Node are green;
   see **Verification** for the fuzzer command.
-- Fixes and full verification (2026-12-28, rep50–rep51): 9 in-scope bugs closed
-  (`Function.prototype.toString` CR/CRLF — 4 runs; early SyntaxError for logical
-  assignment with a call-expression LHS — 5 runs) and `$262.IsHTMLDDA`
-  (42 files / 84 runs; 54 previously failed runs). Full Test262 confirmed
-  `86 165 passed / 17 587 failed`, 0 timeout/crash and 0 regressions against
-  the rep48 baseline; report — `bugs/rep51.txt`, artifacts —
-  `tmp/repro/full_after_scope.*`.
-- Test262 classifier sync (2026-12-28, rep53): `tests/test262/run_full.py` no
-  longer marks `$262.IsHTMLDDA` as `host-required` in normal mode (without
-  `--include-all`); the targeted `--feature IsHTMLDDA` run — 42 files / 84 runs,
-  **84/84 passed**, 0 failed, 0 excluded. The rep51 full baseline is unchanged.
-- Repeat full Test262 (2026-12-28, rep54) confirmed the same numbers:
-  **86 165 passed / 17 587 failed / 103 752 runs = 83.049%**, timeout 0,
-  crash 0, parse-error 581, 294 fixtures; artifacts —
-  `tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`; delta to rep51 is
-  zero (0 status differences).
-- Recent additions (2026-12-23): post-C closeout Waves 1–3 — separate
-  parameter/body environments, early `super` errors, name inference, named
-  function expression binding, `extends null`; iterator destructuring with
-  `IteratorClose`/elision, object rest with single computed-key evaluation,
-  `super` pattern targets, `for (using ...)`; forward/duplicate named groups
-  and `\q` string-set operations. Test262 slice: 7306/7306 files,
-  14419/14419 runs.
-- W4–W7 additions: direct eval/static-field `super`, `DisposableStack`/
-  `AsyncDisposableStack`, `Array.fromAsync`, ephemeron WeakMap/symbol GC,
-  CLI module mode, binary FS, SAB grow accounting, `console`/source maps/heap
-  snapshot, host profiler API, UI persistent breakpoints, Intl
-  plural/collation/`currencyDisplay:"name"`, non-BMP simple case folding,
-  inherited-property IC/shape epoch and direct-stack call fast path.
-- `docs/ARCHITECTURE.md` §24.10.6 post-C performance plan stages 1–4: dense
-  `Array` `push/pop/shift/unshift` fast paths, property-map tombstones+MRU,
-  lightweight `RegExpResult`, and property/call superinstructions. The
-  OrderBook ES5 benchmark is the primary application-level reference
-  (2026-12-23: 8 472 ticks/sec median; see
-  `docs/CROSS_ENGINE_BENCHMARKS.md`).
-- Additions (2026-12-22): `TJSEngineRunner` (threaded host wrapper with
-  `Poll`/`OnEvent`, `rrText`/`rrClone`/`rrBoth`, cancel/pause/debug/modules);
-  `scripts/fuzz_compare.py` and `tests/cases/differential_regressions.js`;
-  Intl locales `tr-TR` and `be-BY`, `RegisterIntlLocale`/`IntlDefaultLocale` and
-  JS options (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`,
-  `currencyDisplay`, `signDisplay`, `numeric`, `caseFirst`, `usage`);
-  `String.prototype.at`, negative-boundary `Array.prototype.slice`, and
-  RegExp `split` edge-case fixes.
-- ES2015–ES2026 subset: `let/const`, classes (`extends/super`, fields, private
-  `#names`, static blocks), arrow functions, spread, destructuring,
-  default/rest parameters, object literals with computed keys/accessors,
-  `Symbol`/well-known symbols (including `isConcatSpreadable`/`unscopables`,
-  wrappers and `description`),
-  iterators with their standard prototypes and `for...of`, generators
-  (`function*`, `yield`/`yield*`, `next/return/throw`, generator methods and
-  intrinsics), `async`/`await` (async functions/arrows/methods, promise
-  integration and microtask ordering), async iteration (`for await...of`,
-  `Symbol.asyncIterator`, Async-from-Sync wrapper), async generators
-  (`async function*`, async `yield`/`yield*`), ES2015 modules
-  (`import`/`export`, live bindings, loader callbacks, top-level await with
-  Promise<namespace>), template literals,
-  `Map`/`Set`/`WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`,
-  `Promise`/`queueMicrotask` (capabilities,
-  `all/race`, species-aware `then`, unhandled-rejection diagnostics, async
-  iterator helpers, `using`/`await using`, `SuppressedError`, strict-mode
-  proper tail calls), `Reflect`, `0b/0o`, `**`, RegExp `y`, and
-  many ES2015–2017 library statics/methods.
-- Also ES2019–ES2026 syntax: optional chaining `?.`, `??`, logical
-  assignment `||=`/`&&=`/`??=`, numeric separators, `catch {}`, hashbang,
-  top-level await, RegExp inline modifiers, `using`/`await using`.
-- `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and a practical `Intl`
-  subset (`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`,
-  `en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`; built-in Collator uses
-  root/en fallback, JSON/programmatic locales can supply collation metadata).
-  Locale parameters can be set programmatically (`RegisterIntlLocale`), loaded
-  per engine from UTF-8 JSON (`TJSEngine.LoadIntlLocale`), or selected as the
-  per-engine default (`IntlDefaultLocale`); practical JS options include
-  `numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`
-  (including `name`), `signDisplay`, `numeric`, `caseFirst`, and `usage`, and
-  JSON/programmatic locales support plural rules and collation metadata.
-- Extended `Intl` API (stub compatibility, en-US data for new formatters; the
-  locale set stays at six): `Intl.Locale`, `Intl.RelativeTimeFormat`,
-  `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter` (with iterable
-  `Segments` and `containing`), `Intl.DurationFormat` (staging),
-  `Intl.supportedValuesOf`, `Intl.__corvusStub`, `PluralRules.selectRange`,
-  `NumberFormat` extensions (`notation`/`compact`/`unit`/`currencySign`/
-  significant digits/`formatRange*`) and `DateTimeFormat` extensions
-  (`dateStyle`/`timeStyle`/`fractionalSecondDigits`/`weekday`/`era`/2-digit
-  year/`formatRange*`). Limits: simplified `Segmenter`,
-  `Locale.maximize/minimize` return `self`; full CLDR/IANA tz is out of plan.
-- ES2019–ES2026 library: `globalThis`, Array at/flat/flatMap/findLast/
-  toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
-  String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/toWellFormed,
-  `Symbol.matchAll`, Iterator helpers (sync/async), `String.fromCodePoint`, `RegExp.escape`,
-  `Error.cause/isError`, `AggregateError`, Math.f16round/sumPrecise, Promise
-  finally/allSettled/any/withResolvers/try, Set methods, Map/WeakMap
-  `getOrInsert*`, RegExp `s`/named groups/lookbehind/`d`, `u`/`v`, `\p{...}`,
-  inline modifiers and Symbol dispatch.
-- RegExp legacy statics (`RegExp.input`/`lastMatch`/`leftContext`/
-  `rightContext`/`lastParen`/`$1..$9` and accessor aliases `$&`, `` $` ``, `$'`,
-  `$_`, `$+`), Annex B HTML comments in Script goal, and source retention for
-  `Function.prototype.toString`.
-- Host process protection: `StepLimit`, `TimeLimitMs`, `RequestCancel` and
-  `MemoryLimit` (approximate JS-heap limit), atomic cancel/pause in
-  `TJSEngine`, and `TJSEngineRunner` for a separate engine thread.
-- Host JSON helpers: `ParseJSON`, `StringifyJSON` (`UnicodeString`) and
-  `StringifyJSONValue` (`TJSValue`) with `toJSON`, cycle checks and `LastError`.
-- Dynamic `import()`/`import.meta`, import attributes/JSON modules, and
-  host-populated module metadata.
-- `BigInt` literals, arithmetic/comparison/bitwise operators,
-  `asIntN`/`asUintN`.
-- `ArrayBuffer`, `DataView` and typed arrays, including BigInt/Float16 views,
-  base64/hex `Uint8Array` methods, resizable/transferable buffers, plus
-  fixed-length and growable `SharedArrayBuffer` and `Atomics` (including
-  `Atomics.waitAsync`).
-- `Proxy`/`Proxy.revocable` (full trap set and Test262 invariant matrix),
-  ES2025 Set methods, Map/WeakMap `getOrInsert*`, Promise.try/withResolvers,
-  `using`/`await using`, `%AsyncIteratorPrototype%[@@asyncDispose]`, and a
-  host-driven worker runtime (`TJSWorker`/`TJSWorkerManager`, structured clone
-  and ArrayBuffer transfer).
-- Host object API: `WrapObject`/`DetachObject`/`BindProperty`/`BindMethod`/
-  `BindPublished` and `HasLiveWrapperForObject` (safe O(N) live-wrapper query).
-- Host tooling: per-engine `console` (`log/info/warn/error/debug` routed through
-  `print`), Source Map v3 registry (regular/indexed `sections`, `names`,
-  `sourcesContent`, mapped frame/error coordinates, `MapStackString`),
-  `HeapSnapshotJSON`, runtime profiler API (`StartProfiler`/sampling callback/
-  `ProfilerSnapshotJSON`), binary `fs.readFileBinary`/`writeFileBinary`/
-  `appendFileBinary`, and CLI module mode (`--module`/`-m` or `.mjs`; relative,
-  absolute, `file://` and bare `node_modules` resolution, TLA).
-- Not implemented / not planned: browser `Worker` global/`importScripts`,
-  immutable `ArrayBuffer`, full CLDR/Intl (not planned: six built-in locales +
-  programmatic parameters/JSON/default locale), Stage 3 proposals (`Temporal`,
-  decorators, source phase imports), full cross-realm/async
-  Test262 harness and full ES2026 conformance. Symbols are collected by GC with
-  identity preserved through symbolic property-map keys; WeakMap/WeakSet use
-  ephemeron-fixpoint semantics and `Symbol.for` remains a GC root; very heavy
-  backreference RegExp patterns may raise a catchable `RangeError` under the
-  step budget.
-  Unicode RegExp uses UCD 15.1 in the practical scope (no emoji string
-  properties); R-1a uses an iterative explicit-stack matcher with an undo log
-  and memoization, so long subjects and typical backref-free branching
-  quantifiers (`(a)*`, `(?:ab)*`, `(abc)+`, `(a|aa)*`, `b*b+`) avoid
-  native-stack overflow and complete without a spurious `RangeError`; the
-  tagged Pike VM (R-1b) covers backref-free/lookaround-free/non-Unicode
-  patterns linearly, while NP-hard backreference fragments remain protected by
-  a catchable `RangeError` (see `docs/ARCHITECTURE.md` §24.5/§24.10.1b).
-  Accepted post-C debt: emoji string properties/lazy lookbehind/generated
-  property tests, true parallel FS backend, Windows symlink runtime untested,
-  DAP/remote, UI run history/open tabs, source maps external `url` sections/
-  Error.stack synthesis, Intl practical plural/CLDR limits, GC
-  generations/incremental and shape transitions. Large-stage backlog:
-  `docs/FUTURE_ES_FEATURES.md`.
 
 Details and current limitations — in `docs/ARCHITECTURE.en.md` and
 `docs/USER_API_MANUAL.en.md`.
@@ -298,6 +181,50 @@ except
 end;
 ```
 
+### Lazy host objects and indexed properties
+
+External Pascal objects can be created on demand: `OnResolveUnknownIdentifier`
+returns the root object wrapper, `OnResolveUnknownProperty` returns a wrapper
+for a missing object property, and `BindIndexedProperty` binds indexed Pascal
+properties (`property Page[AIndex: ...]`):
+
+```pascal
+// the Content wrapper is created in OnResolveUnknownProperty with Page bound
+E.BindIndexedProperty(ContentWrapper, Content, 'Page',
+  @Bridge.GetPage, @Bridge.SetPage);
+```
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+let text = MyDocument.Content.Page[12].Text;
+MyDocument.Content.Page[12] = otherPage;
+```
+
+`Content.Page` without an index throws `TypeError`; indexes preserve their raw
+type (`number`, `string`, `boolean`, object, etc.); compound operations and
+`++/--` are supported. All wrappers are cached by the engine (weak per-engine
+cache); use `DetachHostObject(Obj)` before freeing a Pascal object. Details and
+examples — `docs/USER_API_MANUAL.en.md` §6, §13.7.
+
+The combination of `OnResolveUnknownIdentifier` + `OnResolveUnknownProperty` +
+`BindIndexedProperty` + the wrapper cache is intended for **lazy object
+graphs/DOM**. It can implement **DOM support in user scripts**: node wrappers are
+created lazily while walking `document.body.children[0]`, not registered upfront:
+
+```js
+var root = document.getElementById('root');
+var p = document.createElement('p');
+p.textContent = 'Hello, DOM!';
+root.appendChild(p);
+print(root.children[0] === p);        // true — engine wrapper cache
+print(document.body.children[0].children[0].textContent); // Hello, DOM!
+```
+
+`document` is resolved by `OnResolveUnknownIdentifier`, `body`/`parentNode` by
+`OnResolveUnknownProperty`, and `children[0]` by `BindIndexedProperty` whose
+getter creates the child wrapper on demand. The complete Pascal bridge and script
+example is in `docs/USER_API_MANUAL.en.md` §8.3.14.
+
 ## Verification
 
 ```sh
@@ -328,53 +255,11 @@ python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
   --log-out tmp/repro/full_after_rep53.log
 ```
 
-Current rep54 baseline (2026-12-28, confirms rep51): **86 165 passed /
-17 587 failed / 103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581,
-294 fixtures excluded. This is the whole corpus with `--include-all` (including
-out-of-scope tests), not 100% ES2026; `$262.createRealm` remains
-`manual_review`. Artifacts — `tmp/repro/full_after_rep53.*`, report —
-`bugs/rep54.txt`.
-
-Targeted `$262.IsHTMLDDA` check in normal mode (without `--include-all`):
-
-```sh
-python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
-  --feature IsHTMLDDA --jobs 8 --timeout 60
-```
-
-Expected: 42 files / 84 runs (sloppy + strict), **84/84 passed**, 0 excluded,
-0 failed. This is a feature slice, not a full Test262 run.
-
-RegExp inline modifiers (`(?ims-ims:...)`, including early errors, isolation
-from constructor flags and `i`-sensitive `\b`/`\B`/`\w`/`\W`) are verified on
-the dedicated Test262 subset (230 files, 460 runs, **460/460 passed**;
-Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
-
-```sh
-python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --feature regexp-modifiers --jobs 8 --timeout 10
-```
-
-This is a feature-filtered subset, **not** a full Test262 run.
-
-Module-goal tests (`flags: [module]`) are verified on the module-goal slice
-(Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
-
-```sh
-python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --flag module --limit 100 --jobs 8 --timeout 10
-python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --flag module --jobs 8 --timeout 10
-```
-
-Smoke: 100 matched files, 79 selected runs, **79/79 passed**, 0 failed
-(21 excluded: 8 `host-required`, 13 `feature-not-implemented`).
-Full `--flag module` slice: 843 matched files, 712 selected runs,
-**712/712 passed**, 0 failed, 131 excluded (11 `host-required`,
-120 `feature-not-implemented`: `import-defer`, `import-text`/`import-bytes`,
-`ShadowRealm`, `source-phase-imports`, `nonextensible-applies-to-private`).
-Implemented module features include `dynamic-import`, `import.meta`,
-`import-attributes`, `json-modules`, `top-level-await`,
-`arbitrary-module-namespace-names`, and
-`export-star-as-namespace-from-module`. This is a goal-filtered slice,
-**not** a full Test262 run.
+Current baseline (rep54, 2026-12-28): **86 165 passed / 17 587 failed /
+103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures
+excluded. This is the whole corpus with `--include-all` (including out-of-scope
+tests), not 100% ES2026; `$262.createRealm` remains `manual_review`. Artifacts —
+`tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`.
 
 Differential fuzzing against Node (skipped if `node` is absent):
 

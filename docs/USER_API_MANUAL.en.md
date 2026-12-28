@@ -69,11 +69,11 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
   Map/WeakMap `getOrInsert*`, well-formed JSON, `String.fromCodePoint` and RegExp `s`/named groups/
   lookbehind/`d`, `u`/`v`, `\p{...}`/`\P{...}`, duplicate named groups,
   inline modifiers and Symbol dispatch;
-- top-level await in ES2015 modules (ASY-4): module evaluation returns a
+- top-level await in ES2015 modules: module evaluation returns a
   Promise<namespace>; continuation runs through microtasks/`ProcessDeferred`;
-- dynamic `import()`/`import.meta` (MOD-4): Promise<namespace>, referrer,
+- dynamic `import()`/`import.meta`: Promise<namespace>, referrer,
   rejected Promises for load/link/eval failures, and host-populated metadata;
-- import attributes/JSON modules (MOD-5): `with { type: "json" }`, dynamic
+- import attributes/JSON modules: `with { type: "json" }`, dynamic
   options, and a JSON value as the default export;
 - `0b…`/`0o…`, `**`/`**=` operators, RegExp `y` flag (`sticky`/`flags`);
 - `BigInt` (literals, arithmetic/comparison/bitwise, `asIntN`/`asUintN`);
@@ -107,9 +107,9 @@ The base is **ECMA-262 5.1**. In addition, an ES2015–ES2026 subset is implemen
 
 The following are **not yet implemented**: browser `Worker`
 global/`importScripts` and immutable ArrayBuffer. Full CLDR/Intl is not on
-the plan (decision 2026-12-22: the built-in locales plus programmatic
-parameters/JSON are sufficient); remaining accepted debt is listed in §11 and
-`ARCHITECTURE.md` §24.10. ES2015 modules
+the plan: the built-in locales plus programmatic parameters/JSON are
+sufficient; remaining accepted debt is listed in §11 and `ARCHITECTURE.md`
+§24.10. ES2015 modules
 (`import`/`export`) and top-level await are implemented; the backlog for large
 stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
 group (with comments and expected results) are in §12.
@@ -710,12 +710,17 @@ type
   TJSHostSetter = procedure(AObject: TObject; const AValue: TJSValue) of object;
   TJSHostMethod = function(AObject: TObject; const AThis: TJSValue;
     AArgs: TJSValueList): TJSValue of object;
+  TJSHostIndexedGetter = function(AObject: TObject;
+    const AIndex: TJSValue): TJSValue of object;
+  TJSHostIndexedSetter = procedure(AObject: TObject; const AIndex,
+    AValue: TJSValue) of object;
 ```
 
 ```pascal
 function WrapObject(AObject: TObject): TJSObject;
 function HasLiveWrapperForObject(AObject: TObject): Boolean;
 procedure DetachObject(AWrapper: TJSObject);
+function DetachHostObject(AObject: TObject): Boolean;
 
 procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; AGetter: TJSHostGetter;
@@ -725,6 +730,10 @@ procedure BindProperty(AWrapper: TJSObject; AObject: TObject;
 procedure BindMethod(AWrapper: TJSObject; AObject: TObject;
   const AName: UnicodeString; ACallback: TJSHostMethod;
   ALength: Integer = 0);
+
+procedure BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+  ASetter: TJSHostIndexedSetter = nil);
 
 procedure BindPublished(AWrapper: TJSObject; AObject: TObject);
 ```
@@ -784,7 +793,17 @@ myObj.add(10);
 
 - **Ownership.** The host must not free the Pascal object while the wrapper or
   an extracted method is reachable from JS. Before freeing, call
-  `DetachObject(Wrapper)`: subsequent accesses will yield `TypeError`.
+  `DetachObject(Wrapper)` or `DetachHostObject(Obj)`: subsequent accesses will
+  yield `TypeError`.
+- **Wrapper cache.** The engine keeps a per-engine weak `TObject -> TJSObject`
+  cache. `WrapObject(Obj)` returns an existing live non-detached wrapper or
+  creates a new one; wrappers follow ordinary GC rules and are not retained by
+  the cache. `HasLiveWrapperForObject(Obj)` checks the cache;
+  `DetachObject(Wrapper)` removes the entry, while `DetachHostObject(Obj)`
+  finds and detaches a live wrapper by Pascal object and returns `True`/`False`.
+  If the host stores a wrapper pointer in a Pascal field between calls, it still
+  needs `Protect`/`Unprotect`; use `DetachHostObject(Obj)` before freeing the
+  Pascal object.
 - **`DetachObject` and `UserData`.** `UserData` belongs to native functions
   (`RegisterFunction`/callbacks), not to the wrapper; the engine does not
   trace it, free it, or clear it on `DetachObject`. The owner of
@@ -826,13 +845,18 @@ string/UnicodeString, enum. Methods are not connected via RTTI: use
 `BindMethod`. Complex types (`TDateTime`, records, collections, `TObject`,
 `var/out`) should be handled with explicit bindings.
 
-### Lazy resolution of unknown identifiers
+### Lazy resolution of unknown identifiers and properties
 
 If JS accesses a name absent from environments and the global object, a host
 can create a Pascal object wrapper on demand through
-`TJSEngine.OnResolveUnknownIdentifier`. The full description of the hook,
-semantics, callback contract, limitations, and commented registry examples are
-in §13.
+`TJSEngine.OnResolveUnknownIdentifier`. Missing ordinary properties of a host
+wrapper are resolved with `TJSEngine.OnResolveUnknownProperty`, and indexed
+Pascal properties are bound with `BindIndexedProperty` (syntax
+`obj.Name[index]`). See §13 and §13.7 for the hooks, wrapper cache, semantics,
+callback contracts, limitations, and examples. Together these mechanisms allow
+a DOM-like API for user scripts: node wrappers are created on demand while
+walking `document.body.children[0]` instead of being registered upfront; a
+complete DOM bridge and script example is in §8.3.14.
 
 ## 7. Garbage collection
 
@@ -1190,11 +1214,11 @@ is the CLDR 44/Unicode 15.1 (ICU 74.2) subset for `en-US`, `ru-RU`, `de-DE`,
 `fr-FR`, `tr-TR`, and `be-BY` (≤ 4 MiB, read-only Pascal tables in
 `jsintldata.pas`).
 `format`/`compare` are traced bound functions, so they can be stored in a JS
-variable. W6 additionally supports plural rules (operands `n/i/v/w/f/t/c/e`,
-`in`/`within`/`not in`/`not within`) and collation metadata (alphabet,
-`caseFirst`/`numeric` defaults) for JSON/programmatic locales, and
-`currencyDisplay:"name"` for `NumberFormat` (one/few/many/other, visible
-fraction digits and the locale's plural metadata). New formatters use
+variable. JSON/programmatic locales support plural rules (operands
+`n/i/v/w/f/t/c/e`, `in`/`within`/`not in`/`not within`) and collation metadata
+(alphabet, `caseFirst`/`numeric` defaults), and `NumberFormat` supports
+`currencyDisplay:"name"` (one/few/many/other, visible fraction digits and the
+locale's plural metadata). New formatters use
 English `jsintldata` data, the locale set stays at six, `Intl.Segmenter` is
 simplified, and `Locale.maximize/minimize` return `self`; there are currently
 no local `tests/` cases for the new classes.
@@ -1537,7 +1561,7 @@ not affect other instances. The default locale is set separately:
 - The host reads files by explicit path; there is no directory scan, network
   loading, or global registry. Read/JSON errors propagate to the caller.
 
-## 8. Deferred call queue and timers (M13/M13.4/M17)
+## 8. Deferred call queue and timers
 
 The queue is per-engine; the engine does not start background threads. The host itself calls
 `ProcessDeferred` in its event loop when the engine is free.
@@ -1576,7 +1600,7 @@ property DeferredErrorCount: Int64;
   an exception: there will be `EInvalidOp`.
 - `PostMessage(callback, data)` is equivalent to a deferred call with a single
   argument `data`; returns a token for `ClearDeferred`.
-- **M13.4 / cross-thread:** `PostCall`/`PostMessage` can be called from
+- **Cross-thread:** `PostCall`/`PostMessage` can be called from
   another thread after the callback/this/args have been created and protected
   (`Protect`) in the engine's thread, and the passed `TJSValueList` is no longer
   modified. The queue is protected by a critical section; the other `TJSEngine`
@@ -1814,7 +1838,7 @@ begin
 end;
 ```
 
-### 8.1.1. RegExp limits (R-1a/ALG-3)
+### 8.1.1. RegExp limits
 
 Per-engine complexity limits for RegExp matching (no global state):
 
@@ -1827,18 +1851,18 @@ property RegExpStepLimit: Int64;  // matcher steps per ExecAt, 0 = unlimited
   are `RegExpStackLimit = 1000000`, `RegExpStepLimit = 100000000`.
 - Counters reset on each `ExecAt` (each step of a `g`/`matchAll` loop gets its
   own budget).
-- R-1a uses an explicit-stack VM with an undo log and memoization: the native
-  stack does not grow with subject length, and typical branching backref-free
+- An explicit-stack backtracking VM with an undo log and memoization does not
+  grow the native stack with subject length; typical branching backref-free
   quantifiers (`(a|aa)*`, `b*b+`) are polynomial and complete without error.
-- Exceeding a limit (on the NP-hard backreference fragment and in R-1a
-  fallback cases, including very large backref-free branching outside Pike VM)
-  throws `EJSThrow` with `RangeError: regular expression too complex` — a
-  catchable JavaScript exception, never a process crash/SIGSEGV (V8/JSC/PCRE2
-  practice).
-- R-1b selects the tagged Pike VM for backref-free/lookaround-free/non-Unicode
-  patterns without quantifiers over nullable bodies: O(m·n) time, O(m) memory,
-  no budget. Unicode, lookaround, backrefs, and nullable-quant patterns use
-  R-1a; NP-hard backref fragments still throw a catchable `RangeError`.
+- Exceeding a limit (on the NP-hard backreference fragment and in fallback
+  cases, including very large backref-free branching outside Pike VM) throws
+  `EJSThrow` with `RangeError: regular expression too complex` — a catchable
+  JavaScript exception, never a process crash/SIGSEGV (V8/JSC/PCRE2 practice).
+- The tagged Pike VM serves backref-free/lookaround-free/non-Unicode patterns
+  without quantifiers over nullable bodies: O(m·n) time, O(m) memory, no budget.
+  Unicode, lookaround, backrefs, and nullable-quant patterns use the
+  explicit-stack VM; NP-hard backref fragments still throw a catchable
+  `RangeError`.
 
 ### 8.1.2. Memory limit
 
@@ -2589,7 +2613,10 @@ Additional properties:
 
 #### Complete example: a document registry
 
-Below is a self-contained bridge skeleton. `TDocBridge` keeps a
+Below is a self-contained bridge skeleton. Since the current engine caches
+wrappers itself (`WrapObject`/`DetachHostObject`), the bridge does not need its
+own wrapper cache; the example is kept as an illustration of a manual bridge
+and explicit `Protect`/`DetachObject` control. `TDocBridge` keeps a
 `TDocument -> wrapper` registry and uses the check to:
 1) avoid creating a second wrapper while the old one is alive;
 2) close a document safely without dereferencing it after it is freed;
@@ -2838,7 +2865,486 @@ Combined with `TDocBridge`, `CloseDocument(Doc)` followed by
   called between `Evaluate` calls, in host callbacks, and while processing
   `ProcessDeferred`.
 
-## 8.4. Worker runtime (F12)
+### 8.3.14. Example: DOM bridge with lazy wrapper creation
+
+The combination of `OnResolveUnknownIdentifier`, `OnResolveUnknownProperty`
+and `BindIndexedProperty` allows a DOM-like API without registering all nodes
+and properties upfront. A wrapper is created only when it is actually accessed:
+
+```js
+document.body.children[0].textContent
+```
+
+1. `document` is an unknown identifier; `OnResolveUnknownIdentifier` creates a
+   wrapper only for `TDomDocument`.
+2. `document.body` is intentionally not bound; the read calls
+   `OnResolveUnknownProperty(owner=document wrapper, ownerHost=TDomDocument,
+   name='body')`, which creates the wrapper for `Body`.
+3. `.children[0]` uses the indexed property bound on the element wrapper; the
+   getter runs only for `[0]` and creates a child wrapper through `WrapObject`.
+4. `.parentNode` is a missing ordinary property; the resolver returns the
+   parent wrapper, and the engine cache returns the same wrapper already held by
+   `document.body`.
+5. Creating a parent wrapper does not create child wrappers; they appear only
+   when `children[i]` or a lazy property is accessed.
+
+Minimal DOM model:
+
+```pascal
+uses
+  SysUtils, Classes, jscore, jsengine;
+
+type
+  TDomNode = class
+  public
+    Parent: TDomNode;
+    NodeType: Integer;
+  end;
+
+  TDomElement = class(TDomNode)
+  private
+    FChildren: TList; // TDomElement items
+    function GetChildCount: Integer;
+    function GetChild(AIndex: Integer): TDomElement;
+  public
+    TagName: string;
+    Id: string;
+    ClassName: string;
+    Text: string;
+    constructor Create(const ATagName: string);
+    destructor Destroy; override;
+    function AppendChild(AChild: TDomElement): TDomElement;
+    procedure RemoveChild(AChild: TDomElement);
+    property Children[AIndex: Integer]: TDomElement read GetChild;
+    property ChildCount: Integer read GetChildCount;
+  end;
+
+  TDomDocument = class(TDomNode)
+  private
+    FAllNodes: TList; // TDomNode items; owns all document nodes
+    function FindById(ANode: TDomNode; const AId: string): TDomElement;
+  public
+    Body: TDomElement;
+    constructor Create;
+    destructor Destroy; override;
+    function CreateElement(const ATagName: string): TDomElement;
+    function GetElementById(const AId: string): TDomElement;
+    property AllNodes: TList read FAllNodes;
+  end;
+
+constructor TDomElement.Create(const ATagName: string);
+begin
+  inherited Create;
+  NodeType := 1;
+  TagName := ATagName;
+  FChildren := TList.Create;
+end;
+
+destructor TDomElement.Destroy;
+begin
+  FChildren.Free;
+  inherited Destroy;
+end;
+
+function TDomElement.GetChildCount: Integer;
+begin
+  Result := FChildren.Count;
+end;
+
+function TDomElement.GetChild(AIndex: Integer): TDomElement;
+begin
+  if (AIndex < 0) or (AIndex >= FChildren.Count) then
+    Result := nil
+  else
+    Result := TDomElement(FChildren[AIndex]);
+end;
+
+function TDomElement.AppendChild(AChild: TDomElement): TDomElement;
+begin
+  if AChild.Parent <> nil then
+    TDomElement(AChild.Parent).RemoveChild(AChild);
+  FChildren.Add(AChild);
+  AChild.Parent := Self;
+  Result := AChild;
+end;
+
+procedure TDomElement.RemoveChild(AChild: TDomElement);
+var
+  I: Integer;
+begin
+  for I := 0 to FChildren.Count - 1 do
+    if FChildren[I] = AChild then
+    begin
+      FChildren.Delete(I);
+      AChild.Parent := nil;
+      Exit;
+    end;
+end;
+
+constructor TDomDocument.Create;
+var
+  Root: TDomElement;
+begin
+  inherited Create;
+  NodeType := 9;
+  FAllNodes := TList.Create;
+  Body := CreateElement('body');
+  Body.Parent := Self;
+  Root := CreateElement('div');
+  Root.Id := 'root';
+  Body.AppendChild(Root);
+end;
+
+destructor TDomDocument.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FAllNodes.Count - 1 do
+    TObject(FAllNodes[I]).Free;
+  FAllNodes.Free;
+  inherited Destroy;
+end;
+
+function TDomDocument.CreateElement(const ATagName: string): TDomElement;
+begin
+  Result := TDomElement.Create(ATagName);
+  FAllNodes.Add(Result);
+end;
+
+function TDomDocument.FindById(ANode: TDomNode; const AId: string): TDomElement;
+var
+  I: Integer;
+  E: TDomElement;
+begin
+  Result := nil;
+  if not (ANode is TDomElement) then
+    Exit;
+  E := TDomElement(ANode);
+  if E.Id = AId then
+    Exit(E);
+  for I := 0 to E.ChildCount - 1 do
+  begin
+    Result := FindById(E.Children[I], AId);
+    if Result <> nil then
+      Exit;
+  end;
+end;
+
+function TDomDocument.GetElementById(const AId: string): TDomElement;
+begin
+  Result := FindById(Body, AId);
+end;
+```
+
+The bridge creates wrappers on demand and binds properties/methods only to the
+newly created node (without recursively walking children):
+
+```pascal
+type
+  TDomBridge = class
+  public
+    Engine: TJSEngine;
+    Document: TDomDocument;
+    function WrapNode(ANode: TDomNode): TJSObject;
+    function NodeFromValue(const AValue: TJSValue): TDomNode;
+    function ResolveIdentifier(AEngine: TJSEngine;
+      const AName: UnicodeString; out AValue: TJSValue): Boolean;
+    function ResolveProperty(AEngine: TJSEngine; AOwner: TJSObject;
+      AOwnerHost: TObject; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+    function GetNodeType(AObject: TObject): TJSValue;
+    function GetTagName(AObject: TObject): TJSValue;
+    function GetId(AObject: TObject): TJSValue;
+    procedure SetId(AObject: TObject; const AValue: TJSValue);
+    function GetClassName(AObject: TObject): TJSValue;
+    procedure SetClassName(AObject: TObject; const AValue: TJSValue);
+    function GetTextContent(AObject: TObject): TJSValue;
+    procedure SetTextContent(AObject: TObject; const AValue: TJSValue);
+    function GetChildCount(AObject: TObject): TJSValue;
+    function GetChild(AObject: TObject; const AIndex: TJSValue): TJSValue;
+    function AppendChild(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function RemoveChild(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function CreateElement(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    function GetElementById(AObject: TObject; const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    procedure Close;
+  end;
+
+function TDomBridge.WrapNode(ANode: TDomNode): TJSObject;
+var
+  IsNew: Boolean;
+begin
+  IsNew := not Engine.HasLiveWrapperForObject(ANode);
+  Result := Engine.WrapObject(ANode);
+  if not IsNew then
+    Exit;
+  if ANode is TDomElement then
+  begin
+    Engine.BindProperty(Result, ANode, 'nodeType', @GetNodeType);
+    Engine.BindProperty(Result, ANode, 'tagName', @GetTagName);
+    Engine.BindProperty(Result, ANode, 'id', @GetId, @SetId);
+    Engine.BindProperty(Result, ANode, 'className', @GetClassName,
+      @SetClassName);
+    Engine.BindProperty(Result, ANode, 'textContent', @GetTextContent,
+      @SetTextContent);
+    Engine.BindProperty(Result, ANode, 'childCount', @GetChildCount);
+    Engine.BindIndexedProperty(Result, ANode, 'children', @GetChild);
+    Engine.BindMethod(Result, ANode, 'appendChild', @AppendChild, 1);
+    Engine.BindMethod(Result, ANode, 'removeChild', @RemoveChild, 1);
+  end
+  else if ANode is TDomDocument then
+  begin
+    Engine.BindProperty(Result, ANode, 'nodeType', @GetNodeType);
+    Engine.BindMethod(Result, ANode, 'createElement', @CreateElement, 1);
+    Engine.BindMethod(Result, ANode, 'getElementById', @GetElementById, 1);
+    // body is intentionally unbound: OnResolveUnknownProperty resolves it
+  end;
+end;
+
+function TDomBridge.NodeFromValue(const AValue: TJSValue): TDomNode;
+var
+  I: Integer;
+  N: TDomNode;
+begin
+  Result := nil;
+  if (Document = nil) or (not AValue.IsObject) then
+    Exit;
+  for I := 0 to Document.AllNodes.Count - 1 do
+  begin
+    N := TDomNode(Document.AllNodes[I]);
+    if Engine.HasLiveWrapperForObject(N) and
+      (Engine.WrapObject(N) = AValue) then
+      Exit(N);
+  end;
+end;
+
+function TDomBridge.ResolveIdentifier(AEngine: TJSEngine;
+  const AName: UnicodeString; out AValue: TJSValue): Boolean;
+begin
+  if AName = 'document' then
+  begin
+    AValue := WrapNode(Document);
+    Exit(True);
+  end;
+  AValue := nil;
+  Result := False;
+end;
+
+function TDomBridge.ResolveProperty(AEngine: TJSEngine; AOwner: TJSObject;
+  AOwnerHost: TObject; const AName: UnicodeString;
+  out AValue: TJSValue): Boolean;
+begin
+  AValue := nil;
+  if (AName = 'body') and (AOwnerHost is TDomDocument) then
+  begin
+    AValue := WrapNode(TDomDocument(AOwnerHost).Body);
+    Exit(True);
+  end;
+  if (AName = 'parentNode') and (AOwnerHost is TDomNode) and
+    (TDomNode(AOwnerHost).Parent <> nil) then
+  begin
+    AValue := WrapNode(TDomNode(AOwnerHost).Parent);
+    Exit(True);
+  end;
+  if (AName = 'firstChild') and (AOwnerHost is TDomElement) and
+    (TDomElement(AOwnerHost).ChildCount > 0) then
+  begin
+    AValue := WrapNode(TDomElement(AOwnerHost).Children[0]);
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TDomBridge.GetNodeType(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewNumber(TDomNode(AObject).NodeType);
+end;
+
+function TDomBridge.GetTagName(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).TagName));
+end;
+
+function TDomBridge.GetId(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).Id));
+end;
+
+procedure TDomBridge.SetId(AObject: TObject; const AValue: TJSValue);
+begin
+  TDomElement(AObject).Id := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetClassName(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).ClassName));
+end;
+
+procedure TDomBridge.SetClassName(AObject: TObject;
+  const AValue: TJSValue);
+begin
+  TDomElement(AObject).ClassName := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetTextContent(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewString(UnicodeString(TDomElement(AObject).Text));
+end;
+
+procedure TDomBridge.SetTextContent(AObject: TObject;
+  const AValue: TJSValue);
+begin
+  TDomElement(AObject).Text := AnsiString(AValue.ToString);
+end;
+
+function TDomBridge.GetChildCount(AObject: TObject): TJSValue;
+begin
+  Result := Engine.NewNumber(TDomElement(AObject).ChildCount);
+end;
+
+function TDomBridge.GetChild(AObject: TObject;
+  const AIndex: TJSValue): TJSValue;
+var
+  Idx: Integer;
+  Child: TDomElement;
+begin
+  if not AIndex.IsNumber then
+    raise EJSThrow.Create('TypeError: children index must be a number',
+      nil, 0, 0);
+  Idx := Trunc(AIndex.NumberValue);
+  Child := TDomElement(AObject).Children[Idx];
+  if Child = nil then
+    Result := Engine.UndefinedValue
+  else
+    Result := WrapNode(Child);
+end;
+
+function TDomBridge.AppendChild(AObject: TObject; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Child: TDomNode;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: appendChild(node)', nil, 0, 0);
+  Child := NodeFromValue(AArgs.ValueAt(0));
+  if not (Child is TDomElement) then
+    raise EJSThrow.Create('TypeError: appendChild expects an element',
+      nil, 0, 0);
+  TDomElement(AObject).AppendChild(TDomElement(Child));
+  Result := WrapNode(Child);
+end;
+
+function TDomBridge.RemoveChild(AObject: TObject; const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+var
+  Child: TDomNode;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: removeChild(node)', nil, 0, 0);
+  Child := NodeFromValue(AArgs.ValueAt(0));
+  if not (Child is TDomElement) then
+    raise EJSThrow.Create('TypeError: removeChild expects an element',
+      nil, 0, 0);
+  TDomElement(AObject).RemoveChild(TDomElement(Child));
+  Result := Engine.UndefinedValue;
+end;
+
+function TDomBridge.CreateElement(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  N: TDomElement;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: createElement(tagName)', nil, 0, 0);
+  N := Document.CreateElement(AnsiString(AArgs.ValueAt(0).ToString));
+  Result := WrapNode(N);
+end;
+
+function TDomBridge.GetElementById(AObject: TObject;
+  const AThis: TJSValue; AArgs: TJSValueList): TJSValue;
+var
+  N: TDomElement;
+begin
+  if (AArgs = nil) or (AArgs.Count <> 1) then
+    raise EJSThrow.Create('TypeError: getElementById(id)', nil, 0, 0);
+  N := Document.GetElementById(AnsiString(AArgs.ValueAt(0).ToString));
+  if N = nil then
+    Result := Engine.UndefinedValue
+  else
+    Result := WrapNode(N);
+end;
+
+procedure TDomBridge.Close;
+var
+  I: Integer;
+begin
+  Engine.OnResolveUnknownProperty := nil;
+  Engine.OnResolveUnknownIdentifier := nil;
+  for I := 0 to Document.AllNodes.Count - 1 do
+    Engine.DetachHostObject(Document.AllNodes[I]);
+  Engine.DetachHostObject(Document);
+end;
+```
+
+Connecting it and running a script:
+
+```pascal
+E := TJSEngine.Create;
+Doc := TDomDocument.Create;
+Bridge := TDomBridge.Create;
+Bridge.Engine := E;
+Bridge.Document := Doc;
+try
+  E.OnResolveUnknownIdentifier := @Bridge.ResolveIdentifier;
+  E.OnResolveUnknownProperty := @Bridge.ResolveProperty;
+  E.Evaluate(Script, 'dom-demo.js');
+finally
+  Bridge.Close;
+  Bridge.Free;
+  Doc.Free;
+  E.Free;
+end;
+```
+
+```js
+var root = document.getElementById('root');       // root wrapper created here
+var p = document.createElement('p');              // p wrapper created here
+p.id = 'greeting';
+p.className = 'note';
+p.textContent = 'Hello, DOM!';
+root.appendChild(p);
+
+print(root.children[0] === p);                    // true — wrapper cache
+print(root.children[0].id);                       // greeting
+print(root.children[0].textContent);              // Hello, DOM!
+print(document.body.children[0].children[0].textContent); // Hello, DOM!
+print(root.children[0].parentNode === root);      // true — lazy parentNode
+root.children[0].textContent = 'Updated';
+print(p.textContent);                             // Updated
+```
+
+Expected output:
+
+```text
+true
+greeting
+Hello, DOM!
+Hello, DOM!
+true
+Updated
+```
+
+Here `document.body` and `parentNode` create wrappers through
+`OnResolveUnknownProperty` only when read, `children[0]` through
+`BindIndexedProperty` only when indexed, and `root.children[0] === p` confirms
+that the engine cache returns the same wrapper for one Pascal object while it is
+alive. On close, `Close` clears the hooks and detaches all created wrappers via
+`DetachHostObject`; Pascal nodes can then be freed safely.
+
+## 8.4. Worker runtime
 
 The `jsworker` unit adds a host-driven worker runtime: each `TJSWorker`
 owns a separate `TJSEngine` on its own thread. Values cross heaps only through
@@ -3247,7 +3753,7 @@ end;
   `deferredErrors`, `unhandledRejections`, `breakpoints`) without internal
   pointers; it does not trigger GC.
 
-## 9. Debugger (M14/M57)
+## 9. Debugger
 
 The debugger is built into `TJSEngine`; the mode is disabled by default. Enable it:
 
@@ -3484,7 +3990,7 @@ is not implemented; the host profiler API (`StartProfiler`/`StopProfiler`/
 sampling callback/`ProfilerSnapshotJSON`) is provided by `TJSEngine`; pausing
 on native exceptions outside the VM is not implemented.
 
-## 10. File extension (M16/M23)
+## 10. File extension
 
 File operations are not part of ES5 and are absent by default. The host enables them
 explicitly and sets the sandbox directory:
@@ -3537,7 +4043,7 @@ fs.readFileBinary('a.bin', function (err, buf) { /* buf is an ArrayBuffer */ });
 fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 ```
 
-### 10.1. Async-form contract (C3a/C3b)
+### 10.1. Async-form contract
 
 - An async form uses a trailing callback function: `callback(err, data)`,
   called exactly once. Success means `err === null`/`undefined`; failure is an
@@ -3554,7 +4060,7 @@ fs.writeFileBinary('b.bin', new Uint8Array([1, 2, 3]), function (err) {});
 
 The operation is performed immediately, but the callback is placed in the per-engine deferred queue
 and is called only from `ProcessDeferred`. This is an async API by contract, but not
-parallel I/O: the F12 worker runtime does not make `fs` asynchronous.
+parallel I/O: the worker runtime does not make `fs` asynchronous.
 
 Limitations of the current version: text uses UTF-8 by default and the binary
 API works with raw bytes without decoding; on Windows symlink/junction
@@ -3595,7 +4101,7 @@ external/out-of-plan features.
   Reference point of the internal benchmark (`-O1`, development machine): lookup
   of `TJSBindingList` at `N=256` — ~68 ns, `env_get` — ~128 ns, env construction —
   ~72 µs, JS-level `sum N=256` — ~384 ms. This is not an API contract; details —
-  `ARCHITECTURE.md` §22.2 item 3 and `docs/PERFORMANCE_PROFILING.md`.
+  `docs/PERFORMANCE_PROFILING.md`.
 - Remaining ES5.1 nuances: RegExp has separate legacy/Unicode-case
   limitations; fractional `Number.toString` for radix ≠ 10 is
   implementation-defined and limited to 32 digits; `Date.parse` does not accept
@@ -3608,7 +4114,7 @@ external/out-of-plan features.
   operations/negated classes are implemented. RegExp legacy statics
   (`input`/`lastMatch`/`leftContext`/`rightContext`/`lastParen`/`$1..$9` and
   accessor aliases) provide Annex B compatibility.
-- Remaining post-C limitations: RegExp emoji string properties need an absent
+- Remaining limitations: RegExp emoji string properties need an absent
   UCD package; lazy quantifiers inside lookbehind are limited; Windows symlink
   runtime is untested (win64 build ok); true parallel FS I/O remains a host
   backend; DAP/remote and UI run history/open tabs are not implemented; source
@@ -3624,14 +4130,13 @@ external/out-of-plan features.
   key is live; object and non-registered symbol keys are pruned after mark.
   Symbols are collected with identity preserved through symbolic property-map
   keys; `Symbol.for` remains a per-heap GC root.
-- RegExp: R-1a/R-1b are closed under ALG-3 (§8.1.1, `ARCHITECTURE.md`
-  §24.10.1b). Pike VM serves backref-free/lookaround-free/non-Unicode patterns
-  without nullable-quant; the remaining cases use R-1a with per-match limits
-  and a catchable `RangeError: regular expression too complex` instead of
-  stack overflow. `RangeError` remains on NP-hard backref fragments and
-  fallback cases. A separate "full explicit-stack rework" is not planned;
-  heavy generated Test262 property tests remain outside the curated slice and
-  need a separate audit.
+- RegExp: the tagged Pike VM serves backref-free/lookaround-free/non-Unicode
+  patterns (O(m·n) time, O(m) memory); the remaining cases use an explicit-stack
+  backtracking VM with undo log/memoization and per-match limits
+  (`RegExpStackLimit`/`RegExpStepLimit`). Exceeding a limit on NP-hard backref
+  fragments and fallback cases throws a catchable `RangeError: regular
+  expression too complex` instead of a stack overflow. Heavy generated Test262
+  property tests remain outside the curated slice and need a separate audit.
 
 ## 12. Detailed examples of implemented JavaScript features
 
@@ -4650,3 +5155,168 @@ print(Doc.title);                // via eval
   are the host's responsibility.
 - If the global object is non-extensible, the value is not cached and the hook
   runs on every read (until the property appears by another path).
+
+### 13.7. Lazy host properties, indexed properties and the wrapper cache
+
+#### `OnResolveUnknownProperty`
+
+```pascal
+type
+  // AOwner — owner wrapper (nil for a root name); AOwnerHost — its Pascal
+  // object (nil for a root). AValue is a value of this engine; nil with True
+  // means undefined.
+  TJSResolveUnknownPropertyEvent = function(AEngine: TJSEngine;
+    AOwner: TJSObject; AOwnerHost: TObject; const AName: UnicodeString;
+    out AValue: TJSValue): Boolean of object;
+
+  TJSEngine = class
+  ...
+    property OnResolveUnknownProperty: TJSResolveUnknownPropertyEvent
+      read FOnResolveUnknownProperty write FOnResolveUnknownProperty;
+  end;
+```
+
+The hook runs synchronously on the engine thread when an **ordinary** missing
+property is read on a host wrapper (`TJSHostObject`), after own, prototype and
+indexed properties are checked. Semantics:
+
+- `True` + `AValue` resolves the property. If the callback created the property
+  on the owner (`BindProperty`/`BindMethod`), that property is kept; otherwise
+  the engine materializes `AValue` as an own data property of the owner with
+  `writable=true`, `enumerable=true`, `configurable=true`. `nil` with `True`
+  means `undefined`.
+- `False` keeps ordinary missing-property semantics (`undefined`); the result
+  is not cached.
+- If the owner is non-extensible, the value is returned for the current read
+  without caching; the next read calls the hook again.
+- A materialized property behaves like an ordinary JS property: identity is
+  stable, it participates in `in`/`Object.keys`/`delete`/IC, and it keeps the
+  wrapper alive through the owner. There is no automatic synchronization with
+  later Pascal object changes: dynamic properties and properties with setters
+  should be bound with `BindProperty`/`BindIndexedProperty`.
+- `EJSThrow` propagates as a JS exception without partial materialization;
+  re-entering the hook during the callback returns `False`.
+- Inside the callback `Evaluate`/`ExecuteFile`/`EvaluateModule`/`ProcessDeferred`/
+  `CollectGarbage` are forbidden; values must belong to this engine's heap.
+
+If `OnResolveUnknownIdentifier` is not assigned or returns `False`, the new hook
+is called with `AOwner = nil` and `AOwnerHost = nil` for a root unknown
+identifier. This lets one `OnResolveUnknownProperty` resolve the whole chain,
+including `MyDocument`.
+
+`OnResolveUnknownProperty` is invoked only for reads; writes/deletes/`in` of
+missing names are not intercepted.
+
+#### Wrapper cache
+
+All wrappers created through `WrapObject` (including wrappers returned by
+callbacks and indexed getters) are cached by the engine in a weak per-engine
+cache. A repeated `WrapObject(Obj)` returns the same live non-detached wrapper;
+after GC or `DetachObject`/`DetachHostObject` a new one is created. The cache is
+not a GC root: a wrapper lives while a JS reference, `Protect`, or an owner
+property refers to it. Call `DetachHostObject(Obj)` (or `DetachObject(Wrapper)`)
+before freeing the Pascal object; if the host stores a wrapper pointer in a
+Pascal field between calls, use `Protect`.
+
+#### Indexed properties
+
+```pascal
+type
+  TJSHostIndexedGetter = function(AObject: TObject;
+    const AIndex: TJSValue): TJSValue of object;
+  TJSHostIndexedSetter = procedure(AObject: TObject; const AIndex,
+    AValue: TJSValue) of object;
+
+procedure BindIndexedProperty(AWrapper: TJSObject; AObject: TObject;
+  const AName: UnicodeString; AGetter: TJSHostIndexedGetter;
+  ASetter: TJSHostIndexedSetter = nil);
+```
+
+An indexed property does not create an ordinary JS property. The special JS
+syntax is:
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+let text = MyDocument.Content.Page[12].Text;
+MyDocument.Content.Page[12] = otherPage;   // when a setter is bound
+let c = MyDocument.Content.Counter[1] += 2;
+let old = MyDocument.Content.Counter[1]++;
+let now = ++MyDocument.Content.Counter[1];
+```
+
+- `Content.Page` without an index (including `Content['Page']` and
+  `var p = Content.Page`) throws `TypeError`.
+- `Content.Page[12]` calls the getter with the raw `TJSValue` index (`number`
+  12, string, boolean, `null`, object, BigInt, Symbol, etc.). The getter returns
+  a value/wrapper; wrappers are cached by the engine.
+- `Content.Page[12] = otherPage` calls the setter with the same raw index and
+  value; without a setter, strict mode throws `TypeError` and sloppy mode
+  ignores the assignment.
+- Compound operations (`+=`, `*=`, `&&=`, `||=`, `??=`, etc.) and `++/--`
+  evaluate the base and index once and call the getter/setter once each.
+  `delete Content.Page[12]` is not supported.
+- Ordinary objects and arrays keep standard semantics: the special path is
+  enabled only for an indexed host-wrapper property.
+- `in`/`Object.keys`/`for-in`/descriptors do not enumerate indexed properties;
+  use ordinary properties for enumerable behavior.
+- FPC does not allow published indexed properties, so `BindPublished` cannot
+  bind them automatically; use `BindIndexedProperty` explicitly.
+
+The host bridge example with indexed `Page` is below; a complete lazy DOM tree
+example (`document.body.children[0]`) is in §8.3.14.
+
+Host bridge example:
+
+```pascal
+type
+  TPage = class
+  public
+    Text: string;
+  end;
+
+  TContent = class
+  private
+    FPages: TList; // TPage items
+  public
+    function PageAt(AIndex: Integer): TPage;
+    property Pages: TList read FPages;
+  end;
+
+  TBridge = class
+  public
+    Engine: TJSEngine;
+    function GetText(AObject: TObject): TJSValue;
+    procedure SetText(AObject: TObject; const AValue: TJSValue);
+    function GetPage(AObject: TObject; const AIndex: TJSValue): TJSValue;
+    procedure SetPage(AObject: TObject; const AIndex, AValue: TJSValue);
+    function ResolveProp(AEngine: TJSEngine; AOwner: TJSObject;
+      AOwnerHost: TObject; const AName: UnicodeString;
+      out AValue: TJSValue): Boolean;
+  end;
+
+function TBridge.GetPage(AObject: TObject; const AIndex: TJSValue): TJSValue;
+var
+  P: TPage;
+  W: TJSObject;
+begin
+  P := TContent(AObject).PageAt(Trunc(AIndex.ToNumber));
+  W := Engine.WrapObject(P);
+  Engine.BindProperty(W, P, 'Text', @GetText, @SetText);
+  Result := W;
+end;
+```
+
+```pascal
+// When creating the Content wrapper:
+Engine.BindIndexedProperty(ContentWrapper, Content, 'Page',
+  @Bridge.GetPage, @Bridge.SetPage);
+
+// OnResolveUnknownProperty for Content:
+// AOwnerHost = TDocument => return a wrapper for TDocument.Content with the
+// indexed Page property already bound.
+```
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+print(MyDocument.Content.Page[12].Text); // This is text
+```

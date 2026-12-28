@@ -4,51 +4,33 @@
 
 ## 0. Quick orientation for a new chat
 
-**State:** a working ES5.1 engine plus an ES2015–ES2026 subset (let/const,
-classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`,
-generators/`yield`/`yield*`, `async`/`await`, template literals,
-`Map`/`Set`/`WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry` with a
-post-GC cleanup queue, host-driven worker runtime (`TJSWorker`), `SharedArrayBuffer`/`Atomics`,
-`String.prototype.normalize`, practical `Intl` + extended stub-compatible `Intl`
-(see §15.81), `Promise`/`queueMicrotask`, `Reflect`, `**`, RegExp `y`,
-and ES2015–ES2017 library statics), implemented
-ES2019–ES2026 syntax/library features (`?.`, `??`, logical assignment,
-numeric separators, optional catch binding, hashbang, `globalThis`,
-Array/String/Object/Promise/Set/Error/Math/JSON additions, Iterator helpers,
-`String.matchAll`), module top-level await (ASY-4), `BigInt` (BIN-4),
-ArrayBuffer/DataView/typed arrays (BIN-1, including base64/hex,
-resizable/transferable buffers and integer-indexed descriptor internals),
-`Proxy`/`Proxy.revocable` (full
-traps and invariant matrix), ES2025 Set methods, Promise.try/withResolvers,
-`using`/`await using`, `DisposableStack`/`AsyncDisposableStack`,
-`Array.fromAsync`, console/source maps/heap snapshot, RegExp legacy statics,
-Annex B HTML comments in Script goal, and source retention for
-`Function.prototype.toString`, and Unicode RegExp
-(`s`, named groups, lookbehind,
-`d`, `u`, `v`, `\p{...}`) with bytecode, a stack VM and mark & sweep GC; build and
-tests are green. Test262: ES5.1 — 8087/8087 files (15269/15269 runs), curated
-supported-subset — 7306/7306 (14419/14419). Full Test262 with the explicit
-`$262` harness (`run_full.py --include-all`, Test262 commit
-`e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28):
+**State:** a working ES5.1 engine plus the implemented ES2015–ES2026 subset
+(let/const, classes, arrows, spread/destructuring, `Symbol`/iterator/`for-of`,
+generators, `async`/`await`, async iteration/generators, template literals,
+`Map`/`Set`/`WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`, host-driven
+worker runtime, `SharedArrayBuffer`/`Atomics`, `String.prototype.normalize`,
+practical `Intl` + extended stub-compatible API (§15.81), `Promise`/
+`queueMicrotask`, `Reflect`, `Proxy`, `BigInt`, `ArrayBuffer`/`DataView`/typed
+arrays, ES2015 modules, `using`/`await using`, `DisposableStack`/
+`AsyncDisposableStack`, Iterator helpers, RegExp `s`/named groups/lookbehind/
+`d`/`u`/`v`/`\p{...}`, host tooling and CLI module mode). See §15 and README
+for details.
+
+Test262: ES5.1 — 8087/8087 files (15269/15269 runs); curated ES2015–ES2026
+supported subset — 7306/7306 files (14419/14419 runs). Full Test262 with the
+explicit `$262` harness (`run_full.py --include-all`, rep54, 2026-12-28,
+Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
 **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**, timeout 0, crash 0,
 parse-error 581, 294 fixtures excluded (0 non-fixture). This is a whole-corpus
 measurement, not a 100% ES2026 claim; `$262.createRealm` is `manual_review` and
-scheduled as a separate multi-realm session (rep54 classify_exclusion scan:
-275 files / 533 expected runs in normal mode; 551 failed runs with createRealm
-in the full run); the remaining out-of-scope/accepted debt is listed in
-§24.10 and §24.10.0. W3-0, HOST-4, F12, BIN-3, HOST-1,
-and HOST-3 are closed; **R-1a/R-1b are closed under ALG-3** (§24.5,
-§24.10.1b): tagged Pike VM for backref-free patterns plus an explicit-stack
-backtracking VM with undo log/memoization for backrefs. Per-match `RangeError`
-remains only on NP-hard backref fragments and fallback cases. The engine public API is `TJSEngine`
-(`src/jsengine.pas`), and the worker host API is `TJSWorker`
-(`src/jsworker.pas`). Latest checkpoints: F12 (host worker runtime),
-HOST-4 (`WeakRef`/`FinalizationRegistry`), W3-0 closure (Proxy, typed arrays/Base64/resizable,
-Set/Promise/asyncDispose), R-1a/R-1b closure (ALG-3),
-`TJSEngine.HasLiveWrapperForObject`, BIN-1 (typed arrays), BIN-4 (BigInt),
-ASY-4 (top-level await), ASY-2 (`async`/`await`), ASY-1 (generators),
-`5bd40b9` (documentation/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
-(ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
+scheduled as a separate multi-realm session. Remaining out-of-scope/accepted
+debt — §22 and §24.10.
+
+The engine public API is `TJSEngine` (`src/jsengine.pas`); the worker host API
+is `TJSWorker` (`src/jsworker.pas`); the thread host wrapper is
+`TJSEngineRunner` (`src/jsenginerunner.pas`). The current unblocked track is
+post-C stabilization and accepted debt under §24.10; Stage D remains externally
+blocked.
 
 **Verification:**
 ```
@@ -60,18 +42,19 @@ REPL/debug_cli pipe sessions, differential fuzzing against Node, and launches
 `thread_test`, `workers_test`, `gc_test`, `host_test`, `deferred_test`,
 `unhandled_test`, `debug_test`, `threaded_runner_test`, `budget_test`,
 `events_test`, `protect_test`, `fs_test`, `intl_file_test`,
-`intl_programmatic_test`, `memory_test`, `modules_test`. Test262 is run separately:
+`intl_programmatic_test`, `intl_w6_test`, `tooling_w6_test`, `profiler_test`,
+`sab_w5_test`, `memory_test`, `modules_test`. Test262 is run separately:
 `python3 tests/test262/run_es5.py --jobs 8 --fail-samples 3000` and
 `python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000`
-(curated ES2015–ES2026 supported subset; reports `tests/test262/report-es5.json`,
-`report-es2015.json`). Full Test262 is a milestone-only run:
-`python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262
---jobs 16 --timeout 300 --include-all` (artifacts `tmp/repro/full_after_rep53.*`,
-report `bugs/rep54.txt`). Release: `./scripts/package_release.sh`. Microbenchmarks:
+(reports `tests/test262/report-es5.json`, `report-es2015.json`). Full Test262
+is a milestone-only run: `python3 tests/test262/run_full.py --test262
+/home/andrey/PROJECTS/Test262 --jobs 16 --timeout 300 --include-all`
+(artifacts `tmp/repro/full_after_rep53.*`, report `bugs/rep54.txt`).
+Release: `./scripts/package_release.sh`. Microbenchmarks:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
-The practical perf reference is the application-level scenario and the gap to BESEN;
-exact absolute microbenchmark numbers are not a goal of the project.
+The practical perf reference is the application-level scenario and the gap to
+BESEN; exact absolute microbenchmark numbers are not a goal of the project.
 
 **Where to start reading the code:**
 1. `AGENTS.md` — hard limitations and rules.
@@ -86,27 +69,6 @@ exact absolute microbenchmark numbers are not a goal of the project.
    `src/jsunicode.pas` — generated Unicode tables
    (`python3 scripts/gen_unicode_regex.py`); `ui/` — Lazarus/LCL editor and
    debugger example (`ui/README.md`).
-
-Stage C is closed (C3a/C3b host async, C4a/C4b Intl, C0/R-1a/R-1b/C1/C2
-RegExp and SAB); C4b implemented embedded Intl data for
-en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; on 2026-12-27 an extended
-stub-compatible `Intl` API was added (`Locale`/`RelativeTimeFormat`/`ListFormat`/
-`DisplayNames`/`Segmenter`/`DurationFormat`/`supportedValuesOf`/`selectRange`
-and NumberFormat/DateTimeFormat extensions, en-US data, six locales; §15.81).
-Full CLDR is not on the plan. Stage D
-(Temporal/decorators/source phase imports/browser
-Worker/importScripts) is externally blocked; `$262.createRealm` is a separate
-planned multi-realm session (§24.10, §24.10.7), not Stage D. Post-C
-closeout on 2026-12-23 closed Waves 1–3 (function/parser, destructuring,
-RegExp) and W4–W7 (residual correctness, GC/weak+host, tooling/Intl, further
-perf); `Array.fromAsync`, `DisposableStack`/`AsyncDisposableStack`, `console`,
-source maps, heap snapshot, module CLI, binary FS, ephemeron WeakMap, and
-symbol GC are implemented. Remaining accepted debt is in §24.10. The next
-unblocked track is further post-C stabilization under the canonical matrix;
-Stage D is not next. Host tooling
-(outside ES conformance): `TJSEngineRunner` runs a private `TJSEngine` on a
-separate thread (§15.83, USER §8.5, implemented); DAP was assessed as a
-separate adapter and is not scheduled now.
 
 **Order of work on a task:** update the decision/plan in this document → implement
 in `src/` → add/update a test in `tests/cases/` → `./compile.sh` and
@@ -763,30 +725,6 @@ A new internal unit, `src/jshost.pas`; the public engine class remains single.
   `HostObject = AObject`); the `DebugValueLifetime` quarantine is not in
   `FValues`, and no JS code/GC is run.
 
-#### M12 Milestones
-
-1. **M12.1.** Public callback types and value factory; documentation §15.2.
-2. **M12.2.** `jshost.pas`: wrapper, entries, `WrapObject`, `DetachObject`,
-   `BindProperty`, `BindMethod`; GC tracing of the owner.
-3. **M12.3.** `BindPublished`: published properties and conversions of simple
-   types; unsupported types are skipped with diagnostics/an exception.
-4. **M12.4.** `tests/host_test.lpr` + integration into `tests/run_tests.sh`:
-   properties, read-only, methods, extracted method, GC, `DetachObject`, `nil`,
-   type errors, RTTI, multithreading.
-5. **M12.5.** Update `docs/ARCHITECTURE.md`, `AGENTS.md`, headers, and
-   comments; check `./compile.sh`, `./tests/run_tests.sh`, `-dDEBUG_GC`.
-
-#### M12 Definition of Done
-
-- JS reads/writes bound properties and calls bound methods.
-- An extracted method keeps working after the JS reference to the wrapper is lost.
-- `DetachObject` turns subsequent accesses into `TypeError`.
-- Read-only properties and the prohibition of `delete` are upheld.
-- The wrapper and the Pascal object are not freed prematurely; there are no record leaks.
-- `BindPublished` works for simple published properties; methods remain
-  manual.
-- All tests, including `host_test`, `gc_test`, `thread_test`, are green.
-
 ### 15.2.1. Lazy resolution of unknown identifiers (implemented)
 
 A host may assign `TJSEngine.OnResolveUnknownIdentifier` so the engine invokes
@@ -862,6 +800,81 @@ object into a Proxy: `globalThis.name` and `Object.getOwnPropertyNames` do not
 invoke it before the first identifier read. Worker engines do not inherit the
 host hook (per-engine setting). Detailed guide and examples —
 `docs/USER_API_MANUAL.en.md` §13; test — `tests/lazy_identifier_test.lpr`.
+
+### 15.2.2. Lazy host properties, indexed properties and the wrapper cache (implemented)
+
+**Decisions.**
+- `OnResolveUnknownIdentifier` keeps its signature; a new per-engine
+  `OnResolveUnknownProperty` callback resolves reads of missing ordinary
+  properties on host wrappers. It receives `AOwner: TJSObject` (owner wrapper or
+  `nil`) and `AOwnerHost: TObject` (owner Pascal object or `nil`), the property
+  name and `out AValue: TJSValue`; `True` means resolved, `False` keeps the
+  ordinary missing-property semantics. It is read-only: writes/deletes/`in` use
+  `BindProperty`, `BindIndexedProperty` and `configurable`.
+- A successful `OnResolveUnknownProperty` result is materialized as an own data
+  property of the owner with `writable=true`, `enumerable=true`,
+  `configurable=true` (same as `OnResolveUnknownIdentifier`). If the callback
+  created the property itself, it is kept; negative results are not cached; a
+  non-extensible owner does not cache the value; `nil` with `True` means
+  `undefined`; `EJSThrow` propagates without partial materialization; recursion
+  is guarded in `TJSHeap`.
+- All host wrappers are cached by the engine in a per-engine weak
+  `TObject -> TJSObject` cache (`TList` descendant in `TJSHeap`). The cache is
+  not a GC root: entries for unmarked wrappers are removed before `Sweep`.
+  `TJSEngine.WrapObject` returns an existing live non-detached wrapper or creates
+  a new one; `DetachObject` removes the entry. `TJSEngine.DetachHostObject(AObject: TObject): Boolean`
+  detaches by host object without requiring a wrapper pointer. The host still
+  uses `Protect` when storing `TJSValue`/`TJSObject` in a Pascal field between
+  calls; wrappers follow ordinary GC rules.
+- Indexed Pascal properties (`property Page[AIndex: ...]`) are bound with
+  `TJSEngine.BindIndexedProperty(AWrapper, AObject, AName, AGetter, ASetter)`.
+  Getter/setter take `const AIndex: TJSValue` (any JS index type is preserved).
+  Indexed entries live separately in `TJSHostObject`: plain `Content.Page`
+  without an index throws `TypeError`; `Content.Page[12]` calls the indexed
+  getter; `Content.Page[12] = v` calls the setter (no setter follows ordinary
+  read-only accessor semantics, strict `TypeError`); `Content.Page[12].Text = "..."`
+  gets the `Page[12]` wrapper and writes its ordinary `Text` property.
+- Syntax `base.Name[index]` / `base[expr][index]`: in the context of a base
+  member expression before a computed `[index]`, the compiler uses a special
+  base path (`opGetIndexedBaseProp` and its dynamic variant). For a host wrapper
+  with indexed `Name`, the engine returns an internal GC `TJSIndexedPropertyRef`
+  tracing the owner wrapper; `opGetPropDyn`/`opPutPropDyn` recognize it and call
+  the getter/setter with the raw `TJSValue` index. Ordinary objects and
+  properties keep the old path, evaluation order and side effects.
+  `opGetIndexedBaseProp` is not a normal `Get`, so `var p = Content.Page;` still
+  throws `TypeError`.
+- Compound operations (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `<<=`, `>>=`,
+  `>>>=`, `&=`, `|=`, `^=`, `&&=`, `||=`, `??=`) and `++/--` on indexed
+  properties evaluate base and index once and call getter/setter once each.
+  `delete Content.Page[12]` is out of this stage.
+- `BindPublished` tries to bind published indexed properties automatically when
+  RTTI allows it; if FPC `TypInfo` cannot supply a dynamic index, such properties
+  are skipped and bound manually via `BindIndexedProperty`.
+
+**Implementation.** Weak wrapper cache, `WrapObject`/`DetachHostObject`/
+`HasLiveWrapperForObject` and `host_test`; `OnResolveUnknownProperty` in
+`TJSHeap`/`TJSEngine` with hooks in `TJSObject.Get/GetById` and materialization
+(`lazy_property_test`); `TJSHostObject` indexed entries, `BindIndexedProperty`,
+`TJSIndexedPropertyRef`, opcodes/compiler/VM and compound operations
+(`indexed_property_test`). FPC rejects published indexed properties, so
+`BindPublished` does not bind them automatically — use explicit
+`BindIndexedProperty`. Checks: `./compile.sh`, relevant `./tests/run_tests.sh`
+tests.
+
+Usage example: the root callback creates the `MyDocument` wrapper;
+`OnResolveUnknownProperty` for `Content` returns a wrapper with indexed `Page`
+bound via `BindIndexedProperty`; the `Page` getter returns a cached page wrapper
+with `Text` bound; in JS:
+
+```js
+MyDocument.Content.Page[12].Text = 'This is text';
+MyDocument.Content.Page[12] = otherPage;
+```
+
+The same mechanisms support a DOM-like object model in user scripts: node
+wrappers are created on demand while walking `document.body.children[0]`, and
+`OnResolveUnknownProperty` resolves `body`, `parentNode` and other missing
+properties; the complete example is in `docs/USER_API_MANUAL.en.md` §8.3.14.
 
 ### 15.3. Deferred Call Queue (M13/M13.4/M17, implemented)
 
@@ -992,34 +1005,6 @@ event loop itself. The global JS functions `setTimeout`/`setInterval`/`clearTime
 Not included in M13: Promise/async/await, coroutines, preemptive multitasking,
 and an automatic background timer thread.
 
-#### M13 Milestones
-
-1. **M13.1 (done).** Public types/methods, `jsdefer.pas`, immediate
-   `PostCall`/`PostMessage`, GC roots, `ClearDeferred`, `ProcessDeferred` in
-   the idle state.
-2. **M13.2 (done, JS wrappers added in M17).** `SetTimeout`/`SetInterval`,
-   `NextDeferredDueMs`, virtual time, interval rescheduling.
-3. **M13.3 (done).** Error policy, `AMaxCalls` limits, protection against
-   infinite self-rescheduling, `deferred_test` tests.
-4. **M13.4 (done).** Cross-thread `PostCall`/`PostMessage` enqueueing
-   via a per-engine lock/queue; values are protected in advance with
-   `Protect`, the remaining methods stay on the owning thread.
-5. **M13.5 (done).** Documentation, headers/comments, final run.
-   Global timers were installed in M17.
-
-#### M13 Definition of Done
-
-- Deferred calls are executed only through `ProcessDeferred`, in
-  readiness/enqueue order.
-- The callback, `this`, and arguments are not collected by GC while the record is in the queue.
-- Timers work with monotonic time and virtual `ANowMs` in tests.
-- `clearTimeout`/`clearInterval` and cancellation from a callback work.
-- An error in one callback does not break the queue (or stops it with
-  `AStopOnError`).
-- There is no infinite hang with `ProcessDeferred(0)`: the rescheduling limit/policy
-  is documented and covered by tests.
-- The queue is isolated per-engine; `thread_test` and `deferred_test` are green.
-
 ### 15.4. Debugger and Stepping (M14)
 
 The debugger is built into the VM and the public `TJSEngine` API; there is no
@@ -1147,57 +1132,6 @@ are available through `jsengine`.
 - Breakpoints are stored in a per-engine list; source/line are compared after
   `LineForPC`; conditional expressions are cached as prototypes.
 
-#### M14 Implementation Refinements (adopted before coding)
-
-- Debugger state is moved into an internal unit, `src/jsdebug.pas`
-  (`TJSDebugger`, `TJSDebugBreakpoint`, source registry); the public class
-  is still single — `TJSEngine`.
-- Frame indexing: `0` is the current/top frame, then outward. For each
-  frame, the `PC` of the last instruction is stored; line/column are taken from
-  `TJSFunctionProto.Chunk.LineForPC`.
-- `OnDebugPause` is synchronous: called in the VM hook. The host can call
-  `DebugContinue`/`DebugStep*` directly from the callback; if it does not,
-  execution continues as after `DebugContinue`.
-- `DebugPaused = True` only for the duration of the callback. While it is active,
-  `Evaluate`, `ProcessDeferred`, and `CollectGarbage` yield `EInvalidOp`; GC is not
-  run. Values obtained while paused are valid until `Continue`; to
-  store them after it — `Protect`.
-- Breakpoint conditions are compiled lazily once into
-  `TJSFunctionProto` and cached in the breakpoint; an error in the condition is treated
-  as a hit, and the text is written to `LastError` via the debug callback.
-- `Temporary` is implemented as one-shot: after firing, the breakpoint
-  is disabled; `IgnoreCount` is decremented on each match, `HitCount`
-  is incremented on all matches.
-- `DebugRunToLine` remembers the source/line of the current frame and first waits for the line
-  to change, then for a match with the target (protection against an immediate repeated pause).
-- Pause on exception fires for `opThrow` and VM errors created
-  via `ThrowError`; native exceptions outside the VM are not intercepted.
-
-#### M14 Milestones
-
-1. **M14.1 (done).** Enable/disable, source registry, pause/resume,
-   step into/over/out, run-to-line; debug hook in the VM.
-2. **M14.2 (done).** Breakpoints (line/function/conditional/temporary/ignore),
-   pause on exceptions, hit count.
-3. **M14.3 (done).** Call stack, locals/closures/global/arguments, get/set,
-   `DebugEvaluate`, value protection on `Continue`.
-4. **M14.4 (done).** Public API, event callback, `tests/debug_test.lpr`,
-   documentation `docs/USER_API_MANUAL.en.md`.
-5. **M14.5 (partially).** The CLI debugger is implemented in M28; the remote
-   JSON/DAP protocol remains a separate task; the runtime profiler is
-   implemented in `TJSEngine` (§15.84).
-
-#### M14 Definition of Done
-
-- A breakpoint stops execution at the required line/function.
-- Step into/over/out and run-to-line behave according to frame depth.
-- Exceptions can be stopped before/during unwinding.
-- The stack, variables, and `this` are correct for the selected frame.
-- A variable modification is visible to subsequent code; `DebugEvaluate` works in
-  the frame.
-- With `DebugEnabled` off, behavior and performance do not change.
-- `debug_test`, `gc_test`, `thread_test`, `host_test`, `deferred_test` are green.
-
 ### 15.5. ES5 gaps: arguments, Object.create, locale (M15, implemented)
 
 The next milestone after M14 closes three practical gaps in ES5.1.
@@ -1242,15 +1176,6 @@ The next milestone after M14 closes three practical gaps in ES5.1.
   case mapping (M24).
 - `Date.prototype.toLocale*` are already implemented via RTL `FormatDateTime`.
 - Special casing and locale-specific numeric formatting remain a limitation.
-
-#### M15 readiness criteria
-
-- Mapped/strict arguments are covered by JS tests, including delete/length/callee.
-- `Object.create` with a second argument creates properties with the given
-  descriptors; `defineProperties` validates descriptors.
-- Locale methods are present and give a deterministic result for the current
-  implementation.
-- `run_tests.sh` is green, including `debug_test`.
 
 ### 15.6. File I/O as an opt-in extension (M16, implemented)
 
@@ -1320,27 +1245,6 @@ per-engine deferred queue; the callback is invoked only from `ProcessDeferred`.
 Success gives `err = null`, an error gives the JS exception value or a string.
 F12 adds the host-driven worker runtime, but file I/O inside a worker remains
 synchronous; true parallel fs I/O is outside the subset.
-
-#### M16 milestones
-
-1. **M16.1 (done).** `jsfs.pas`, per-engine options/root, normalization and
-   sandbox path checking, `Enable/DisableFileSystem`.
-2. **M16.2 (done).** Synchronous read/write/append, UTF-8, errors and tests.
-3. **M16.3 (done).** `stat`, `exists`, `remove`, `rename`, directories/`readDir`.
-4. **M16.4 (done as M23).** Async callback API on top of the deferred queue.
-5. **M16.5 (done).** `USER_API_MANUAL` documentation, `fs_test` with a temporary
-   directory inside the project, final verification.
-
-#### M16 readiness criteria
-
-- Without `EnableFileSystem` there are no file globals.
-- Operations do not escape the sandbox-root; absolute/`..`/symlink escapes are
-  rejected.
-- A read-only configuration does not allow write/create/delete.
-- File errors arrive as JS exceptions and do not break the engine.
-- Two `TJSEngine` instances with different roots do not affect each other.
-- `fs_test` uses only a directory inside the project and passes in
-  `run_tests.sh`.
 
 ### 15.7. Global JS timers (M17, implemented)
 
@@ -1640,7 +1544,7 @@ iterations. The comparison corpus with Node shows no discrepancies in the
 supported set. Simple quantifiers use the iterative path; ALG-3 is implemented —
 R-1a/R-1b are closed (Pike VM plus explicit-stack VM with undo log/memoization).
 The remaining R-1a fallback keeps per-match `RangeError` for NP-hard backref
-fragments (see §24.5, §24.10.1b).
+fragments (see §11 and §24.10.2).
 
 ### 15.20. Direct/indirect eval (M30, implemented)
 
@@ -2157,7 +2061,7 @@ exact toFixed, ToUint32 length, sort/split, Date validation) and full
   instead of 2437 ms.
 - Property lookup, global/with and string dynamic keys remain
   string-based; numeric array-index keys are optimized separately (§15.49).
-  Methodology and limits — §22.2 item 3 and `docs/PERFORMANCE_PROFILING.md`.
+  Methodology and limits — `docs/PERFORMANCE_PROFILING.md`.
 
 ### 15.49. Numeric PropertyKey (implemented)
 
@@ -2218,7 +2122,7 @@ exact toFixed, ToUint32 length, sort/split, Date validation) and full
 - Effect: `array` +28%, `property` +17%; check —
   `tests/cases/dense_array.js`, full Test262 8087/8087 + 15269/15269.
 - PLAN stage 1 (2026-12-23): dense fast paths for `push/pop/shift/unshift`
-  (O(1) push/pop, shift with holes/length preserved); see §24.10.6.
+  (O(1) push/pop, shift with holes/length preserved); see §24.10.4.
 
 ### 15.52. Superinstructions (pilot implemented)
 
@@ -2239,7 +2143,7 @@ exact toFixed, ToUint32 length, sort/split, Date validation) and full
   full Test262 8087/8087 + 15269/15269.
 - PLAN stage 4 (2026-12-23): property/call superinstructions
   `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn` with IC; lightweight
-  `TJSRegExpResult` and tombstones+MRU — §24.10.6.
+  `TJSRegExpResult` and tombstones+MRU — §24.10.4.
 
 ### 15.53. Frame slots for locals/params (implemented)
 
@@ -2677,7 +2581,7 @@ First slice of Wave 1 RegExp conformance.
   frame survival is covered by `gc_test`.
 - **Tests:** `async_await.js`; the Test262 slice includes async functions,
   async arrows/methods and `AsyncFunction` (7306/7306 files, 14419/14419 runs).
-  Async generators are §15.63; top-level await is §15.64/§24.9.
+  Async generators are §15.63; top-level await is §15.64.
 
 ### 15.62. Async iteration (`for await...of`, `Symbol.asyncIterator`)
 
@@ -2723,7 +2627,7 @@ First slice of Wave 1 RegExp conformance.
   `export {x as y}`, `export ... from`, `export * from`, and `export default`
   (expression, named/anonymous function, or class). `import()`/`import.meta`
   are implemented in MOD-4 (§15.65); top-level `await` is implemented
-  (ASY-4, §24.9). Import/export are allowed
+  (ASY-4). Import/export are allowed
   only at the top level of the module goal.
 - **AST.** New `nkImportDeclaration`, `nkExportNamed`, `nkExportDefault`, and
   `nkExportAll` nodes plus import/export specifiers. Anonymous default
@@ -2774,7 +2678,7 @@ First slice of Wave 1 RegExp conformance.
   `this`/top-level var, and import-write rejection. The full `run_tests.sh` is
   green; ES5.1 Test262 8087/8087 (15269/15269), supported subset 7306/7306
   (14419/14419). Dynamic `import()`/`import.meta` are implemented in §15.65, import
-  attributes/JSON modules are in §15.66; top-level await is in §24.9.
+  attributes/JSON modules are in §15.66; top-level await is in §15.64.
 
 ### 15.65. Dynamic `import()` and `import.meta` (MOD-4, implemented)
 
@@ -3189,8 +3093,8 @@ First slice of Wave 1 RegExp conformance.
 - Tests: `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
   `intl_options.js`, `tests/intl_file_test.lpr`,
   `tests/intl_programmatic_test.lpr`, `tests/intl_w6_test.lpr`. C4a policy and
-  C4b implementation are closed (§24.10.1d); W6 extended JSON/programmatic
-  plural/collation metadata and `currencyDisplay:"name"`.
+  Practical plural/collation metadata for JSON/programmatic locales and
+  `currencyDisplay:"name"` are supported.
 
 #### Intl API — stub implementation (2026-12-27)
 
@@ -3231,7 +3135,7 @@ without errors, with practical data/formatting (not full CLDR).
 - `PluralRules.selectRange(start,end)` — separate callback; equal values use
   `select(start)`, otherwise the stub category `'other'`.
 - Intl tests were **not** removed from `feature-not-implemented`: `intl402`
-  stays outside the curated slice (normal-mode `run_full.py` after rep53
+  stays outside the curated slice (normal-mode `run_full.py`
   excludes 3 421 files / 6 842 expected runs of `intl402`; total normal-mode
   scan without `--include-all` — 9 644 non-fixture files / 19 074 runs: 9 236
   feature-not-implemented, 399 host-required, 9 harness-limitation; plus
@@ -3451,6 +3355,12 @@ JScript -h | --help
   with `-dDEBUG_GC`.
 - `tests/host_test.lpr` (M12): properties/methods of a Pascal object, extracted
   methods, GC, `DetachObject`, RTTI of published properties.
+- `tests/lazy_property_test.lpr`: `OnResolveUnknownProperty`, property
+  materialization, owner/host arguments, wrapper cache, `DetachHostObject`,
+  recursion, exceptions and root fallback with owner=nil.
+- `tests/indexed_property_test.lpr`: `BindIndexedProperty`, `Page[12]`,
+  no-index error, all index types, getter/setter, compound operations and
+  `++/--`, ordinary object fallback, detaching an indexed owner.
 - `tests/deferred_test.lpr` (M13/M13.4/M17): call queue, timers, cancellation,
   errors, virtual time, GC roots, global
   `setTimeout/setInterval/clear*`, cross-thread `PostCall`/`PostMessage`.
@@ -3524,1529 +3434,35 @@ JScript -h | --help
   of `Evaluate`/GC during a pause.
 - Regression tests are added for every fixed defect.
 
-## 19. Milestones
-
-- [x] M0. Documentation, `compile.sh`, module skeleton, `TJSValue`/objects/arena/environment.
-- [x] M1. ES5 lexer.
-- [x] M2. AST + ES5.1 parser (strict validation partially).
-- [x] M3. Bytecode (`jsopcode.pas`), compiler, disassembler.
-- [x] M4. Stack VM, calls, closures, `arguments`, `try/catch/finally`.
-- [~] M5. Built-in objects: Object/Function/Array/String/Number/Boolean/Math/Error/JSON.
-- [~] M6. RegExp (basic backtracking), string `match/search/replace/split`.
-- [x] M7. Date, `eval`, Function constructor; Date setters/locale added later.
-- [x] M8. CLI (`file`/`-e`/`-h`), REPL, `TJSEngine` API, tests.
-- [x] M9. Header revision of all `src/*.pas` modules:
-  `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`, `jscompiler`, `jsvm`,
-  `jsdisasm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`, `jsregex`,
-  `jsengine`, and `JScript.lpr`.
-- [x] M10. Revision of comments on functions and key algorithm points
-  (VM, compiler, properties/descriptors, RegExp, Unicode, memory).
-- [x] M11. Memory management: mark & sweep GC, `Protect/Unprotect`,
-  `CollectGarbage`, prototype refcount, traced bound functions,
-  constant invariant, VM safe points.
-- [x] M12. Documented Pascal object API: wrapper, manual registration of
-  methods and properties, `BindPublished` for published properties, `host_test`.
-- [x] M13. Deferred call queue: `PostCall`/`PostMessage`,
-  `SetTimeout`/`SetInterval`, `ProcessDeferred`, queue GC roots,
-  `deferred_test`.
-- [x] M14. Debugger: breakpoints, step into/over/out, run-to-line, stack,
-  variables/get/set, `DebugEvaluate`, exception pause, `debug_test`.
-- [x] M15. ES5 gaps: mapped/strict `arguments`, `Object.create` with a second
-  argument, locale methods Array/Number/Boolean/String, tests `arguments`/
-  `es5_extras`.
-- [x] M16. Opt-in file extension: `Enable/DisableFileSystem`, sandbox-root and
-  permissions, synchronous `fs.*`, UTF-8, `fs_test`. Async callback forms
-  implemented as M23.
-- [x] M17. Global JS timers `setTimeout/setInterval/clearTimeout/
-  clearInterval` on top of M13, tests `deferred_test`.
-- [x] M18. Full `DefineOwnProperty` for JS descriptors: validation,
-  attribute preservation, non-configurable and data/accessor transitions,
-  `define_property.js`. Exotic Array/arguments — a separate task.
-- [x] M19. Precision of `Number::toString`: fractional radix 2–36 and shortest
-  subnormal representation, `numbers2.js`.
-- [x] M20. RegExp: negative class escapes, `\B`/octal in a class,
-  `{m,n}` validation, `regex2.js`.
-- [x] M21. RegExp: multi-digit backrefs and legacy octal fallback, `regex3.js`.
-- [x] M22. Exotic `Array.length`/mapped `arguments` in `DefineOwnProperty`,
-  `exotic.js`.
-- [x] M23. Async fs callback forms on top of the deferred queue, `fs_test`.
-- [x] M24. Unicode case mapping, locale methods, and regex `/i`, `unicode.js`.
-- [x] M25. Full ArraySetLength with a non-configurable tail, `array_length.js`.
-- [x] M26. ES5 WhiteSpace in trim/regex and class ignoreCase, `whitespace.js`.
-- [x] M27. Unicode special casing (`ß`/ligatures/final sigma), `special_case.js`.
-- [x] M28. CLI debugger `--debug`, pipe test.
-- [x] M29. Full RegExp backtracking via continuations, `regex4.js`.
-- [x] M30. Direct/indirect eval (`opCallEval`/`IsEval`), `eval2.js`.
-- [x] M31. Generic Array methods/array-like and holes, `array_generic.js`.
-- [x] M32. let/const, block environments, and TDZ, `let_const.js`.
-- [x] M33. Classes without `extends/super`, `classes.js`.
-- [x] M34. Arrow functions, `arrows.js`.
-- [x] M35. `class extends/super`, `classes2.js`.
-- [x] M36. Per-iteration `let` bindings, `let_loop.js`.
-- [x] M37. `new.target`, `new_target.js`.
-- [x] M38. Computed super and receiver getters, `super_computed.js`.
-- [x] M39. Strict inheritance of direct eval, `eval3.js`.
-- [x] M40. Date component normalization, `dates3.js`.
-- [x] M41. Date.parse offsets/fractions, `dates4.js`.
-- [x] M42. Computed class method names, `class_computed.js`.
-- [x] M43. Super setters, `super_set.js`.
-- [x] M44. Locale-number formatting, `locale_number.js`.
-- [x] M45. `++/-- super.x`, extended `super_set.js`.
-- [x] M46. Class fields, `class_fields.js`.
-- [x] M47. Computed class fields, `class_fields_computed.js`.
-- [x] M48. Class static blocks, `class_static_block.js`.
-- [x] M49. super/class-name in static blocks, extended `class_static_block.js`.
-- [x] M50. Private fields/methods (without brand-checking), `class_private.js`.
-- [x] M51. ES6 object literal shorthand/method/computed, `object_literal_es6.js`.
-- [x] M52. Array/object spread, `spread.js`.
-- [x] M53. Call/construct spread, `spread_call.js`.
-- [x] M54. ES6 default/rest/pattern parameters, `params_es6.js`.
-- [x] M55. Destructuring declarations/assignments, `destructuring.js`.
-- [x] M56. Private brand-checking and lexical private-scope, `class_private_brand.js`.
-- [x] M57. Debugger: call/return/throw/uncaught events, private-aware eval,
-  step through class/finally, CLI info/frame/list/watch/log.
-- [x] M58. ES5.1 wrappers, boxing this, object tags/ToObject, exact
-  toFixed/toPrecision, ToUint32 length, sort/split/Date validation,
-  `wrappers_es5.js` + `es5_conformance.js`.
-- [x] Bindings performance: per-heap `TJSNameTable`/`NameId`, sorted-index,
-  `ResolveBindingEx`, Reference cache, `ParamNameIds`; benchmark
-  `bench_bindings`, see §15.48. ES5.1 Test262 remains green (round25).
-- [x] M59. ES2015–ES2017 static/prototype methods, `0b/0o`, RegExp `y`,
-  `Symbol.toPrimitive/toStringTag/hasInstance`, `**`, `Object.values/entries`,
-  `padStart/padEnd`, `includes`; see §15.55.
-- [x] M60. `Map`/`Set`/`WeakMap`/`WeakSet` and weak pruning in GC; see §15.55.
-- [x] M61. `Promise`/`queueMicrotask` and the microtask queue; see §15.55.
-- [x] W0/W1 (roadmap). ES2019–ES2026 syntax/library: `?.`/`??`/logical
-  assignment/numeric separators/`catch {}`/hashbang, `globalThis`, Array/
-  Object/String/Promise/Set/Error/Math/JSON additions, Iterator helpers,
-  `String.matchAll`; tests `es2019_2021_syntax.js`,
-  `es2019_2026_library.js`, `optional_chaining.js`, `hashbang.js`.
-- [x] W1 RegExp. `s`, named groups, lookbehind, `d`, `u`/`v`, `\p{...}`,
-  duplicate named groups, inline modifiers, Symbol dispatch; test
-  `regexp_unicode.js`; Unicode 15.1, emoji string properties out of scope
-  (see §15.58–15.59).
-- [x] W2/ASY-1. Generators (`function*`, `yield`/`yield*`, next/return/throw,
-  intrinsics, GC/debugger) — §15.60.
-- [x] W2/ASY-2. `async`/`await`, async arrows/methods, `%AsyncFunction%`,
-  Promise/microtasks, GC/debugger — §15.61/§24.6.
-- [x] W2/ASY-3a. `for await...of`, `Symbol.asyncIterator`, Async-from-Sync
-  iterator — §15.62/§24.7.
-- [x] W2/ASY-3b. Async generators (`async function*`, async `yield`/
-  `yield*`, await, next/return/throw, intrinsics) — §15.63.
-- [x] ASY-4. Top-level await, async module evaluation, completion Promise,
-  and host-gated resume — §15.64/§24.9; test `modules_test`.
-- [x] MOD-4. Dynamic `import()`/`import.meta`, referrer, rejected Promise,
-  host `OnModuleImportMeta` — §15.65; test `modules_test`.
-- [x] MOD-5. Import attributes/JSON modules, type-aware cache, static and
-  dynamic JSON imports — §15.66; test `modules_test`.
-- [x] W3-A/OBJ-5. Symbols as WeakMap/WeakSet keys — §15.67.
-- [x] W3-A/OBJ-4. Symbol.species routing — §15.68; test `species_es6`.
-- [x] W3-A/ASY-6. Unhandled-rejection diagnostics and FIFO microtasks —
-  §15.69; test `unhandled_test`.
-- [x] W3-A/LIB-19. Async iterator helpers — §15.70; test
-  `async_iterator_helpers`.
-- [x] W3-A/HOST-5/HOST-6. `using`/`await using`, `Symbol.dispose`/
-  `asyncDispose`, and `SuppressedError` — §15.71; tests `using_es2026`,
-  `using_async_es2026`.
-- [x] W3-A/ASY-5. Proper tail calls in strict mode — §15.72; test
-  `proper_tail_calls`.
-- [x] W3-A. Cheap independent tasks are complete; next is W3-B.
-- [x] W3-0. Proxy/typed-array/base64/resizable/Set/Promise/asyncDispose debt
-  is closed; `run_es2015.py` 7306/7306, `run_es5.py` 8087/8087.
-- [x] W3-B/BIN-4. BigInt: primitive, literals, arithmetic/comparison/bitwise,
-  `BigInt.asIntN/asUintN`, JSON/Number errors — §15.73; test `bigint_es6`.
-- [x] W3-B/BIN-1. ArrayBuffer/DataView/typed arrays, including BigInt views —
-  §15.74; test `typedarray_es6`.
-- [x] W3-B/BIN-6/BIN-5/BIN-2. base64/hex, Float16, and resizable/transferable
-  ArrayBuffer — §15.75; test `typedarray_es2026`.
-- [x] W3-0/OBJ-1/OBJ-2. Proxy core + revocable and the full Test262 invariant
-  matrix are green (§15.76).
-- [x] W3-B/HOST-4. `WeakRef`/`FinalizationRegistry`, post-sweep cleanup queue,
-  idle-boundary drain, and the Test262 slice (§15.77).
-- [x] W3-B/F12. Host-driven worker runtime: a separate engine on a thread,
-  `postMessage`/`onmessage`/`close`, structured clone/transfer, manager, and
-  `workers_test` (§15.78).
-- [x] W3-B/BIN-3/C1/C2. Fixed-length and growable `SharedArrayBuffer`,
-  `Atomics` core,
-  `wait`/`notify`, `waitAsync` through the idle pump, `grow`/length-tracking
-  views, and worker-shared backing store — §15.79; tests
-  `sharedarraybuffer_atomics`, `sab_c1`, `sab_c2`.
-- [x] W3-B/HOST-3. `String.prototype.normalize` NFC/NFD/NFKC/NFKD on
-  generated Unicode 15.0.0 tables — §15.80; test `normalize_es6`.
-- [x] W3-B/HOST-1. Practical `Intl` (NumberFormat/DateTimeFormat/Collator/
-  PluralRules, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY; programmatic params, JSON,
-  default locale and JS options) — §15.81; tests `intl_es6`, `intl_c4b`,
-  `intl_tr`, `intl_be`, `intl_options`, `intl_file_test`, `intl_programmatic_test`.
-- [x] W3-B (large tracks). Stage B is closed; next are post-C stabilization
-  and optimizations.
-- [x] W3-C (dependencies). `BigInt64Array`/`BigUint64Array` are complete in
-  `BIN-1`; fixed-length and growable SAB/Atomics are complete (C1/C2);
-  Stage 3 features remain external blockers. Full plan — §24.10/FUTURE §11.
-- [x] R-1. C0 is closed: the iterative fast path was extended from simple
-  atoms to simple branchless groups (`(a)*`, `(?:ab)*`, `(abc)+`).
-  **R-1a is closed** (2026-12-22): explicit-stack VM + undo log + memoized
-  continuation snapshots; `(a|aa)*$` and `b*b+` run polynomially.
-  **R-1b is closed** (2026-12-22): tagged Pike VM for
-  backref-free/lookaround-free/non-Unicode patterns; fallback to R-1a for
-  Unicode, lookaround, backrefs, and quantifiers over a nullable body.
-  Catchable `RangeError` remains for NP-hard backref fragments.
-  ALG-3 is closed; all Stage C work (`C0`…`C4b`) is closed. Stage D is
-  externally blocked; the unblocked remainder is post-C stabilization (§24.10).
-
-Completion criterion for each milestone: `./compile.sh` without errors and `./tests/run_tests.sh` green.
-
 ## 20. Risks
 
-- Precision of `Number::toString` and number parsing.
-- Time zones, ISO formats, and locales in `Date`.
-- RegExp completeness and performance, replacement patterns.
+- Accuracy of `Number::toString` and number parsing; implementation-defined radix ≠ 10.
+- Timezones, ISO formats, and locales in `Date`.
+- RegExp completeness and performance, replacement patterns, heavy backtracking
+  and generated property tests.
 - Corners of strict mode, ASI, hoisting, and `arguments`.
-- STW GC pauses and the absence of generations/incrementality in the first version.
+- STW GC pauses and the absence of generations/incrementality (accepted debt).
 - The `Protect` contract: a forgotten `Unprotect` retains a value until `Destroy`.
-- M12: FPC provides no method-RTTI — methods only manually; published properties
-  are limited to simple types. Risk of dangling Pascal pointers if the ownership
-  contract is violated; extracted methods must retain the wrapper.
-- M13/M13.4/M17: infinite re-posting of callbacks, errors in timers; cross-thread
-  posting and GC roots are implemented, but the remaining methods must be called
-  only from the owner thread.
-- M14: accuracy of source/line and step semantics, reentrancy of debug callbacks,
-  safety of modifying variables, and performance of debug hooks. The basic
-  implementation is covered by `debug_test`; limitations from §15.4 remain
-  (native exceptions outside the VM, UI/protocol).
+- Pascal objects: FPC provides no method-RTTI — methods only manually; published
+  properties are limited to simple types. Risk of dangling Pascal pointers if the
+  ownership contract is violated; extracted methods must retain the wrapper.
+- Deferred/timers: infinite re-posting of callbacks and errors in timers;
+  cross-thread posting and GC roots are implemented, but the remaining methods
+  must be called only from the owner thread.
+- Debugger: accuracy of source/line and step semantics, reentrancy of debug
+  callbacks, safety of modifying variables, and performance of debug hooks;
+  native exceptions outside the VM are not caught; remote/UI is a separate layer.
 - REPL: input incompleteness is determined by a heuristic based on the position
   of `EJSSyntaxError` at the end of the buffer; rare errors at EOF may require
   an additional line or `.clear`.
-- M16: sandbox/symlink checking is implemented for Unix; on Windows the symlink
-  escape is not yet checked. The async API (M23) defers only the callback — the
-  I/O itself is synchronous; the F12 worker runtime does not change the fs
-  contract. Filesystem
-  differences remain (case, permissions, rename atomicity).
+- FS: sandbox/symlink checking is implemented for Unix; on Windows the symlink
+  escape is not checked at runtime. Async forms defer only the callback — the
+  I/O itself is synchronous, and a parallel backend remains a host task.
+  Filesystem differences remain (case, permissions, rename atomicity).
 - Performance of linear/hash structures on TList.
 - Complexity of `DefineOwnProperty` and descriptors.
 - Bytecode correctness: jump patching, inline `finally`, exception handlers.
 - Performance of property lookup/global/with, bytecode interpretation, and call overhead.
-
-## 21. Decision log
-
-- 2026-12-21 — W3-0 closed. Proxy: nested-target forwarding, partial
-  `[[DefineOwnProperty]]`, invariant checks, and observable order for
-  `Object.assign/entries/values/getOwnPropertyDescriptors`. Typed arrays:
-  integer-indexed exotic internals, Base64/Hex (Stage 4), detached/resizable/
-  transfer, `CollectOwnKeys`, `[[Set]]` with receiver, and class/super spread.
-  Set methods: GetSetRecord, set-like keys/has order, live mutation,
-  symmetricDifference, -0 canonicalization. Promise.try avoids-wrap,
-  `%AsyncIteratorPrototype%[@@asyncDispose]`, `Object.prototype.__proto__`,
-  String.includes RegExp check, and Map/WeakMap `getOrInsert*`. Test262:
-  ES5.1 8087/8087 (15269/15269), supported subset 6707/6707 (13237/13237).
-  R-1 at that time: iterative simple quantifiers + per-match RangeError; full
-  explicit-stack rework remained a separate spike. R-1a/R-1b were later closed
-  under ALG-3 (2026-12-22, §24.10.1b).
-- 2026-12-21 — HOST-4 closed: `WeakRef`/`FinalizationRegistry`.
-  `TJSWeakRefObject` keeps its target without tracing and clears it after
-  mark; `TJSFinalizationRegistryObject` stores cells with weak target/token
-  and a strong heldValue. `TJSHeap` gained the post-sweep
-  `TJSFinalizationJob` queue; the engine drains it at idle boundaries, and
-  cleanup errors go to `LastError`. Added `weakref_finalization_es2021.js`,
-  `gc_test` coverage, and `built-ins/WeakRef`/`built-ins/FinalizationRegistry`
-  to the Test262 slice. Test262: ES5.1 8087/8087 (15269/15269), supported
-  subset 6707/6707 (13237/13237).
-- 2026-12-21 — F12 closed in the host subset: `jsworker.pas` adds
-  `TJSWorker`/`TJSWorkerManager`, a separate engine on a `TThread`, locked
-  inbox/outbox, `postMessage`/`onmessage`/`close`, structured clone with
-  cycles/Map/Set/BigInt/ArrayBuffer/typed arrays, and ArrayBuffer transfer.
-  The worker event loop advances `ProcessDeferred`; the host calls `Poll`.
-  Added `tests/workers_test.lpr` (transfer, errors, manager, multiple
-  workers). Test262 is unchanged: ES5.1 8087/8087, supported subset
-  6707/6707.
-- 2026-12-21 — BIN-3 closed for fixed-length SharedArrayBuffer: refcounted
-  backing store, `Atomics` core, `wait`/`notify`, `waitAsync` through the
-  per-engine idle pump, and worker sharing. Added
-  `sharedarraybuffer_atomics.js` and SAB/Atomics scenarios in `workers_test`;
-  Test262: ES5.1 8087/8087 (15269/15269), supported subset 6707/6707
-  (13237/13237). Growable SAB and immutable ArrayBuffer remain outside
-  the slice.
-- 2026-12-21 — HOST-3 and HOST-1 closed: `jsunidata.pas` (NFC/NFD/NFKC/NFKD,
-  Unicode 15.0.0) and `jsintl.pas` (NumberFormat/DateTimeFormat/Collator/
-  PluralRules, en-US/root). Added `normalize_es6.js`, `intl_es6.js`; the
-  Test262 normalize path is included. Test262: ES5.1 8087/8087, supported
-  subset 6707/6707 (13237/13237).
-
-- 2026-12-21 — M12: added `TJSEngine.HasLiveWrapperForObject(TObject)`.
-  A safe O(N) scan of live `TJSHeap` values via virtual
-  `TJSObject.MatchesHostObject` was chosen over a wrapper pointer check
-  (dangling after sweep) and GC callbacks (nondeterministic lifecycle). The
-  `DebugValueLifetime` quarantine is not in `FValues`; detached wrappers do not
-  count. Tests: `tests/host_test.lpr`; example: `USER_API_MANUAL.md` §8.3.13.
-- 2026-12-11 — Goal: ECMA-262 5.1 (ES5, formerly ES3.1), full scope.
-- 2026-12-11 — `TJSValue` is implemented as a class; objects are subclasses.
-- 2026-12-11 — Memory: engine arena with freeing in `Destroy`; GC deferred.
-- 2026-12-11 — Strings: UTF-16 internally, UTF-8 at the boundaries.
-- 2026-12-11 — RegExp: custom backtracking engine.
-- 2026-12-11 — Collections: only `TList` subclasses; no generics or dynamic arrays.
-- 2026-12-11 — Sources in `src/`, CLI in the root `JScript.lpr`.
-- 2026-12-11 — `compile.sh.orig` is preserved as the original build script.
-- 2026-12-11 — Execution: compilation of AST to bytecode + stack VM; no AST interpreter.
-- 2026-12-11 — Bytecode: packed stream (opcode + int32) in `TMemoryStream`.
-- 2026-12-11 — Variables: dynamic resolution along the `TJSEnv` chain.
-- 2026-12-11 — `finally`: inline duplication; Pascal exceptions only for `throw`.
-- 2026-12-11 — Implemented `jsopcode`, `jscompiler`, `jsvm`, `jsdisasm`.
-- 2026-12-11 — Public engine `TJSEngine`; added a multi-threaded isolation test.
-- 2026-12-11 — Global `var`/functions create properties of the global object.
-- 2026-12-11 — Implemented JSON, Date, basic RegExp, and string regex methods.
-- 2026-12-11 — `finally` is also executed on `return`/`break`/`continue` (inline).
-- 2026-12-11 — Implemented `eval`, the `Function` constructor, and the completion
-  value of the last expression of a program.
-- 2026-12-11 — `TJSFunctionHost` connects the object model to the VM: getters/setters
-  and `valueOf/toString` can call script functions.
-- 2026-12-11 — The compiler supports get/set in object literals.
-- 2026-12-11 — Script functions receive `prototype` and `length`; fixed the order
-  of creating `Function.prototype` (all functions inherit its methods).
-- 2026-12-11 — Implemented `Object.freeze/seal/preventExtensions` and checks,
-  as well as computed `++/--` via `opRot4`.
-- 2026-12-11 — Introduced a mandatory rule: every module starts with a
-  header comment; added milestone M9 (revision of all modules).
-- 2026-12-11 — M9 completed: headers added to all `src/*.pas` modules
-  and to `JScript.lpr`; build and tests green.
-- 2026-12-11 — Introduced a rule on mandatory comments for non-trivial
-  functions and key algorithm points; added milestone M10.
-- 2026-12-11 — Public API: a single class `TJSEngine`; internal units hidden.
-- 2026-12-11 — Multiple engine instances in different threads; prohibition of
-  global mutable state.
-- 2026-12-12 — Documentation updated for the new chat: quick reference,
-  real module/test structure, refined method names, known
-  limitations, and priorities of the next tasks.
-- 2026-12-12 — Memory: adopted an exact stop-the-world mark & sweep GC; the arena
-  is freed by the collector, not only in `Destroy`.
-- 2026-12-12 — GC collects `TJSValue`, `TJSEnv`, and `TJSFunctionProto`; the roots are
-  the global object/environment, the VM stack, explicit frames, prototypes, constants,
-  and `Protect` values. There are no finalizers, only destructors.
-- 2026-12-12 — Auto-GC is enabled by default, the threshold is adaptive based on the
-  number of allocations; safe points are backward jumps and calls; inside native calls
-  and during an active exception, collection is deferred.
-- 2026-12-12 — The host stores `TJSValue` only via `Protect/Unprotect`;
-  tokens are `Int64`, nested, unknown token — `EArgumentException`.
-  `CollectGarbage` is public; from a callback it is deferred.
-- 2026-12-12 — `TJSFunctionProto` received a refcount; `TJSFunction` retains
-  the prototype. `TJSConstant.Value` — primitives only. Bound functions were moved
-  into `TJSFunction` (`jfkBound`) and are traced by the GC.
-- 2026-12-12 — The VM uses an explicit frame stack; this gives the GC roots for active
-  `This`, environments, `arguments`, and prototypes.
-- 2026-12-12 — M11 completed: added mark & sweep GC, `Protect/Unprotect`,
-  `CollectGarbage`, GC statistics, prototype refcount, traced
-  bound functions, and the primitive constant invariant; the `gc_test` and `thread_test`
-  tests pass.
-- 2026-12-12 — Adopted the M12 plan: Pascal object API via `TJSEngine`.
-  Methods are registered manually (FPC has no portable method-RTTI);
-  published properties can be automated via `TypInfo`. The engine does not
-  own the Pascal object, the wrapper is an ordinary GC object; the lifetime contract,
-  `Protect`, and owner tracing are described in §15.2.
-- 2026-12-12 — Adopted the M13 plan: per-engine deferred call queue for
-  timers, messages, and asynchronous callbacks. The engine does not start background
-  threads; the host calls `ProcessDeferred` in its event loop. The queue is a
-  GC root; callback errors do not break the loop; details — §15.3.
-- 2026-12-12 — M10 completed: added comments on non-trivial functions and
-  key points in `jscore`, `jslexer`, `jsast`, `jsparser`, `jsopcode`,
-  `jscompiler`, `jsvm`, `jsbuiltins`, `jsstdlib`, `jsjson`, `jsdate`,
-  `jsregex`, `jsdisasm`, `jsengine`; build and tests green.
-- 2026-12-12 — M12 implemented: `src/jshost.pas`, `WrapObject`, `BindProperty`,
-  `BindMethod`, `BindPublished`, `DetachObject`, value factory in `TJSEngine`;
-  `tests/host_test.lpr` checks methods, extracted functions, read-only,
-  `DetachObject`, and RTTI of published properties.
-- 2026-12-12 — M13 (core) implemented: `src/jsdefer.pas`, `PostCall`,
-  `PostMessage`, `SetTimeout`, `SetInterval`, `ClearDeferred`,
-  `ProcessDeferred`, `NextDeferredDueMs`; the queue is a GC root;
-  `tests/deferred_test.lpr` checks timers, cancellation, errors, and virtual time.
-  At this milestone the global JS timer functions are not yet installed;
-  they were added later in M17.
-- 2026-12-12 — Adopted the M14 plan: debugger in `TJSEngine`/VM (breakpoints,
-  stepping, stack, variables, `DebugEvaluate`, exception pause). Debugging
-  is disabled by default; details — §15.4.
-- 2026-12-12 — Date: implemented local/UTC `set*`, `setYear`, and
-  `toLocaleString/toLocaleDateString/toLocaleTimeString`; `getYear` brought
-  to legacy `year - 1900`; added `tests/cases/dates2.js`.
-- 2026-12-12 — M14 implemented: `src/jsdebug.pas`, VM debug hooks, line/function/
-  conditional breakpoints, step into/over/out, run-to-line, exception pause,
-  stack/frames, locals/this, get/set, and `DebugEvaluate`; `tests/debug_test.lpr`
-  is part of `run_tests.sh`. Debug hooks are disabled by default.
-- 2026-12-12 — Adopted and implemented M15: mapped/strict `arguments`
-  (`TJSArguments`, delete/length/callee), the second argument of `Object.create`/
-  `defineProperties` (all own names and descriptor validation), and
-  locale methods Array/Number/Boolean/String; added `arguments.js` and
-  `es5_extras.js`. Details — §15.5.
-- 2026-12-12 — Implemented the REPL: one engine per session, completion value,
-  multi-line input based on incomplete parsing, `.help/.exit/.quit/.clear`,
-  prompts only on a TTY; added `-h/--help` and a pipe test.
-- 2026-12-12 — Adopted: true worker/async I/O is deferred by the user's decision;
-  priority — ES5 gaps. The M13 queue remains without background
-  threads.
-- 2026-12-12 — Implemented M58: String/Number/Boolean wrappers, `Object(...)`,
-  non-strict this boxing, ES5 tags/ToObject, exact toFixed/toPrecision,
-  ToUint32 length/apply/split, sort holes/undefined, Date range validation;
-  added `wrappers_es5.js` and `es5_conformance.js`.
-- 2026-12-12 — Implemented M57: `dprCall/dprReturn/dprThrow`, uncaught-pause,
-  `DebugReturnValue`/`DebugCurrentException`, private-aware `DebugEvaluate` and
-  get/set, CLI info/frame/list/watch/log; extended `debug_test`/`debug_cli`.
-- 2026-12-12 — Implemented M56: unique private storage/brand keys, lexical
-  private-scope, `opPrivateGet/Put/In/Brand`, prohibition of external access/delete;
-  added `class_private_brand.js`.
-- 2026-12-12 — Implemented M54/M55: default/rest/pattern parameters,
-  destructuring declarations/assignments, catch/for-in patterns; added
-  `params_es6.js` and `destructuring.js`.
-- 2026-12-12 — Implemented M53: call/construct spread via a temporary args
-  array; added `spread_call.js`.
-- 2026-12-12 — Implemented M52: `...` in array/object literals, append/spread
-  opcodes, and object copy; added `spread.js`.
-- 2026-12-12 — Implemented M51: object shorthand, method shorthand, and
-  computed keys; added `object_literal_es6.js`.
-- 2026-12-12 — Implemented M50: `#private` fields/methods as non-enumerable
-  properties; added `class_private.js`.
-- 2026-12-12 — Implemented M49: class binding before static blocks and
-  `opSetHomeObject` for `super` from a static block.
-- 2026-12-12 — Implemented M47/M48: computed fields via a hidden key scope and
-  static blocks as a hidden function with this=class.
-- 2026-12-12 — Implemented M46: instance/static class fields, a hidden
-  `$fields` initializer; added `class_fields.js`.
-- 2026-12-12 — Implemented M45: prefix/postfix `super.x`/`super[expr]`.
-- 2026-12-12 — Implemented M44: locale `Number.prototype.toLocaleString`
-  via RTL FormatFloat; added `locale_number.js`.
-- 2026-12-12 — Implemented M43: `SetWithReceiver`, `opPutSuperProp/Dyn`,
-  compound super assignment; added `super_set.js`.
-- 2026-12-12 — Implemented M42: computed class method/static/get/set and
-  `opDefine*Dyn`; added `class_computed.js`.
-- 2026-12-12 — Implemented M41: Date.parse `Z/±HH:MM` and long fractional
-  seconds; added `dates4.js`.
-- 2026-12-12 — Implemented M40: ES5 MakeDay/MakeTime normalization via
-  DaysFromCivil; added `dates3.js`.
-- 2026-12-12 — Implemented M39: strict-context parser/eval, direct eval this;
-  added `eval3.js`.
-- 2026-12-12 — Implemented M38: `opLoadSuperPropDyn`, `GetWithReceiver` for
-  super-getters; added `super_computed.js`.
-- 2026-12-12 — Implemented M37: `new.target` via frame/arrow capture;
-  added `new_target.js`.
-- 2026-12-12 — Implemented M36: `opRenewLexScope`, per-iteration let in for/
-  for-in; added `let_loop.js`.
-- 2026-12-12 — Implemented M35: `class extends/super`, HomeObject,
-  prototype-chain lowering, default derived constructor; added `classes2.js`.
-- 2026-12-12 — Implemented M32/M33/M34: let/const + block env/TDZ, classes
-  without extends/super, and arrow functions with lexical this/arguments; added
-  `let_const.js`, `classes.js`, `arrows.js`.
-- 2026-12-12 — Implemented M31: generic Array methods for array-like/arguments,
-  skipping holes in callback methods, and generic push/pop/join; added
-  `array_generic.js`.
-- 2026-12-12 — Implemented M30: `opCallEval`, `TJSFunction.IsEval`,
-  direct eval in the current env, indirect/alias/`eval.call` in the global one;
-  added `eval2.js`.
-- 2026-12-12 — Implemented M29: continuation-passing matcher, full
-  backtracking alternatives/groups/quantifiers, resetting captures between iterations;
-  added `regex4.js`.
-- 2026-12-12 — Implemented M28: `JScript --debug`/`-d`, line-oriented commands
-  on top of the debug API, `EDebugQuit`, pipe test `debug_cli`.
-- 2026-12-12 — Implemented M27: minimal Unicode SpecialCasing
-  (ß/ligatures/ŉ/ǰ/final sigma) on top of simple mapping; added
-  `special_case.js`.
-- 2026-12-12 — Implemented M26: full ES5 WhiteSpace in trim/ToNumber and
-  regex `\s/\S`, fixed class ignoreCase; added `whitespace.js`.
-- 2026-12-12 — Implemented M25: full ArraySetLength with stopping at a
-  non-configurable index, partial truncate, AThrow, and updating the arguments
-  mapping; added `array_length.js`.
-- 2026-12-12 — Implemented M24: RTL Unicode simple case mapping
-  (`cwstring`/`UnicodeUpperCase/LowerCase`), locale forms, `UnicodeCompareText`,
-  and regex `/i`; added `unicode.js`.
-- 2026-12-12 — Implemented M23: async callback forms of `fs.*` via the
-  deferred queue, without background threads; the operation is synchronous, the callback
-  is deferred. Covered by `fs_test`.
-- 2026-12-12 — Implemented M22: `TJSArray.LengthWritable`, exotic
-  `Array.length` in getOwnPropertyDescriptor/getOwnPropertyNames/freeze/seal,
-  hook `PropertyDefined` for mapped `arguments`; added `exotic.js`.
-- 2026-12-12 — Implemented M21: multi-digit backrefs and legacy octal fallback
-  via preliminary counting of capturing groups; added `regex3.js`.
-- 2026-12-12 — Implemented M20: negative `\D/\W/\S` inside `[...]`,
-  `\B`/octal in a class, and `{m,n}` validation; added `regex2.js`. Multi-digit
-  backrefs and full legacy fallback remain a separate task.
-- 2026-12-12 — Implemented M19: fractional `radix` 2–36 (integer part by long
-  division, exact powers of two), shortest round-trip representation of subnormal;
-  added `numbers2.js`.
-- 2026-12-12 — Implemented M18: full `DefineOwnProperty` for
-  `Object.defineProperty/defineProperties/create` with attribute preservation,
-  descriptor validation, SameValue, and ES5 transitions; test
-  `define_property.js`. Exotic Array/arguments — a separate task.
-- 2026-12-12 — Implemented M17: global `setTimeout/setInterval/
-  clearTimeout/clearInterval` on top of the per-engine deferred queue, without background
-  threads; tokens are numeric, arguments/clearing/errors covered by `deferred_test`.
-  CLI/REPL do not pump callbacks — the host's `ProcessDeferred` is needed.
-- 2026-12-12 — Implemented M16 (synchronous core): `src/jsfs.pas`,
-  `Enable/DisableFileSystem`, per-engine sandbox-root and permissions, `fs.readFile/
-  writeFile/appendFile/exists/stat/remove/rename/mkdir/rmdir/readDir`,
-  UTF-8, and `fs_test`. Async callback forms were later implemented as M23; without
-  enabling, there are no file globals.
-- 2026-12-12 — Fixed the line table: when the PC of several labels coincides
-  (block/try and the first statement), the later inner label is kept;
-  this improved source/line for breakpoints and exceptions.
-
-- 2026-12-12 — The ES5.1 Test262 subset is fully green: 8087/8087 files
-  (15269/15269 runs; see `tests/test262/report-es5.json`).
-  Fixed: selecting the innermost try handler by `TryStart` and the depth of the
-  try stack; nested catch environments; `finally` with `return/continue`; `for-in`
-  (shadowing non-enumerable, deletion during traversal); loop labels;
-  Array.length/index in `defineProperty`; `SameValue` for `±0`; inheritance of
-  non-writable via the prototype; strict-eval environments; `caller/arguments`
-  of strict functions; `arguments`/ErrorPrototype/getPrototypeOf; `concat`
-  generic semantics; postfix `++/--` ToNumber; String slice/substring/
-  split/trim; unicode escape in identifiers; NBSP/line terminators;
-  comments at the end of an eval source. Additionally: Reference/PutValue for
-  `with`/eval, completion values of loops/eval, CreateDataProperty for literals,
-  arguments length/indices, generic Array ToLength, ES remainder and order of
-  ToNumber, full SpecialCasing for toUpperCase/toLowerCase, RegExp
-  lastIndex/exec without arguments/SyntaxError of quantifiers, TimeClip, and
-  the Date function without arguments, `\u{...}`, Test262 raw mode, timeout 20s.
-  Additionally closed: extreme Date Annex B years (custom civil
-  conversion), atomic positive lookahead, backreference captures, and
-  stack overflow of XML regexp (reduced TRegCaps); stress tests pass
-  with timeout 40s. Implemented execution budgets and cancellation
-  (`StepLimit`/`EvalBudget`/`TimeLimitMs`, `EJSBudgetExceeded`,
-  `RequestCancel`/`ResetCancel`) with checks at VM safe points and
-  `ProcessDeferred`/`DebugEvaluate`; added `budget_test`. Implemented the
-  host event API (`RegisterEventHandler`/`EmitEvent`) with `events_test`.
-  Implemented debug control of value lifetime (`DebugValueLifetime`,
-  quarantine, `EJSValueLifetimeError`) with `protect_test`. Implemented `Symbol`,
-  the iterator protocol, and `for-of` for Array/String/arguments/custom
-  iterables; added `iterators_es6.js`. Implemented template literals
-  (interpolation, raw/cooked, nested and tagged) with `template_es6.js`.
-  The Debug API received `DebugLocalState`/`DebugVariableState` (TDZ vs missing),
-  the `DetachObject`/`UserData` contract was documented. Optimized the hot
-  string path: binary search and PC->line range cache, `LineForPC` is no longer
-  called on every instruction. Implemented M13.4:
-  `PostCall`/`PostMessage` are protected by a critical section and allow
-  cross-thread posting with prior `Protect` of values.
-  Implemented the bindings optimization: per-heap `TJSNameTable`/`NameId`,
-  `TJSBinding.NameId`, `TJSBindingList` with an incremental sorted-index,
-  `TJSEnv.ResolveBindingEx` without repeated `Find`, a Reference cache with an env version,
-  `ParamNameIds` on `TJSFunctionProto`, `TJSArguments` with NameId. According to the
-  `tests/bench_bindings.lpr` benchmark, `N=256` lookup dropped from ~3.4 µs to ~68 ns for
-  `TJSBindingList` and ~128 ns for `env_get`; env construction — from ~655 µs to
-  ~72 µs. JS-level `sum N=256` sped up from 2437 ms to 384 ms. Test262
-  remains green (8087/8087 files, 15269/15269 runs); details —
-  `docs/PERFORMANCE_PROFILING.md`, §22.2 item 3.
-
-- 2026-12-13 — Product packaging: `README.md`, MIT `LICENSE`,
-  `.gitignore`, GitHub Actions CI, and `scripts/package_release.sh`
-  (date version, test run, archive with `src/docs/bench/tests` and SHA-256).
-  Verified `./compile.sh`, `./tests/run_tests.sh`, and the release archive
-  `dist/jscript-2026.12.13-linux-x86_64.tar.gz`. Added a cross-engine
-  benchmark `bench/bench.js` + `bench/run_compare.py` (loop/call/bindings/
-  property/array/regexp, `ops/sec`, median across runs); verified on CorvusJS
-  and Node, external engines are picked up if present. Node is used as the
-  JIT upper bound, not as an honest comparison with interpreters.
-- 2026-12-13 — Profiling: contamination of the first category scripts by the shared
-  setup `propertyObject`/`propertyArray` was discovered; the data was re-collected
-  with clean `prof2`/`cg2`. Callgrind confirmed `TJSNameReference` (36.99% in
-  `loop`), `PropertyKey` (29.97% in `array`), `MakeArguments` (27.49% in
-  `call`), and SEH (8.52–11.48%). Adopted candidate 0: direct binding stores without
-  `TJSNameReference` for functions without `with`/direct `eval`; the dynamic
-  environment is determined by a pre-scan of the AST. Details and the order of further
-  optimizations — `docs/PERFORMANCE_PROFILING.md`, §22.2 item 3.
-- 2026-12-13 — Candidate 0 introduced: `TJSFunctionProto.HasDynamicScope`,
-  pre-scan of `with`/direct `eval`, direct `opLoadName`/`opStoreName` for
-  identifier assignment/update. Benchmark median: `loop` 3.34×, `property`
-  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×;
-  the repeated callgrind contains no `TJSNameReference`. Repeated perf:
-  IPC 1.57→1.72, cache-references 285.6M→173.6M, cache-misses 127.1M→55.9M
-  (44.52%→32.22%). `./tests/run_tests.sh` and Test262 8087/8087 + 15269/15269
-  are green.
-- 2026-12-13 — Candidate 1 introduced: `TJSValue.PropertyKey` formats a
-  canonical array index (`0…2^32−2`, integer, including `-0`) via
-  `IntToStr`, other numbers go through `JSNumberToString`. Callgrind:
-  `PropertyKey` 47.44%→5.85% (`array`) and 36.58%→5.66% (`property`).
-  Benchmark: `array` +89%, `property` +40%; from baseline `array` 3.80×,
-  `property` 3.11×. `tests/cases/numeric_keys.js`, `run_tests.sh`, and Test262
-  are green.
-- 2026-12-13 — Candidate 2 introduced: `TJSFunctionProto.NeedsArguments`,
-  the compiler marks `arguments`/`typeof`/targets/delete/for-in, arrows
-  inherit the owner, direct eval/with force the flag; the debugger creates
-  `arguments` in the frame. `MakeArguments` disappeared from `call`/`bindings`.
-  Benchmark: `call` 46 023→167 494 (3.64×), `bindings` 14 895→20 480
-  (1.38×); from baseline `call` 5.42×. `tests/cases/lazy_arguments.js`,
-  `run_tests.sh`, and Test262 are green.
-- 2026-12-13 — Candidate 3, part 1: `RunFrame` inlines the check
-  `FDebugger/Enabled/Suppress/Paused` and calls `DebugCheckInstruction`
-  only when the debugger is active. Benchmark +7–10% in all categories except
-  `regexp` (+3%); from baseline `loop` 3.79×, `call` 5.91×, `array` 4.17×.
-  `run_tests.sh`, `debug_cli`/`debug_test`, and Test262 are green.
-- 2026-12-13 — Candidate 3 completed: a single frame-level `try` instead of
-  per-instruction; `InOpcode` prevents a JS handler from intercepting
-  debug/budget exceptions. Callgrind SEH 10–13%→5–8%, benchmark +2…5%.
-- 2026-12-13 — Hot `TList` accessors (`TJSValueList`, line/constant/handler/
-  property/binding lists) read `List^[i]`; `LineIndexForPC` uses
-  `PPointerList`; `RunFrame` reads the opcode/operand directly.
-- 2026-12-13 — `TJSValueStack` caches `PPointerList`, line lookup received a
-  hint and `FLineData`, stack methods inline. Total from baseline: `loop` 7.19×,
-  `call` 8.97×, `bindings` 3.20×, `property` 6.04×, `array` 7.22×,
-  `regexp` 1.81×. Final perf: IPC 1.57→1.74, cache-references
-  285.6M→208.7M, cache-misses 127.1M→26.1M (44.52%→12.50%).
-  `run_tests.sh` and Test262 8087/8087 + 15269/15269 green.
-- 2026-12-13 — Dense elements Array: `FDense`/`FElements`, numeric
-  `GetIndex/PutIndex` in the VM, materialize for descriptors/keys/for-in/freeze/
-  seal and fallback to the property map; `TJSArguments` remains sparse. Benchmark
-  `array` 256 000→327 680, `property` 242 846→284 444; from baseline `array`
-  8.96×, `property` 6.99×. Final perf: IPC 1.57→1.76, cache-misses
-  44.52%→10.49%. `dense_array.js`, `run_tests.sh`, and Test262 are green.
-- 2026-12-13 — Added opt-in opcode profiler `JS_OP_PROFILE`
-  (`-dJS_OP_PROFILE`, per-VM counts) and `bench/op_profile_report.py`;
-  opcode/pair profiles were collected by category. A normal build contains no
-  counters; Test262 remains green.
-- 2026-12-13 — Superinstructions pilot: fused update opcodes and
-  `bit_and/or_const` without changing the 5-byte format. Benchmark `loop` +18%,
-  `property` +11%, `array` +12%; from baseline `loop` 8.25×, `array` 10.04×.
-  `superinstructions.js`, `run_tests.sh`, and Test262 are green.
-- 2026-12-13 — Frame slots for locals/params: `UseLocalSlots`/`SlotNames`,
-  `TJSFrame.Slots`, `opLoad/StoreSlot`, and fused slot update; simple functions
-  no longer create a local env/binding. Benchmark `loop` +29%, `call`
-  +40%, `bindings` +141%; app 18.8→27.0 ticks/s. `local_slots.js`,
-  `run_tests.sh`, and Test262 are green.
-- 2026-12-13 — Fused slot opcodes: `load_slot2`, `store_slot_pop`,
-  `store_slot_const_pop`, `store_slot_completion`, `add_slot`, `add_slot2`,
-  `bit_and/or_const_slot`. `bindings` another +32%, `call` +5%, `loop` +3%;
-  app 27.0→27.1. Fused compare/jump was tried and rolled back: unstable,
-  in places a worse application-level result. `run_tests.sh` and Test262 are green.
-- 2026-12-13 — Added per-engine `MemoryLimit`/`MemoryUsed`/`PeakMemory`
-  and `EJSMemoryLimitExceeded`; values/strings/env/bindings/
-  properties/dense slots are accounted for. The allocation-heavy benchmark slowed down by a few
-  percent, but a script can no longer endlessly consume the JS heap. `memory_test`.
-- 2026-12-14 — Public API: `TJSEngine.UndefinedValue` returns the canonical
-  `undefined` without exposing `TJSHeap`; the README is split into English
-  `README.md` and Russian `README.ru.md`, and English `*.en.md` documentation
-  copies were added. `host_test`, `run_tests.sh`, and Test262 are green.
-- 2026-12-18 — The project was renamed to **CorvusJS**; file names and the CLI
-  binary `JScript` (`JScript.lpr`, `./JScript`) were kept for compatibility,
-  and the documentation was updated without renaming artifacts.
-
-- 2026-12-18 — M59–M61 implemented (ES2015–ES2017 without major
-  refactoring): `0b/0o`, `**`/`**=`, Number/Math/String/Array/Object/Symbol/
-  Reflect statics, well-known symbols, RegExp `y`, `Map`/`Set`/`WeakMap`/
-  `WeakSet` with weak pruning, `Promise`/`queueMicrotask` with a per-engine
-  microtask queue. Added `jscollections.pas`, `jspromise.pas`, tests
-  `es6_builtins_1/2`, `collections_es6`, `promise_es6`; `gc_test` covers weak
-  pruning. `./compile.sh`, `./tests/run_tests.sh` and ES5.1 Test262 are green
-  (8087/8087, 15269/15269). The backlog of large features is in
-  `docs/FUTURE_ES_FEATURES.md`.
-- 2026-12-18 — Complete own-test coverage of implemented M59–M61: Number/Math,
-  String, Array, Object/Symbol/Reflect, collections, Promise, syntax/RegExp,
-  plus robustness/coverage and GC weak pruning for WeakMap/WeakSet. Fixed along
-  the way: `Symbol().description` (undefined), `Object.setPrototypeOf` on a
-  primitive, `Reflect.defineProperty` returning false instead of TypeError,
-  Promise rejection for a throwing `then` getter/non-iterable all/race argument,
-  `[object Symbol]`, and IteratorClose in `Array.from`.
-- 2026-12-18 — First Roadmap package implemented: `??`, `||=`/`&&=`/`??=`,
-  numeric separators, optional catch binding, hashbang and optional chaining
-  (`?.`/`?.[]`/`?.()`), including `delete`, private/super, short-circuit and
-  parenthesis boundaries. Added `es2019_2021_syntax.js`,
-  `optional_chaining.js`, `hashbang.js`; fixed `delete` on null/undefined
-  (TypeError). Test262: ES5.1 8087/8087, ES2015–ES2017 6707/6707.
-- 2026-12-18 — ES2019–ES2026 library package implemented: `globalThis`, Array
-  at/findLast/flat/flatMap/toSorted/toReversed/toSpliced/with, Object
-  fromEntries/hasOwn/groupBy, Map.groupBy, String trimStart/trimEnd/replaceAll/
-  isWellFormed/toWellFormed, `RegExp.escape`, Error.cause/isError/AggregateError,
-  Math.f16round/sumPrecise, Promise finally/allSettled/any/withResolvers/try,
-  Set methods, JSON superset/well-formed, `String.matchAll`/`Symbol.matchAll`,
-  Iterator helpers and the global `Iterator`. Added
-  `es2019_2026_library.js`.
-- 2026-12-18 — RegExp robustness debt recorded: the recursive continuation
-  matcher can overflow the stack on long subjects. Stage R-1 is tracked in
-  checklist §19 and §24.5; it requires an analysis of options and a choice of
-  a fast, error-free fix without semantic regressions (explicit stack is only
-  a preliminary candidate), with per-engine depth/step limits. Implementation
-  is deferred until the roadmap is complete; current tests and benchmark
-  numbers are unchanged.
-- 2026-12-19 — ASY-4: top-level await in modules. `EvaluateModule` now returns
-  a completion Promise<namespace>; the module graph awaits dependencies,
-  breaks cycle edges without awaiting, propagates rejection, and resumes a
-  host-gated Promise through `ProcessDeferred`. The async module entry reuses
-  `TJSAsyncContext`; pending frames/Promises are GC roots. Added TLA scenarios
-  to `tests/modules_test.lpr` and ES2019–ES2026 edge tests. Fixed
-  `Error.cause` with `cause: undefined`, `$<name>` in replace, named
-   backreferences, `u`+`v`, and invalid `\k`. Test262: ES5.1 8087/8087,
-   supported subset 6707/6707.
-- 2026-12-20 — W3-B order fixed: `BIN-4` → `BIN-1` → `BIN-6`/`BIN-5`/`BIN-2` →
-  `OBJ-1`/`OBJ-2` → `HOST-4` → `F12` → `BIN-3` → `HOST-1`; `HOST-3` is a side
-  track. Reason: BigInt changes the primitive kind before typed-array storage;
-  Proxy audits internal methods after typed arrays exist; `HOST-4` needs a
-  separate post-GC queue; F12 collects the clone contract after the new value
-  kinds; Intl waits for CLDR and the binary-size decision.
-- 2026-12-20 — BIN-4: BigInt primitive. The value is a canonical decimal string
-  (no dynamic arrays); `jsbigint.pas` implements arithmetic, comparison,
-  bitwise operations, `asIntN/asUintN`, and radix ToString. Added `n` literals,
-  VM operators/ToNumeric, BigInt stdlib/wrapper, and host `NewBigInt`; Test262
-  `built-ins/BigInt` and BigInt literals are included. ES5.1 8087/8087,
-  ES2015–ES2017 2528/2528 (4944/4944).
-- 2026-12-20 — BIN-1: ArrayBuffer/DataView/typed arrays. Added
-  `jstypedarray.pas`, MemoryLimit-backed storage, 11 constructors (including
-  BigInt views), the `%TypedArray%` intrinsic, indexed access, methods, DataView
-  endianness, and species. The Test262 slice grew to 4423/4423 files
-  (8714/8714 runs); exotic descriptor internals and detached/resizable/
-  SharedArrayBuffer are excluded until BIN-2/BIN-3.
-- 2026-12-20 — BIN-6/BIN-5/BIN-2: `Uint8Array` base64/hex methods,
-  `Float16Array` + DataView Float16, resizable/transferable/detached
-  `ArrayBuffer`, and auto-length views. Test `typedarray_es2026`; current
-  Test262 slice 4442/4442 files (8752/8752 runs).
-- 2026-12-20 — OBJ-1/OBJ-2: Proxy core. Object/function proxies, all primary
-  traps, apply/construct, and `Proxy.revocable`; stdlib now uses virtual
-  IsExtensible/PreventExtensions. Test `proxy_es6`; the full Test262 invariant
-  matrix is still excluded from the curated slice.
-
-- 2026-12-22 — R-1a closed: explicit-stack VM + undo log + interned
-  continuation snapshots + `(ContId, state, pos, flags, CountKey)`
-  memoization; tests `regexp_r1_engine`, `regexp_r1_c0`, `budget_test`.
-- 2026-12-22 — R-1b closed: tagged Pike VM, start injection for unanchored
-  search, `poClear`, conservative R-1a fallback; test `regexp_r1_pike`,
-  fuzz vs R-1a, 10^6 without `RangeError`.
-- 2026-12-22 — C1 closed: fixed-length SAB `slice`/species,
-  `maxByteLength`/`growable`, standalone SAB Test262; `sab_c1`; C1 slice
-  6707/6707 (13237/13237).
-- 2026-12-22 — added the `ui/` GUI example (Lazarus/LCL + SynEdit): editor,
-  Run/Debug, breakpoints, stepping, Call Stack/Locals/Watch, breakpoint and
-  current-line highlighting, entry pause; Linux and Windows cross-builds
-  verified; guide in `ui/README.md`.
-- 2026-12-22 — Windows x86_64 cross-build verified for the CLI and UI:
-  `JScript_win64.exe` (PE32+ console) and `CorvusJSui.exe` (PE32+ GUI).
-- 2026-12-22 — adopted the `TJSEngineRunner` host thread wrapper plan
-  (ARCH §15.83, USER §8.5): a dedicated thread owns a private `TJSEngine`,
-  `TJSEngine` gets no internal thread; `Poll` + `OnEvent` via
-  `TThread.Queue`, results `rrText`/`rrClone`/`rrBoth` with no `TJSValue`
-  crossing threads; minimal core change is atomic cancel/pause flags. DAP
-  was assessed as a separate host adapter and is not scheduled now.
-- 2026-12-22 — `TJSEngineRunner` implemented (`src/jsenginerunner.pas`):
-  separate thread, inbox/outbox, `rrText`/`rrClone`/`rrBoth`, `Cancel`/
-  `Pause`/debug commands, modules/top-level await, deferred/timers,
-  `OnOutput`; atomic cancel/pause flags in `jsvm.pas`/`jsdebug.pas`; test
-  `tests/threaded_runner_test.lpr`. Closed §22.2 [ ] 4: added
-  `scripts/fuzz_compare.py` (differential against Node), regressions in
-  `tests/cases/differential_regressions.js`, `MemoryLimit` checks with
-  deferred/worker in `tests/memory_test.lpr`; also fixed
-  `String.prototype.at`, negative `Array.prototype.slice` bounds, and
-  `split` with an empty RegExp/subject.
-- 2026-12-22 — Intl decision: full CLDR is not on the plan. Added built-in
-  `tr-TR` (numbers/dates/percent `%42`/TRY `₺`/cardinal plural),
-  `TJSEngine.RegisterIntlLocale` + `TJSIntlLocaleParams`/
-  `DefaultIntlLocaleParams`, `TJSEngine.IntlDefaultLocale` (per-engine
-  fallback exact→language→default→en-US), and practical JS options
-  (`numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
-  `hourCycle`, `timeZone`, `usage`, `caseFirst`, `collation`, `numeric`).
-  Tests `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`; docs —
-  USER_API_MANUAL §7.5.1–7.5.4.
-- 2026-12-22 — added built-in `be-BY`: NBSP grouping, decimal comma,
-  space before `%`, `BYN`=`Br`, `DD.MM.YYYY` dates, 24-hour time, cardinal
-  one/few/many/other and ordinal few/other; updated
-  `scripts/gen_intl_data.py`, test `intl_be.js`.
-- 2026-12-23 — post-C Waves 1–3 closeout: separate parameter/body environments,
-  early `super` errors, name inference, named function expression binding,
-  `extends null`; iterator destructuring with `IteratorClose`, object rest with
-  single evaluation of computed keys, `super` pattern target, `for (using ...)`;
-  forward/duplicate named groups and `\q` set operations. Tests
-  `wave1_semantics`, `wave2_destructuring`, `regexp_wave3_named_groups`,
-  `regexp_v_strings`, `regexp_r1_stress`; Test262 7306/7306 (14419/14419).
-- 2026-12-23 — W4–W7 and `Array.fromAsync`: residual semantic (direct eval/
-  static-field `super`, `DisposableStack`/`AsyncDisposableStack`, strict
-  async-dstr, using errors), RegExp simple folding/anchored optimization,
-  ephemeron GC + symbol GC, CLI module mode, binary FS, SAB grow accounting,
-  `console`/source maps/`HeapSnapshotJSON`, Intl plural/collation/
-  `currencyDisplay:"name"`, inherited-property IC/shape epoch, and direct-stack
-  call fast path. Full `run_tests.sh`, ES5.1 Test262 8087/8087 (15269/15269),
-  and ES2015–ES2026 7306/7306 (14419/14419) are green.
-- 2026-12-23 — post-C perf stages 1–4: dense fast-path Array methods,
-  tombstones+MRU in `TJSPropertyMap`, lightweight `TJSRegExpResult`, and
-  `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn` superinstructions. Full
-  `run_tests.sh`, ES5 8087/8087, and ES2015–ES2026 7306/7306 are green;
-  OrderBook ES5 median 8472 ticks/sec; opcode profile 52,955,762 → 47,492,184
-  instructions.
-- 2026-12-23 — post-C documentation synchronized: R-1a/R-1b are recorded as
-  closed under ALG-3, stale "next C1"/"R-1 deferred" statements removed, and
-  the canonical `Closed`/`Accepted debt`/`Out of scope` matrix added (§24.10).
-  Stage D is not the next unblocked track; the unblocked remainder is post-C
-  stabilization.
-
-- 2026-12-24 — `R-01` and `R-02` closed (`docs/TEST262_REMEDIATION_PLAN.md`).
-  R-01: all 82 crash runs from the full-run artifacts (44 files: 68 Access
-  violation + 14 exit -11) were triaged into RegExp symbol methods (29 files),
-  nil `AArgs` contract (2), shared `Handled` overwritten by `opInstanceOf` (1),
-  re-entrant iterator helper (3), TCO for shadowed `eval` (4), JSON
-  stringify/parse mutation and Proxy traversal (2), inline finally/IteratorClose
-  handler suppression (1), Proxy `ToPrimitive` receiver/recursion (1), and
-  missing catchable stack limit (1). Fixes: RegExp symbol receiver/undefined
-  argument validation; `FEmptyArgs` normalization in `TJSVM.CallFunction`;
-  dedicated `opInstanceOf` flag; `TJSIteratorHelper.Executing`; `opTailCall`
-  distinguishes built-in `%eval%` from ordinary shadowed calls; JSON property
-  key snapshots; cleanup suppression opcodes with PC-scoped regions; inherited
-  `TJSProxy.DefaultValue`; `JSMaxCallDepth = 2000` with catchable `RangeError`;
-  `opRenewLexScope` no longer overwrites `EnvStack` (fixed quadratic env-chain
-  leak in nested `for (let)`). Targeted `run_full.py --only` rerun over all 44
-  crash files: 0 `crash` (45 remaining assertion runs are semantic known
-  failures). R-02: 14 `Invalid date/timestamp` process errors (7 files) fixed
-  in `jsdate.pas` with Double component arithmetic, safe local conversion for
-  year 0001/huge days without invalid FPC `DateUtils` ranges, `Date.UTC`
-  TimeClip, and corrected local-offset sign in `MsToCivilParts`; all 7 files /
-  14 runs pass. Regressions: `tests/cases/r01_crash_regressions.js`,
-  `tests/cases/r02_date_overflow.js`. `run_tests.sh`, ES5.1 Test262
-  8087/8087 (15269/15269), curated ES2015–ES2026 7306/7306 (14419/14419)
-  green. Full Test262 was **not** rerun; the final full-run check remains stage 5.
-- 2026-12-24 — `R-07`, first (largest actionable) cluster:
-  `RangeError: regular expression too complex` in
-  `regexp-unicode-property-escapes`/generated property tests (588 runs / 294
-  files). Root cause: R-1a allocated a choice + continuation snapshot + frame
-  per quantifier repetition; subjects of ~1–2.2M UTF-16 units hit
-  `RegExpStackLimit = 1e6` and step overhead. General fix: in
-  `jsregex.ExecProgram`, quantifiers over simple atoms
-  (`rnChar/rnAny/rnClass/rnProperty`) are scanned linearly with one
-  `ccSimpleQuant` backtrack point and a compact position list (greedy/lazy
-  backtracking without per-character choices/continuations); patterns of the
-  form `^<simple atom><quantifier>$` skip Pike and use the linear R-1a path.
-  Targeted rerun of all 294 files (588 runs): 0 `regular expression too
-  complex`; 578/588 passed within timeout 10s, the remaining 10 (8 files)
-  passed with timeout 25s under host load (tests themselves ~5s, dominated by
-  buildString). Regression: `tests/cases/regexp_large_quantifier.js`. Also
-  synced `tests/modules_test.lpr` expectation for anonymous default export
-  `name === "default"` (R-08). Full Test262 not run.
-- 2026-12-24 — lazy resolution of unknown identifiers
-  (`OnResolveUnknownIdentifier`, §15.2.1): public
-  `TJSResolveUnknownIdentifierEvent = function(AEngine: TJSEngine; const
-  AName: UnicodeString; out AValue: TJSValue): Boolean of object` and
-  `TJSEngine.OnResolveUnknownIdentifier`. Chosen semantics: a missing
-  identifier yields the ordinary `ReferenceError` (`typeof` yields
-  `'undefined'` and invokes the hook); a successful result is materialized as
-  an own global property with `writable/enumerable/configurable = true` (an
-  existing property created by the callback is not overwritten; a
-  non-extensible global does not cache the value); `Boolean + out TJSValue`
-  contract with the `TJSEngine` context; `nil` on `True` means `undefined`;
-  negative results and plain writes do not invoke the hook; `with`/TDZ/
-  `globalThis.name`/`delete`/debug inspection also do not; dynamic-scope
-  `TJSNameReference` is updated to the global environment (`RefGlobalEnv`).
-  Inside `TJSHeap`: a `jsengine`-independent callback, a reentrancy flag and
-  `TryResolveUnknownIdentifier`. Test `tests/lazy_identifier_test.lpr`; guide —
-  `docs/USER_API_MANUAL.en.md` §13.
-- 2026-12-24 — `R-07` actionable UCD aliases
-  `Bidi_M`/`Bidi_Mirrored` and `CWKCF`/`Changes_When_NFKC_Casefolded`:
-  `scripts/gen_unicode_regex.py` now reads `Bidi_Mirrored` from
-  `extracted/DerivedBinaryProperties.txt` and
-  `Changes_When_NFKC_Casefolded` from `DerivedNormalizationProps.txt` (only
-  allowed ES names); `src/jsunicode.pas` regenerated (4 new sets/aliases).
-  Regression: `tests/cases/regexp_property_aliases.js`. Targeted
-  `--feature regexp-unicode-property-escapes` run: 681 files / 1362 runs —
-  588 passed, 692 known-failure, 76 parse-error, 6 timeout, 0 crash;
-  `Bidi_Mirrored.js`/`Changes_When_NFKC_Casefolded.js` no longer fail with
-  `invalid property escape`, only UCD v17 assertion mismatches (documented);
-  remaining parse-errors are emoji string properties and Unicode v17
-  `Script=*` (documented). Full Test262 was not rerun after this micro-cluster
-  (17:54 artifacts are before it: 76316 passed, 425 parse-error).
-- 2026-12-24 — `R-07/global-lexical-env`: Script-goal top-level lexical
-  bindings (`let`/`const`/`class`) now live in a persistent global lexical
-  environment (declarative part of `FGlobalEnv`) instead of a one-shot child
-  env: `jscompiler.CompileProgram` emits `opDeclareLet/Const` directly for the
-  script goal (no `opPushLexScope`/`opPopScope`), while eval/module keep their
-  rules; `TJSEnv.HasOwnLexicalBinding*` and global lexical/var/eval conflict
-  checks added; per-engine isolation preserved. Regressions:
-  `tests/cases/global_lexical_env.js`, `tests/global_lexical_env_test.lpr`.
-  Targeted rerun of all 364 files (728 runs) previously failing with
-  `ReferenceError: ... is not defined` from harness includes: 728 failed
-  runtime → 632 passed, 96 failed (30 known-failure, 66 documented parse-error).
-  Cluster deltas: class 654→652, resizable-arraybuffer 384→26,
-  regexp-unicode-property-escapes known 688→568, regexp-v-flag 320→170.
-  Full Test262 not rerun after the fix.
-- 2026-12-24 — `R-07/derived-constructor (Iterator constructible)`:
-  `FIteratorCtor`/`FAsyncIteratorCtor` in `jsstdlib.pas` now have
-  `IsConstructor := True`; `IteratorConstructor`/`AsyncIteratorConstructor`
-  are abstract (call without `new` or `NewTarget === Iterator`/`AsyncIterator`
-  throws TypeError), while subclassing works and returns `this` (including
-  explicit `super()`). Regression: `tests/cases/iterator_constructor.js`.
-  Targeted rerun (200 files / 400 runs): 208 passed, 172 remaining
-  known-failure (other iterator-helper semantics), 20 timeout (10 files with
-  `get-next-method-only-once`/`exhaustion-does-not-call-return`, separate
-  helper-next-refetch bug). `superCallOrder.js` (2 runs) is a separate root,
-  untouched. Full Test262 not run.
-- 2026-12-24 — `R-07/iterator-helpers hang (20 timeouts)`: sync iterator
-  helpers and consumers use `GetIteratorDirect` semantics: `next` is read once
-  when creating the helper/consumer (`TJSIteratorHelper.SourceNext`/
-  `InnerNext`, `StepCachedIterator`) instead of on every step via
-  `IteratorStepValue`; `IteratorHelperMethod` no longer rejects a non-callable
-  `next` eagerly (`TypeError` occurs on the helper's first `next()`). Fixes
-  hangs with getter `next` returning a fresh generator and
-  `this-non-callable-next`. Regression:
-  `tests/cases/iterator_helpers_cached_next.js`. Targeted 400-run
-  derived-constructor rerun: 248 passed, 152 known-failure, 0 timeout (was
-  208/172/20). `--feature iterator-helpers` (571 files / 1142 runs): 884
-  passed, 258 known-failure, 0 timeout, 0 crash. Full Test262 not run.
-- 2026-12-24 — `R-07/iterator-helpers validation order + close on validation
-  failure`: callback/ToNumber(limit) and RangeError (NaN, >MAX_SAFE, negative)
-  are validated before `GetIteratorDirect`; validation failure runs
-  `CloseIteratorQuiet` (IteratorClose without reading `next`); consumers
-  validate callbacks before reading `next`. Object-literal `__proto__: value`
-  semantics implemented (Annex B/ES2015: `IsProtoSetter`, `opSetObjectProto`).
-  Also helper completed state (`.return()`, abrupt `H.Done`, take exhaustion
-  close), flatMap `GetIteratorFlattenable`, and drop without reading skipped
-  values. Regressions: `tests/cases/iterator_helpers_validation.js`,
-  `tests/cases/iterator_helpers_cached_next.js`. `--feature iterator-helpers`:
-  1028 passed / 114 known-failure / 0 timeout / 0 crash (571 files / 1142
-  runs). Full Test262 not run.
-- 2026-12-25 — `R-07/Iterator.from + WrapForValidIterator +
-  GetIteratorFlattenable`: implemented `GetIteratorFlattenable(obj,
-  primitiveHandling)` (a primitive String is accepted only via
-  `iterate-string-primitives`; null/undefined `@@iterator` falls back to the
-  object itself; non-callable `@@iterator` and non-object results throw
-  TypeError; `next` is read once), `GetValueProperty`/`TJSVM.GetPropertyValue`
-  pass a primitive String receiver to getters via `GetWithReceiver` (the
-  receiver stays a string, not a boxed object), and `Array.from` checks
-  `@@iterator` on primitives too. `Iterator.from` returns the iterator itself
-  when `OrdinaryHasInstance(%Iterator%, iterator)` (prototype walk via
-  `GetPrototypeForTraversal`, including Proxy traps), otherwise creates a
-  `TJSWrapForValidIterator` with `%WrapForValidIteratorPrototype%` (inherits
-  `%IteratorPrototype%`): `next` calls the cached `next` with 0 args and
-  returns the raw result; `return` dynamically reads
-  `GetMethod(iterator, "return")`, yields `{done:true, value:undefined}` when
-  missing, otherwise returns the raw call result with 0 args. Also in the
-  same slice: `Error`/NativeError honor `newTarget.prototype` (`class X
-  extends Error` works), `forEach`/`every`/`some`/`find`/`reduce` consumers
-  perform IfAbruptCloseIterator preserving the original error,
-  `Iterator.prototype.constructor` and `@@toStringTag` are accessors using
-  `SetterThatIgnoresPrototypeProperties`, `Object.prototype.toString` derives
-  builtinTag from internal slots (non-string tag ignored; Math/JSON gained
-  `@@toStringTag`), and `ToPropertyDescriptor` reads fields in spec order
-  (proxy observers). Regressions: `tests/cases/iterator_from.js`,
-  `iterator_helpers_close.js`, `iterator_prototype_accessors.js`,
-  `error_subclass.js`. Checks: `run_tests.sh` green; ES5.1 8087/8087
-  (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419) with
-  `--timeout 60`. `--feature iterator-helpers`: 1028/114 → **1142 passed /
-  0 failed** (571 files / 1142 runs, 0 timeout, 0 crash;
-  `tmp/repro/iter_helpers_feature10.*`). Full Test262 not run.
-- 2026-12-25 — `R-07/dynamic-import triage (537 known-failure runs / 279
-  files)`: fresh targeted `--feature dynamic-import` run (FPC 3.2.2, Test262
-  `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
-  `tmp/repro/dynamic_import_feature.*`): 593 passed, 537 known-failure, 46
-  parse-error, 0 timeout, 0 crash; 381 excluded `feature-not-implemented`.
-  Raw top: 202 `module not found: ./mo...`, 76 `./ev...`, 74 `./dy...`, 70
-  `Test262Error Expected...`, 40 `negative-wrong-type:SyntaxError`, then tail
-  groups. Verified partition (sum 537):
-  1. **483 runs / 251 files** — non-module `--test262-harness` runner/CLI:
-     `RunTest262File` (`JScript.lpr:137`) does not install
-     `OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta` (unlike
-     `RunTest262ModuleFile`), and `run_full.py:298-326` copies the test into
-     `tests/.test262_tmp`; relative `./*_FIXTURE.js` files remain in the
-     Test262 directory. All 483 have `async` (not `module`) flags, fixtures
-     exist relative to the original test; includes 409 `module not found`, 64
-     `catch/*eval-rqstd-abrupt*`, 4 `for-await-resolution-and-error*`, 2
-     `import-errored-module`, 2 `import-fulfilled-member-of-errored-cycle`, 2
-     `top-level-await/dynamic-import-of-waiting-module`. **actionable
-     (runner/CLI), M**; residual semantics may surface once the loader is
-     enabled.
-  2. **40 runs / 21 files** — parser: `ParseNewExpression`
-     (`jsparser.pas:3744-3754`) only checks
-     `Callee.Kind = nkImportExpression`; in `new import('').prop` the member
-     chain yields `nkMemberExpression`, so the invalid ImportCall in a
-     new-callee slips through. **actionable, S**.
-  3. **14 runs / 7 files** — dynamic import options/import attributes:
-     `RunDynamicImportJob` (`jsmodules.pas:2385-2410`) processes options in a
-     microtask, treats `null` as absent, reads only `.with.type` via `Get`
-     (instead of synchronous EvaluateImportCall +
-     EnumerableOwnPropertyNames), and validates neither all keys nor values;
-     `DynamicImport` (`jsmodules.pas:2512-2547`) defers options. **actionable,
-     M**.
-  Outside 537: **46 parse-error / 24 files** — 44 trailing-comma-second (23
-  files: parser rejects a comma after the second import argument) and 2
-  `in` in for-init (1 file: `FInAllowed=False` leaks into import args despite
-  the grammar requiring `+In`). Full Test262 not run; fixes not started.
-- 2026-12-25 — `R-07/dynamic-import runner fix + parser/parse-error
-  closeout`: the non-module Test262 harness now installs the local file loader
-  (`OnModuleResolve`/`OnModuleLoad`/`OnModuleImportMeta`) and evaluates the
-  source with the original Test262 test as referrer (`RunTest262File` with an
-  optional 4th CLI referrer argument; `run_full.py` passes `str(test_path)`),
-  while `jscompiler.pas:1922` sets `ModuleSpecifier := FSourceName` for script
-  code too (otherwise relative dynamic imports resolved from cwd). Parser
-  fixes: `HasUnparenthesizedImportCall` rejects `new import(...).member`;
-  import arguments temporarily set `FInAllowed := True` (grammar `+In`) and
-  accept a trailing comma after the second argument. Regression:
-  `tests/cases/dynamic_import_syntax.js`. Minimal repro
-  `assignment-expression/additive-expr.js`: before —
-  `module not found: ./module-code_FIXTURE.js` (2/2 fail), after — 2/2 pass.
-  Module-goal: 712/712. `--feature dynamic-import`: 593 pass / 537 known /
-  46 parse-error → after runner fix 1070 / 60 / 46 → after parser fix
-  **1156 pass / 20 known-failure / 0 parse-error / 0 timeout / 0 crash**
-  (630 files / 1176 runs, 381 excluded;
-  `tmp/repro/dynamic_import_parser.*`). Remaining 20 / 10 files:
-  14 options/7 (import attributes — not fixed), 2
-  `for-await-resolution-and-error-agen-yield` (`yield import(...)` value in an
-  async generator is not unwrapped/awaited before the next result), 2
-  `import-fulfilled-member-of-errored-cycle` (cycle-root evaluation error not
-  propagated on the later import of C), 2 `usage-from-eval` (direct eval is
-  compiled with sourceName `<eval>`, so dynamic import resolves from cwd).
-  Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated
-  ES2015–ES2026 7306/7306 (14419/14419) with `--timeout 60`. Full Test262 not
-  run.
-- 2026-12-25 — `R-07/dynamic-import closeout (0 known-failure)`:
-  options/import attributes moved from the microtask into synchronous
-  `DynamicImport`/`ParseDynamicImportOptions` (`jsmodules.pas`): `undefined`
-  means absent options, `null` and other primitives reject the Promise with
-  TypeError; `Get(options, "with")` and `EnumerableOwnPropertyNames` (own
-  enumerable string keys, one descriptor per key) run synchronously, all
-  values must be strings, and getter/ownKeys errors reject the Promise with
-  the original thrown value; `TJSImportJob.ModuleType` stores the computed
-  type. Direct eval keeps sourceName `<eval>` but inherits the caller
-  script/module `ModuleSpecifier` (`TJSCompiler` optional `AModuleReferrer`,
-  `EvalInEnvEx`/`DirectEval`), so eval dynamic import resolves from the
-  referrer. Async generator yield now awaits its value
-  (`TJSAsyncGenerator.AwaitingYield`, `StartAsyncGeneratorYieldAwait`), and a
-  rejected yield resumes a throw at the yield point. `StartEvaluation` for a
-  `jmsEvaluated` member of an errored cycle redirects to `CycleRoot` and
-  rejects with its `EvalErrorValue`. Regression:
-  `tests/cases/dynamic_import_options.js`. Checks: `--feature dynamic-import`
-  **1176/1176 pass** (630 files / 1176 runs, 0 known, 0 parse-error, 0
-  timeout, 0 crash; `tmp/repro/dynamic_import_zero.*`); 7 option files via
-  `--only`: 14/14 pass; module-goal 712/712; `run_tests.sh` green; ES5.1
-  8087/8087 (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419) with
-  `--timeout 60`. Milestone: iterator-helpers 0, module-goal 0,
-  dynamic-import 0, regexp-modifiers 460/460 runs. Full Test262 not run.
-- 2026-12-25 — `R-07/class re-triage (fresh --feature class)`: 4842 files /
-  9538 runs: 8746 passed, **614 known-failure / 307 files**, **178
-  parse-error / 89 files**, 0 timeout, 0 crash, 77 excluded. The class-only
-  partition matches rep7: **602 runs / 301 files** (20 subcauses:
-  ContainsArguments 120/60, Expected TypeError 112/56, duplicate private names
-  56/28, other syntax early errors 48/24, special/static method names 44/22,
-  property order/own keys 40/20, escaped keywords 32/16, Expected SyntaxError
-  24/12, private token escapes 20/10, static private ctor 20/10, invalid
-  ident escapes 16/8, Expected Test262Error 14/7, ASI fields 12/6, other
-  assertion 10/5, private getter/setter 8/4, private/super access 8/4, static
-  field propname 8/4, heritage arrow/array 4/2, private field destructuring
-  4/2, private brand/eval order 2/1). Cross-feature remainder 12/6:
-  String.replaceAll 4/2, using name inference 4/2, Object subclass 2/1,
-  destructuring pattern 2/1; derived-constructor 38/19 and global-lexical
-  proxy-class 2/1 are gone. `class extends Error` did not change the
-  class-feature known-failure count. Parse-error 178/89 is a separate category
-  (R-05/R-06): new.target context 24, private name #m undefined 24, reserved
-  word strict 32, expected property name 20, etc. Full Test262 not run.
-- 2026-12-25 — `R-07/class ContainsArguments` (120 field-initializer runs +
-  24 direct-eval runs = 144): added `JSHasArguments` to `jsast.pas`
-  (IdentifierReference `arguments`; ordinary function forms are a boundary,
-  arrows and computed class keys/field initializers are traversed; binding
-  names are not counted); `ParseClassElement` checks field initializers
-  (public/private/static) and static blocks; computed field keys are not
-  checked (`arguments` in a key is allowed). `TJSFunctionProto`/`TJSCompiler`
-  gained `InClassFieldInitializer`, inherited only by arrow functions;
-  `DirectEval` passes the context to `EvalInEnvEx`, which rejects direct eval
-  in a field/static initializer with SyntaxError when `JSHasArguments`.
-  Regression: `tests/cases/class_field_arguments.js`. `--feature class`:
-  614 / 307 known-failure → **470 / 235** (`class-only 458/229`, cross 12/6),
-  parse-error unchanged 178/89, 0 timeout/crash
-  (`tmp/repro/class_after_contains.*`). Parse-error 178/89 overlap with class
-  known-failure files = 0; by area: escaped/ASI class fields/methods 84/42
-  (yes), escaped reserved-word method names 32/16 (yes), private names
-  environment 32/16 (yes), new.target direct eval 24/12 (yes, sibling of
-  ContainsArguments in Additional Early Error Rules for Eval Inside
-  Initializer), delete super property 6/3 (yes, super property/early errors).
-  Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated
-  ES2015–ES2026 7306/7306 (14419/14419). Full Test262 not run.
-- 2026-12-25 — `R-07/class Expected TypeError closeout`: all 112/56 Expected
-  TypeError runs are closed; `--feature class`: 470/235 known-failure →
-  **340/170** (130/65 fixed: 112 Expected TypeError, 14 computed-name
-  coercion, 2 private runtime, 2 assertion), parse-error 178/89 → **170/85**
-  (4 files with private names in computed properties), 0 timeout/crash, 9028
-  passed (`tmp/repro/class_after_typeerror_final.*`). Implemented: per-class-
-  evaluation runtime private prefix (`opNewPrivatePrefix`) and hidden lexical
-  key/brand variables; computed property names are evaluated in declaration
-  order after heritage and coerced once via `ToPropertyKey`; private
-  field/method/accessor use dedicated operations (`opPrivateFieldAdd`,
-  `opPrivateMethodDefine`/`GetterDefine`/`SetterDefine`); `EmitPrivateGet/Put`
-  select field/method/accessor semantics via `PrivateKind`; private
-  get/put/access enforce brand, reject proxies, missing getter/setter, method
-  writes and duplicates; `opInitClass` checks `IsConstructor(superclass)`
-  before prototype lookup; the default derived constructor initializes fields
-  on the object returned by `super()`. Class constructor `prototype` is now
-  non-writable (`MakeConstructor(F,false)`). `TJSStdlib.MarkRoots` roots the
-  internal iterator-helper/wrapper/async-helper/disposable prototypes (fixed
-  a real GC root defect exposed by `sab_w5_test`). Regression:
-  `tests/cases/class_evaluation_errors.js` (+ `.expected`);
-  `async_generator.expected` now follows the spec/Node order after the earlier
-  await-yield fix; `modules_test` expects the script referrer to be the source
-  name. Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated
-  ES2015–ES2026 7306/7306 (14419/14419) with `--timeout 60`. Full Test262 not
-  run. Next: consolidated parser early errors (~346).
-- 2026-12-25 — `R-07/parser cluster 1a (escapes)` closed: `--feature class`
-  340/170 → **200/138** (140 known-failure runs / 70 files and 32 parse-error
-  runs / 16 files fixed); 0 timeout/crash, 9200 passed
-  (`tmp/repro/class_parser1a_final.*`). `jslexer.pas`: `#` is no longer an
-  IdentifierStart; a literal `#` starts a PrivateName while escaped `\u0023`
-  and ZWJ/ZWNJ in IdentifierStart are rejected; escapes are validated against
-  jsunicode `ID_Start`/`ID_Continue` (ZWNJ/ZWJ only in IdentifierPart;
-  code points unassigned in UCD 15.1 are accepted for Unicode 16/17).
-  `jsparser.pas`/`jsast.pas`: `TJSFunctionNode.IsMethod` excludes
-  method/accessor property names from strict name checks (escaped
-  reserved-word method names are allowed); early errors: non-static
-  constructor cannot be async/generator/get/set, static element cannot be
-  `prototype`, private name cannot be `#constructor`, static field cannot be
-  `constructor`/`prototype`. Private whitespace, escaped `#`, static private
-  constructor and static field propname early errors also closed. Regression:
-  `tests/cases/class_parser_escapes.js` (+ `.expected`). Checks:
-  `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated ES2015–ES2026
-  7306/7306 (14419/14419) with `--timeout 60`. Full Test262 not run. MarkRoots
-  P1 audit: MarkRoots work is recorded in the 2026-12-25 `MarkRoots P1 closed`
-  entry below.
-- 2026-12-25 — `MarkRoots P1 closed`: added `TJSCollections.MarkRoots`
-  (FMapPrototype/FSetPrototype/FWeakMapPrototype/FWeakSetPrototype),
-  `TJSIntlSupport.MarkRoots` (NumberFormat/DateTimeFormat/Collator/PluralRules
-  prototypes), `TJSTypedArrays.MarkRoots` (ArrayBuffer/SharedArrayBuffer/
-  DataView/TypedArray prototypes, TypedArray ctor and FPrototypes/
-  FConstructors); wired into `TJSEngine.MarkExtraRoots`. Regression in
-  `tests/gc_test.lpr`: delete Map/Set/WeakMap/WeakSet/Intl/SharedArrayBuffer
-  globals + CollectGarbage, then Map.groupBy/Intl/SAB. `sab_w5_test` green.
-- 2026-12-25 — `R-07/parser cluster 1b (ASI/escaped fields)` closed:
-  `--feature class` 200/138 → **124/62** (76 known-failure runs / 38 files,
-  76 parse-error / 38; 152 runs / 76 files fixed), 0 timeout/crash, 9352
-  passed (`tmp/repro/class_parser1b.*`). `jsparser.pas`: contextual
-  `static`/`get`/`set` require no `HasEscape`; `get`/`set` is an accessor only
-  before a ClassElementName (otherwise field/method, including
-  `get\n*a(){}`); class fields require `;`, `}` or newline-before (same-line
-  ASI errors). Regression: `tests/cases/class_parser_asi_fields.js` (+
-  `.expected`). Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269);
-  curated ES2015–ES2026 7306/7306 (14419/14419) with `--timeout 60`. Full
-  Test262 not run. Remaining parser: 84 negative-wrong-type + 62 parse-error
-  (duplicate private names 56, new.target eval 24, private direct-eval
-  visibility 24, private names/object early errors 12, static field semantics
-  8, private/super 8, super property 6, heritage array 4, private field
-  destructuring 4).
-
-- 2026-12-25 — `R-07/class remainder closed`: `--feature class` **124/62 →
-  0/0**, **4842/4842 files, 9538/9538 runs passed**, 77 excluded (62
-  feature-not-implemented + 15 host-required), 0 known/parse/timeout/crash
-  (`tmp/repro/class_closed.*`). Milestone: **class 0, iterator-helpers 0,
-  module-goal 0, dynamic-import 0, regexp-modifiers 230/230**. Closed:
-  duplicate private names; new.target/direct-eval and private mappings with
-  kinds (field/method/accessor); private direct-eval visibility; private
-  names in object literals/binding patterns; private/super access; heritage
-  arrow; `static`/ASI class fields; public field DefineOwnProperty (frozen/
-  super setter/static computed `prototype`); computed Symbol keys; super
-  property null-proto/uninitialized-this and `delete super.x` (ReferenceError);
-  proxy private fields/accessors/methods via the direct property map;
-  `__lookupGetter__`/`__lookupSetter__`; Object subclass constructor arg;
-  using/await-using class name inference; RegExp subclass prototype and
-  `Symbol.replace`/replaceAll flags/`$)` literal; parenthesized arrow
-  patterns vs destructuring early errors. Regression:
-  `tests/cases/class_remainder.js` (+ `.expected`).
-- 2026-12-25 — `timeout investigation (rep4 76 → current 56)`: historical
-  full report was overwritten by later single-test runs; used the fresh
-  full artifact (56 timeout = 76 rep4 − 20
-  iterator-helpers hangs fixed earlier). 28 files / 56 runs tested at
-  `--timeout 60`: 7 files / 14 runs fixed (Array concat overflow → 4.1s; 3×
-  RegExp CharacterClassEscapes → ~11s; String/replace-math → 8.9s;
-  TypedArray sort_large_countingsort → 47.5s; WeakMap deep chain → pass);
-  11 files / 22 runs passed/known-failure (<60, slow/false: copyWithin
-  detached 3, decodeURI 2, Date dst 1/8, JSON mega-array, unicode-class-braced
-  known, TypedArray element-setting/sort_modifications, regress-610026);
-  10 files / 20 runs remain slow-heavy (3 property-escapes generated Unicode17
-  — 2 known-failure ~56s, Unified_Ideograph >60s; 7 Date dst exhaustive
-  >60s; not DoS hangs, documented as heavy). P0 fixes: Array concat max-safe
-  check; RegExp single-simple-atom fast path; ExpandReplacement RangeError
-  guard (64 MiB); TypedArray sort mergesort; hash-index lookup for
-  Map/Set/WeakMap/WeakSet. Checks: `run_tests.sh` green; ES5 8087/8087
-  (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419); full Test262
-  not run. Next: full Test262 (~20 min) for tail and regexp-v-flag triage.
-
-- 2026-12-26 — `full Test262 closeout + GC async-from-sync P1 + Symbol family S + spread M`:
-  - Full Test262 (`--timeout 40`): **79312 passed / 5282 failed** (93.76% of
-    selected, 41300/44313 files), timeout **31** (56 → 31 after P0 fixes),
-    class 0. `harness-limitation: 72 → 0` was not a runner regression but an
-    artifact of a parallel `JScript` rebuild at 18:55; lesson: never run
-    `compile.sh` in parallel with a full Test262 run.
-  - GC P1: `TJSAsyncFromSyncState.TraceChildren` now traces `AwaitPromise`
-    (`src/jsvm.pas`); auditing `TraceChildren` in `jsvm.pas`/`jspromise.pas`/
-    `jsstdlib.pas` found no other missing Promise fields. Regression in
-    `tests/gc_test.lpr` (async-from-sync `for await` + GC). Checks:
-    `run_tests.sh`, `gc_test`, `sab_w5_test` green; ES5.1 8087/8087
-    (15269/15269); curated ES2015–ES2026 7306/7306 (14419/14419) with
-    `--timeout 60` (at `--timeout 40`: 7303/7306 due to 3 known slow
-    `TypedArray/copyWithin/*detached*` files).
-  - Symbol family S: `GetMethodValue` for String `replace`/`match`/`search`/
-    `split`/`replaceAll`/`matchAll` (null/undefined means absent,
-    non-callable → TypeError, primitive receiver via GetV);
-    `Date.prototype[@@toPrimitive]` + base ToPrimitive (Date no longer
-    bypasses `@@toPrimitive` or user `valueOf`/`toString`), plus the Date
-    constructor (ToPrimitive(default) for object arguments) and generic
-    `Date.prototype.toJSON`; built-in iterator
-    identity/names (`Array.prototype[@@iterator] === Array.prototype.values`,
-    `String.prototype[@@iterator]` name `[Symbol.iterator]`, RegExp @@ methods
-    names `[Symbol.*]`, arguments @@iterator uses the shared intrinsic).
-    Regressions: `tests/cases/symbol_getmethod.js`, `date_to_primitive.js`,
-    `builtin_iterator_identity.js`. `Symbol.prototype[@@toPrimitive]` remains
-    spec-correct: hint is ignored and the symbol is returned (Test262
-    `staging/sm/Symbol/toPrimitive.js`); the rep21 suggestion
-    `hint="string"` → SymbolDescriptiveString was not applied.
-  - Spread M: `opArraySpread`/`ExpandArgs` use the iterator protocol for all
-    values except a real Array with the unmodified built-in `@@iterator`
-    (new `TJSHeap.ArrayIteratorFunction`); string spread goes through the
-    String iterator (code points); array-like fallback removed. Regression
-    `tests/cases/spread_iterator_protocol.js`; `spread.js` updated to an
-    iterable object.
-  - Targeted Symbol* runs (15 features) are in `tmp/repro/symbol_features/*`;
-    after the Date constructor/toJSON fix `--feature Symbol.toPrimitive` is
-    412/434 passed (22 known-failure, Date tests green).
-    Next-session map: RegExp @@ delegation L (~324 runs) as a separate session
-    after S/M; async/generators L roots (rep22: Promise assimilation, async
-    iterator record/cached next, IteratorClose in async, yield* throw) after
-    Symbol family. Full Test262 was not run in this session.
-- 2026-12-26 — `R-07 Symbol family L: RegExp @@ delegation closed`:
-  - `jsregex.pas` implements `RegExp.prototype[@@match/@@replace/@@matchAll/
-    @@split/@@search]` per spec via shared `RegExpExecValue`,
-    `GetSubstitution`, `SpeciesConstructor`, `AdvanceStringIndex`, and
-    `RegExp String Iterator`; the delete/restore `SymbolStringCallback`/
-    `InternalReplace` hack was removed. The `RegExp` constructor uses
-    `IsRegExp`/internal source/flags and returns the input RegExp only when
-    `constructor` matches; `RegExp.prototype.toString` reads source/flags via
-    Get; `RegExpExecArray` builds elements through CreateDataProperty without
-    Array.prototype setters; Annex B `compile` reinitializes atomically.
-    Unicode search never starts inside a surrogate pair; `{`/`}` and invalid
-    decimal backreferences in Unicode mode are SyntaxError.
-  - `jsstdlib.pas` String `match/search/matchAll/replace/replaceAll/split`
-    look up @@ methods only on Objects before ToString(this), pass the
-    original thisValue, and fall back to RegExpCreate + Invoke; flags/ToString
-    checks reject Symbols.
-  - Targeted `--feature`: `Symbol.match` 172/172, `Symbol.replace` 188/188,
-    `Symbol.matchAll` 122/122, `Symbol.split` 108/108, `Symbol.search` 70/70
-    runs (0 failed); `annexB/.../compile` 23/23 files. Regressions:
-    `regexp_symbol_match.js`, `regexp_symbol_replace.js`,
-    `regexp_symbol_matchall.js`, `regexp_symbol_split.js`,
-    `regexp_symbol_search.js`, `regexp_compile.js`.
-  - Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated
-    ES2015–ES2026 7306/7306 (14419/14419) with `--timeout 60`. Full Test262
-    was not run — milestone after Symbol family.
-    `Symbol.prototype[@@toPrimitive]` remains spec-correct (hint ignored);
-    next track is async/generators L roots from rep22.
-
-- 2026-12-26 — `R-07 named/v S/M fixes + full Test262 13:39`:
-  - Full Test262 (26 Dec, 13:19→13:39, manual run): **79873 passed / 4721
-    failed** (94.4% of selected, 41582/44313 files = 93.8%), +561 passed since
-    08:45. Symbol family: `Symbol` 122→90, `species` 128→82, `iterator`
-    78→62; `replace`/`match`/`matchAll`/`split`/`toPrimitive` left the
-    top-20 (were 98/92/68/56/60). RegExp @@ delegation is closed.
-  - `v` syntax: `ParseClassVSet` validates `ClassSetReservedDoublePunctuator`
-    (ES2024 list, except the `&&`/`--` operators), raw
-    `ClassSetSyntaxCharacter` and invalid `\q` characters; `ParseEscape`
-    rejects `\q` without `{` in `u/v`; `ParseQString`/`ReadClassChar` reject
-    raw `]`, `[`, `{`, `}`, `/`, `|`, `-`, `(`. `\q{...}` remains an ordinary
-    ClassSetOperand; negated multi-char/empty `\q` stays an early error.
-    Regressions: `regexp_v_double_punctuators.js`, `regexp_q_without_brace.js`.
-  - `v` folding: `MatchClass` chooses the longest string by code points
-    (`StringCodePointCount`), not UTF-16 units. Regression
-    `regexp_v_q_length.js`.
-  - Named groups: pre-scan `CollectNamedGroupNames` adds only valid
-    `RegExpIdentifierName`; Annex B `\k` fallback (`\k<a>` without named
-    groups is literal) is preserved, invalid/unknown with named groups and in
-    `u` is a SyntaxError. Regression `regexp_named_group_edges.js`.
-  - Replace: the `String.prototype.replace` fallback without `@@replace` now
-    does spec string search (RegExp ToString), not regex fallback;
-    `ExpandReplacement`/`MakeReplacement` are replaced by the unified
-    `GetSubstitutionValue` (functional replacer without `groups` for a string,
-    Symbol-checked result, ToString(replaceValue) before search). Regression
-    `regexp_replace_substitution.js`.
-  - `\P`+`i`: standalone `PropertyMatch` for `v` uses the complement of the
-    case-fold closure (matching `[^\p]`/`\P` in a v class); `u` keeps the
-    raw-complement/canonicalize behavior. Regression
-    `regexp_property_negated_fold.js`. Also the `RegExp.prototype.unicodeSets`
-    getter throws TypeError for objects without `[[OriginalFlags]]`.
-  - Checks: `run_tests.sh` green; ES5.1 8087/8087 (15269/15269); curated
-    ES2015–ES2026 7306/7306 (14419/14419) with `--timeout 60`. Targeted
-    `--feature regexp-v-flag`: 190/380 runs passed; remaining failures are
-    emoji string properties (accepted debt) and negative-parse regex-literal
-    tests (early validation of v patterns in lexer/parser). Full Test262 was
-    not rerun after these fixes.
-  - rep25 map (`tmp/repro/regexp_named_v_analysis.md`) accepted; v-lexer
-    `InClass` proper model and async/generators (rep22) are separate sessions.
-
-- 2026-12-28 — `rep48–rep51: full Test262 baseline, Node runner, 9 in-scope + IsHTMLDDA, final verification`:
-  - rep48: full JScript baseline on Test262 commit
-    `e4a5a93b463b02653ce963c58c9fabbfaec528d3` (`--include-all --jobs 16
-    --timeout 300`): **86 102 passed / 17 650 failed / 0 timeout / 0 crash /
-    103 752 runs**, 294 fixtures excluded; `run_full.py` gained `--include-all`.
-    External engines without the official `tools/run-tests.py` were not run.
-  - rep49: official `test262-harness@10.0.0` installed locally in
-    `tmp/repro/npm_runner`; Node.js v18.19.1 raw 80 353 / 24 240 / 104 593
-    (76.82%), common subset 80 117 / 23 635 / 103 752 (77.22%); QuickJS
-    2021-03-27 skipped (eshost qjs incompatibility: `-N`/`$262`).
-    `missing_vs_node`: 665 paths / 1297 failed runs; `$262.createRealm` 446,
-    `$262.IsHTMLDDA` 32, Intl 778, UCD 0.
-  - rep50: 9 in-scope runs closed (CR/CRLF `Function.prototype.toString` — 4;
-    logical assignment early SyntaxError — 5), `$262.IsHTMLDDA` 84/84
-    (54 previously failed runs), `$262.createRealm` STOP B0 → `manual_review`
-    (284 files / 446 runs; multi-realm `TJSRealm` refactor, L). 14 feature
-    slices — 0 regressions; `run_tests.sh` green.
-  - rep51: final full run (2026-12-28 10:05→10:15 UTC, 634.9 s,
-    `--include-all --jobs 16 --timeout 300`, FPC 3.2.2): **86 165 passed /
-    17 587 failed / 103 752 runs = 83.049%**, timeout 0, crash 0, parse-error
-    581, 294 fixtures; categories `passed 86 165, known-failure 17 006,
-    parse-error 581`. Delta to rep48: +63 passed / −63 failed (9 + 54),
-    0 regressions. `$262.createRealm` remains 446 failed / 231 missing path.
-    Artifacts `tmp/repro/full_after_scope.*`, report `bugs/rep51.txt`; no git,
-    no Test262/harness changes.
-  - 2026-12-28 — documentation audit: Russian primary docs synchronized with
-    the full baseline, `IsHTMLDDA` removed from host-required, `createRealm`
-    recorded as a planned separate session; English derivatives synchronized
-    for the affected sections.
-  - Backfilled journal entries (English translation of the Russian entries for 2026-12-18/22/24/27/28):
-    - 2026-12-18 — RegExp robustness debt recorded: the recursive
-      continuation matcher can overflow the native stack on long subjects;
-      stage R-1 was moved to the checklist (§19/§24.5) and requires analysis
-      of options (explicit-stack is only a preliminary candidate) plus
-      per-engine depth/step limits. Implementation was deferred until after
-      the roadmap; tests and benchmark numbers were unchanged.
-    - 2026-12-22 — `TJSEngineRunner` implemented (`src/jsenginerunner.pas`):
-      separate thread, inbox/outbox, `rrText`/`rrClone`/`rrBoth`, `Cancel`/
-      `Pause`/debug commands, modules/top-level await, deferred/timers,
-      `OnOutput`; atomic cancel/pause flags in `jsvm.pas`/`jsdebug.pas`;
-      test `tests/threaded_runner_test.lpr`. Closed §22.2 item 4: added
-      `scripts/fuzz_compare.py` (differential vs Node), regressions
-      `tests/cases/differential_regressions.js`, `MemoryLimit` checks with
-      deferred/worker in `tests/memory_test.lpr`; also fixed
-      `String.prototype.at`, negative `Array.prototype.slice` bounds and
-      `split` with an empty RegExp/subject.
-    - 2026-12-22 — Intl decision: full CLDR is not on the plan. Added built-in
-      `tr-TR` (numbers/dates/percent `%42`/TRY `₺`/cardinal plural),
-      `TJSEngine.RegisterIntlLocale` + `TJSIntlLocaleParams`/
-      `DefaultIntlLocaleParams`, `TJSEngine.IntlDefaultLocale` (per-engine
-      exact→language→default→en-US fallback), practical JS options
-      (`numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
-      `hourCycle`, `timeZone`, `usage`, `caseFirst`, `collation`, `numeric`).
-      Tests `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`;
-      docs USER_API_MANUAL §7.5.1–7.5.4.
-    - 2026-12-22 — built-in `be-BY` locale added: NBSP grouping, decimal comma,
-      `%` with a space, `BYN`=`Br`, `DD.MM.YYYY` date, 24-hour time, cardinal
-      one/few/many/other and ordinal few/other; generator
-      `scripts/gen_intl_data.py` updated; test `intl_be.js`.
-    - 2026-12-24 — `R-07/derived-constructor (Iterator constructible)`:
-      `FIteratorCtor` and `FAsyncIteratorCtor` in `jsstdlib.pas` are now
-      `IsConstructor := True`; `IteratorConstructor`/`AsyncIteratorConstructor`
-      are abstract (calling without `new` or with `NewTarget === Iterator`/
-      `AsyncIterator` throws `TypeError`), subclassing
-      (`class X extends Iterator {}`) works and returns `this` (including an
-      explicit `super()`). Regression `tests/cases/iterator_constructor.js`.
-      Targeted derived-constructor run (200 files / 400 runs): 208 passed,
-      172 known-failure (other iterator-helper semantics), 20 timeouts
-      (`get-next-method-only-once`/`exhaustion-does-not-call-return` — helpers
-      re-read `next`; separate bug). `staging/sm/class/superCallOrder.js`
-      (2 runs) is a separate root. `run_tests.sh`, ES5.1 8087/8087
-      (15269/15269), curated ES2015–ES2026 7306/7306 (14419/14419) green;
-      full Test262 not run.
-    - 2026-12-24 — `R-07/iterator-helpers hang (20 timeouts)`: sync iterator
-      helpers and consumers (`toArray`/`forEach`/`some`/`every`/`find`/`reduce`)
-      moved to `GetIteratorDirect` semantics: `next` is read once when the
-      helper/consumer is created (`TJSIteratorHelper.SourceNext`/`InnerNext`,
-      `StepCachedIterator`), not on every step; `IteratorHelperMethod` no
-      longer pre-checks callable `next` — `TypeError` occurs on the first
-      `next()` of the helper. Regression
-      `tests/cases/iterator_helpers_cached_next.js`. Targeted 400 runs:
-      248 passed, 152 known-failure, 0 timeout (was 208/172/20);
-      `--feature iterator-helpers` (571 files / 1142 runs): 884 passed,
-      258 known-failure, 0 timeout, 0 crash; full Test262 not run.
-    - 2026-12-24 — `R-07/iterator-helpers validation order + close on
-      validation failure`: `IteratorHelperMethod` validates callback/
-      `ToNumber(limit)` and `RangeError` (NaN, > `MAX_SAFE_INTEGER`, negative)
-      before `GetIteratorDirect` and calls `CloseIteratorQuiet` on validation
-      failure; `IteratorConsumeMethod` validates callback before reading
-      `next`; `take`/`drop` check Infinity/NaN/>MAX_SAFE/negative. Also
-      implemented object-literal `__proto__: value` semantics
-      (`IsProtoSetter`, `opSetObjectProto`, object/null only), helper completed
-      state (`H.Done` on abrupt, `.return()` on helper prototype,
-      `IteratorClose` on callback throw/inner step, take exhaustion close),
-      `flatMap` `GetIteratorFlattenable`, `drop` skipping values. Regressions
-      `iterator_helpers_validation.js`, `iterator_helpers_cached_next.js`;
-      `--feature iterator-helpers` 1028 passed / 114 known-failure, 0
-      timeout/crash; full Test262 not run.
-    - 2026-12-27 — `R-07/Proxy cluster (JSJSON, Array-like, with-env,
-      invariants)`: `--feature Proxy` 782/810 → 810/810 runs, 0 failed (417
-      files; 62 excluded: 38 host-required, 24 feature-not-implemented).
-      `jsjson.pas`: proxy-aware `IsArray` (virtual `IsArrayObject` with
-      revoked check/recursion), `LengthOfArrayLike`
-      (`ToLength(Get(obj,"length"))`), observable
-      `Get`/`CollectOwnKeys`/`GetOwnProperty`/`DefineDataPropertyEx`/
-      `DeleteProperty`; array branches moved from `TJSArray` to generic
-      `TJSObject`. `jsstdlib.pas`: `EffectiveArrayLikeLength` not applied to
-      proxies; proxy Array methods use `ArrayLikeToLength`; `flat`/`flatMap`
-      check `IsArrayObject` on proxies/nested; `Array.from` reads `@@iterator`
-      once and caches `next`; `DefineOneProperty` reads ToPropertyDescriptor in
-      spec order without an extra `GetOwnProperty`; `ObjectGetOwnPropertyNames`
-      and `getPrototypeOf`/Reflect use MOP without double observable reads;
-      reverse follows Has/Get and Delete/Set order. `jscore.pas`: Object
-      Environment Record performs mandatory `HasProperty` in
-      `GetBindingValue`/`SetMutableBinding`; generic `ArrayIteratorNext` uses
-      `Get` without `HasProperty`; strict functions no longer have own poison
-      caller/arguments (kept on `Function.prototype`);
-      `CheckFunctionRealm`/`GetPrototypeFromConstructor` helpers.
-      `jsproxy.pas`: `IsArrayObject`/`CheckFunctionRealm` with `State.Check`
-      and recursion (including `TJSProxyFunction`), proxy ClassName = `Object`,
-      descriptor invariants for enumerable/kind/accessor SameValue, ownKeys via
-      `CollectOwnKeys` target and ToLength, Set accepts SameValue for
-      non-configurable non-writable data. `jsbuiltins.pas`: Object/Array/Error
-      use `GetPrototypeFromConstructor`; `Object.prototype.toString` computes
-      IsArray before `Get(@@toStringTag)`; `__proto__` getter reads
-      VisiblePrototype once. `jsvm.pas`: `ConstructFunction` uses
-      `GetPrototypeFromConstructor`/CheckFunctionRealm for non-defer and checks
-      realm after deferred constructors; `opInitClass` validates `protoParent`
-      (Object/Null, otherwise TypeError) for `class extends Proxy`. Adjacent
-      proxy files (11): 21 failed runs → 2 remaining (all implemented
-      constructors pass; actual `Intl.RelativeTimeFormat` state — §15.81),
-      other 10 files/19 runs green. `run_tests.sh` green; full Test262 not run.
-    - 2026-12-27 — `R-07/resizable-arraybuffer cluster`: `--feature
-      resizable-arraybuffer` 912/954 → 954/954 runs (477 files; 3 excluded
-      feature-not-implemented). `jsstdlib.pas`: `Array.prototype.lastIndexOf`
-      handles negative `fromIndex` (`len + fromIndex`); `toLocaleString` gets
-      the method via `GetValueProperty` for primitive receivers.
-      `jsatomics.pas`: `CallIntegerArray` checks `IsOutOfBounds`
-      (ValidateTypedArray); `IndexArg` captures length before index coercion;
-      added `RevalidateAccess` after coercion for load/store/RMW/wait (OOB
-      fixed-length → TypeError, index beyond current length → RangeError);
-      `notify` uses a length snapshot without revalidation. `jstypedarray.pas`:
-      `TJSTypedArray.PreventExtensions` rejects preventExtensions for views on
-      resizable ArrayBuffer and length-tracking views on growable
-      SharedArrayBuffer; `MaterializeIndex` uses `DefineDataPropertyDirect` so
-      the internal index cache works after `PreventExtensions`. Adjacent
-      slices: SharedArrayBuffer 674→680/680, ArrayBuffer 528→552/552,
-      TypedArray 4689/31→4719 passed / 1 known-failure. `run_tests.sh` green;
-      full Test262 not run.
-    - 2026-12-27 — `R-07/explicit-resource-management cluster`: `--feature
-      explicit-resource-management` 903/941 → 941/941 runs (480 files; 8
-      excluded host-required). `jsstdlib.pas`: added
-      `%IteratorPrototype%[@@dispose]` (`IteratorDispose`: `GetMethod(this,
-      "return")`, call with `this=iterator`, result ignored; name
-      `"[Symbol.dispose]"`, length 0, writable/configurable);
-      `SuppressedErrorConstructor` uses `GetPrototypeFromConstructor`;
-      `TJSDisposableEntry` gained `AwaitResult`, `ResolveDisposableMethod`
-      distinguishes `@@asyncDispose`/sync fallback, `ContinueAsyncDisposable`
-      does not await a sync-fallback result. `jscompiler.pas`: `opUsingCheck`
-      gets a hint operand (sync/async), hidden `$usingN$m` (method) and
-      `$usingN$a` (async flag) variables are declared/filled in
-      `CompileUsingDecl`/`CompileForInLeft` for all contexts;
-      `CompileUsingDispose` passes `HasPending` + error value. `jsvm.pas`:
-      `opUsingCheck` resolves/validates the dispose method by hint (`@@dispose`/
-      `@@asyncDispose` fallback), throws TypeError when absent/non-callable;
-      `opUsingDispose`/`opUsingDisposeAsync` use the saved method, a separate
-      `HasPending` (correctly suppresses `throw undefined`), sync fallback
-      does not await the returned Promise; `TJSAsyncDisposeState.HasPending`;
-      nested native/bound `CallFunction(AConstructing=False)` resets inherited
-      `NativeConstructing`/`NativeNewTarget`. `using_es2026` aligned with Node
-      v24.24.0; added `missing true`. `run_tests.sh` green; resizable 954/954
-      and Proxy 810/810; full Test262 not run.
-    - 2026-12-27 — `R-07/batch orchestration (15 clusters + <none> +
-      parse-error)`: inventory from `full_after_proxy.jsonl` (3134 failed):
-      out-of-scope excluded (430 regexp-unicode-property-escapes, 31 timeout,
-      6 Symbol.toPrimitive hint); in-scope 2667 runs / 1672 files. Targeted
-      run: 2592/2667 passed, 75 runs / 47 files remain (assertion 32,
-      parse/compile 21, negative-wrong-type:Test262Error 10, runtime 9,
-      negative-wrong-type:EvalError 3). Fixed large groups: Annex B String
-      HTML methods, URI encode/decode, Number/Math (toFixed/toPrecision/radix,
-      sumPrecise, hyperbolic), Array (sort/shift/unshift/splice/reverse/
-      change-by-copy, species/limits), JSON wrapper/replacer/reviver/
-      QuoteString, Date (MakeDay/MakeTime, ISO expanded years, set* NaN,
-      lengths, newTarget), Promise all/allSettled/any/finally (AlreadyCalled,
-      CreateDataProperty, SpeciesConstructor, observable then), Map/Set/WeakMap/
-      WeakSet subclass/iterable/set-methods, BigInt shifts/ToDouble,
-      TypedArray.from/set/slice, Atomics value coercion/detach, RegExp early
-      errors/Canonicalize/lastIndex/constructor order, parser/compiler
-      class/private/for/early errors/completion/Annex B, lexer escapes/
-      template, Function/arguments/caller restrictions, global script
-      declarations. Fixed regressions: `Proto.IsMethod := False` for class
-      constructors in `jscompiler.pas`; `SuspendedStart` in
-      `TJSStdlib.IteratorHelper`; iterator-helpers 20 runs regressions closed,
-      slice 1218/1218. Final feature slices (jobs 8, timeout 40):
-      resizable-arraybuffer 954/0, arrow-function 1374/0,
-      explicit-resource-management 941/0, BigInt 2461/0, Reflect.construct
-      1070/0, change-array-by-copy 274/0, Atomics 528/0, TypedArray 4714/6
-      (6 pre-existing timeout), exponentiation 204/0, ArrayBuffer 552/0,
-      iterator-helpers 1218/0, class-static-block 132/0,
-      Promise.prototype.finally 58/0, RegExp.escape 40/0, string-trimming
-      108/0; 0 new regressions. Local `tests/cases/*.expected` synced with
-      Node v24.24.0. Remaining 75 runs: manual_review/conflict/accepted debt
-      (HTML comments/tagged-template escapes, source retention for
-      Function.prototype.toString, VM caller/arguments stack, Annex B call
-      assignment/update, Unicode 16 fold tables, Error.stack staging, etc.).
-      Full Test262 not run.
-    - 2026-12-27 — `R-07/regression batch (35 regressions after rep43)`:
-      inventory in `tmp/repro/regression_state/inventory.jsonl` (C1 13, C2 8,
-      C3 6, C4 4, C5 2, C6 1, C7 1); 6 analysts → 12 RC, all fixed.
-      `jscompiler.pas`: `EmitWithBaseThis` replaced by
-      `EmitIdentifierCallCallee`; `ToPropertyKey`/`GetSuperBase` order for
-      `super[expr] = rhs` and `obj[expr] = rhs` restored to spec; `delete
-      super[expr]` throws ReferenceError without `ToPropertyKey`; strict
-      assignment checks `HasProperty(globalObject, name)` after RHS.
-      `jscollections.pas`: `AddIterable` checks iterable for `undefined/null`
-      before reading `set`/`add`. `jsparser.pas`: duplicate `__proto__` is
-      deferred and removed for ObjectAssignmentPattern (`ConvertToPattern`);
-      `async of` restriction does not apply to `for await`; `IsBindingStartToken`
-      treats `await`/`yield` as binding start, so `let\nawait` in async is a
-      SyntaxError. `jsstdlib.pas`: `soSplit` calls `ToString(separator)` before
-      early return at `Limit=0`, preserving `limit.valueOf → separator.toString`.
-      `jsregex.pas`: added RegExp legacy statics (`input`, `lastMatch`,
-      `leftContext`, `rightContext`, `lastParen`, `$1..$9`) and accessor
-      aliases `$&`, `$``, `$'`, `$_`, `$+`; native getter names made valid
-      (`$`) for NativeFunction grammar. `jsvm.pas`: direct eval in
-      `opTailCall`/`opCallSpread` is `IsEval and (NeedsArguments or (IsArrow
-      and HasDynamicScope))`. 35/35 regression runs passed; 15 feature slices
-      (rep41) — 0 new failures vs `full_after_proxy`/`full_after_batch`;
-      `run_tests.sh` green; full Test262 not run.
-    - 2026-12-27 — `Intl full API (stub implementation)`:
-      `jsintldata.pas` (+~973 lines): English display-name tables (languages/
-      regions/currencies/scripts), `IntlSupportedValuesOf`, en-US DurationFormat/
-      RelativeTimeFormat/ListFormat, simplified Segmenter Grapheme/Word/
-      Sentence. `jsintl.pas` (2590 → 4745 lines): new constructors `Locale`,
-      `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter` (iterable
-      `Segments` + `containing`), `DurationFormat` (staging),
-      `Intl.supportedValuesOf`, `Intl.__corvusStub=true`, NumberFormat/
-      DateTimeFormat extensions (`formatRange*`, notation/compact/unit/
-      currencySign/significant digits, dateStyle/timeStyle/fractionalSeconds/
-      weekday/era/2-digit year), separate `PluralRules.selectRange`. Locale set
-      not expanded (6); Intl feature-not-implemented not removed.
-      `jsengine.pas` unchanged (registration in `TJSIntlSupport.Setup`/
-      `MarkRoots`). `run_tests.sh` green; excluded scan unchanged; 4 OOS runs
-      passed; 15 feature slices + Proxy/Reflect.construct/class — 0 new
-      failures; full Test262 not run.
-    - 2026-12-27 — `R-07/in-scope batch (110 actionable runs / 60 files)`:
-      inventory from `full_after_batch.jsonl`: 533 runs / 276 files left (after
-      rep44/rep45); Phase1 split: 110 IN_SCOPE_BUG, 105 ACCEPTED_DEBT,
-      294 OOS_UCD, 24 OOS_TIMEOUT, 0 OOS_SYMBOL_TOPRIM; 7 analytic clusters,
-      RC01–RC16. `jslexer.pas`/`jsparser.pas`: goal-aware Annex B HTML comments
-      (`<!--`/`-->`, Script-only line-start/LineTerminator rules, Module
-      rejects; Function params/body are Script); invalid template escapes are
-      deferred by a token flag until tagged context (untagged SyntaxError,
-      tagged cooked=undefined + raw). `jslexer/jsast/jsparser/jscompiler/jscore/
-      jsvm/jsstdlib`: unified source retention (`TToken.EndIndex`,
-      `TJSFunctionNode/TJSClassNode.SourceText`, `TJSFunctionCode.SourceText`);
-      `Function.prototype.toString` returns the original span for script/
-      async/generator/arrow/class/method/accessor functions; dynamic
-      constructors synthesize spec SourceText. `jscompiler/jsopcode/jsvm`:
-      Annex B sloppy call assignment/update targets (call for effect + runtime
-      ReferenceError); compile-time strict context for class heritage/computed
-      keys; `opPutVarEnvName` for Annex B eval copy in Frame.VarEnv;
-      `opInstanceOf` uses `GetMethod(@@hasInstance)` (null/undefined ordinary,
-      non-callable TypeError, callable Call; ordinary unwraps bound).
-      `jsstdlib.pas`: Math acosh/asinh/atanh/log1p use overflow-safe branches
-      and `Extended(1)/N` coefficients; `Error.stack` is not synthesized.
-      `scripts/gen_unicode_regex.py` + regenerated `jsunicode.pas`:
-      `Script=Unknown`/`Zzzz` as complement of all explicit scripts + sc/scx
-      aliases; ES binary property allowlist; non-ES properties filtered;
-      824 sets / 42979 ranges. `jsbuiltins.pas`: `HasOwnProperty` evaluates
-      `ToPropertyKey(V)` before `ToObject(this)`. Results: Math 8/8, HasOwn
-      2/2, Unicode 46/50 (44/44 unsupported-binary + 2/2 Unknown pass; 4 runs
-      reclassified OOS_UCD due to UCD 17 vs 15.1); total 107/111 actual runs
-      passed; 14 feature slices 0 failed; `run_tests.sh` green; full Test262
-      not run.
-    - 2026-12-28 — `scope_state` (9 in-scope bugs + `$262.IsHTMLDDA`;
-      `$262.createRealm` manual_review): C1 `Function.prototype.toString`
-      CR/CRLF (4 runs) fixed by raw text read/write in `run_full.py`; C2
-      logical assignment early SyntaxError (5 runs) fixed via
-      `AAllowSloppyCall`/`CheckAssignmentTarget`; B1 `$262.IsHTMLDDA`:
-      `jofIsHTMLDDA`, `IsHTMLDDAObject`/`MarkIsHTMLDDA`, `NewIsHTMLDDAFunction`,
-      Annex B `ToBoolean`/`TypeOfName`, `AbstractEquals` special case,
-      `opIsNullish`, harness hook; 84/84 passed (42 files; 54 previously failed
-      runs). B2 `$262.createRealm`: STOP B0 — single-realm heap/VM; 284 files /
-      446 runs require `TJSRealm` refactor (L, >1 session); fake realm
-      prohibited → `RC04` manual_review (rep54 scan: 275 files / 533 expected
-      runs in normal mode, 551 failed runs with createRealm in full run).
-      9/9 inventory runs passed, 14 feature slices 0 regressions; projection
-      86 165 / 17 587 / 103 752; full Test262 not run in that session.
-    - 2026-12-28 — rep52/rep53 docs synchronization, `run_full.py`
-      `IsHTMLDDA` classifier fix, rep54 full run and documentation
-      actualization (see `tmp/repro/docs_full_actualization_20261228_after.md`).
 
 ## 22. Current implementation state (updated 2026-12-28)
 
@@ -5055,469 +3471,50 @@ Build: Linux x86_64 — `./compile.sh` → `./JScript`; Windows x86_64 —
 (PE32+). UI example: `--build-mode=Linux`/`Win32` → `ui/CorvusJSui`/
 `ui/CorvusJSui.exe`.
 
-Implemented and covered by tests (`tests/run_tests.sh`):
+Base: ECMA-262 5.1; ES2015–ES2026 are implemented to the extent described in
+§15 and README. Current checks:
 
-- ES2015–ES2017 without major refactoring (M59–M61): `0b/0o`, `**`/`**=`,
-  Number/Math/String/Array/Object/Reflect/Symbol statics, well-known symbols,
-  RegExp `y`, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise`/`queueMicrotask`;
-  verified by `es6_builtins_1.js`, `es6_builtins_2.js`, `collections_es6.js`,
-  `promise_es6.js`, `gc_test`; see §15.55.
-- ES2019–ES2021 syntax pack: `??`, `||=`/`&&=`/`??=`, numeric separators,
-  optional catch binding, hashbang; verified by `es2019_2021_syntax.js`,
-  `hashbang.js`; see §15.56.
-- Optional chaining: member/computed/call/delete, private/super, short-circuit
-  and parenthesis boundaries; verified by `optional_chaining.js`; see §15.56.
-- F12 host worker runtime: `TJSWorker`/`TJSWorkerManager`, a separate engine
-  on a thread, `postMessage`/`onmessage`/`close`, structured clone/transfer,
-  and a host-driven event loop; verified by `workers_test`; see §15.78.
-- BIN-3: fixed-length `SharedArrayBuffer`, `Atomics` (`wait`/`notify`/
-  `waitAsync`), and a backing store shared between workers; verified by
-  `sharedarraybuffer_atomics.js` and `workers_test`; see §15.79.
-- HOST-3/HOST-1: `String.prototype.normalize` and practical `Intl`
-  (six locales en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, programmatic parameters/
-  JSON/default locale, extended stub API §15.81); verified by
-  `normalize_es6.js`, `intl_es6.js`, `intl_c4b.js`, `intl_tr.js`,
-  `intl_be.js`, `intl_options.js`, `intl_file_test`, `intl_programmatic_test`,
-  `intl_w6_test`; see §15.80–15.81.
-- ES2019–ES2026 library batch: `globalThis`, Array at/flat/flatMap/findLast/
-  toSorted/toReversed/toSpliced/with, Object fromEntries/hasOwn/groupBy,
-  Map.groupBy, String at/trimStart/trimEnd/replaceAll/matchAll/isWellFormed/
-  toWellFormed, `Symbol.matchAll`, Iterator helpers, `RegExp.escape`,
-  Error.cause/isError/AggregateError, Math.f16round/
-  sumPrecise, Promise finally/allSettled/any/withResolvers/try, Set methods,
-  JSON superset/well-formed; verified by `es2019_2026_library.js`; see §15.57.
-- RegExp legacy statics (`RegExp.input`/`lastMatch`/`leftContext`/
-  `rightContext`/`lastParen`/`$1..$9` and accessor aliases `$&`, `` $` ``, `$'`,
-  `$_`, `$+`), Annex B HTML comments in Script goal, and source retention for
-  `Function.prototype.toString`; see the 2026-12-27 journal entries.
-- Intl: extended stub-compatible API (`Locale`, `RelativeTimeFormat`,
-  `ListFormat`, `DisplayNames`, `Segmenter`, `DurationFormat`,
-  `supportedValuesOf`, `__corvusStub`, `selectRange`, `NumberFormat`/
-  `DateTimeFormat` extensions); new formatter data is en-US, the locale set
-  stays at six, `Segmenter` is simplified, `Locale.maximize/minimize` return
-  `self`; there are no local tests for the new classes (§15.81).
-- RegExp ES2018/ES2022 subset: `s`/dotAll, named groups/groups,
-  `d`/hasIndices/indices, lookbehind; verified by `es2019_2026_library.js`;
-  see §15.58.
-- Unicode RegExp: `u`/`v`, astral/code-point matching, `\p{...}`/`\P{...}`
-  (GC/Script/SCX/binary, Unicode 15.1), `v` set operations and `\q`,
-  duplicate named groups, inline modifiers, Symbol dispatch and
-  `String.fromCodePoint`; verified by `regexp_unicode.js` and
-  `regexp_unicode_edges.js`; see §15.59.
-- Template literals: interpolation, raw/cooked, nested, tagged templates with
-  `strings.raw` and frozen arrays; verified by `template_es6.js`.
-- Cross-thread `PostCall`/`PostMessage`: queue under a critical section,
-  values must be previously protected with `Protect`; verified by
-  `deferred_test`.
-- `Symbol`/iterator protocol/`for-of`: primitive Symbol, `Symbol.iterator`,
-  Array/String/arguments iterators, custom iterables, closing on break/return;
-  verified by `iterators_es6.js`.
-- ASY-1 generators: `function*`, generator methods, `yield`/`yield*`,
-  `next/return/throw`, `try/finally`, `for-of`, prototypes/intrinsics,
-  GC tracing of the suspended frame and debugger resume; verified by
-  `generator_es6.js`, `gc_test`, `debug_test`.
-- ASY-2 async: async functions/arrows/methods, `await`, fulfilled/rejected
-  resume, `try/finally`, Promise adoption, `%AsyncFunction%`, GC/debugger;
-  verified by `async_await.js`, `gc_test`, `debug_test`.
-- ASY-3a async iteration: `for await...of`, `Symbol.asyncIterator`,
-  Async-from-Sync wrapper, closing; verified by `async_iteration.js`.
-- ASY-3b async generators: `async function*`, async `yield`/`yield*`,
-  await, next/return/throw, `%AsyncGeneratorFunction%`; verified by
-  `async_generator.js`, `gc_test`, `debug_test`.
-- Debug API distinguishes `dvsValue`/`dvsMissing`/`dvsUninitialized` via
-  `DebugLocalState`/`DebugVariableState`; verified by `debug_test`.
-- Debug lifetime control of `TJSValue`: `DebugValueLifetime` + quarantine and
-  `EJSValueLifetimeError` to detect a forgotten `Protect`; verified by
-  `protect_test`.
-- Host events: `RegisterEventHandler`/`UnregisterEventHandler`/`EmitEvent`/
-  `ClearEventHandlers`, subscribers are GC roots; verified by `events_test`.
-- Execution budgets: `StepLimit`/`EvalBudget`, `TimeLimitMs`, `EJSBudgetExceeded`,
-  `RequestCancel`/`ResetCancel`; checks in VM safe points and `ProcessDeferred`/
-  `DebugEvaluate`; verified by `budget_test`.
-- Memory limit: `MemoryLimit`/`MemoryUsed`/`PeakMemory`,
-  `EJSMemoryLimitExceeded`, per-engine approximate accounting of values/strings/env/
-  bindings/properties/dense; verified by `memory_test`, including a deferred
-  callback and a worker with its own limit.
-- Differential fuzzing: `scripts/fuzz_compare.py` compares output with Node
-  for the supported subset (arithmetic, strings, arrays, objects, Map/Set,
-  BigInt, typed arrays/DataView, RegExp, JSON, classes/loops); regressions for
-  discovered mismatches are in `tests/cases/differential_regressions.js`.
-- Host thread wrapper `TJSEngineRunner`: `src/jsenginerunner.pas`, separate
-  `TThread` with a private `TJSEngine`, inbox/outbox,
-  `rrText`/`rrClone`/`rrBoth`, `Cancel`/`Pause`/breakpoints/`DebugEvaluate`,
-  modules/top-level await, deferred/timers, `OnOutput`; verified by
-  `threaded_runner_test`.
-- Post-C closeout/W4–W7 (2026-12-23): Waves 1–3 (parameter/body environments,
-  early `super`, name inference, named function binding, `extends null`,
-  iterator destructuring/`IteratorClose`, object rest single-key evaluation,
-  `super` pattern target, `for (using ...)`, forward/duplicate named groups,
-  and `\q` set operations), W4–W7 (direct eval/static-field `super`,
-  `DisposableStack`/`AsyncDisposableStack`, `Array.fromAsync`, ephemeron
-  WeakMap/symbol GC, CLI module mode, binary FS, SAB grow accounting,
-  `console`/source maps/`HeapSnapshotJSON`, host profiler API, UI persistent
-  breakpoints, Intl plural/collation metadata/`currencyDisplay:"name"`,
-  non-BMP simple case folding, inherited-property IC/shape epoch, direct-stack
-  call fast path), and post-C perf stages 1–4 (dense Array fast paths,
-  tombstones+MRU, lightweight `RegExpResult`, property/call superinstructions). Tests
-  `wave1_*`, `wave2_*`, `regexp_wave3_named_groups`, `regexp_v_strings`,
-  `regexp_nonbmp_fold_stress`, `regexp_r1_stress`, `regexp_w4_residual`,
-  `w4_*`, `array_from_async`, `plan_opt`, `tooling_console`, `tooling_w6_test`,
-  `intl_w6_test`, `profiler_test`, `sab_w5_test`, `module_cli_test`;
-  OrderBook ES5 is the primary application-level benchmark (§24.10.6).
-- ES5.1 Test262: 8087/8087 files and 15269/15269 runs;
-  current report `tests/test262/report-es5.json`. Curated ES2015–ES2026
-  slice: 7306/7306 files, 14419/14419 runs,
-  `tests/test262/report-es2015.json`; no W3-0 debt.
-  Full Test262 (rep54, 2026-12-28, confirms rep51): **86 165 passed /
-  17 587 failed / 103 752 runs (83.049%)**, timeout 0, crash 0, parse-error
-  581, 294 fixtures excluded; `$262.IsHTMLDDA` is implemented (84/84),
-  `$262.createRealm` is `manual_review` (rep54 scan: 275 files / 533 expected
-  runs in normal mode; 551 failed runs with createRealm in the full run).
-  Artifacts — `tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`,
-  details §24.10.7. Further work — post-C stabilization
-  per §24.10, documentation audit, and a separate multi-realm session for
-  `$262.createRealm`.
+- `tests/run_tests.sh` — JS regressions, CLI/REPL/debugger, host/deferred/
+  workers/GC/fs/modules/budget/memory/threaded runner and differential fuzzing.
+- ES5.1 Test262: 8087/8087 files, 15269/15269 runs
+  (`tests/test262/report-es5.json`).
+- Curated ES2015–ES2026 supported subset: 7306/7306 files, 14419/14419 runs
+  (`tests/test262/report-es2015.json`).
+- Full Test262 with the `$262` harness (`--include-all`, rep54, 2026-12-28,
+  Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
+  **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**, timeout 0,
+  crash 0, parse-error 581, 294 fixtures excluded. This is a whole-corpus
+  measurement including out-of-scope tests, not a 100% ES2026 claim; details
+  and limits — §24.10.
 
-- Debugger M14: `DebugEnabled`, breakpoints, step into/over/out, run-to-line,
-  stack/locals/this, get/set, `DebugEvaluate`, exception pause; disabled by
-  default.
-- M15: mapped/strict `arguments`, `Object.create` with a second argument,
-  `Object.defineProperties` over all own names, locale methods of
-  Array/Number/Boolean/String; verified by `arguments.js` and `es5_extras.js`.
-- M16: opt-in file I/O via `EnableFileSystem`/`DisableFileSystem`,
-  `fs.*` with sandbox-root and permissions, UTF-8; verified by `fs_test`.
-- M17: global JS timers `setTimeout/setInterval/clearTimeout/
-  clearInterval` on top of M13; verified by `deferred_test`.
-- M18: full `DefineOwnProperty` for JS descriptors; verified by
-  `define_property.js`.
-- M19: fractional radix 2–36 and shortest subnormal representation in
-  `Number::toString`; verified by `numbers2.js`.
-- M20: negative class escapes, `\B`/octal in a class and validation of
-  `{m,n}`; verified by `regex2.js`.
-- M21: multi-digit backrefs and legacy octal fallback; verified by `regex3.js`.
-- M22: `Array.length` and mapped `arguments` in the descriptor path; verified by
-  `exotic.js`.
-- M23: async callback forms of `fs.*` on top of the deferred queue; verified by
-  `fs_test`.
-- M24: Unicode simple case mapping, locale forms and regex `/i`; verified by
-  `unicode.js`.
-- M25: full ArraySetLength; verified by `array_length.js`.
-- M26: ES5 WhiteSpace and class ignoreCase; verified by `whitespace.js`.
-- M27: Unicode SpecialCasing; verified by `special_case.js`.
-- M28: CLI debugger `--debug`; verified by `debug_cli`.
-- M29: full RegExp backtracking; verified by `regex4.js` and the Node corpus.
-- M30: direct/indirect eval; verified by `eval2.js`.
-- M31: generic Array methods and holes; verified by `array_generic.js`.
-- M32: let/const and block environments; verified by `let_const.js`.
-- M33: classes without extends/super; verified by `classes.js`.
-- M34: arrow functions; verified by `arrows.js`.
-- M35: class extends/super; verified by `classes2.js`.
-- M36: per-iteration let; verified by `let_loop.js`.
-- M37: `new.target`; verified by `new_target.js`.
-- M38: computed super and receiver getters; verified by `super_computed.js`.
-- M39: strict inheritance of direct eval; verified by `eval3.js`.
-- M40: Date component normalization; verified by `dates3.js`.
-- M41: Date.parse offsets/fractions; verified by `dates4.js`.
-- M42: computed class methods; verified by `class_computed.js`.
-- M43: super setters; verified by `super_set.js`.
-- M44: locale-number formatting; verified by `locale_number.js`.
-- M45: `++/-- super.x`; verified by `super_set.js`.
-- M46: class fields; verified by `class_fields.js`.
-- M47: computed class fields; verified by `class_fields_computed.js`.
-- M48: class static blocks; verified by `class_static_block.js`.
-- M49: super/class-name in static blocks; verified by `class_static_block.js`.
-- M50: private fields/methods; verified by `class_private.js`.
-- M51: ES6 object literal enhancements; verified by `object_literal_es6.js`.
-- M52: array/object spread; verified by `spread.js`.
-- M53: call/construct spread; verified by `spread_call.js`.
-- M54: default/rest/pattern parameters; verified by `params_es6.js`.
-- M55: destructuring declarations/assignments/catch/for-in; verified by
-  `destructuring.js`.
-- M56: private brand-checking, private-scope and `#x in`; verified by
-  `class_private_brand.js`.
-- M57: debug events, private-aware eval/get/set, CLI commands;
-  verified by `debug_test`/`debug_cli`.
-- M58: ES5.1 wrappers/ToObject/this boxing/tags/toFixed/ToUint32/Date/sort;
-  verified by `wrappers_es5.js` and `es5_conformance.js`.
-- ES5 lexer: literals, strings/escape, regex context, ASI, Unicode whitespace.
-- ES5.1 parser: operators, functions, objects/arrays, get/set, `switch`,
-  `try/catch/finally`, `with`, labels, `for-in`, strict checks.
-- Compiler to bytecode, jump patching, hoisting, inline `finally`
-  (including `return`/`break`/`continue`), get/set literals, computed `++/--`,
-  disassembler.
-- Stack VM: environments, closures, mapped `arguments` in non-strict and
-  poison `callee` in strict, calls/constructors, exception handlers,
-  `with`, `for-in`, `TJSFunctionHost` for calling script functions.
-- Built-in objects: Object (descriptors, keys, create, getPrototypeOf,
-  freeze/seal/preventExtensions), Function (`call/apply/bind/toString`),
-  Array (core methods), String (including regex methods), Number, Boolean,
-  Math, Error, JSON, Date (UTC/getters), RegExp, URI encoding,
-  `escape/unescape`.
-- Global functions: `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `eval`,
-  `print`; `Function` constructor; completion value of the last expression.
-- `TJSEngine` is the only public class; instance isolation is verified by
-  a multithreaded test (`tests/thread_test.lpr`).
-- Pascal object API (M12): `WrapObject/BindProperty/BindMethod/BindPublished/
-  DetachObject`, value factory; canonical `UndefinedValue` without heap access;
-  verified by `tests/host_test.lpr`. Lazy resolution of unknown identifiers
-  (`OnResolveUnknownIdentifier`) — §15.2.1, `tests/lazy_identifier_test.lpr`.
-- Memory: exact mark & sweep GC of values and environments, `Protect/Unprotect`,
-  `CollectGarbage`, statistics, prototype refcount, traced bound functions,
-  explicit VM frame stack; `tests/gc_test.lpr` checks collection and lifetime.
-- CLI: `JScript file.js`, `JScript -e "code"`, `JScript --debug file.js`,
-  `JScript -h|--help`, REPL without arguments and line-oriented CLI debugger
-  (pipe tests `repl`, `debug_cli`).
-- All `src/*.pas` modules and the CLI have header comments; M10 completed:
-  non-trivial functions and key algorithms are commented.
-- String/Number/Boolean wrappers M58; `wrappers_es5.js` and
-  `es5_conformance.js` are part of the suite.
+Limits and accepted debt:
 
-Known limitations:
-
-- Direct/indirect `eval` are distinguishable by call-site (M30), the strict
-  context of direct eval is passed from the current frame (M39).
-- Strict eval creates a separate declarative environment; non-strict eval
-  shares the caller's/global environment according to ES5 rules.
-- `Number.prototype.toLocaleString` uses RTL locale formatting;
-  `Boolean.prototype.toLocaleString` is equivalent to `toString`. The numeric format
-  depends on the system locale and remains implementation-defined per ES5.
-- Unicode case mapping covers the main SpecialCasing (ß/ligatures/ŉ/ǰ/final
-  sigma), but not the full Unicode set and not Turkish locale rules.
-- Date: `set*`, locale methods, overflow normalization, ISO offsets/fractions,
-  range validation and `24:00` are implemented; extended/abbreviated
-  non-ES5 ISO forms of `Date.parse` remain limited.
-- `Object.defineProperty`/`defineProperties`/`create` implement the full
-  `DefineOneProperty`, including `Array.length`, mapped `arguments` and
-  ArraySetLength with stopping at a non-configurable index.
-- RegExp: not all rare ES5 corners (special casing, certain legacy escapes,
-  performance on large backtracking patterns). Unicode RegExp is implemented
-  in the practical scope of §15.59: UCD 15.1, emoji string properties
-  (`RGI_Emoji`/`Basic_Emoji`) remain accepted debt because the UCD package is
-  absent; simple case folding for `i` is implemented, including non-BMP
-  (literals, classes, property escapes, lookaround/backrefs and v-mode string
-  classes); lazy quantifiers inside lookbehind need a backward matcher.
-  Forward named refs, duplicate named group validation, and `\q` with set
-  operations/negated classes are implemented.
-- RegExp: R-1a/R-1b are closed under ALG-3 (§24.5, §24.10.1b). Pike VM serves
-  backref-free/lookaround-free/non-Unicode patterns without nullable-quant; the
-  remaining cases use R-1a with per-match limits and a catchable
-  `RangeError: regular expression too complex` instead of stack overflow.
-  `RangeError` remains on NP-hard backref fragments and fallback cases. Heavy
-  generated Test262 property tests (`Any`, `Assigned`, `Script_*`) remain
-  outside the curated slice because of size/Unicode data; a separate audit is
-  post-C work, not a pending R-1 spike.
-- Generators/async/destructuring: separate parameter/body environments,
-  name inference, named function expression binding, early `super` errors,
-  direct eval lexical `HomeObject`/`SuperFunc`, static-field `super`,
-  iterator destructuring with `IteratorClose`/elision, object rest with
-  single evaluation of computed keys, strict async for-await dstr, and
-  `DisposableStack`/`AsyncDisposableStack` are implemented in W4. Remaining:
-  some `using` early-error edges and RegExp emoji string properties.
-- `Number::toString`/`toFixed`/`toPrecision` are exact for decimal binary double;
-  for fractional radix (other than 10) the representation is implementation-defined and limited
-  to 32 digits.
-- GC is implemented as stop-the-world mark & sweep; there are no generations
-  and no incrementality (W7 accepted debt). Collection happens at safe points
-  (backward jumps, call/construct); inside native calls and an active exception
-  it is deferred. WeakMap/WeakSet use an ephemeron fixpoint; symbol values are
-  collected with identity preserved.
-- `TJSValue`/`TJSEnv` are collected by GC; `TJSFunctionProto` are accounted for by refcount
-  and freed at `Evaluate`/GC boundaries; bound functions are traced.
-- Primitive memory is reused via a limited free-list; large
-  strings are freed when they enter the free-list.
-- `WeakMap`/`WeakSet` use an ephemeron fixpoint: WeakMap values live only while
-  the key is live; unmarked object/symbol keys are pruned after mark.
-- Symbol values are collected by GC; identity is preserved through symbolic
-  property-map keys, `getOwnPropertySymbols`/`Reflect.ownKeys`, and weak
-  collections. The `Symbol.for` registry remains a per-heap GC root.
-- Promise/`queueMicrotask` microtasks run at the end of
-  `Evaluate`/`ExecuteFile` and after `ProcessDeferred` callbacks; timers still
-  require `ProcessDeferred`. Unhandled-rejection diagnostics are minimal.
-- Binding performance has been optimized: `NameId`, incremental
-  sorted-index, unified lookup and Reference cache (see
-  §22.2 item 3 and `docs/PERFORMANCE_PROFILING.md`). Direct binding stores (§15.48),
-  numeric array-index `PropertyKey` (§15.49), lazy `arguments`, frame-level
-  SEH, direct `TList` access, inline decoding, dense Array (§15.51),
-  superinstructions (§15.52), frame slots (§15.53) and MemoryLimit (§15.54)
-  are introduced; W7 added monomorphic/inherited ICs and a shape epoch for
-  hot-path property lookup. Dynamic/string keys, global/with and host objects
-  remain string-based; the main remaining limitations are GC/allocator, shape
-  transitions and backtracking RegExp.
-
-Immediate tasks (in priority order):
-
-1. Roadmap Waves 0/1, `ASY-1`…`ASY-6`, modules, `MOD-4`/`MOD-5`, `OBJ-4`/
-   `OBJ-5`, async iterator helpers, `HOST-5`/`HOST-6`, and `ASY-5` are
-   complete — stage A is closed. `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2` are
-   complete; the core of `OBJ-1`/`OBJ-2`, `HOST-4`, F12, BIN-3, HOST-1, and
-   HOST-3 are complete; stage B is closed.
-   Dependencies and blockers are in §24.10.
-2. R-1a/R-1b are closed (ALG-3) and the post-C Waves 1–3 closeout is closed
-   (function/destructuring/RegExp). The unblocked remainder is the accepted
-   debt in §24.10, then GC/allocator, shape/inline caches, and call overhead
-   (see §24.3/§24.5/§24.10.1b).
-3. Maintain ES5.1 and the curated ES2015–ES2026 Test262 in a green state; do
-   not tune the timeout.
-4. The `TJSEngineRunner` thread wrapper (§15.83, USER §8.5) is implemented;
-   the host profiler API, `console`, source maps, heap snapshot, and UI
-   persistent breakpoints are implemented (§15.84/§15.82); DAP/CLI remote
-   remains a separate task without a current date.
-6. Further ES features (`normalize` refinements) — only after a real need;
-   BigInt, typed arrays, Proxy (including invariants),
-   `WeakRef`/`FinalizationRegistry`, fixed/growable SAB/Atomics, the host
-   worker runtime, `normalize`, and practical `Intl` (six locales +
-   programmatic params/JSON/default locale; full CLDR is not on the plan)
-   are implemented. The current order and blockers are in §24.10.
-
-- `ui/` — Lazarus/LCL editor/debugger example: Run/Debug, persistent per-file
-  breakpoints and watch-expression history, Step Into/Over/Out, Continue/Stop,
-  Call Stack/Locals/Watch/Output, and breakpoint/current-line highlighting.
-  Builds for Linux and Windows; see `ui/README.md` and §15.82.
-
-### 22.1. Closed embedding gaps
-
-- **[x] Execution budgets.** Add `StepLimit`, `TimeLimit`/`EvalBudget` and
-  `EJSBudgetExceeded`; check the budget at VM safe points (backward jumps,
-  calls, loops) and in `ProcessDeferred`/`DebugEvaluate`. Without this,
-  `while(true){}` in the UI thread hangs the application.
-- **[x] Execution cancellation.** An explicit `Cancel` flag/token checked at the same
-  safe points; API `RequestCancel`/`ResetCancel`, document
-  the interaction with budgets and re-execution.
-- **[x] `Protect` contract.** Explicitly state: `TJSValue` must not be stored in a
-  Pascal field between calls without `Protect`/reachability from a JS object.
-  Add a debug mode/diagnostics for a forgotten `Protect` (for example, checking
-  live values during GC/detecting use-after-free in a debug build).
-- **[x] M13.4.** Cross-thread submission of `PostCall`/`PostMessage`: queue
-  per-engine, UI↔worker marshalling without a direct call to `TJSEngine` from another
-  thread; define ownership of `TJSValue` and cancellation tokens between threads.
-- **[x] Host events.** API `RegisterEventHandler`/`UnregisterEventHandler`/
-  `EmitEvent` (or equivalents) instead of manually building `PostCall`/`PostMessage`.
-- **[x] TDZ debugging.** `DebugLocalValue`/`DebugGetVariable` must distinguish
-  a missing variable from a binding in TDZ/uninitialized state;
-  introduce a separate status/exception instead of `undefined`.
-- **[x] `DetachObject` and `UserData`.** Define the contract: who owns
-  `UserData`, whether the finalizer is called, whether the field is cleared, what the
-  wrapper sees after detach; reflect this in the API and manual.
-- **[x] Integration documentation.** Add sections to `USER_API_MANUAL.md`:
-  "Protection against hanging / execution budgets", "Integration with the application"
-  (Document/Layer/Selection, lifecycle of the wrapper when an object is deleted,
-  when `TJSArray` and when an array-like host object, undo/redo, closing a
-  document with live scripts, event loop without the old `HostNowMs` error);
-  an extended section §8.3 "Integration with the application" has been added with a complete
-  session skeleton, events, budgets, Protect/GC, collections, undo/redo,
-  document closing and a checklist.
-- **Maintaining Test262.** The ES5.1 slice is fully green (8087/8087 files,
-  15269/15269 runs, 40s timeout). New changes are verified by a full
-  run; the timeout is not tuned to individual tests.
-
-### 22.2. External audit recommendations
-
-Priorities are formed by impact on the engine's suitability for real
-embedding, not by code volume.
-
-- **[x] 1. Product packaging.** Added `README.md`, `LICENSE` (MIT),
-  `.gitignore`, GitHub Actions CI (`build` + `run_tests` + smoke benchmark)
-  and `scripts/package_release.sh` with a version based on the build date, checksum and
-  contents: binary, `src/`, `docs/`, `bench/`, `tests/`, `README`,
-  `LICENSE`, build scripts. Verified locally: `./compile.sh`,
-  `./tests/run_tests.sh`, release archive
-  `dist/jscript-2026.12.13-linux-x86_64.tar.gz` + SHA-256. The first
-  GitHub Actions run will be after push; local workflow commands
-  verified.
-- **[x] 2. Cross-engine benchmarks.** Added ES5.1-compatible
-  `bench/bench.js` and `bench/run_compare.py`: loop, call, bindings,
-  property, array, regexp; the runner itself finds CorvusJS/QuickJS/Duktape/
-  MuJS/BESEN/JerryScript/Node, prints a Markdown table of medians
-  (`ops/sec`) and `--verbose` records the command and engine paths. The first slice
-  was performed on CorvusJS, QuickJS 2021.03.27, Duktape 2.7.0, MuJS 1.3.3,
-  BESEN (commit `a9985c9`, local FPC `-O2` build, JIT) and Node
-  20.20.2; report, methodology and limitations —
-  `docs/CROSS_ENGINE_BENCHMARKS.md`, raw output —
-  `tmp/bench_compare_system.md`. Node is marked as a JIT upper bound,
-  not an honest comparison with interpreters. CorvusJS is expectedly slower than
-  all interpreters on basic operations; BESEN is faster than CorvusJS on
-  `loop`/`call`/`bindings`/`property`/`array`/`regexp`, but slower than
-  Duktape/MuJS on most measurements. The main candidates are property
-  lookup, sparse arrays and call overhead.
-- **[x] 3. Dense arrays, property lookup and call overhead (candidates 0–4 implemented).** A separate
-  performance milestone: direct binding stores, dense elements for Array,
-  `NameId`/shape for properties, inline caches for hot opcodes, call overhead.
-  Profiling is complete: methodology, baseline, clean category
-  callgrind data and plan — `docs/PERFORMANCE_PROFILING.md`. The old
-  category figures were distorted by the shared setup `propertyObject`/
-  `propertyArray` and were replaced with clean `prof2`/`cg2` measurements. Callgrind
-  showed: `TJSNameReference` — 36.99% in `loop`, 22.35% in `property`,
-  20.96% in `array`, 16.87% in `call`; `PropertyKey` — 29.97% in `array` and
-  22.21% in `property`; `MakeArguments` — 27.49% in `call`; SEH — 8.52–11.48%
-  in all categories. Candidate 0 implemented: `TJSFunctionProto.HasDynamicScope`
-  is computed by pre-scanning the AST before code generation; without `with`/direct `eval`
-  identifier-assignment/update use `opLoadName`/`opStoreName`, otherwise
-  `TJSNameReference` is retained. Benchmark median: `loop` 3.34×, `property`
-  2.22×, `array` 2.02×, `call` 1.49×, `regexp` 1.48×, `bindings` 1.27×.
-  Repeated callgrind finds no `TJSNameReference`. Candidate 1 implemented:
-  the canonical array index in `TJSValue.PropertyKey` is formatted via
-  `IntToStr`, bypassing the shared `JSNumberToString`; `PropertyKey` dropped to 5.85%
-  (`array`) and 5.66% (`property`) in callgrind. Candidate 2 implemented:
-  `TJSFunctionProto.NeedsArguments` is set by the compiler, arrows
-  inherit the owner, direct eval/with force the flag, the debugger preserves
-  `arguments` in the frame; `MakeArguments` disappeared from `call`/`bindings`.
-  `RunFrame` inlines `DebugActive`, then uses a single frame-level `try`
-  instead of per-instruction SEH. Hot `TList` accessors read `List^[i]`,
-  line lookup uses `PPointerList`, opcode/operand are read directly.
-  `TJSValueStack` uses TList as a buffer with an explicit `FUsed` and a `PPointerList`
-  cache; line lookup caches `FLineData` and checks neighboring
-  entries. Dense elements Array is implemented with materialize/fallback to
-  the property map, holes/length and sparse `TJSArguments`. The superinstruction pilot
-  (`post/pre inc/dec name`, `bit_and/or_const`) removed part of the dispatch.
-  Frame slots and fused slot opcodes removed the local env/binding and part of the
-  dispatch; a per-engine JS-heap limit was added. From the original baseline:
-  `loop` 10.24×, `call` 13.51×, `bindings` 9.55×, `property` 8.95×,
-  `array` 11.55×, `regexp` 1.65×. Application benchmark 18.8→26.1 ticks/s.
-  Final perf: IPC 1.57→1.77, cache-misses 127.1M→27.69M (44.52%→11.50%).
-  Test262 8087/8087 files, 15269/15269 runs.
-- **[x] 4. Untrusted code security.** The JS-heap memory limit is
-  implemented (§15.54), catastrophic RegExp is protected by
-  `RegExpStepLimit`/`RegExpStackLimit` and a catchable `RangeError` (R-1a/R-1b,
-  §24.10.1b); differential fuzzing `scripts/fuzz_compare.py` against Node was
-  added for the supported subset (arithmetic, strings, arrays, objects,
-  Map/Set, BigInt, typed arrays/DataView, RegExp, JSON, classes/loops), and
-  `tests/memory_test.lpr` now checks combinations of `MemoryLimit` with the
-  deferred queue and a worker; `tests/cases/differential_regressions.js` pins
-  discovered mismatches (`String.prototype.at`, negative-boundary
-  `Array.prototype.slice`, and `split` with an empty RegExp/subject).
-- **[x] 5. ES6 conformance.** `tests/test262/run_es2015.py` — curated
-  supported subset: **7306/7306 files, 14419/14419 runs** (sloppy/strict,
-  harness, `report-es2015.json`; includes `BigInt`, BigInt literals,
-  ArrayBuffer/DataView/typed arrays, `Float16Array`, base64/hex,
-  detached/resizable/transfer, Proxy, WeakRef/FinalizationRegistry,
-  SharedArrayBuffer/Atomics, `String.prototype.normalize`, etc.).
-  Excluded during selection: `intl402`/full CLDR-Intl, immutable ArrayBuffer,
-  heavy generated RegExp property tests, cross-realm/harness, modules and
-  unsupported features — reported, not counted as failures of the implemented
-  subset. M59–M61 regressions are covered by `es6_builtins_1/2`,
-  `collections_es6`, `promise_es6`, `es6_coverage`, `es6_robustness`,
-  `gc_test`.
-- **[x] 6a. Host thread wrapper.** `TJSEngineRunner` is implemented (§15.83,
-  USER §8.5): separate thread, inbox/outbox, `rrText`/`rrClone`/`rrBoth`,
-  `Cancel`/`Pause`/debug commands, modules/top-level await, deferred/timers,
-  test `tests/threaded_runner_test.lpr`.
-- **[x] 6b. Tooling.** `console`, the Source Map v3 registry, mapped
-  debugger/error coordinates, `HeapSnapshotJSON`, the runtime profiler host
-  API, and UI persistent breakpoints are implemented (§15.84, §15.82);
-  DAP/remote remains a separate task (see §24.10).
-- **[x] 7. Runtime minimum.** `Map`/`Set`/`WeakMap`/`WeakSet` and
-  `Promise`/`queueMicrotask` are implemented (M60/M61, §15.55), generators in
-  ASY-1 (§15.60), `async/await` in ASY-2 (§15.61) and async iteration in
-  ASY-3a (§15.62), async generators — ASY-3b (§15.63), modules — MOD-1/MOD-2/MOD-3
-  (§15.64), top-level await is ASY-4 (§24.9), BigInt is BIN-4 (§15.73), and
-  `WeakRef`/`FinalizationRegistry` are HOST-4 (§15.77), and host workers are
-  F12 (§15.78). Proxy (including the invariant matrix), BigInt and typed arrays
-  are implemented; practical `Intl` is closed (six locales + programmatic
-  parameters/JSON/default locale; extended stub-compatible `Intl` API —
-  §15.81; full CLDR out of plan); do not try to catch up with all of ES2020.
-
-Rule for this section: an item is moved to `[x]` only after
-verification in a clean environment and updating README/manual.
+- RegExp: UCD 15.1, emoji string properties (`RGI_Emoji`/`Basic_Emoji`) are not
+  included; lazy quantifiers inside lookbehind are limited; heavy generated
+  property tests are outside the curated Test262 slice. Backref-free/
+  lookaround-free/non-Unicode patterns use the tagged Pike VM; the rest use an
+  explicit-stack backtracking VM with undo log/memoization and per-match
+  limits; NP-hard backref fragments may raise a catchable
+  `RangeError: regular expression too complex`.
+- Intl: six built-in locales + programmatic parameters/JSON/default locale;
+  the extended API is stub-compatible on en-US data, `Segmenter` is simplified,
+  `Locale.maximize/minimize` return `self`; full CLDR/IANA tz is out of plan.
+- GC is stop-the-world mark & sweep (ephemeron-fixpoint for WeakMap/WeakSet,
+  symbol GC); generations/incremental and shape transitions are accepted debt.
+- Number: fractional radix ≠ 10 is implementation-defined and limited to 32
+  digits; `Number.prototype.toLocaleString` depends on the system locale.
+- Date.parse: extended/short non-ES5 ISO forms are limited.
+- Unicode case mapping: basic SpecialCasing, but not the full set and not
+  Turkish locale rules.
+- FS: sandbox/symlink checks are implemented; Windows symlink runtime is
+  untested; the true parallel FS backend remains a host backend; async forms
+  defer only the callback through `ProcessDeferred`.
+- Host tooling: source maps do not load external `url` sections and do not
+  synthesize `Error.stack`; DAP/remote and UI run history/open tabs are not
+  implemented.
+- Out of the subset: browser `Worker`/`importScripts`, immutable
+  `ArrayBuffer`, Stage D (`Temporal`, decorators, source phase imports),
+  full CLDR/Intl, full cross-realm/async Test262 harness.
 
 ## 23. Function comments and key points
 
@@ -5535,1225 +3532,125 @@ verification in a clean environment and updating README/manual.
 
 ## 24. Handoff: current state and next stage
 
-### 24.1. Checkpoint
+### 24.1. How to continue
 
-- Latest checkpoints: ASY-4 (top-level await), ASY-1…ASY-3b,
-  MOD-1/MOD-2/MOD-3 (modules), OBJ-3/RE-10 (well-known symbols), `5bd40b9`
-  (docs/handoff), `5a71a9c` (Unicode RegExp), `97bbbd6`
-  (ES2019–ES2026 syntax/library/iterators), `69e4b58` (roadmap).
-- Roadmap Waves 0/1, ASY-1…ASY-4, and MOD-1/MOD-2/MOD-3 are closed for the
-  practical scope; TLA scenarios and ES2019–ES2026 edge tests were added. All
-  standard runs are green: `./tests/run_tests.sh`, ES5.1 Test262 8087/8087
-  (15269/15269), and the curated ES2015–ES2026 supported subset 7306/7306 (14419/14419).
-- Unicode RegExp data: `src/jsunicode.pas`, regenerated with
-  `python3 scripts/gen_unicode_regex.py`; UCD 15.1, emoji string properties
-  (`RGI_Emoji`/`Basic_Emoji`) intentionally excluded.
-- Current plan and blockers after ASY-4 — §24.10 and
-  `FUTURE_ES_FEATURES.md` §11.
-
-### 24.2. ASY-1…ASY-3b: generators, async/await, async iteration and async generators (implemented)
-
-`ASY-1` (generators), `ASY-2` (`async`/`await`), `ASY-3a` (async iteration) and
-`ASY-3b` (async generators) are complete. Implementation: resumable
-`RunFrameCore`, `TJSFrame.SuspendedStack`, `TJSGenerator`/`TJSAsyncContext`/
-`TJSAsyncGenerator`, `opGeneratorStart`/`opYield`/`opYieldStar`/
-`opAsyncYieldStar`/`opYieldCheckReturn`/`opAwait`, `%GeneratorPrototype%`/
-`%GeneratorFunction%`, `%AsyncFunction%`, `%AsyncGeneratorFunction%`, a
-Promise host and microtask resume; details in §15.60–15.63 and §24.6–24.7,
-§24.9.
-
-Options considered:
-
-1. **Extract the instruction loop into a resumable method.** The large `case`
-   dispatcher already exists; move it to `ExecuteFrameLoop(Frame, CanSuspend)`
-   and save/restore `PC`, operand stack, `EnvStack`, `TryDepths`, `Slots`,
-   `Arguments`, `this`, `NewTarget`. Pro: no duplicate dispatcher. Con: a large
-   mechanical `RunFrame` refactor (~1500 lines).
-2. **`EJSYield` exception plus frame capture.** `opYield` raises
-   `EJSYield(value, NextPC)`; `RunFrame` for a generator prototype catches it,
-   transfers `TJSFrame` ownership to the generator object and does not free the
-   frame. On resume the frame returns to `FFrames`, the stack is restored and
-   execution continues. Pro: small changes around the existing loop. Con:
-   `throw/return` through `finally` and `yield*` need separate design; GC must
-   trace the suspended frame.
-3. **Compiler-level state-machine transform** (function segments plus hidden
-   state). Pro: no VM suspension. Con: complex control-flow/`try`/`finally`
-   transformation; higher semantic risk.
-
-**Accepted ASY-1 design (implemented).** Option 1 was chosen: a single
-`RunFrameCore` that suspends normally on `yield` without exceptions. On suspend
-the operand-stack segment is copied into `TJSFrame.SuspendedStack`, the frame is
-removed from `FFrames` and owned by the generator object; on resume the values
-are restored into `FStack`, and absolute `TryDepths`/`Base` are adjusted to the
-new depth. The frame, environments, `Slots`, `Arguments`, `Completion`, `PC`,
-`TryDepths` and delegated iterator are GC-traced; the suspended frame stays
-reachable through the generator object.
-
-The full ES2015 semantics are implemented: `function*` (declarations,
-expressions, object/class methods), `yield`/`yield*`, `next/return/throw`,
-`Symbol.iterator`, `for-of`, `try/catch/finally` across yield, forwarding
-`return()`/`throw()` to the delegated iterator and closing it correctly. The
-debugger supports pauses/steps inside a generator and resume without losing the
-frame. Async functions and async generators are implemented in §15.61/§15.63.
-
-### 24.3. Known RegExp limitations (R-1a/R-1b closed)
-
-- R-1a explicit-stack VM and R-1b tagged Pike VM are implemented (§24.5,
-  §24.10.1b). Pike VM serves backref-free/lookaround-free/non-Unicode patterns
-  without nullable-quant; the rest (Unicode, lookaround, backrefs,
-  nullable-quant) use R-1a.
-- NP-hard backref fragments keep the per-match budget and a catchable
-  `RangeError` (no SIGSEGV).
-- Unicode 15.1 data vs Unicode 17 in some generated tests; emoji string
-  properties require an absent UCD package; simple case folding for `i` is
-  implemented, including non-BMP (including property escapes). Forward named
-  refs, static duplicate validation, and `\q` set operations/negated classes
-  are implemented.
-- Further optimization: inherited ICs/shape epoch and the direct-stack call
-  fast path were added in W7; remaining directions are GC/allocator, shape
-  transitions, compare/jump fusion and backtracking RegExp.
-
-### 24.4. How to continue
-
-1. Read `AGENTS.md`, this section and `docs/FUTURE_ES_FEATURES.md` §11.
+1. Read `AGENTS.md`, §0, §22 and `docs/FUTURE_ES_FEATURES.md` §11.
 2. For a new large stage, update the design here first.
 3. Implement in `src/`, add `tests/cases/*.js + .expected`.
-4. Before finishing: `./compile.sh`, `./tests/run_tests.sh`, ES5/ES2015
-   Test262, update `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.
+4. Before finishing: `./compile.sh`, `./tests/run_tests.sh`, relevant Test262
+   slices, update `ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`.
 
-### 24.5. R-1: RegExp protection and ALG-3 (closed)
-
-**Status:** protection implemented (W3-0); C0 (2026-12-22) extended the
-iterative path, then **R-1a/R-1b were closed** under ALG-3. Simple atoms and
-branchless groups use the iterative path; Pike VM provides a linear path for
-backref-free/lookaround-free/non-Unicode patterns, and R-1a with per-match
-limits serves the remaining cases. **ALG-3 (hybrid) is implemented**: a tagged
-Pike VM for the regular (backref-free) fragment plus an explicit-stack
-backtracking VM with undo log + memoization for backrefs. A separate full
-explicit-stack project is not required; the remaining R-1a fallback keeps the
-per-match budget and catchable `RangeError` on NP-hard fragments.
-**The diagnosis, options, and "target design" below are historical context
-from before the ALG-3 implementation; the current design is §24.10.1b.**
-
-**Diagnosis.** The overflow is not caused by AST depth (bounded by the
-pattern) but by recursion over the subject length in the continuation matcher:
-
-- `MatchQuantCont` (`src/jsregex.pas:2381`) creates `TRegQuantCont` and calls
-  `MatchAtomCont`; `MatchAtomCont` calls `ACont.Run(pos)`, and
-  `TRegQuantCont.Run` (`src/jsregex.pas:558`) re-enters `MatchQuantCont`.
-  Every `*`/`+` repetition adds several native frames.
-- Each frame holds a local copy of `Saved: TRegCaps` (`array[0..200]`,
-  `src/jsregex.pas:112`), i.e. ~2 KB per repetition, which lowers the failure
-  threshold.
-- `MatchSeqCont` ↔ `TRegSeqCont.Run` (`src/jsregex.pas:2359`, `:516`) recurse
-  over the number of pattern terms; nested groups/lookahead recurse over
-  pattern depth.
-- Lookbehind (`src/jsregex.pas:2549`) inside the continuation matcher calls
-  the old recursive `MatchAlt` → `MatchSeq`/`TryQuant`
-  (`src/jsregex.pas:2236`, `:2262`), so lookbehind with `a*` on a large text
-  also overflows.
-- `ExecAt` (`src/jsregex.pas:2641`) scans start positions in non-global mode;
-  this is not a stack issue but gives O(n²) for some patterns.
-
-Empirical check of the current binary: `/a*/` on `'a'.repeat(2000)` is ok, on
-`'a'.repeat(4000)` — SIGSEGV; `/.*/`, `/[^z]*/`, `/(a)*/`, `/(ab)*/`,
-`/(?=(a*))a*/` on 20000 — SIGSEGV. Merely replacing pointers in the existing
-continuation objects is insufficient: their `Run` still calls the matcher
-recursively. An explicit frame stack is a likely candidate, but the final
-choice is made after comparing options and measurements.
-
-**Target design (for option B, if chosen after the analysis).**
-
-1. Keep parsing and the AST (`TRegAlternation`/`TRegSequence`/`TRegTerm`/
-   `TRegNode`).
-2. Replace recursive `MatchSeqCont`/`MatchQuantCont`/`MatchAtomCont`/
-   `MatchAltCont` and the old `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`
-   with a single iterative driver. The driver keeps:
-   - a continuation-frame stack (sequence, group, quantifier, lookaround,
-     final);
-   - a backtrack-stack of choice points (alternative/repetition) with the
-     subject position and an undo-log mark.
-3. Frames and choice points follow project rules: `TList` subclasses or packed
-   records in `TMemoryStream`; no generics and no dynamic arrays. Repetition
-   frames may be pooled/reused so `*` over 10^6 characters does not create
-   10^6 objects.
-4. Captures use an undo log: every `FCaps[group]` change writes the old
-   `TRegCap`; a choice point stores the mark and restores by unwinding. This
-   removes the whole-`TRegCaps` copy per frame.
-5. Replace `ClearCapsInNode` with a compile-time list of group indices per
-   atom; reset them before a quantifier retry.
-6. Run lookaround by a nested driver invocation; native recursion then remains
-   only over pattern nesting (bounded), not subject length. Lookbehind stops
-   using the old matcher; the start-position loop stays in Pascal and, when a
-   finite max width is available, candidates are limited to
-   `[APos - maxWidth, APos]`.
-7. Keep `TJSRegExp.ExecAt` signature and contract (`AMatchStart`, `AMatchEnd`,
-   captures, `lastIndex`) so `jsstdlib`/`jsvm` do not change.
-8. Positive lookahead remains atomic (current semantics), zero-length
-   protection is preserved, a backreference to an unmatched group yields the
-   empty string.
-
-**Per-engine limits.** Fields live in the per-engine heap (or another
-per-engine owner without global state) and are published through `TJSEngine`;
-`TJSRegExp` obtains them from `AHeap` at creation:
-
-- `RegExpStackLimit: Int64` — maximum simultaneously live frames/choice
-  points per match;
-- `RegExpStepLimit: Int64` — maximum matcher steps (advance/backtrack) per
-  `ExecAt` call.
-
-Proposed initial values: `RegExpStackLimit = 1_000_000`,
-`RegExpStepLimit = 100_000_000`; finalize by memory/time measurements during
-implementation. `0` means "no explicit limit". Exceeding a limit throws
-`EJSThrow` with `RangeError: regular expression too complex` (catchable by
-scripts), not SIGSEGV. Counters reset per `ExecAt`; in global
-`replace`/`matchAll` loops each iteration gets its own budget.
-
-**ALG-3 decision (2026-12-22, fixed before implementation).**
-ECMAScript RegExp with backreferences is not regular: matching is NP-complete
-(Meyer–Fisher). Therefore "guaranteed error-free" is stated precisely:
-(1) **never crash** — no native stack overflow/SIGSEGV; (2) **never throw a
-spurious RangeError or hang** on the whole regular (backref-free) subset —
-a provable linear bound; (3) **only on the NP-hard backref fragment** — a
-deterministic, catchable `RangeError` when a per-engine budget is exhausted
-(industrial practice: V8 Irregexp, JSC YARR, SpiderMonkey, PCRE2).
-
-Options considered independently of existing code: ALG-1 (explicit-stack
-backtracking VM + capture undo log); ALG-1m (ALG-1 + memoized failures
-`(continuation, position, flags)` for backref-free tails → O(m·n) time);
-ALG-2 (Thompson NFA / Pike VM with tags → O(m·n) time, O(m) memory, no budget,
-but backrefs impossible); ALG-3 (hybrid: ALG-2 for backref-free, ALG-1/1m for
-backrefs) — **selected**; ALG-4/5 (lazy/tagged DFA and Brzozowski derivatives)
-— linear only for the regular fragment, complex tag/lookaround handling.
-
-Historical candidates A–D: A (iterative scan) shipped in C0 but does not cover
-`(a|b)+`/lookbehind; B (general explicit-stack driver) is the base of ALG-1m;
-C (bytecode/VM) remains a future evolution; D (recursion capping) is rejected
-because it produces spurious RangeErrors. Rollout: **R-1a (ALG-1m)** →
-**R-1b (ALG-2)**, §24.10.1b; C0 remains a closed prefix.
-
-**Semantics to preserve.** Greedy/lazy quantifiers; alternative order; atomic
-positive lookahead; negative lookahead/lookbehind; capture restore/reset
-between iterations; backreferences; inline modifiers (`(?i:...)` etc.);
-`s`/`m`/`i`/`u`/`v`; UTF-16 code-unit behavior and surrogate pairs; `d`
-indices and named groups.
-
-**Work order.**
-
-1. Analyse and compare options A–D, build prototypes/measurements, and record
-   the chosen fast option without errors/regressions; update this section/R-1
-   status and, if needed, `AGENTS.md`.
-2. Introduce frame/choice-point structures and the undo log in
-   `src/jsregex.pas`.
-3. Rewrite the existing `Match*Cont` into an iterative driver; remove
-   recursive `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`.
-4. Move lookbehind onto the driver; preserve lookaround semantics.
-5. Add per-engine limits and the `RangeError` exception; expose properties in
-   `TJSEngine` and `docs/USER_API_MANUAL.md`.
-6. Add a regression test with a 10^6 code-unit subject (actually
-   `tests/cases/regexp_large_quantifier.js`): `.*`, `.*?`, `[^"]*`, `a*`,
-   `(ab)*`, `(a|b)+`, `(?:a+b)*`, `(?<=...)`, backrefs, named groups, `d`;
-   verify no crash and correct captures/indices.
-7. Add a per-engine limit test (extended `tests/budget_test.lpr`): exceeding
-   the limit yields `RangeError`, not a crash.
-8. Run `./compile.sh`, `./tests/run_tests.sh`, ES5.1 and ES2015–ES2017
-   Test262; check `bench/run_compare.py` on `regexp` and app-level so no
-   regression is introduced.
-9. Update `ARCHITECTURE.md` (§11, §15.19, §22/§24), `USER_API_MANUAL.md`,
-   `PERFORMANCE_PROFILING.md`, checklist §19; remove the "recursive
-   continuation matcher" limitation after completion.
-
-**Risks and limitations.**
-
-- An explicit stack moves the risk from stack overflow to heap growth:
-  pathological patterns can still exhaust memory, so limits are mandatory.
-- Catastrophic backtracking (`(a+)+$` etc.) does not disappear: a step limit
-  bounds time but gives no polynomial guarantee.
-- O(n²) start-position scanning in non-global mode remains; optimizing it
-  (required literal/prefix analysis) is a separate task.
-- The main risk is capture and lookahead atomicity semantics; lock it with
-  tests before and after the rewrite.
-- Limits must not be global: only per-engine fields, no singletons or shared
-  state.
-
-### 24.6. ASY-2: async/await (implemented)
-
-**Status:** implemented after ASY-1. Async generators and `for await...of`
-are implemented; top-level await is implemented in ASY-4 (§24.9) and was not
-mixed into ASY-2/ASY-3a.
-
-**Execution model.** An async function reuses the resumable `RunFrameCore` from
-generators, but the body starts synchronously at call time and immediately
-returns a Promise. `await` is a new suspension point (`opAwait`): the operand
-value is passed to a Promise, the frame leaves `FFrames`, and resumption runs
-from a Promise reaction through the microtask queue. On fulfillment `await`
-returns the value; on rejection it injects an exception at the `await` point;
-`try/catch/finally` use the ordinary VM handlers. `TJSFrame`/`TJSAsyncContext`
-are GC-traced; the context holds the frame and result Promise, and reactions
-hold the context.
-
-**Promise integration.** `jsvm` does not depend on `jspromise`: introduce a
-`TJSAsyncHost` (create Promise, resolve/resolve-value, add reaction, settle)
-implemented by `TJSPromiseSupport`. This preserves the module order and
-per-engine state. `await` on a non-Promise value still goes through a microtask
-according to Promise reaction rules.
-
-**Syntax/early errors.** Async function declarations/expressions,
-object/class/static async methods, async arrows (`async x =>`,
-`async (x) =>`); `await` only inside an async body, forbidden in parameters and
-nested non-async functions; async generators are implemented in §15.63.
-Async functions are not constructors and have no own `prototype`.
-
-**Implementation/tests.** Async functions/arrows/methods, `await` as a
-suspension point, fulfilled/rejected resume, `try/catch/finally`, await in
-loops, Promise return/adoption, `%AsyncFunction%`, microtasks,
-`this`/`arguments`, GC and debugger are supported. Tests:
-`tests/cases/async_await.js`, `gc_test`, `debug_test`; the curated Test262
-slice now includes async paths (7306/7306 files, 14419/14419 runs). Early
-`super` errors in async functions/arrows and generated `dstr`, including
-strict async for-await dstr, were closed in Waves 1–4.
-
-### 24.7. ASY-3a: async iteration (implemented)
-
-`for await...of` compiles to a hidden iterator variable, `await next()` and a
-normal assignment/pattern; break/return/exiting outer loops perform
-`await iterator.return()`. `Symbol.asyncIterator` is added to the heap; when
-it is absent, a sync iterable is wrapped in an Async-from-Sync iterator that
-awaits each result `value`. Async generators (`async function*`) are
-implemented in §15.63; top-level await is in §24.9.
-
-### 24.8. MOD-1/MOD-2/MOD-3: ES2015 modules (implemented)
-
-The module goal (`TJSProgram.IsModule`), import/export AST, `jsmodules.pas`,
-live-binding aliases, cyclic linking, per-engine cache, namespaces, and host
-loader callbacks (`EvaluateModule`/`OnModuleResolve`/`OnModuleLoad`) are
-implemented; details in §15.64. The test is `tests/modules_test.lpr`
-(default/named/namespace imports, `export *`, live bindings, cycles, namespace
-descriptors, block functions, cache, top-level `this`/var, and import-write
-rejection). Dynamic `import()`/`import.meta` are implemented in MOD-4
-(§15.65), import attributes/JSON modules in MOD-5 (§15.66); top-level await
-is in §24.9.
-
-### 24.9. ASY-4: top-level await (implemented)
-
-**Contract decision.** Module evaluation moves to the ECMA asynchronous model:
-`TJSEngine.EvaluateModule(ASource, ASpecifier)` keeps its name and `TJSValue`
-result type, but now returns a **Promise** fulfilled with the root namespace.
-A repeated call with the same specifier returns the same Promise and does not
-restart evaluation. This is a deliberate breaking change; no synchronous
-variant is kept. The Promise is returned for modules without top-level await
-as well, making the contract uniform; parse/load/instantiate/link errors
-remain synchronous (`EJSSyntaxError`/`EJSCompileError`/`EJSThrow`), while
-execution/TLA errors arrive as rejection. `LastError` remains the synchronous
-boundary channel and does not replace rejection.
-
-**VM.** `TJSVM.Execute`/`RunFrame` must not be used for a TLA module:
-`RunFrame` frees the frame in `finally`. An internal async-module entry is
-added following `CreateAsyncCall`/`ResumeAsync`: completion Promise,
-`TJSAsyncContext`, `StartAsyncAwait`, suspend/resume, a traced frame, and a
-Pascal completion callback. No new opcode is needed: `opAwait` already
-suspends a frame when the module proto is marked async. A module without TLA
-uses the same entry and completes synchronously.
-
-**Parser/compiler.** `await` is allowed only at module top level
-(`FModuleGoal` + `FFunctionDepth = 0`), not inside nested non-async functions,
-class field initializers, or the script goal. Top-level `for await` follows
-the same rule. `TJSProgram.HasTopLevelAwait` and the module proto
-`TJSFunctionProto.IsAsync` let `CompileAwait` accept the module.
-
-**Module graph.** `TJSModuleRecord` gets a completion Promise, settled/rejected
-flags, an error value, and a waiter list. DFS starts dependencies first;
-dependencies outside the current cycle stack are awaited through their
-Promises, while cycle edges are not awaited. `jmsEvaluating` no longer means
-"ready": after settlement the record becomes `jmsEvaluated`/`jmsErrored`, and
-waiters resume or reject. The namespace is still created before execution, so
-its identity is stable.
-
-**Execution boundaries.** Evaluation start runs under the current
-`EvaluateModule` budget; continuation after `await` runs in
-`DrainMicrotasks` or `ProcessDeferred`, without background threads. If a
-host-gated Promise has not settled, the module Promise remains pending. A
-paused debugger defers resume; one microtask error does not break the queue.
-Pending contexts/Promises must be GC roots, and the frame is freed only after
-settlement.
-
-**Blockers/risks handled by the implementation.** (1) breaking API and all
-examples/tests must be updated; (2) synchronous `RunFrame` does not survive a
-suspend; (3) cycles + TLA require separating "in progress" from "dependency
-settled"; (4) rejection must not be lost in `LastError`; (5) budget/cancel/
-debugger across boundaries; (6) the host must pump `ProcessDeferred` for
-external Promises; (7) at the ASY-4 stage the CLI had no module mode yet, so
-TLA tests lived in `tests/modules_test.lpr` (W5 added the CLI module mode and
-`module_cli_test.sh` for TLA via `--module`/`.mjs`); (8) documented status names
-must match `TJSModuleStatus`.
-
-**ASY-4 tests.** `tests/modules_test.lpr`: resolved/non-Promise await,
-caught/uncaught rejection, graph order, a cycle with await, top-level
-`for await`, a host-gated Promise through `ProcessDeferred`, GC between
-boundaries, repeated call (same Promise), script-goal TLA rejection, nested
-non-async functions, class fields, and static blocks. The same stage also adds compact
-post-ES2017 edge tests for Promise/Error, String matchAll/replaceAll,
-Iterator/Set, and RegExp indices/backreference.
 ### 24.10. Current plan and blockers
 
-Synchronized with `docs/FUTURE_ES_FEATURES.md` §11. W3-0, stage A, stage B,
-HOST-4, F12, BIN-3, HOST-1, and HOST-3 are closed. All Stage C work
-(`C0`…`C4b`) is closed; after rep54 (confirms rep51) the only remaining
-in-scope Test262 item is `$262.createRealm` (`manual_review`, scheduled as a
-separate multi-realm session), while the other failed runs are
-out-of-scope/accepted debt.
-Stage D remains externally blocked. Every item requires green `./compile.sh`,
-`./tests/run_tests.sh`, the relevant Test262 slice, and updated
-`ARCHITECTURE.md`/`USER_API_MANUAL.md`/`AGENTS.md`/checklists.
+Synchronized with `docs/FUTURE_ES_FEATURES.md` §11. The current base (ES5.1,
+ES2015–ES2026 subset, stage C, W4–W7, post-C performance and in-scope Test262
+fixes) is closed and is not reopened without a regression. The unblocked track
+is post-C stabilization and accepted debt; Stage D remains externally blocked.
 
 **Status matrix (canonical):**
 
 | Category | Scope | Rule |
 |---|---|---|
-| **Closed** | W3-0, stages A/B, `C0`/`R-1a`/`R-1b`/`C1`/`C2`, `C3a`/`C3b`, `C4a`/`C4b`, `HOST-4`, F12, `BIN-3`, `HOST-1`, `HOST-3`, Waves 1–2 semantic closeout, Wave 3 RegExp closeout, P1–P10 perf, post-C perf stages 1–4, W4–W7 (practical scope), rep47–rep51 in-scope fixes, `$262.IsHTMLDDA`, Intl INT-CORE (stub, 2026-12-27), and rep52–rep54 docs-only/classifier | do not reopen without regression; see §22.2 and §24.10.0 |
-| **Planned / deferred (separate session)** | `$262.createRealm`: multi-realm `TJSRealm` refactor (separate global/intrinsics/env/Error prototypes, realm references on functions, `GetFunctionRealm`, cross-realm `instanceof`/prototypes/errors, `other.evalScript`), L, 2–4 sessions. Rep54 classify_exclusion scan: 275 files / 533 expected runs in normal mode; in the full `--include-all` run 551 failed runs with createRealm in source/features (394 with feature `cross-realm`) | do not fake a realm; not on the current critical path; until implemented tests remain `manual_review`/failing |
+| **Closed / current base** | implemented features from §15 and green slices from §22 | do not reopen without regression |
+| **Planned / deferred (separate session)** | `$262.createRealm`: multi-realm `TJSRealm` refactor (separate global/intrinsics/env/Error prototypes, realm references on functions, `GetFunctionRealm`, cross-realm `instanceof`/prototypes/errors, `other.evalScript`), L, 2–4 sessions. Rep54 scan: 275 files / 533 expected runs in normal mode; in the full `--include-all` run 551 failed runs with createRealm in source/features (394 with feature `cross-realm`) | do not fake a realm; not on the current critical path; until implemented tests remain `manual_review`/failing |
 | **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections and Error.stack synthesis; Intl practical plural/CLDR limits (including stub limits of new classes §15.81); GC generations/incremental and shape transitions | can be scheduled without external blockers; each item needs a test and explicit documentation |
 | **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness except the planned `$262.createRealm`), full CLDR/IANA tz, 100% ES2026 | not a blocker for accepted debt and not on the current critical path |
 
-#### 24.10.0. Closed baseline (do not reopen without regression)
-
-- W3-0 closed: Proxy/typed-array/Set/Promise/asyncDispose debt;
-  R-1a/R-1b closed under ALG-3.
-- Stage A closed: `MOD-4/5`, `OBJ-4/5`, `ASY-5/6`, `LIB-19`, `HOST-5/6`.
-- Stage B closed: `BIN-4/1/6/5/2/3` (fixed-length), `OBJ-1/2` core, `HOST-4`,
-  F12 host subset, `HOST-3` (Unicode 15.0.0), `HOST-1` + C4b
-  (en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY + programmatic params/JSON/default locale).
-- Baseline: `run_es5.py` 8087/8087 (15269/15269), `run_es2015.py` 7306/7306
-  (14419/14419), full Test262 rep54 (confirms rep51) — **86 165 passed /
-  17 587 failed / 103 752 runs (83.049%)**, timeout 0, crash 0, parse-error
-  581, 294 fixtures excluded; local tests green.
-
-**Factual out-of-scope/accepted debt counts (rep54, from
-`tmp/repro/full_after_rep53.failures.csv` + Test262 metadata):** Temporal —
-13 550 failed runs; full CLDR/Intl — `intl402` normal-mode exclusion
-3 421 files / 6 842 expected runs, full run 5 618 failed runs with
-`test/intl402/` path; emoji string properties — `generated property-escapes`
-156 files / 312 failed runs (`emoji` path — 15 files / 30 runs);
-source-phase-imports — 193 failed runs; decorators — 42 failed runs;
-immutable ArrayBuffer — 131 failed runs; Symbol.toPrimitive — 32 failed runs;
-UCD-fold (`Changes_When_*Casefolded`) — 2 files / 4 failed runs; `Atomics.wait`
-`CanBlockIsTrue` — 7 files / 14 failed runs; `$262.agent` — 112 files / 224
-expected runs in normal-mode exclude; `$262.AbstractModuleSource` — 12 files /
-13 expected runs.
-
-#### 24.10.1. Stage C — closed order (all items closed)
-
-Combine items inside a stage only when they share the same module contour and
-the same verification set. Do not mix RegExp VM, binary storage, Intl data, and
-host async work.
-
-| Stage | Scope | Depends on | Done when |
-|---|---|---|---|
-| C0 | R-1 RegExp: iterative fast path extended to simple branchless groups (`(a)*`, `(?:ab)*`, `(abc)+`); full explicit-stack in C0 — **NO-GO** (§24.10.1a) | none | **closed**: `regexp_r1_c0`, compile/run_tests, ES5/ES2015 Test262, RegExp slice vs baseline |
-| R-1a | ALG-1m: defunctionalized CPS → explicit-stack VM + undo log + memoized failures for backref-free tails + per-engine limits | C0 | **closed** (2026-12-22): `regexp_r1_engine`, `regexp_r1_c0`, `budget_test`, 2·10^5 code units without SIGSEGV, RangeError only on NP-hard backref fragments, green Test262 |
-| R-1b | ALG-2: Pike VM with tags for backref-free patterns, O(m·n) time/O(m) memory | R-1a | **closed** (2026-12-22): `regexp_r1_pike`, differential fuzz vs R-1a, `^a*$`/`.*`/`(ab)*` on 10^6 without RangeError, green Test262; R-1a fallback for Unicode/lookaround/backref/nullable quant |
-| C1 | Binary buffer polish: fixed-length SAB slice/species, `maxByteLength`/`growable`, standalone fixed-length SAB Test262 cases; immutable ArrayBuffer deferred | BIN-1/2/3 | **closed** (2026-12-22): `sab_c1`; C1 slice at closure 6680/6680 (13183/13183) |
-| C2 | Growable SharedArrayBuffer: `grow()`/`maxByteLength`, growable view length tracking, Atomics/wait/waitAsync on growable SAB, growable Test262 cases | C1 | **closed** (2026-12-22): `sab_c2`, growable SAB/Atomics/TypedArray Test262 6707/6707 (13237/13237), compile/run_tests |
-| C3a | Host async contract: JS-visible non-blocking callbacks, sandbox/MemoryLimit/errors/lifecycle, ProcessDeferred/workers; no browser `Worker`/`importScripts` | F12, FS sandbox | **closed** (2026-12-22): §24.10.1c + USER_API_MANUAL §10.1 |
-| C3b | Host async implementation per C3a: `fs.*` callback forms, deferred/worker delivery, sandbox invariants | C3a | **closed** (2026-12-22): `jsfs.pas`, `fs_test`, `workers_test`; true parallel I/O remains a host backend |
-| C4a | Intl data policy: embedded base CLDR + optional per-engine JSON, en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (ICU 74.2), ≤ 4 MiB, fallback | HOST-1/HOST-3 | **closed** (2026-12-22): §24.10.1d |
-| C4b | Intl expansion as one data package: `jsintldata.pas`, six locales (tr-TR/be-BY added 2026-12-22) and coordinated `NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules` options | C4a | **closed** (2026-12-22): `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`, `intl_programmatic_test`, `intl_file_test`; Collator fallback; intl402 outside the curated slice |
-
-Ordering and anti-blocking rules:
-- All Stage C work (`C0`…`C4b`) is closed. Stage D covers external blockers
-  only; the next unblocked track is post-C stabilization under the matrix
-  above, not Stage D.
-- `C1 -> C2`: do not start growable SAB before fixed-length buffer invariants are closed.
-- `C3a -> C3b`: do not implement parallel/non-blocking I/O without a sandbox/lifecycle contract.
-- `C4a -> C4b`: do not claim “full Intl” without a data policy; expand only listed locales.
-- Safe parallelism is only `C3a`/`C4a` (docs/decisions) and `C4b` after `C4a` when it does not touch binary/RegExp/worker runtime.
-
-**C1 result (2026-12-22).**
-
-- `SharedArrayBuffer.prototype.slice` now uses
-  `constructor[Symbol.species]` (default `%SharedArrayBuffer%`) and validates
-  the shared type, identity, and minimum result length; an `undefined` end
-  means `byteLength`.
-- Fixed-length SAB already had `byteLength`/`maxByteLength`/`growable` and
-  `slice`; species routing and the local `sab_c1` test were added.
-- `run_es2015.py` now includes `built-ins/SharedArrayBuffer/` for fixed-length
-  cases. It explicitly excludes C2/growable (`prototype/grow/*`, growable
-  variants of `growable`/`maxByteLength`, `options-maxbytelength-*`),
-  allocation-limit, realm-harness, and immutable ArrayBuffer
-  (`sliceToImmutable` and related): the immutable proposal semantics are not
-  fixed for the target subset.
-- Verification: `./compile.sh`; `run_tests.sh` 109 ok (with `fpc` in `PATH`);
-  ES5 8087/8087 (15269/15269); ES2015–ES2026 C1 slice at closure 6680/6680
-  (13183/13183).
-
-
-
-**C2 result (2026-12-22).**
-
-- `TJSSharedBufferData` gained `MaxByteLength`/`Growable`/`Grow`: the backing
-  store grows via `ReallocMem` under `Lock`, new bytes are zeroed; shrinking or
-  exceeding `maxByteLength` throws `RangeError`.
-- `SharedArrayBuffer(length, {maxByteLength})` creates a growable SAB;
-  `growable`/`maxByteLength` reflect the store, and `prototype.grow` validates
-  receiver/growable/bounds. The practical length cap is `1 shl 40` (a
-  `RangeError`, not OOM); the “object → Data Block” order is preserved for
-  `data-allocation-after-object-creation`.
-- Shared `TJSArrayBuffer.Bytes`/`ByteLength`/`MaxByteLength` read the store
-  dynamically; auto-length typed arrays and DataView track growth, and Atomics
-  works on growable SAB.
-- `tests/cases/sab_c2.js`; the C2 Test262 slice includes
-  `built-ins/SharedArrayBuffer` grow/growable/options/maxByteLength and
-  Atomics.
-- Limitation: `grow` serializes store mutation with its lock, but concurrent
-  byte access during growth and exact per-engine `MemoryLimit` accounting for
-  grown memory remain host responsibilities/approximate; C2 tests cover JS
-  semantics and worker sharing, not grow/access races.
-- Verification: `./compile.sh`; `run_tests.sh` 110 ok; ES5 8087/8087
-  (15269/15269); ES2015–ES2026 6707/6707 (13237/13237). Cross-realm SAB and
-  immutable ArrayBuffer remain outside the slice.
-
-
-#### 24.10.1c. C3a/C3b — host async contract and minimal implementation
-
-**C3a contract (fixed).**
-
-- Engine-level asynchrony means the JS result is delivered through a callback
-  on the per-engine deferred queue, not as a blocking return. The engine
-  creates no background threads or global queues.
-- The host must pump `ProcessDeferred`/`Evaluate`/`Poll` (for workers); the
-  callback receives `(err, data)` exactly once. `err` is `null`/`undefined` on
-  success, otherwise an Error value.
-- Sandbox checks happen before queueing: per-engine root, options, rejection of
-  absolute/`..`/symlink paths, UTF-8 at the boundary. Async forms cannot bypass
-  sandbox errors.
-- Callback values and queue entries are GC roots; `Detach`/`DisableFileSystem`
-  removes `fs`, but already queued callbacks may complete on the next
-  `ProcessDeferred`. After engine `Destroy` the queue is gone; no background JS
-  calls remain.
-- Worker FS stays host-driven: the worker event loop (`Poll`) delivers
-  callbacks; there is no browser `Worker` global/`importScripts`.
-- C3b minimal implementation: `fs.*` keeps a synchronous core, while async
-  forms perform the operation immediately, copy the result, and post the
-  callback to the deferred queue. This does not promise OS-level parallel I/O;
-  a truly parallel backend is the host's responsibility and can be added
-  without changing the JS contract.
-
-**C3a/C3b result (2026-12-22).**
-
-- The contract is fixed here and in `USER_API_MANUAL` §10.
-- `jsfs.pas` already provides callback forms for `readFile/writeFile/
-  appendFile/stat` and `(err, data)` errors; `tests/fs_test.lpr` covers
-  deferred callbacks, errors, sandboxing, and re-enabling.
-- `ProcessDeferred`/worker `Poll` remain the only delivery mechanism; there
-  are no background threads or global scheduler.
-- Limitation: true parallel I/O and cancellation of long operations are not
-  part of the engine contract; they belong to the host backend.
-
-
-#### 24.10.1d. C4a — Intl data policy (closed, decision fixed)
-
-**Decision.**
-
-- Initial C4b locale set: **en-US, ru-RU, de-DE, fr-FR**, with **tr-TR** and
-  **be-BY** added on 2026-12-22; `root` and `en-US` remain the fallback chain. Other locales
-  are not claimed as supported: `supportedLocalesOf` returns only implemented
-  ones.
-- Base data is **embedded**: `scripts/gen_intl_data.py` generates
-  `src/jsintldata.pas` (immutable Pascal tables/constants). The host may
-  explicitly load additional locales from a UTF-8 JSON file
-  (`TJSEngine.LoadIntlLocale`/`RegisterIntlLocaleJSON`) or supply them
-  programmatically via `TJSEngine.RegisterIntlLocale` +
-  `TJSIntlLocaleParams`; this is per-engine, with no directory scan, network
-  loading, or global registry.
-- **Decision 2026-12-22:** full CLDR is not on the plan. The built-in set is
-  sufficient; instead, programmatic locale parameters, per-engine
-  `IntlDefaultLocale` (default/fallback), and practical JS options
-  (`numberingSystem`, `calendar`, `hourCycle`, `timeZone`, `currencyDisplay`,
-  `signDisplay`, `numeric`, `caseFirst`, `usage`) were added.
-- Source/version are pinned in the generator and docs: **CLDR 44 / Unicode 15.1 (ICU 74.2)** for Intl data; RegExp tables are Unicode 15.1, normalization tables in `jsunidata.pas` are Unicode 15.0.0 (see §15.80). The
-  version is part of the contract; upgrading is a separate change with
-  regeneration and tests.
-- Size target for generated data of the six locales: **≤ 4 MiB**. If
-  Collator data exceeds it, non-English `Collator` uses root/en-US fallback,
-  while Number/DateTime/PluralRules get full data for the selected locales.
-- Fallback: exact locale → language → `IntlDefaultLocale` → `en-US`; an
-  unsupported locale is never silently presented as fully supported.
-- Generated data is read-only; multiple engine instances share the same
-  constants with no shared mutable state.
-- C4b added tests: `intl_es6.js`, `intl_c4b.js`, `intl_tr.js`,
-  `intl_be.js`, `intl_options.js`, `intl_file_test.lpr`,
-  `intl_programmatic_test.lpr` —
-  `supportedLocalesOf`/fallback, NumberFormat/DateTimeFormat/PluralRules,
-  Collator fallback, programmatic/JSON/default locale.
-
-**Boundaries.** Full CLDR, all locales, the timezone database, and
-locale-sensitive collation outside the selected set are **not on the plan**
-(decision 2026-12-22); they are neither blockers nor C4b regressions. Needed
-locale parameters are set programmatically/via JSON; the default locale is
-`IntlDefaultLocale`.
-
-
-**C4b result (2026-12-22).**
-
-- Added `src/jsintldata.pas` (generated by `scripts/gen_intl_data.py`):
-  read-only NumberFormat/DateTimeFormat tables for
-  en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY, CLDR 44/Unicode 15.1 (tr-TR adds
-  `PercentBefore`, `TRY`=`₺`, `ÖÖ`/`ÖS`, and cardinal one/other; be-BY adds
-  NBSP grouping, space before `%`, `BYN`=`Br`, `DD.MM.YYYY`,
-  cardinal one/few/many/other, and ordinal few/other).
-- `jsintl.pas` now uses locale separators/currency patterns, date order,
-  12/24-hour time and AM/PM; `PluralRules` implements cardinal categories for
-  en/de/fr/ru/tr (ordinal is en-US; others return `other`).
-- `getCanonicalLocales`, `resolvedOptions.locale`, and
-  `supportedLocalesOf` respect the supported set; fallback is
-  exact→language→`IntlDefaultLocale`→`en-US`.
-- Non-English `Collator` uses root/en-US behavior (locale-sensitive collation
-  is outside the C4b data budget), while supporting `numeric`, `usage`,
-  `caseFirst`, and `sensitivity`.
-- Added loading of additional locales from JSON files:
-  `TJSEngine.LoadIntlLocale`, `TJSEngine.RegisterIntlLocaleJSON`; entries go
-  into a per-engine registry, and `supportedLocalesOf`/`resolvedOptions` see
-  them only in that engine. Test `tests/intl_file_test.lpr`.
-- Added programmatic parameters: `TJSEngine.RegisterIntlLocale`,
-  `TJSIntlLocaleParams`, `DefaultIntlLocaleParams`; per-engine default locale
-  `TJSEngine.IntlDefaultLocale` (unknown locale raises `EInvalidOp`). JS
-  options: `numberingSystem`, `currencyDisplay`, `signDisplay`, `calendar`,
-  `hourCycle`, `timeZone` (UTC/local), `usage`, `caseFirst`, `collation`,
-  `numeric`, min/max digits.
-- Tests: `tests/cases/intl_es6.js`, `intl_c4b.js`, `intl_tr.js`, `intl_be.js`,
-  `intl_options.js`, `tests/intl_file_test.lpr`,
-  `tests/intl_programmatic_test.lpr` (JSON/programmatic/default/isolation).
-  The Test262 slice remains 6707/6707 (13237/13237) because intl402 is not in
-  the curated subset.
-- Limitations: full CLDR, the IANA timezone database, long/flexible date-time
-  formats, and locale-sensitive collation are **not on the plan** (decision
-  2026-12-22); locale parameters are set programmatically/via JSON. All Stage
-  C work is closed; the next unblocked track is post-C stabilization (§24.10),
-  while Stage D remains externally blocked.
-
-#### 24.10.1a. C0 — detailed plan (R-1 RegExp explicit-stack spike)
-
-**Historical plan:** C0 is closed, and ALG-3 later closed R-1a/R-1b
-(§24.10.1b). This is the decision context, not active work.
-
-**Problem.** The continuation matcher (`Match*Cont` + `RunCont`) uses native
-Pascal stack depth (`FMatchDepth`); `CurrentDepthLimit` cuts long subjects
-(512 when length > 2000, else 2400). Simple atoms (`rnChar/rnAny/rnClass/
-rnProperty`) are already iterative in `MatchQuantCont`, but quantified groups
-(`(a)*`, `(?:ab)*`, alternation inside groups) take the recursive path and hit
-`RangeError` on long inputs.
-
-**C0 goal.** Remove native-stack dependence for deterministic quantifiers over
-"simple" group bodies/sequences with no internal branch choices; keep a
-correct catchable `RangeError` for remaining complex cases and prototype an
-explicit stack.
-
-**Non-goals.** Full matcher bytecode VM, linear-time catastrophic-backtracking
-elimination, or RegExp semantics changes.
-
-**Implementation steps.**
-
-1. **Baseline behavior capture (no semantic change).**
-   - Add local tests for `/(a)*$/` on 100000 `a`, `/(?:ab)*$/` on a long
-     string, `/(a|b)*$/` (still complex), and nested/capturing groups.
-   - Add a focused regexp micro-bench/smoke.
-
-2. **Extend iterative fast path to simple groups.**
-   - Classify "simple quantifier body": simple atom OR capturing/non-capturing
-     group whose body is one alternation, one sequence of simple atoms with no
-     nested quantifiers/alternation/lookaround/backref branch choices.
-   - Match iteratively by advancing through the body sequence; keep a position
-     list (`TList`, no dynamic arrays) for greedy/lazy backtrack by positions.
-   - Preserve captures: record last successful iteration start/end for
-     capturing groups; clear body captures before retries.
-
-3. **Explicit-stack prototype for remaining complex path (spike).**
-   - Move continuation execution to a driver loop: replace native recursion in
-     `RunCont -> Cont.Run -> ...` with an explicit task stack (`TList` of
-     records/objects with kind+pos+cont+caps snapshot).
-   - Keep continuation objects as transition data but remove native depth on
-     long successful chains.
-   - If semantics/perf regress, do not make default; keep step 2 and record a
-     go/no-go decision.
-
-4. **Verification and measurement.**
-   - `./compile.sh`, `./tests/run_tests.sh`.
-   - RegExp slice: `python3 tests/test262/run_es2015.py --jobs 8 --filter built-ins/RegExp --filter language/literals/regexp`.
-   - Full subset should remain no worse than 6707/6707.
-   - Bench: `python3 bench/run_compare.py --runs 3` and/or focused regexp bench;
-     compare before/after on long `(a)*`, `(?:ab)*`, existing regexp cases.
-
-5. **Docs and decision.**
-   - Update `src/jsregex.pas` header/comments.
-   - Update `docs/ARCHITECTURE*.md` R-1 status/limits/decision.
-   - Update `AGENTS.md`/`FUTURE_ES_FEATURES.md` only per actual outcome
-     (closed/partial/not accepted).
-
-**Risks.** Capture reset on backtrack, lookahead/lookbehind atomicity,
-backreferences, explicit-stack allocation overhead; full explicit stack may be
-too invasive for C0.
-
-**C0 result (2026-12-22) and go/no-go.**
-
-- Steps 1, 2, 4, 5 done. Added `IsSimpleQuantAtom` and extended the iterative
-  `MatchQuantCont`: end-position list (`TList`, no dynamic arrays), greedy/lazy
-  backtrack by positions, capture restoration for the last accepted iteration,
-  `FMatchSteps` guard, empty-match termination, `Min`/`Max` and zero-length
-  guards.
-- Simple body: `rnChar/rnAny/rnClass/rnProperty` plus `rnGroup` with one
-  alternative/sequence of simple atoms and no inner quantifiers/alternation/
-  lookaround/inline modifiers/backref branches. `(a)*`, `(?:ab)*`, `(abc)+`,
-  `(ab)*(c)` now match 10^5+ code units without native-stack overflow;
-  branching patterns like `(a|aa)*` keep the catchable `RangeError`.
-- New regression test `tests/cases/regexp_r1_c0.js` (`.expected`).
-- Verification: `./compile.sh`, `./tests/run_tests.sh`, `run_es5.py`
-  8087/8087 (15269/15269), `run_es2015.py` 6707/6707 (13237/13237). On an
-  expanded RegExp slice of 1087 files (2162 runs) results matched baseline
-  823/1087 (1634/2162); remaining failures are outside the curated subset
-  (named groups, unicode property escapes, modifiers, annexB compile, etc.).
-- Focused smoke on 2000 `a`: 30 runs of `^(a)*$`, `^(?:ab)*$`, `^a*$` — 15 ms.
-- **Go/no-go for full explicit-stack driver (step 3): NO-GO for C0.** Replacing
-  the continuation matcher with a general explicit-stack/undo-log engine
-  touches ~700 lines of `src/jsregex.pas` and lookbehind/inline-modifiers/
-  backref/capture rollback with high semantic-regression risk; simple and
-  branchless-group long patterns are already covered by step 2, while
-  catastrophic branching patterns (`(a|aa)+`, `(a+)+`) are not solved by stack
-  replacement alone and remain guarded by per-match `RangeError`. Keep full
-  explicit-stack (variant B, §24.5) as a separate isolated project triggered
-  by concrete demand for 10^6 code units on branching groups, without
-  blocking C1/C2.
-- **Revision (2026-12-22):** independent algorithm analysis showed that
-  replacing the native stack alone is not a full guarantee: with NP-complete
-  backrefs a budget is unavoidable, while backref-free patterns admit a
-  provably linear Pike VM. **ALG-3** accepted (§24.5), implementation in
-  §24.10.1b; prioritized ahead of `C1`. R-1a shipped the same day.
-
-**R-1a result (2026-12-22).**
-
-- `src/jsregex.pas`: recursive `Match*Cont`/`MatchSeq`/`MatchAlt`/`MatchAtom`
-  replaced by `ExecProgram` (states `skCont/skAlt/skSeq/skQuant/skAtom`,
-  frames `rfFinal/rfAccept/rfLookEnd/rfSeq/rfGroup/rfQuant/rfFlags`, choices
-  `ccAlt/ccQuantStop/ccQuantMore`, undo log).
-- Capture rollback uses `UndoSetCap`/`UndoSetFlags`/`UndoRollback`.
-  Continuations are immutable `TRegCont` snapshots: frames are copied when a
-  choice is created, so the forward pass may pop/recycle pooled objects while
-  backtracking restores the exact frame state.
-- Snapshots are interned by `TRegContTable` on full frame content; `ContId`
-  is a stable memo key. A failed key is
-  `(ContId, StatePtr, StateIndex, Pos, Flags, CountKey)`; `CountKey`
-  canonicalizes the repetition count (`Count > Min` are equivalent when
-  `Max < 0`) and is required, otherwise `b*b+` is memoized incorrectly.
-- `FHasBackref` is computed from the AST; memoization is disabled when
-  backrefs are present because failure may depend on captures.
-- Lookaround runs nested `ExecProgram` with a shared undo log and
-  `REGEXP_LOOK_DEPTH_LIMIT = 64`; positive lookahead is atomic, lookbehind
-  tries candidate starts and requires ending exactly at `APos`.
-- Tests: `regexp_r1_engine.js` covers long `^a*$`/`^(ab)*$`, captures,
-  lookbehind, backrefs, named groups, `d` indices, lazy, `b*b+`, `(a|ab)c`,
-  sticky; `regexp_r1_c0.js` now asserts successful `(a|aa)*$` on a long
-  subject; `budget_test.lpr` asserts `RegExpStepLimit` and a catchable
-  `RangeError` on a backref pattern with a small limit.
-- Verification: `./compile.sh`; `./tests/run_tests.sh` with `fpc` available in
-  `PATH` (107 ok; without it host tests are silently skipped); `run_es5.py`
-  8087/8087 (15269/15269); `run_es2015.py` 6707/6707 (13237/13237).
-- Limitation R-1a: very large backref-free branching with expensive
-  continuation keys can still hit the step limit. R-1b (Pike VM, O(m·n), no
-  budget) closes this.
-
-**R-1b result (2026-12-22).**
-
-- `src/jsregex.pas`: the AST is compiled to `TPikeProgram`
-  (`poNode/poSplit/poJmp/poSave/poClear/poMatch`); `ExecPikeAt`/`PikeRun`
-  implement leftmost-first simulation with capture and `d`-index tags.
-- `PikeAddThread` resolves epsilon transitions explicitly (no native
-  recursion), dedups by `(PC, pos)`, and stores caps only at terminal
-  instructions; `poClear` resets quantifier-body captures before each
-  iteration.
-- Unanchored search does not restart the VM at every start position: start
-  threads are appended to the prioritized list as matching advances, and
-  `(PC, pos)` dedup keeps O(m·n); a match from an earlier start has priority.
-- Engine selection: Pike only without backrefs/lookaround/Unicode and without
-  quantifiers over nullable bodies; otherwise R-1a. This preserves exact ES
-  RepeatMatcher empty-iteration semantics (`()?`, `(a?)*`, `(a*)*`).
-- `TPikeProgram.Add` is bounded by `PIKE_MAX_INSTS = 200000`; `EPikeTooBig`
-  is caught and the pattern falls back to R-1a.
-- Verification: `regexp_r1_pike.js`; Pike-vs-R-1a fuzz (patterns/flags);
-  `run_es5.py` 8087/8087 (15269/15269); `run_es2015.py` 6707/6707
-  (13237/13237); `run_tests.sh` 108 ok.
-- Stress: `^a*$`, `^.*$`, `^(ab)*$`, `^(?:a+b)*$` on 10^6 code units without
-  `RangeError`; `^(a|aa)*b$` on 4000 returns a correct fast `false`.
-
-#### 24.10.1b. R-1a/R-1b: implementing ALG-3 (closed)
-
-**Principle.** No native backtracking stack: the CPS matcher is
-defunctionalized into an iterative driver with explicit heap structures
-(`TList` descendants, no generics/dynamic arrays):
-
-- continuation frames (`rfFinal/rfAccept/rfLookEnd/rfSeq/rfGroup/rfQuant/
-  rfFlags`) and choice points (`ccAlt/ccQuantStop/ccQuantMore`) are heap
-  objects; a choice stores its position, `UndoMark`, state id, and an immutable
-  `TRegCont` continuation snapshot;
-- `TRegCont` snapshots copy frame contents and are interned by
-  `TRegContTable` on full content; rollback restores the continuation by
-  copying frame fields, so the forward pass may pop and recycle pooled objects;
-- `UndoLog` — capture and inline-flag (`i/m/s`) changes; rollback by mark
-  instead of copying `TRegCaps` (~2 KB) per frame;
-- `memo` (R-1a) — failed `(ContId, StateId, Pos, Flags, CountKey)` keys for
-  backref-free tails; `ContId` is the exact interned continuation id and
-  `CountKey` canonicalizes the repetition count; disabled with backrefs;
-- step-by-step equivalence with CPS semantics: greedy/lazy quantifiers,
-  alternative order, capture reset inside quantifiers, atomic positive
-  lookahead, negative lookahead/lookbehind, backrefs, inline modifiers,
-  `g/i/m/y/s/d/u/v`, UTF-16 code units/surrogate pairs.
-
-**R-1a (ALG-1m) steps.**
-
-1. [done] Per-engine limits in `TJSHeap`: `RegExpStackLimit` (frames +
-   choice points) and `RegExpStepLimit`, exposed via `TJSEngine`; `TJSRegExp`
-   reads them from `AHeap` at construction; exceeding throws `EJSThrow` with
-   `RangeError: regular expression too complex`, `0` = unlimited, counters
-   reset on each `ExecAt`.
-2. [done] In `src/jsregex.pas` added frame/choice/undo/memo/continuation
-   classes and iterative `ExecProgram`; removed recursive `Match*Cont`/
-   `MatchSeq`/`TryQuant`/`MatchAtom`/`MatchAlt`.
-3. [done] Lookaround runs nested `ExecProgram` with its own
-   `ContStack`/`ChoiceStack` and shared `UndoLog`: native recursion only by
-   lookaround nesting depth (bounded by `FLookDepth`); positive lookahead
-   stays atomic; lookbehind tries candidate starts and requires ending exactly
-   at `APos`.
-4. [done] Tests: `tests/cases/regexp_r1_engine.js` (2·10^5 code units:
-   `^a*$`, `^(ab)*$`, captures, lookbehind, backrefs, named groups, `d`,
-   lazy, `b*b+`, `(a|ab)c`, sticky), `regexp_r1_c0.js` (successful
-   `(a|aa)*$`), `budget_test.lpr` (`RegExpStepLimit` on a backref pattern).
-
-**R-1b (ALG-2) steps.**
-
-5. [done] Static AST analysis (`HasBackref*`, `HasLookaround*`,
-   `HasNullableQuant*`) selects the engine before `ExecAt`: Pike VM for
-   backref-free/lookaround-free/non-Unicode patterns without quantifiers over
-   nullable bodies, otherwise R-1a.
-6. [done] Pike VM: priority thread list (leftmost-first), capture/`d`-index
-   tags, ε-closure dedup by `(state, pos)`, `poClear` resets quantifier-body
-   captures every iteration; O(m·n) time, O(m) memory, no budget. The program
-   is bounded by `PIKE_MAX_INSTS`; exceeding it falls back to R-1a.
-7. [done] Pike-vs-R-1a differential fuzz (patterns/flags), `^a*$`, `.*`,
-   `(ab)*`, `(?:a+b)*` stress on 10^6 without `RangeError`,
-   `(a|aa)*b$` on 4000 fast `false`; `regexp_r1_pike.js` and Test262 green.
-
-**Done when.** `./compile.sh`, `./tests/run_tests.sh`, `run_es5.py`
-8087/8087, `run_es2015.py` 6707/6707, expanded RegExp slice without
-regressions, zero SIGSEGV on 10^6 stress, docs/USER_API_MANUAL updated.
-
 #### 24.10.2. Stage D — external blockers
 
-- `HOST-2` (`Temporal`), decorators, source phase imports —
-  only after Stage 4/final semantics.
-- Immutable ArrayBuffer — in C1 only if semantics are fixed; otherwise D.
-- Browser `Worker` global/`importScripts` — separate product/host contract.
-- Full cross-realm Test262/harness — **except the planned
-  `$262.createRealm`** (separate multi-realm session, §24.10 matrix; not Stage D, not OOS).
+- `Temporal`, decorators, source phase imports — unfinalized or outside the
+  subset specification.
+- Browser `Worker` global/`importScripts` and immutable `ArrayBuffer` — outside
+  the subset; host worker runtime and transferable buffers are implemented.
+- Full CLDR/Intl — out of plan (decision 2026-12-22); built-in locales,
+  programmatic parameters/JSON and `IntlDefaultLocale` are used.
+- `$262.createRealm` — not Stage D, but a separate planned multi-realm session
+  (see the matrix).
 
-#### 24.10.4. Post-C performance plan
+#### 24.10.4. Post-C performance: current state
 
-The goal is to optimize the `RunFrameCore` hot loop, calls, and property lookup
-without changing ECMAScript semantics. The order is topological: independent
-low-risk local changes first, then object-model/cache changes, and finally the
-invasive frame trampoline. Each step depends only on earlier ones; `P1`–`P5`
-may run in parallel if edits to the same file are not mixed.
-
-| Step | Work | Modules | Depends on | Risk / criterion |
-|---|---|---|---|---|
-| **P1** | Lazy `Line`/`Col` in `RunFrameCore`: remove per-instruction updates; compute only for debugger, `ThrowError`, `DebugExceptionStop`, `DebugReturnStop`, `EJSThrow`/`EJSBudgetExceeded` | `jsvm.pas` | — | low; line/column diagnostics and debugger stay unchanged |
-| **P2** | `FArgsPool: TList` pool for `TJSValueList`: `AcquireArgsList`/`ReleaseArgsList`, replace `Create/Free` in `opCall`, `opCallEval`, `opTailCall`, `opConstruct`, `opCallSuper`, and spread variants | `jsvm.pas` | — | low; pool cap/clearing, no leaks or stale values |
-| **P3** | `jvkNumber` fast paths: `opAdd`/`opAddSlot`/`opAddSlot2`, `opSub/Mul/Div`, slot `Pre/PostInc/Dec` without `AddValues`/`ToNumeric` for numbers | `jsvm.pas` | — | low-medium; non-number branches and `-0`/`NaN`/BigInt keep semantics |
-| **P4** | Lazy `TJSFrame` lists (`Arguments`, `EnvStack`, `TryDepths`, `SuspendedStack`) and nil-safe `Trace`/`Destroy` | `jsvm.pas` | — | low; fewer allocations before the frame pool |
-| **P5** | `TJSObject` bit flags (`jofIsArray`, `jofIsProxy`, `jofIsIntegerIndexed`, `jofIsFunction`), set in constructors, replace VMT checks in hot paths | `jscore.pas`, `jsvm.pas` | — | low-medium; all subclasses set flags, `TJSArguments` clears the array bit |
-| **P6** | Peephole merge of numeric comparisons (`opLt/Gt/Le/Ge/StrictEq/StrictNe`) with a following `opJumpIfFalse`: direct `Double` branch without boolean allocation | `jsvm.pas` | P3 | medium; `NaN`, backedge/GC safe point, correct target |
-| **P7** | `NameId` in `TJSProperty`/`TJSPropertyMap`: `FindById`/`BucketForId`, `GetById`/`PutById`, pass `C.NameId` from the constant pool to `opGetProp`/`opPutProp` | `jscore.pas`, `jsvm.pas` | P5 (order; technically independent) | medium; string fallback for dynamic keys and host paths |
-| **P8** | Monomorphic IC for `opGetProp`/`opPutProp`: `FShapeVersion` in `TJSObject`, `TJSPropCacheEntry` in `TJSChunk`, invalidation on `Put/Delete/Clear/TrySetPrototype`, excluding array/proxy/typed | `jscore.pas`, `jsopcode.pas`, `jsvm.pas` | P5, P7 | medium-high; correct invalidation, own data properties only |
-| **P9** | `FFreeFrames` pool + `TJSFrame.Reset` (AddRef/Release proto, clear lists), return frame in `finally` with a pool cap | `jsvm.pas` | P4 | medium; frame lifecycle and GC tracing |
-| **P10** | Iterative Frame Trampoline for synchronous slot-based script functions: `opCall` → frame from pool, `opReturn`/exception unwind without Pascal recursion; separate stage for debugger/finally/GC | `jsvm.pas` | P2, P4, P9 | high; call, exception, debugger, and GC-root semantics |
-
-Execution order: **P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9 → P10**.
-P1–P5 are simple independent work; P6 follows P3; P7–P8 cover property lookup;
-P9–P10 cover the frame/call trampoline. Do not mix RegExp/Intl/binary modules
-into this plan. Verification follows `AGENTS.md`: `./compile.sh` plus relevant
-tests/benchmarks after each step; full `run_tests.sh`/Test262 only on explicit
-request or when needed to assess risk.
-
-**Status (2026-12-23):** P1–P10 are implemented and verified by the build,
-targeted local tests, `debug_test`/`budget_test`/`gc_test`, the full ES5.1
-Test262 (8087/8087, 15269/15269), and the full curated ES2015–ES2026 Test262
-(7306/7306, 14419/14419). Further perf work outside this plan: generational/
-incremental GC, shape transitions, and additional inline caches.
-
-#### 24.10.5. Remaining post-C plan (combined waves)
-
-To reduce the number of iterations, the remaining items are grouped by module
-contour and safe parallelism. Tracks inside a wave may run in parallel, but
-edits to one file must not be mixed and RegExp/binary/Intl/host-async tracks
-must not be combined in one change.
-
-| Wave | Combined items | Depends on |
-|---|---|---|
-| **W4. Residual correctness** | semantic residual (direct eval `super`, static field `super`, strict async for-await dstr, `DisposableStack`/`AsyncDisposableStack`, using early errors, `$<name>` without captures, `\u{...}` in names) + RegExp residual (emoji string properties, heavy generated-test audit, `i` property escapes) | — |
-| **W5. Memory & host** | GC/weak semantics (ephemeron fixpoint, symbol GC/weak-symbol identity) + SAB grow/accounting + CLI module mode + async FS backend/binary API/Windows symlink | W4 |
-| **W6. Product surface** | tooling (`console`, source maps, heap snapshot, profiler/DAP/UI) + Intl extension (plural/collation for JSON locales, `currencyDisplay:"name"`) | closed C4b/debug API; may run in parallel with W5 |
-| **W7. Further performance** | additional inline caches (inherited property + shape epoch), direct-stack args for the call fast path; generational/incremental GC and shape transitions | W4, W5 |
-
-Order: **W4 → (W5 ∥ W6) → W7**. `Stage D` remains externally blocked and is
-not on the critical path. Full `run_tests.sh`/Test262 runs are performed on
-explicit request or when necessary to assess risk (`AGENTS.md`).
-
-**Status W4–W7 (2026-12-23):** W4–W7 are implemented in the practical scope:
-semantic residual and `DisposableStack`/`AsyncDisposableStack`, ephemeron GC
-and symbol GC, CLI module mode (bare/`file://`), binary FS, SAB grow
-accounting, `console`/source maps (sections/names/sourcesContent)/heap
-snapshot, host profiler API, UI persistent breakpoints, Intl plural/collation/
-`currencyDisplay:"name"`, non-BMP case folding, inherited-property IC/shape
-epoch, and direct-stack call fast path. Accepted debt: emoji string
-properties/lookbehind lazy/generated property tests; Windows symlink runtime
-untested; true parallel FS backend; DAP/remote, UI run history/open tabs;
-source maps external `url` sections/Error.stack synthesis; Intl practical
-plural/CLDR limits; GC generations/incremental and shape transitions.
-
-#### 24.10.6. Post-C performance plan stages 1–4 (2026-12-23, closed)
-
-Stages 1–4 are implemented: dense fast paths for `Array.push/pop/shift/unshift`,
-O(1) tombstones in `TJSPropertyMap` + MRU cache, lightweight `TJSRegExpResult`
-with lazy `index/input/groups`, and `opGetThisProp`/`opGetSlotProp`/
-`opGetSlotPropDyn` superinstructions with IC. Full `run_tests.sh`, Test262
-7306/7306 (14419/14419), and ES5 8087/8087 (15269/15269) are green. OrderBook
-ES5 median: 8472 ticks/sec; app_bench: 82.2 ticks/s; OrderBook opcode profile:
-52,955,762 → 47,492,184 instructions (about −10%). Microbenchmarks/details in
+Implemented: lazy Line/Col, argument pool, number fast paths, lazy `TJSFrame`,
+object flags, compare/jump fusion, `NameId`, monomorphic and inherited inline
+caches with shape epoch, frame pool/trampoline, dense Array fast paths,
+tombstones+MRU in the property map, lightweight `RegExpResult`, property/call
+superinstructions, direct-stack call fast path. The primary application-level
+benchmark is `bench/orderbook_bench_es5.js`; details and current numbers are in
 `docs/CROSS_ENGINE_BENCHMARKS.md` and `docs/PERFORMANCE_PROFILING.md`.
+Remaining directions: GC/allocator (generations/incremental), shape transitions
+and backtracking RegExp.
 
-#### 24.10.7. Full Test262 run with an explicit `$262` harness (2026-12-23)
+#### 24.10.5. Remaining post-C plan (accepted debt)
 
-**Decision.** The curated `run_es5.py`/`run_es2015.py` remain regression
-slices; for an honest corpus-wide measurement a separate
-`tests/test262/run_full.py` walks every `test/**/*.js`, classifies each
-exclusion explicitly, and publishes the report with the excluded-test list.
-This is a support measurement, not a claim of 100% ES2026 conformance.
+Unblocked items are grouped by area:
+
+| Area | What remains | Condition |
+|---|---|---|
+| **RegExp** | emoji string properties (needs a UCD package), lazy lookbehind, audit of heavy generated property tests | dedicated tests and explicit documentation of limits |
+| **Host/FS** | true parallel FS backend, Windows symlink runtime check, DAP/remote, UI run history/open tabs | host adapter/tests; does not block the core |
+| **Tooling** | external `url` sections of source maps and `Error.stack` synthesis | source map registry/errors; dedicated tests |
+| **Intl** | practical plural/collation/CLDR limits and stub limits of new classes | decision 2026-12-22: full CLDR out of plan |
+| **GC/perf** | generations/incremental GC, shape transitions | separate session driven by the perf profile |
+
+Order: RegExp/GC-perf as needed for application scenarios; Host/FS and Tooling
+in parallel without mixing edits of one file; Intl only within the accepted
+six-locale decision. Full `run_tests.sh`/Test262 runs are on explicit request
+or when needed to assess risk (`AGENTS.md`).
+
+#### 24.10.7. Full Test262 run with an explicit `$262` harness
+
+**Purpose.** Curated `run_es5.py`/`run_es2015.py` remain regression slices;
+`tests/test262/run_full.py` walks all `test/**/*.js`, classifies exclusions and
+publishes a report with artifacts. This is a support measurement, not a 100%
+ES2026 conformance claim.
 
 **Explicit `$262` harness.** `tests/test262/harness/262.js` defines the host
 object `$262` with `global`, `evalScript`, `detachArrayBuffer` (via
-`ArrayBuffer.prototype.transfer`), and `gc` (via a temporary native CLI hook).
-`print` is wrapped to record `Test262:AsyncTestComplete`/
-`Test262:AsyncTestFailure`. The host object also provides `IsHTMLDDA` via the
-hidden hook `__corvus_test262_ishtmldda__` (implemented in rep50). Unavailable
-capabilities (`createRealm`, `agent`, `AbstractModuleSource`) are not stubbed:
-tests requiring them are excluded with an explicit reason; `$262.createRealm`
-is `manual_review` until a separate multi-realm session.
+`ArrayBuffer.prototype.transfer`), `gc` (via a temporary CLI native hook) and
+`IsHTMLDDA` (via the hidden hook `__corvus_test262_ishtmldda__`). `print` is
+wrapped to capture `Test262:AsyncTestComplete`/`Test262:AsyncTestFailure`.
+Unavailable capabilities (`createRealm`, `agent`, `AbstractModuleSource`) are
+not faked: tests requiring them are excluded with an explicit reason;
+`$262.createRealm` is `manual_review` until the separate multi-realm session.
 
 **CLI.** `JScript --test262-harness harness.js test.js` creates an engine,
-registers a temporary native `gc` (calls `TJSEngine.CollectGarbage`), evaluates
-the harness as a separate script goal (so the test's `"use strict";` does not
-enter the harness), then the test, and pumps the per-engine deferred/timer queue
-until it is empty or the async test completes. The normal CLI mode is
-unchanged.
+registers a temporary native `gc` (`TJSEngine.CollectGarbage`), runs the harness
+as a separate script goal (so the test's `"use strict";` does not leak into the
+harness), then runs the test, and pumps the per-engine deferred/timers until
+the queue is empty or the async test completes. Normal CLI mode is unchanged.
 
 **Exclusion classification.** Reasons are recorded in the `run_full.py` JSON
-report (`exclusion_categories`, `exclusion_details`, `feature_not_implemented`,
-`known_failure_by_feature`, `run_categories`, `failure_buckets`) and in the
-`--results-out` (JSONL), `--excluded-out` (CSV), `--failures-out` (CSV), and
-`--log-out` (LOG) artifacts. Categories/reasons: `fixture`; `host-required`
-(`$262.createRealm/cross-realm`, `$262.agent`, `$262.AbstractModuleSource`);
-`harness-limitation` (`flag:...`, `flag:raw+async`);
-`feature-not-implemented` (`feature:...`, `feature:Intl402/full-Intl`);
-`parse-error` (`decode:utf-8`). With `--include-all` all non-fixture
-exclusions are lifted. `$262.IsHTMLDDA` is implemented (rep50) and since rep53
-is in `SUPPORTED_FEATURES` (not `host-required`). Supported features are an
-explicit list in `run_full.py` matching the
-implemented subset; module/Intl/Temporal/decorators/new iterator and RegExp
-proposals and other unimplemented features are listed verbatim in the report.
-Module-goal tests (`flags: [module]`) run via
-`JScript --test262-harness-module`: the harness is evaluated as a classic
-script in the global realm, then the test as an ES module through the local
+report (fields `exclusion_categories`, `exclusion_details`,
+`feature_not_implemented`, `known_failure_by_feature`, `run_categories`,
+`failure_buckets`) and in the `--results-out` (JSONL), `--excluded-out` (CSV),
+`--failures-out` (CSV), `--log-out` (LOG) artifacts. Categories/reasons:
+`fixture`; `host-required` (`$262.createRealm/cross-realm`, `$262.agent`,
+`$262.AbstractModuleSource`); `harness-limitation` (`flag:...`,
+`flag:raw+async`); `feature-not-implemented` (`feature:...`,
+`feature:Intl402/full-Intl`); `parse-error` (`decode:utf-8`). With
+`--include-all` all non-fixture exclusions are lifted. `$262.IsHTMLDDA` is
+implemented and included in `SUPPORTED_FEATURES`. Supported features are listed
+explicitly in `run_full.py` for the implemented subset; module/Intl/Temporal/
+decorators/new iterator and RegExp proposals and other unimplemented features
+are listed verbatim in the report. Module-goal tests (`flags: [module]`) run
+through `JScript --test262-harness-module`: the harness runs as a classic script
+in the global realm, then the test runs as an ES module through the local
 file loader (`TCLIModuleLoader`); the test file stays in place so relative
 imports and `*_FIXTURE.js`/JSON resolve from its directory. `run_full.py`
-supports `--flag module` and `dynamic-import`, `import.meta`,
+supports `--flag module` and the features `dynamic-import`, `import.meta`,
 `import-attributes`, `json-modules`, `top-level-await`,
 `arbitrary-module-namespace-names`, `export-star-as-namespace-from-module`;
 `import-defer`, `import-text`/`import-bytes`, `source-phase-imports`,
 `ShadowRealm`, `nonextensible-applies-to-private` remain
-`feature-not-implemented`, while `$262.AbstractModuleSource` is `host-required`.
+`feature-not-implemented`, and `$262.AbstractModuleSource` is `host-required`.
 
-**Status (2026-12-28, rep53–rep54).** `tests/test262/run_full.py` in rep53
-removed `$262.IsHTMLDDA` from `host-required` and added it to
-`SUPPORTED_FEATURES`; targeted `--feature IsHTMLDDA` — 42 files / 84 runs,
-**84/84 passed**, 0 excluded, 0 failed. Full run rep54
-(`--include-all --jobs 16 --timeout 300`, Test262 commit
+**Current baseline (rep54, 2026-12-28).** The full run
+`--include-all --jobs 16 --timeout 300` (Test262 commit
 `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28
-12:22→12:31 UTC, 585.7 s) produced: **86 165 passed /
-17 587 failed / 103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581,
-294 fixtures (0 non-fixture); comparison with historical rep51 — 0 status
-differences (only timestamps in 4 messages). Rep54 artifacts:
-`tmp/repro/full_after_rep53.{json,jsonl,excluded.csv,failures.csv,log}`;
-delta: `tmp/repro/full_after_rep53_diff_vs_rep51.md`; report:
-`bugs/rep54.txt`. Rep54 numeric refinements: `$262.createRealm` — 275 files /
-533 expected runs in normal-mode exclusion and 551 failed runs with createRealm
-in the full run (394 with feature `cross-realm`); Temporal — 13 550 failed
-runs; `intl402` — 3 421 files / 6 842 expected runs in normal-mode exclusion.
-
-#### 24.10.3. Closed-plan history (short)
-
-Detailed criteria for closed items remain below as implementation history.
-
-#### History: MOD-4 — dynamic `import()` and `import.meta` (implemented)
-
-#### 24.10.1. MOD-4 — dynamic `import()` and `import.meta` (implemented)
-
-**Status.** Implemented in §15.65; the plan below remains the completeness
-criterion.
-
-**Goal.** Provide async module loading for scripts/modules and standard module
-metadata access.
-
-**Semantics.**
-- `import(specifier)` is an expression form, allowed in both script and module
-  goals. The specifier is evaluated as a normal expression and converted with
-  `ToString` inside the promise capability; coercion errors reject the returned
-  Promise (`IfAbruptRejectPromise`) instead of throwing synchronously.
-- `import()` returns a Promise. Fulfillment resolves to the same namespace
-  object/module record as static import (`EvaluateModule` cache invariant).
-- Resolve/load/link/evaluation errors reject the Promise. Synchronous throws
-  are allowed only while evaluating arguments/current syntactic context, not
-  for host-load failures.
-- `import.meta` is a MetaProperty allowed only in module goal (script goal is a
-  syntax error). Its value is one stable object per module record (null
-  prototype, extensible), populated by the host.
-- Referrer: current module specifier for module imports; empty/host-defined
-  referrer for script/eval/REPL, passed to `OnModuleResolve`.
-
-**Module changes.**
-- `src/jsast.pas`: `TJSImportExpression`/`nkImportExpression` and
-  `TJSImportMetaExpression`/`nkImportMeta`.
-- `src/jsparser.pas`: parse `import(` as a call-like expression form, reject
-  unsupported identifier positions, parse `import.meta`, enforce module goal.
-- `src/jscompiler.pas`/`src/jsopcode.pas`: `opImport`/`opImportMeta` and
-  `TJSFunctionProto.ModuleSpecifier`, inherited by nested functions.
-- `src/jsvm.pas`: execute dynamic import through engine/module manager API,
-  create Promise capability in the current realm/heap; no background threads.
-- `src/jsmodules.pas`: `DynamicImport`/`GetImportMeta`, `TJSModuleRecord.
-  ImportMeta`, the `PopulateImportMeta` host hook, and the shared cache/graph;
-  resolve/load/link/parse/eval errors become rejected Promises.
-- `src/jsengine.pas`: public `OnModuleImportMeta`; the bridge calls it once per
-  module record; the referrer contract is documented.
-
-**Tests.**
-- `tests/modules_test.lpr`: dynamic import from script and module, same
-  namespace, rejected Promise on missing module/load/link/eval failure, referrer
-  passed to resolve, `import.meta` identity/stable object, `import.meta` module
-  goal only, `await import()`, GC between load and settle, host-gated Promise +
-  `ProcessDeferred`.
-- `tests/cases/` smoke where harness allows; otherwise cover via
-  `modules_test`/host tests.
-- Run ES5.1 and ES2015 subset after implementation.
-
-**Risks/blockers.** Do not throw host-load errors past the Promise; do not
-create a second namespace for an already loaded module; referrers must be
-correct for relative specifiers; `import.meta` must not be available in plain
-script/eval.
-
-**DoD.** `import()` and `import.meta` follow the contract, module delivery
-errors surface as rejected Promises, docs/API are synchronized.
-
-#### History: MOD-5 — import attributes / JSON modules (implemented)
-
-**Status.** Implemented in §15.66; the plan below remains the completeness
-criterion.
-
-**Goal.** Support static and dynamic JSON module imports with an explicit type
-attribute.
-
-**Semantics.**
-- `with { type: "json" }` syntax for static import/export-from and dynamic
-  `import(specifier, options)`.
-- Support only `type: "json"`; unknown type/attribute is an error in the
-  selected mode (syntax/load error, explicitly documented).
-- JSON module record: parse JSON text into a JS value and expose it as the
-  module's default export/namespace record; namespace identity is stable.
-
-**Changes.**
-- `jsparser/jsast`: `ModuleType` on import/export-from and `Options` on
-  `TJSImportExpression`; `ParseImportAttributes` validates `with`.
-- `jscompiler/jsvm`: dynamic options are passed as the second `opImport`
-  operand.
-- `jsmodules/jsengine`: type-aware request/cache, synthetic JSON record with
-  `*default*`, `TJSModuleHost.ParseJSON`/engine JSON parser; the host owns the
-  loading policy, with no unsafe fallback.
-
-**Tests.** static/default/namespace/re-export JSON, dynamic options, invalid
-JSON, unknown type/attribute, and repeated namespace.
-
-**Blocker status.** MOD-4 is done; `assert` is not supported, only
-`with`/`type: "json"`.
-
-#### History: cheap independent tasks after MOD-5
-
-Stage A is complete; next are the large stage-B tracks. Each item is independent of large tracks except the
-noted links.
-
-**OBJ-5 — symbols as WeakMap/WeakSet keys (S, implemented in §15.67).**
-- `jscollections.pas`: `set`/`add` accept object and non-registered symbols
-  (`Symbol.for` is TypeError); `get`/`has`/`delete` return undefined/false for non-key
-  primitives.
-- Storage uses the ordinary entry list with symbol identity by its internal
-  string key. Object keys remain untraced and are pruned by
-  `PruneWeakEntries`; symbols are never collected in the current heap model.
-- Tests: set/get/has/delete for symbol keys, symbol in WeakSet, distinct
-  symbols, TypeError for `Symbol.for`/string/number, survival in `gc_test`.
-
-**OBJ-4 — complete species routing (M, implemented in §15.68).**
-- Audit derived-object creation sites: `Array.prototype.map/filter/slice/concat/
-  splice/flat/flatMap`, typed-array-like paths later, `Promise` (partially uses
-  species already) — verify all sites.
-- Introduce a single `SpeciesConstructor`/`ArraySpeciesCreate` helper in
-  `jsbuiltins.pas`/`jsstdlib.pas`/`jsvalue.pas` per actual architecture.
-- Tests: `Symbol.species` on Array/Promise subclasses, `undefined`/invalid
-  constructor fallback, no unnecessary species reads where not required.
-
-**ASY-6 — unhandled-rejection diagnostics and exact microtask order (M, implemented in §15.69).**
-- Add per-engine pending Promise rejection tracking: detect unhandled at
-  microtask checkpoints when no handler is attached; handle late `then/catch`.
-- Do not break existing `TJSDeferredQueue`/microtask drain; preserve existing
-  Promise job and `queueMicrotask` ordering.
-- CLI/host API: diagnostic event/counter/callback (through `TJSEngine` only, no
-  global state), documentation.
-- Tests: unhandled rejection, handled later, async/await rejection, microtask
-  order relative to timers/ProcessDeferred.
-
-**Async iterator helpers (M).**
-- Implement missing async helper methods from §11.3 (sync side is done; `toAsync`
-  exists; verify missing async helpers against the current project list).
-- Reuse iterator close protocol and Promise/microtask path; no background
-  threads.
-- Tests: sync iterator -> async helper chain, rejection propagation, close on
-  abrupt completion.
-
-**HOST-5 — `using` / explicit resource management (M, implemented in §15.71).**
-- Parser/AST/compiler/VM: `using`/`await using` declarations, disposal protocol
-  (`Symbol.dispose`/`Symbol.asyncDispose`), suppressed errors (`SuppressedError`
-  already exists).
-- Scope: block/script/module scopes; correct reverse-order dispose; dispose and
-  body errors combine per spec.
-- Tests: sync dispose success/throw, null/undefined resource, nested disposers,
-  exception suppression.
-
-**HOST-6 — `await using` (M, implemented in §15.71).**
-- Extend HOST-5 with async dispose; allow `await using` in async
-  function/module/TLA contexts.
-- Tests: async dispose, await in dispose, rejection/suppressed error.
-
-**ASY-5 — proper tail calls in strict mode (M, implemented in §15.72).**
-- Strict mode only, calls in tail position only per spec.
-- VM/frame change: reuse current frame instead of growing the stack; preserve
-  stack traces/debugger semantics in a reasonable documented form.
-- Tests: deep strict recursion, mutual recursion, no PTC in non-strict/sloppy
-  contexts, correct arguments/this/closure.
-
-#### History: large tracks (stage B, fixed order)
-
-W3-0 (§24.10.0) is closed. The dependency audit showed that
-the W3-B tracks cannot all run in parallel:
-several of them change the same object model, GC, or marshalling contract. The
-order below minimizes repeated audits. Only data preparation can be parallel:
-the HOST-3 table generator and the CLDR/locale decision for HOST-1; both are
-now implemented for the practical subset.
-
-0. Preparation contracts before code: ownership of the binary backing store and
-   its MemoryLimit accounting, unified internal-method dispatch, post-GC cleanup
-   queue, structured clone/transfer policy, and the minimal Intl locale set.
-1. `BIN-4` — base BigInt (L, implemented in §15.73).
-   - New primitive kind/string representation/arithmetic/comparisons/ToString.
-   - Literal parsing (`123n`), unary/binary ops, `BigInt()` constructor, no
-     mixing with Number outside explicit rules.
-   - Tests: arithmetic/comparison/bitwise/TypeError mixing, JSON throws.
-   - `BigInt64Array`/`BigUint64Array` move into `BIN-1`: their typed-array part
-     needs BIN-1 storage, while the primitive part is already available.
-2. `BIN-1` — typed arrays / ArrayBuffer / DataView (XL, implemented in §15.74).
-   - New binary storage kind (`TJSArrayBufferData`/byte backing store),
-     `byteLength`, detached state; transfer lists are only used by BIN-2/F12.
-   - TypedArray constructors/prototypes, `BYTES_PER_ELEMENT`, indexed access,
-     `%TypedArray%` intrinsic, DataView get/set, including
-     `BigInt64Array`/`BigUint64Array`.
-   - Species-dependent typed-array methods are implemented immediately via the
-     shared helper: OBJ-4 deferred typed-array-like paths.
-   - GC/MemoryLimit: account backing store in memory limit/accounting.
-   - Tests: construction, view offsets, endian/DataView, detach semantics, bounds.
-3. `BIN-6` → `BIN-5` → `BIN-2` — dependent continuations of BIN-1 (implemented
-   in §15.75).
-   - `BIN-6`: `Uint8Array.fromBase64/toBase64/fromHex/toHex`.
-   - `BIN-5`: `Float16Array`; `Math.f16round` is already implemented.
-   - `BIN-2`: resizable/transferable/detached `ArrayBuffer`; `postMessage`
-     transfer binding belongs to F12.
-4. `OBJ-1` — Proxy (L/XL), then `OBJ-2` revocable (core implemented in §15.76).
-   - Internal object traps: get/set/ownKeys/defineProperty/deleteProperty/has/
-     apply/construct/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions.
-   - Invariant validation per spec; prevent proxy-as-prototype exotic loops where
-     required.
-   - Performance: fast path for ordinary `TJSObject` without a proxy flag.
-   - Running after BIN-1 allows one audit of traps for array, function and
-     typed-array internal methods instead of revisiting it later.
-   - OBJ-2: `Proxy.revocable`, revoke state.
-   - Tests: traps/invariants/revocation/array/function proxy/Reflect interaction.
-5. `HOST-4` — WeakRef/FinalizationRegistry (L, implemented in §15.77).
-   - `TJSHeap` now has a post-sweep `TJSFinalizationJob` queue; callback and
-     `HeldValue` are GC roots until execution.
-   - Finalizers never run inside `CollectGarbage` or at arbitrary native
-     call/exception points; the queue is drained at an idle boundary
-     (`DrainMicrotasks`, explicit `CollectGarbage`).
-   - Tests: `tests/cases/weakref_finalization_es2021.js`, `tests/gc_test.lpr`
-     (cleanup callback, unregister, weak target), and Test262
-     `built-ins/WeakRef`/`built-ins/FinalizationRegistry`.
-6. `F12` — workers/event loop (XL, implemented in §15.78, host subset).
-   - Separate engine instances on threads, message passing, structured
-     clone/transfer; mutable JS objects are not shared across threads.
-   - Worker event loop and timers advance through host-driven
-     `ProcessDeferred`; there is no global scheduler. Browser `Worker`
-     global/`importScripts` is outside the subset.
-7. `BIN-3`/C1/C2 — `SharedArrayBuffer`/`Atomics` (fixed-length and growable)
-   are implemented in §15.79; `Atomics.wait`/`notify`/`waitAsync`, worker
-   sharing, `grow`/`maxByteLength`, and length-tracking views are ready.
-8. `HOST-1` — Intl (XL, practical subset implemented in §15.81).
-   - `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; six
-     built-in locales (`en-US`/`ru-RU`/`de-DE`/`fr-FR`/`tr-TR`/`be-BY`),
-     `root`/`en-US` fallback.
-   - Full CLDR is not on the plan (decision 2026-12-22): locale parameters
-     are set programmatically (`RegisterIntlLocale`), from JSON, or via
-     `IntlDefaultLocale`; practical JS options are supported.
-   - Tests: `intl_es6`, `intl_c4b`, `intl_tr`, `intl_be`, `intl_options`,
-     `intl_file_test`, `intl_programmatic_test`.
-
-`HOST-3` is implemented in §15.80 on generated Unicode 15.0.0 tables.
-- NFC/NFD/NFKC/NFKD, algorithmic Hangul, invalid form RangeError.
-- Test: `normalize_es6.js`; regenerating for Unicode 15.1 is a data update.
-
-#### History: blockers and dependencies summary
-
-- Order: `W3-0` (debt), `HOST-4`, F12, BIN-3, HOST-1, and HOST-3 are closed;
-  `W3-B`: `BIN-4`/`BIN-1`/`BIN-6`/`BIN-5`/`BIN-2` and the core of
-  `OBJ-1`/`OBJ-2` are complete; stage B is complete.
-- `BIN-2`/`BIN-5`/`BIN-6` after `BIN-1`; `postMessage` transfer is implemented in F12.
-- `BigInt64Array`/`BigUint64Array` are complete in `BIN-1`.
-- `OBJ-1` after `BIN-1`: traps must cover array/function/typed-array internal
-  methods in one audit; `OBJ-2` after `OBJ-1`.
-- `HOST-4` is closed: the post-sweep cleanup queue lives in `TJSHeap`, and
-  finalizers never run inside `CollectGarbage`.
-- F12 and BIN-3 are closed: the host worker runtime, structured clone,
-  SharedArrayBuffer, and Atomics with `waitAsync` are ready. Growable SAB is a
-  separate extension.
-- `HOST-1`/C4b are implemented for en-US/ru-RU/de-DE/fr-FR/tr-TR/be-BY (Collator
-  root/en fallback) plus programmatic params/JSON/default locale; full
-  CLDR/timezone/collation are outside the plan (decision 2026-12-22).
-  `HOST-3` is implemented on Unicode 15.0.0 tables.
-- `HOST-2` Temporal, decorators, source phase imports — after
-  specification finalization/Stage 4.
-- R-1a/R-1b are closed under ALG-3 (§24.5, §24.10.1b); the remaining R-1a
-  fallback keeps per-match limits on NP-hard backref fragments.
-
-#### History: plan completion criterion
-
-A plan item is done only when code, tests, the Test262 slice, documentation, and
-checklists are synchronized; unfinished branches/stubs are not allowed.
+12:22→12:31 UTC, 585.7 s): **86 165 passed / 17 587 failed / 103 752 runs =
+83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures (0 non-fixture).
+Artifacts: `tmp/repro/full_after_rep53.{json,jsonl,excluded.csv,failures.csv,log}`;
+report: `bugs/rep54.txt`. Rep54 numerical details: `$262.createRealm` —
+275 files / 533 expected runs in normal-mode exclusion and 551 failed runs with
+createRealm in the full run (394 with feature `cross-realm`); Temporal —
+13 550 failed runs; `intl402` — 3 421 files / 6 842 expected runs in
+normal-mode exclusion.

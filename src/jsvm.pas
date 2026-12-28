@@ -99,7 +99,9 @@ unit jsvm;
   opSetFunctionName* реализуют SetFunctionName.
   Связи: использует jscore, jsopcode, jsregex, jsdebug; компиляцию для eval
   выполняет через jsparser/jscompiler; создаётся jsengine.
-  EN: Links: uses jscore/jsopcode/jsregex/jsdebug; eval compilation via jsparser/jscompiler; created by jsengine. }
+  EN: Links: uses jscore/jsopcode/jsregex/jsdebug; eval compilation via jsparser/jscompiler; created by jsengine.
+  opGetIndexedBaseProp*/TJSIndexedPropertyRef handle indexed host properties;
+  opGetPropDyn/opPutPropDyn pass raw index values to their getter/setter. }
 
 interface
 
@@ -7477,11 +7479,21 @@ begin
                  FStack.LastValue.IsUndefined) then
                 ThrowError('TypeError: cannot read property of null/undefined',
                   Line, Col);
-              V2 := V.ToPrimitive(jvkString);
-              if V2.IsSymbol then
-                Push(V2)
+              // Индексированное свойство host-wrapper: индекс-токен хранит
+              // исходное значение ключа, не приводим его к PropertyKey.
+              // EN: Indexed host property: the token keeps the raw key value,
+              // do not coerce it to PropertyKey.
+              if (FStack.Length > 0) and FStack.LastValue.IsObject and
+                ((TJSObject(FStack.LastValue).Flags and jofIsIndexedRef) <> 0) then
+                Push(V)
               else
-                Push(FHeap.NewString(V2.PropertyKey));
+              begin
+                V2 := V.ToPrimitive(jvkString);
+                if V2.IsSymbol then
+                  Push(V2)
+                else
+                  Push(FHeap.NewString(V2.PropertyKey));
+              end;
             end;
           end;
         opRequireCoercible:
@@ -7870,6 +7882,36 @@ begin
                   AnsiString(Key) + '''', Line, Col);
             end;
           end;
+        opGetIndexedBaseProp:
+          begin
+            Obj := Pop;
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofHasIndexedProps) <> 0) and
+              TJSObject(Obj).TryGetIndexedPropertyRef(
+                AProto.Chunk.Constants.ConstantAt(A).Name, V) then
+              Push(V)
+            else
+              Push(GetCachedProperty(AProto, A, Obj));
+          end;
+        opGetIndexedBasePropDyn:
+          begin
+            KeyValue := Pop;
+            Obj := Pop;
+            if (Obj = nil) or Obj.IsNull or Obj.IsUndefined then
+              ThrowError('TypeError: cannot read property of null/undefined',
+                Line, Col);
+            Key := KeyValue.PropertyKey;
+            if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofHasIndexedProps) <> 0) and
+              TJSObject(Obj).TryGetIndexedPropertyRef(Key, V) then
+              Push(V)
+            else if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
+              TryArrayIndexNumber(KeyValue, ArrIdx) then
+              Push(TJSArray(Obj).GetIndex(ArrIdx))
+            else
+              Push(GetPropertyValue(Obj, Key));
+          end;
         opGetProp:
           begin
             Obj := Pop;
@@ -7926,6 +7968,9 @@ begin
               ThrowError('TypeError: cannot read property of null/undefined',
                 Line, Col);
             if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsIndexedRef) <> 0) then
+              Push(TJSObject(Obj).GetIndexedRef(KeyValue))
+            else if Obj.IsObject and
               ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
               TryArrayIndexNumber(KeyValue, ArrIdx) then
               Push(TJSArray(Obj).GetIndex(ArrIdx))
@@ -8202,6 +8247,9 @@ begin
               ThrowError('TypeError: cannot set property of null/undefined',
                 Line, Col);
             if Obj.IsObject and
+              ((TJSObject(Obj).Flags and jofIsIndexedRef) <> 0) then
+              TJSObject(Obj).PutIndexedRef(KeyValue, V, StrictOp)
+            else if Obj.IsObject and
               ((TJSObject(Obj).Flags and jofIsArray) <> 0) and
               TryArrayIndexNumber(KeyValue, ArrIdx) then
               TJSArray(Obj).PutIndex(ArrIdx, V, StrictOp)

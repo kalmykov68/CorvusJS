@@ -22,11 +22,14 @@ unit jsopcode;
   (не Abstract Equality, чтобы [[IsHTMLDDA]] не считался nullish). Опкоды opDestruct* обслуживают iterator-деструктуризацию
   (GetIterator/Step/Rest/Close/ToPropertyKey) и RequireCoercible. TJSChunk
   хранит TJSPropCacheEntry для monomorphic inline cache opGetProp/opPutProp.
+  opGetIndexedBaseProp/opGetIndexedBasePropDyn возвращают токен
+  индексированного host-свойства для последующего вычисляемого доступа.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
   EN: Purpose: opcodes, packed instruction stream, const pool, line/column table, handlers, function proto.
   EN: Design: 1-byte opcode + int32 operand in TMemoryStream; constants in TJSConstantList;
   EN: proto owns chunk/handlers and traces constants for GC; line table keeps innermost PC mark.
   EN: Instruction format stays 5 bytes; superinstructions are separate opcodes.
+  EN: opGetIndexedBaseProp/opGetIndexedBasePropDyn produce an indexed host-property token.
   EN: Links: produced by jscompiler, read by jsvm/jsdebug/jsdisasm.
 
   EN: jsopcode — bytecode and function metadata.
@@ -76,6 +79,7 @@ type
     opSetFunctionNameConst, opSetFunctionNameUnder,
     opPushScope, opPopScope,
     opGetProp, opGetThisProp, opGetSlotProp, opGetSlotPropDyn,
+    opGetIndexedBaseProp, opGetIndexedBasePropDyn,
     opGetPropDyn, opPutProp, opPutPropStrict, opPutPropDyn,
     opPutPropDynStrict, opInitPropDyn, opDefineField, opDefineFieldDyn,
     opNewPrivatePrefix,
@@ -373,6 +377,8 @@ begin
     opGetThisProp: Result := 'get_this_prop';
     opGetSlotProp: Result := 'get_slot_prop';
     opGetSlotPropDyn: Result := 'get_slot_prop_dyn';
+    opGetIndexedBaseProp: Result := 'get_indexed_base_prop';
+    opGetIndexedBasePropDyn: Result := 'get_indexed_base_prop_dyn';
     opGetPropDyn: Result := 'get_prop_dyn';
     opPutProp: Result := 'put_prop';
     opPutPropStrict: Result := 'put_prop_strict';

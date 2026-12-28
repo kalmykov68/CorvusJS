@@ -71,6 +71,7 @@ unit jscompiler;
   EN: Identifier assignment/update in functions without with/direct eval uses opLoadName/opStoreName or fused
   EN: update opcodes; dynamic scope is detected by AST pre-scan. Bitwise literals on &/| right side use const opcodes.
   EN: Simple functions without closures/dynamics compile locals/params to frame slots (opLoadSlot/opStoreSlot).
+  EN: Base member expressions before a computed `[index]` use opGetIndexedBaseProp* for indexed host properties.
   EN: NeedsArguments is set when compiling `arguments` access; arrows inherit outer non-arrow owner.
   EN: ES2019–ES2021: optional catch binding without an empty environment; `??`/`?.`/`??=`
   EN: use opIsNullish (null/undefined only, not Abstract Equality [[IsHTMLDDA]] special-case);
@@ -97,6 +98,8 @@ unit jscompiler;
   Владение: CompileProgram/CompileFunctionNode возвращают owned-прототип;
   TJSChunk.AddFunction забирает владение вложенным прототипом.
   EN: Ownership: CompileProgram/CompileFunctionNode return an owned proto; TJSChunk.AddFunction takes ownership of nested proto.
+  Базовые member-выражения перед вычисляемым `[index]` компилируются через
+  opGetIndexedBaseProp*/opGetIndexedBasePropDyn для индексированных host-свойств.
   Связи: использует jsast, jsopcode и jscore; результат исполняет jsvm.
   EN: Links: uses jsast, jsopcode and jscore; result is executed by jsvm. }
 
@@ -326,6 +329,7 @@ type
     procedure CompileTailExpression(ANode: TJSNode);
     procedure CompileNew(ANode: TJSNewExpression);
     procedure CompileMemberGet(ANode: TJSMemberExpression);
+    procedure CompileMemberBaseForComputed(ANode: TJSNode);
     procedure CompileChainValue(ANode: TJSNode);
     procedure CompileChainIsolatedValue(ANode: TJSNode);
     procedure CompileChainIsolatedCallee(ANode: TJSNode);
@@ -5221,7 +5225,8 @@ begin
     begin
       if TJSMemberExpression(ANode.Left).Computed then
       begin
-        Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+        Self.CompileMemberBaseForComputed(
+          TJSMemberExpression(ANode.Left).ObjectExpr);
         Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
         // ToPropertyKey выполняется в opPutPropDyn после RHS (и после
         // ToObject(base) для null/undefined), как требует порядок Assignment.
@@ -5338,7 +5343,8 @@ begin
   begin
     if TJSMemberExpression(ANode.Left).Computed then
     begin
-      Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+      Self.CompileMemberBaseForComputed(
+        TJSMemberExpression(ANode.Left).ObjectExpr);
       Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
       Emit(opDestructToPropertyKey);
       Emit(opDup2);
@@ -5533,7 +5539,8 @@ begin
       TJSMemberExpression(ANode.Left).PropertyExpr).Name;
   if TJSMemberExpression(ANode.Left).Computed then
   begin
-    Self.CompileExpression(TJSMemberExpression(ANode.Left).ObjectExpr);
+    Self.CompileMemberBaseForComputed(
+      TJSMemberExpression(ANode.Left).ObjectExpr);
     Self.CompileExpression(TJSMemberExpression(ANode.Left).PropertyExpr);
     // Однократный ToPropertyKey: get и put используют уже примитивный ключ,
     // поэтому toString ключа не вызывается дважды.
@@ -5724,7 +5731,8 @@ begin
     end;
     if TJSMemberExpression(ANode.Argument).Computed then
     begin
-      Self.CompileExpression(TJSMemberExpression(ANode.Argument).ObjectExpr);
+      Self.CompileMemberBaseForComputed(
+        TJSMemberExpression(ANode.Argument).ObjectExpr);
       Self.CompileExpression(TJSMemberExpression(ANode.Argument).PropertyExpr);
       Emit(opDestructToPropertyKey);
       Emit(opDup2);
@@ -6247,6 +6255,47 @@ begin
   end;
 end;
 
+// Компилирует объект вычисляемого member-доступа (`obj.Name[index]`).
+// Если объект сам является member-выражением, используется специальный
+// opcode, который на host-wrapper-е с индексированным свойством возвращает
+// внутренний TJSIndexedPropertyRef, а на обычном объекте — обычное значение.
+// EN: Compiles the object of a computed member access (`obj.Name[index]`).
+// When the object is itself a member expression, a special opcode returns the
+// internal TJSIndexedPropertyRef on a host wrapper with an indexed property,
+// or the ordinary value on a normal object.
+procedure TJSCompiler.CompileMemberBaseForComputed(ANode: TJSNode);
+var
+  M: TJSMemberExpression;
+  Name: UnicodeString;
+begin
+  if (ANode <> nil) and (ANode.Kind = nkMember) and
+    (not JSHasOptionalChain(ANode)) then
+  begin
+    M := TJSMemberExpression(ANode);
+    if (M.ObjectExpr <> nil) and (M.ObjectExpr.Kind <> nkSuper) then
+    begin
+      if not M.Computed then
+      begin
+        Name := TJSIdentifier(M.PropertyExpr).Name;
+        if (Length(Name) = 0) or (Name[1] <> '#') then
+        begin
+          Self.CompileExpression(M.ObjectExpr);
+          Emit(opGetIndexedBaseProp, AddName(Name));
+          Exit;
+        end;
+      end
+      else
+      begin
+        Self.CompileExpression(M.ObjectExpr);
+        Self.CompileExpression(M.PropertyExpr);
+        Emit(opGetIndexedBasePropDyn);
+        Exit;
+      end;
+    end;
+  end;
+  Self.CompileExpression(ANode);
+end;
+
 // Чтение свойства: статическое имя через opGetProp, computed — opGetPropDyn.
 // EN: Property read: static name via opGetProp, computed via opGetPropDyn.
 // EN: Property read: static name via opGetProp, computed via opGetPropDyn.
@@ -6307,14 +6356,15 @@ begin
       end;
     end;
   end;
-  Self.CompileExpression(ANode.ObjectExpr);
   if ANode.Computed then
   begin
+    Self.CompileMemberBaseForComputed(ANode.ObjectExpr);
     Self.CompileExpression(ANode.PropertyExpr);
     Emit(opGetPropDyn);
   end
   else
   begin
+    Self.CompileExpression(ANode.ObjectExpr);
     Name := TJSIdentifier(ANode.PropertyExpr).Name;
     if (Length(Name) > 0) and (Name[1] = '#') then
       Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
