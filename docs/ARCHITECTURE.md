@@ -16,11 +16,11 @@ tooling и CLI module mode). Подробный состав — §15 и README.
 
 Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков); курируемый
 ES2015–ES2026 supported-subset — 7306/7306 файлов (14419/14419 запусков).
-Полный Test262 с `$262`-harness (`run_full.py --include-all`, rep54,
+Полный Test262 с `$262`-обвязкой (`run_full.py --include-all`, rep54,
 2026-12-28, Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
 FPC 3.2.2): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
 timeout 0, crash 0, parse-error 581, исключено 294 fixture (0 non-fixture).
-Это измерение всего корпуса, а не заявление о 100% ES2026;
+Это измерение всего набора тестов, а не заявление о 100% ES2026;
 `$262.createRealm` — `manual_review`, запланирован отдельной multi-realm
 сессией. Остаток out-of-scope/accepted debt — §22 и §24.10.
 
@@ -1545,7 +1545,7 @@ M29 заменяет первый-success matcher на continuation-passing:
 
 Реализовано и покрыто `regex4.js`: `(a|ab)c`, вложенные альтернативы,
 greedy/lazy quantifiers, captures/lookahead и сброс captures между итерациями.
-Корпус сравнения с Node не даёт расхождений в поддерживаемом наборе.
+Сравнение с Node не даёт расхождений в поддерживаемом наборе.
 Простые кванторы обрабатываются итеративно; ALG-3 реализован —
 R-1a/R-1b закрыты (Pike VM + explicit-stack VM с undo-log/мемоизацией).
 Остаточный fallback на R-1a сохраняет per-match `RangeError` для
@@ -2318,7 +2318,7 @@ M59 (синтаксис и library statics), M60 (`Map`/`Set`/weak-коллек�
   `Symbol.unscopables` — `with`/object environment. `Symbol.species`
   маршрутизирует Array/Promise/RegExp в объёме OBJ-4 (§15.68).
 - `String.prototype.normalize` реализован в §15.80; Unicode RegExp — в
-  практическом объёме §15.59 (Unicode 15.1, без emoji string properties).
+  практическом объёме §15.59 (Unicode 17.0, без emoji string properties).
 
 **Устойчивость после прогона ES2015 Test262 (2026-12-18).**
 
@@ -2498,8 +2498,8 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
 - **`\p{...}`/`\P{...}`:** General_Category (включая агрегаты `L`, `N`, …),
   Script, Script_Extensions и code-point binary properties; также `Any`,
   `Assigned`, `ASCII`. Имена и значения сопоставляются точными алиасами UCD
-  (loose matching не применяется). Данные — Unicode 15.1, сгенерированы в
-  `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py`.
+  (loose matching не применяется). Данные — Unicode 17.0, сгенерированы в
+  `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py --ucd tmp/ucd-17.0.0 --ucd-version 17.0.0`.
 - **`v`-режим:** операции классов `&&` (intersection) и `--` (difference),
   вложенные классы и `\q{...}`-альтернативы. `\q{...}` — обычный
   ClassSetOperand: set-операции над ним валидны, negated-класс с
@@ -2536,14 +2536,13 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   вызывают пользовательские `Symbol.match/search/replace/split/matchAll`;
   `Array.prototype.concat` учитывает `Symbol.isConcatSpreadable`, а
   `with` — `Symbol.unscopables` (включая Array.prototype-набор).
-- **`String.fromCodePoint`** добавлен для Test262-harness.
+- **`String.fromCodePoint`** добавлен для тестовой обвязки Test262.
 - **Тест:** `regexp_unicode.js`, `regexp_unicode_edges.js`,
   `regexp_wave3_named_groups.js`, `regexp_v_strings.js`, `regexp_r1_stress.js`,
   `regexp_nonbmp_fold_stress.js`, `regexp_modifiers.js`; выборочный срез
   Test262 `--feature regexp-modifiers`: 230/230 файлов, 460/460 запусков
   (2026-12-24, commit `e4a5a93b463b`, FPC 3.2.2).
-- **Ограничения:** Unicode-данные 15.1 (Test262 генерирует часть тестов для
-  более новых версий); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …)
+- **Ограничения:** Unicode-данные 17.0 (актуальная UCD; при переходе Test262 на новую версию таблицы нужно перегенерировать); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …)
   требуют отсутствующего UCD-пакета и остаются accepted debt; simple case
   folding для `i` реализован, включая non-BMP (литералы, классы, property
   escapes, lookaround/backrefs и v-mode string classes); ленивые квантификаторы
@@ -3506,16 +3505,16 @@ README. Текущие проверки:
   (`tests/test262/report-es5.json`).
 - Курируемый ES2015–ES2026 supported-subset: 7306/7306 файлов,
   14419/14419 запусков (`tests/test262/report-es2015.json`).
-- Полный Test262 с `$262`-harness (`--include-all`, rep54, 2026-12-28,
+- Полный Test262 с `$262`-обвязкой (`--include-all`, rep54, 2026-12-28,
   Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
   **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
   crash 0, parse-error 581, исключено 294 fixture. Это измерение всего
-  корпуса, включая out-of-scope, а не заявление о 100% ES2026; подробности и
+  набора тестов, включая out-of-scope, а не заявление о 100% ES2026; подробности и
   ограничения — §24.10.
 
 Ограничения и принятый долг:
 
-- RegExp: UCD 15.1, emoji string properties (`RGI_Emoji`/`Basic_Emoji`) не
+- RegExp: UCD 17.0, emoji string properties (`RGI_Emoji`/`Basic_Emoji`) не
   включены; ленивые квантификаторы внутри lookbehind ограничены; тяжёлые
   generated property-тесты Test262 вне курируемого среза. Backref-free/
   lookaround-free/non-Unicode паттерны обслуживает tagged Pike VM; остальные —
@@ -3539,7 +3538,7 @@ README. Текущие проверки:
   `Error.stack`; DAP/remote и UI run history/open tabs не реализованы.
 - Вне подмножества: браузерный `Worker`/`importScripts`, immutable
   `ArrayBuffer`, Stage D (`Temporal`, decorators, source phase imports),
-  полный CLDR/Intl, полный cross-realm/async harness Test262.
+  полный CLDR/Intl, полная cross-realm/async тестовая обвязка Test262.
 
 ## 23. Комментарии к функциям и ключевым точкам
 
@@ -3580,7 +3579,7 @@ in-scope исправления Test262) закрыта и не переоткр
 | **Closed / текущая база** | реализованные возможности из §15 и зелёные срезы из §22 | не переоткрывать без регрессии |
 | **Planned / deferred (separate session)** | `$262.createRealm`: multi-realm `TJSRealm` refactor (отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`), L, 2–4 сессии. По сканированию rep54: 275 файлов / 533 expected run в обычном режиме; в полном `--include-all` 551 failed run с createRealm в source/features (394 с feature `cross-realm`) | не подменять фейковым realm; не входит в текущий критический путь; до реализации тесты остаются `manual_review`/failing |
 | **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits (включая stub-ограничения новых классов §15.81); GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
-| **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, full realm/async harness кроме запланированного `$262.createRealm`), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
+| **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, полная realm/async тестовая обвязка кроме запланированного `$262.createRealm`), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
 
 #### 24.10.2. Этап D — внешние блокеры
 
@@ -3623,14 +3622,14 @@ Intl — только в рамках принятого решения о ше�
 `run_tests.sh`/Test262 — по явному запросу или при необходимости оценки риска
 (`AGENTS.md`).
 
-#### 24.10.7. Полный прогон Test262 с явным `$262`-harness
+#### 24.10.7. Полный прогон Test262 с явной `$262`-обвязкой
 
 **Назначение.** Курируемые `run_es5.py`/`run_es2015.py` остаются
 регрессионными срезами; `tests/test262/run_full.py` обходит все
 `test/**/*.js`, классифицирует исключения и публикует отчёт с артефактами.
 Это измерение поддержки, а не заявление о 100% ES2026-конформансе.
 
-**Явный `$262`-harness.** `tests/test262/harness/262.js` определяет
+**Явная `$262`-обвязка.** `tests/test262/harness/262.js` определяет
 host-объект `$262` со свойствами `global`, `evalScript`,
 `detachArrayBuffer` (через `ArrayBuffer.prototype.transfer`), `gc` (через
 временный native-hook CLI) и `IsHTMLDDA` (через hidden-hook
@@ -3642,8 +3641,8 @@ host-объект `$262` со свойствами `global`, `evalScript`,
 
 **CLI.** `JScript --test262-harness harness.js test.js` создаёт движок,
 регистрирует временный native `gc` (`TJSEngine.CollectGarbage`), выполняет
-harness отдельным script-goal (чтобы `"use strict";` теста не попадал в
-harness), затем тест, и прокручивает per-engine deferred/таймеры до пустой
+обвязка отдельным script-goal (чтобы `"use strict";` теста не попадал в
+обвязка), затем тест, и прокручивает per-engine deferred/таймеры до пустой
 очереди или завершения async-теста. Обычный CLI-режим не меняется.
 
 **Классификация исключений.** Причины фиксируются в JSON-отчёте `run_full.py`
@@ -3661,7 +3660,7 @@ harness), затем тест, и прокручивает per-engine deferred/�
 Intl/Temporal/decorators/новые iterator- и RegExp-proposals и прочие
 нереализованные фичи перечисляются в отчёте дословно. Module-goal тесты
 (`flags: [module]`) выполняются через `JScript --test262-harness-module`:
-harness исполняется как classic script в глобальном realm, затем тест — как
+тестовая обвязка исполняется как classic script в глобальном realm, затем тест — как
 ES-модуль через локальный file-loader (`TCLIModuleLoader`); файл теста
 остаётся на месте, чтобы относительные imports и `*_FIXTURE.js`/JSON
 разрешались от его каталога. `run_full.py` поддерживает `--flag module` и

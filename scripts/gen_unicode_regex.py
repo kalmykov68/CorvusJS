@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate jsunicode.pas from the system Unicode Character Database.
+"""Generate jsunicode.pas from the Unicode Character Database (default UCD 17.0.0 in tmp/ucd-17.0.0).
 
 The generated unit contains compact range tables for General_Category,
 Script, Script_Extensions and code-point binary properties, exact alias maps
@@ -21,8 +21,17 @@ import re
 import sys
 import unicodedata
 
-UCD = Path('/usr/share/unicode')
 OUT = Path('src/jsunicode.pas')
+UCD = Path('tmp/ucd-17.0.0')
+UCD_VERSION = '17.0.0'
+_argv = sys.argv[1:]
+_i = 0
+while _i < len(_argv):
+    if _argv[_i] == '--ucd' and _i + 1 < len(_argv):
+        UCD = Path(_argv[_i + 1]); _i += 2; continue
+    if _argv[_i] == '--ucd-version' and _i + 1 < len(_argv):
+        UCD_VERSION = _argv[_i + 1]; _i += 2; continue
+    _i += 1
 
 # Simple folding ranges must cover supplementary planes as well as the BMP;
 # these two Turkish dotted/dotless I characters have no simple C/S mapping.
@@ -421,7 +430,7 @@ lines.append('{$mode objfpc}{$H+}')
 lines.append('')
 lines.append('{ jsunicode — сгенерированные таблицы Unicode для RegExp property escapes.')
 lines.append('  Назначение: General_Category, Script, Script_Extensions, code-point')
-lines.append('  binary properties (Unicode 15.1 UCD) и простое сворачивание регистра')
+lines.append(f'  binary properties (Unicode {UCD_VERSION} UCD) и простое сворачивание регистра')
 lines.append('  (C/S simple case folding, BMP + non-BMP). Emoji string properties')
 lines.append('  (RGI_Emoji/Basic_Emoji/Emoji_*_Sequence) не входят: для них нужен')
 lines.append('  отдельный UCD-пакет emoji-sequences/zwj.')
@@ -430,7 +439,7 @@ lines.append('  folding Source→Target, отсортированные по Sou
 lines.append('  Связи: используется jsregex для \\p{...}/\\P{...} и ignoreCase (u/v).')
 lines.append('  EN: Generated Unicode tables for RegExp property escapes.')
 lines.append('  EN: General_Category, Script, Script_Extensions, code-point binary')
-lines.append('  EN: properties (Unicode 15.1 UCD) and simple case folding (C/S,')
+lines.append(f'  EN: properties (Unicode {UCD_VERSION} UCD) and simple case folding (C/S,')
 lines.append('  EN: BMP + non-BMP). Emoji string properties are excluded (separate')
 lines.append('  EN: UCD sequence package is absent). Flat range array + fold pairs')
 lines.append('  EN: sorted by Source and Target. Used by jsregex. }')
@@ -446,7 +455,7 @@ lines.append('    Lo, Hi: LongWord;')
 lines.append('  end;')
 lines.append('')
 lines.append('const')
-lines.append(f'  JSUnicodeDataVersion = \'15.1.0\';')
+lines.append(f'  JSUnicodeDataVersion = \'{UCD_VERSION}\';')
 lines.append(f'  JSUnicodeSetCount = {len(sets)};')
 lines.append(f'  JSUnicodeRangeCount = {len(flat)};')
 lines.append(f'  JSUnicodeAliasCount = {len(alias_rows)};')

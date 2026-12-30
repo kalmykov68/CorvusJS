@@ -37,16 +37,16 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   индексированные Pascal-свойства (`Page[12]`, getter/setter, составные
   операции) — `BindIndexedProperty`.
 - Курируемый Test262-срез ES2015–ES2026: **7306/7306 файлов, 14419/14419
-  запусков**. Полный Test262 с явным `$262`-harness (`--include-all`, rep54,
+  запусков**. Полный Test262 с явной `$262`-обвязкой (`--include-all`, rep54,
   2026-12-28): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
   timeout 0, crash 0, parse-error 581, исключено 294 fixture. Это измерение
-  всего корпуса, включая out-of-scope, а не заявление о 100% ES2026;
+  всего набора тестов, включая out-of-scope, а не заявление о 100% ES2026;
   `$262.createRealm` — `manual_review` (отдельная multi-realm сессия).
 - Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
   локалей + программные параметры/JSON/default locale), Stage D (`Temporal`,
-  decorators, source phase imports), полный cross-realm/async harness Test262 и
-  полный конформанс ES2026. Unicode RegExp — практический объём UCD 15.1 без
+  decorators, source phase imports), полная cross-realm/async тестовая обвязка Test262 и
+  полный конформанс ES2026. Unicode RegExp — практический объём UCD 17.0 без
   emoji string properties; в `Intl` stub-ограничения (`Segmenter` упрощён,
   `Locale.maximize/minimize` → `self`). RegExp использует tagged Pike VM для
   backref-free/lookaround-free/non-Unicode паттернов и explicit-stack
@@ -243,7 +243,7 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 `tests/test262/report-es2015.json` и явно исключает неподдерживаемые
 возможности, не считая их ошибками.
 
-Полный Test262 с явным `$262`-harness (только как milestone, не после каждой
+Полный Test262 с явной `$262`-обвязкой (только как milestone, не после каждой
 правки; `--timeout 300` нужен для медленных Date/Unicode-тестов):
 
 ```sh
@@ -258,7 +258,7 @@ python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
 
 Актуальный baseline (rep54, 2026-12-28): **86 165 passed / 17 587 failed /
 103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581, исключено
-294 fixture. Это полный корпус с `--include-all` (включая out-of-scope), а не
+294 fixture. Это полный набор тестов с `--include-all` (включая out-of-scope), а не
 100% ES2026; `$262.createRealm` остаётся `manual_review`. Артефакты —
 `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`.
 

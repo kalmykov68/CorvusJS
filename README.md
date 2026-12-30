@@ -46,7 +46,7 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   programmatic parameters/JSON/default locale), Stage D (`Temporal`,
   decorators, source phase imports), the full cross-realm/async Test262 harness
   and full ES2026 conformance. Unicode RegExp is implemented to the practical
-  UCD 15.1 scope without emoji string properties; `Intl` has stub limits
+  UCD 17.0 scope without emoji string properties; `Intl` has stub limits
   (`Segmenter` is simplified, `Locale.maximize/minimize` → `self`). RegExp uses
   the tagged Pike VM for backref-free/lookaround-free/non-Unicode patterns and
   an explicit-stack backtracking VM with undo log/memoization and per-match

@@ -2481,8 +2481,8 @@ First slice of Wave 1 RegExp conformance.
 - **`\p{...}`/`\P{...}`:** General_Category (including aggregates `L`, `N`, …),
   Script, Script_Extensions and code-point binary properties; also `Any`,
   `Assigned`, `ASCII`. Names/values use exact UCD aliases (no loose matching).
-  Data is Unicode 15.1, generated into `src/jsunicode.pas` by
-  `scripts/gen_unicode_regex.py`.
+  Data is Unicode 17.0, generated into `src/jsunicode.pas` by
+  `scripts/gen_unicode_regex.py --ucd tmp/ucd-17.0.0 --ucd-version 17.0.0`.
 - **`v` mode:** class `&&` (intersection) and `--` (difference), nested classes
   and `\q{...}` alternatives. `\q{...}` is an ordinary ClassSetOperand: set
   operations over it are valid, a negated class with a multi-character/empty
@@ -2513,8 +2513,7 @@ First slice of Wave 1 RegExp conformance.
 - **Test:** `regexp_unicode.js`, `regexp_unicode_edges.js`,
   `regexp_wave3_named_groups.js`, `regexp_v_strings.js`, `regexp_r1_stress.js`,
   `regexp_nonbmp_fold_stress.js`.
-- **Limitations:** Unicode 15.1 data (some Test262 generated tests target newer
-  versions); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …) need an
+- **Limitations:** Unicode 17.0 data (regenerate tables when Test262 moves to a newer UCD); emoji string properties (`RGI_Emoji`, `Basic_Emoji`, …) need an
   absent UCD package and remain accepted debt; simple case folding for `i` is
   implemented, including non-BMP (literals, classes, property escapes,
   lookaround/backrefs and v-mode string classes); lazy quantifiers in
@@ -3489,7 +3488,7 @@ Base: ECMA-262 5.1; ES2015–ES2026 are implemented to the extent described in
 
 Limits and accepted debt:
 
-- RegExp: UCD 15.1, emoji string properties (`RGI_Emoji`/`Basic_Emoji`) are not
+- RegExp: UCD 17.0, emoji string properties (`RGI_Emoji`/`Basic_Emoji`) are not
   included; lazy quantifiers inside lookbehind are limited; heavy generated
   property tests are outside the curated Test262 slice. Backref-free/
   lookaround-free/non-Unicode patterns use the tagged Pike VM; the rest use an
