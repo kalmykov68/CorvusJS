@@ -3683,3 +3683,53 @@ ES-модуль через локальный file-loader (`TCLIModuleLoader`); 
 createRealm в полном прогоне (394 с feature `cross-realm`); Temporal —
 13 550 failed runs; `intl402` — 3 421 файл / 6 842 expected run в
 normal-mode исключении.
+
+#### 24.10.8. Test262 remediation: итоги и извлечённые уроки (2026-12-24…26)
+
+Исторический план remediation (2026-12-24) удалён; задачи `R-01…R-12`
+закрыты либо поглощены baseline rep54. Сохранённые технические итоги:
+
+- **GC/корни:** `TJSAsyncFromSyncState.TraceChildren` трассирует
+  `AwaitPromise`; `TJSCollections`/`TJSIntlSupport`/`TJSTypedArrays.MarkRoots`
+  подключены в `TJSEngine.MarkExtraRoots` (прототипы коллекций, Intl,
+  SAB/TypedArray); регрессии `gc_test`, `sab_w5_test`.
+- **Классы/парсер:** early error `ContainsArguments` в field initializer,
+  static block и direct eval внутри них (`JSHasArguments`,
+  `InClassFieldInitializer`); runtime-префиксы private-имён и
+  `opPrivate*`-операции с brand-check; ранние ошибки escaped keywords,
+  ASI class fields, private names/new.target/super/heritage. Регрессии:
+  `class_field_arguments`, `class_evaluation_errors`,
+  `class_parser_escapes`, `class_parser_asi_fields`, `class_remainder`.
+- **Dynamic import:** script-код получает `ModuleSpecifier` для referrer;
+  options разбираются синхронно (`undefined`/`null`/`with`/строковые
+  значения); direct eval наследует referrer; async generator await-ит
+  значение `yield import(...)`; errored-cycle использует `CycleRoot`.
+  Регрессии: `dynamic_import_syntax`, `dynamic_import_options`,
+  `modules_test`.
+- **Iterator helpers:** `next` читается один раз; validation order и
+  IteratorClose при ошибке; `GetIteratorFlattenable`/`%WrapForValidIterator%`;
+  `Error`-подклассы учитывают `newTarget.prototype`; accessors
+  `Iterator.prototype.constructor`/`@@toStringTag`; `Object.prototype.toString`
+  использует builtinTag по internal slots. Регрессии:
+  `iterator_helpers_cached_next`, `iterator_helpers_close`,
+  `iterator_prototype_accessors`, `iterator_from`, `error_subclass`.
+- **Symbol/spread:** String-методы используют GetMethod для
+  `@@match/search/replace/split/replaceAll/matchAll`; добавлены
+  `Date.prototype[@@toPrimitive]` и identity/names встроенных iterator-функций.
+  Spread использует iterator protocol для всех значений, кроме настоящего
+  Array с неизменённым встроенным `@@iterator` (`ArrayIteratorFunction`);
+  string spread идёт через String iterator, array-like fallback удалён.
+  Регрессии: `symbol_getmethod`, `date_to_primitive`,
+  `builtin_iterator_identity`, `spread_iterator_protocol`.
+- **RegExp:** `@@match/@@replace/@@matchAll/@@split/@@search` реализованы
+  generic-методами без delegation-хака `SymbolStringCallback`; Annex B
+  `RegExp.prototype.compile` восстановлен; v/named/replace/`\P`+`i`-правки —
+  §15.59. Регрессии: `regexp_symbol_*`, `regexp_compile`,
+  `regexp_v_*`, `regexp_named_group_edges`, `regexp_replace_substitution`,
+  `regexp_property_negated_fold`.
+- **Процесс:** полный Test262 нельзя запускать параллельно с `compile.sh`
+  (даёт ложные `harness-limitation`); curated ES2015–ES2026 прогонять с
+  `--timeout 60` (3 известных медленных `TypedArray/copyWithin/*detached*`
+  при 40 s); медленные property-escape/Date-DST тесты классифицированы как
+  slow-heavy, а не зависания.
+

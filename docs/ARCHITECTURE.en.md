@@ -3654,3 +3654,53 @@ report: `bugs/rep54.txt`. Rep54 numerical details: `$262.createRealm` —
 createRealm in the full run (394 with feature `cross-realm`); Temporal —
 13 550 failed runs; `intl402` — 3 421 files / 6 842 expected runs in
 normal-mode exclusion.
+
+#### 24.10.8. Test262 remediation: results and lessons learned (2026-12-24…26)
+
+The historical remediation plan (2026-12-24) was removed; tasks `R-01…R-12`
+are either closed or superseded by the rep54 baseline. Preserved technical
+outcomes:
+
+- **GC/roots:** `TJSAsyncFromSyncState.TraceChildren` traces `AwaitPromise`;
+  `TJSCollections`/`TJSIntlSupport`/`TJSTypedArrays.MarkRoots` are wired into
+  `TJSEngine.MarkExtraRoots` (collection, Intl, SAB/TypedArray prototypes);
+  regressions in `gc_test`, `sab_w5_test`.
+- **Classes/parser:** `ContainsArguments` early error in field initializers,
+  static blocks and direct eval inside them (`JSHasArguments`,
+  `InClassFieldInitializer`); runtime private-name prefixes and `opPrivate*`
+  operations with brand checks; early errors for escaped keywords, ASI class
+  fields, private names/new.target/super/heritage. Regressions:
+  `class_field_arguments`, `class_evaluation_errors`,
+  `class_parser_escapes`, `class_parser_asi_fields`, `class_remainder`.
+- **Dynamic import:** script code gets `ModuleSpecifier` as referrer; options
+  are parsed synchronously (`undefined`/`null`/`with`/string values); direct
+  eval inherits the referrer; async generators await the value of
+  `yield import(...)`; errored cycles use `CycleRoot`. Regressions:
+  `dynamic_import_syntax`, `dynamic_import_options`, `modules_test`.
+- **Iterator helpers:** `next` is read once; validation order and
+  IteratorClose on error; `GetIteratorFlattenable`/`%WrapForValidIterator%`;
+  `Error` subclasses honor `newTarget.prototype`; accessors
+  `Iterator.prototype.constructor`/`@@toStringTag`; `Object.prototype.toString`
+  uses builtinTag by internal slots. Regressions:
+  `iterator_helpers_cached_next`, `iterator_helpers_close`,
+  `iterator_prototype_accessors`, `iterator_from`, `error_subclass`.
+- **Symbol/spread:** String methods use GetMethod for
+  `@@match/search/replace/split/replaceAll/matchAll`; added
+  `Date.prototype[@@toPrimitive]` and identity/names of built-in iterator
+  functions. Spread uses the iterator protocol for all values except a real
+  Array with an unmodified built-in `@@iterator` (`ArrayIteratorFunction`);
+  string spread goes through the String iterator, array-like fallback removed.
+  Regressions: `symbol_getmethod`, `date_to_primitive`,
+  `builtin_iterator_identity`, `spread_iterator_protocol`.
+- **RegExp:** `@@match/@@replace/@@matchAll/@@split/@@search` are implemented
+  as generic methods without the `SymbolStringCallback` delegation hack; Annex B
+  `RegExp.prototype.compile` restored; v/named/replace/`\P`+`i` fixes are in
+  §15.59. Regressions: `regexp_symbol_*`, `regexp_compile`,
+  `regexp_v_*`, `regexp_named_group_edges`, `regexp_replace_substitution`,
+  `regexp_property_negated_fold`.
+- **Process:** never run the full Test262 in parallel with `compile.sh` (it
+  causes false `harness-limitation`); run curated ES2015–ES2026 with
+  `--timeout 60` (3 known slow `TypedArray/copyWithin/*detached*` tests at
+  40 s); slow property-escape/Date-DST tests are classified as slow-heavy, not
+  hangs.
+
