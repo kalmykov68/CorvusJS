@@ -348,7 +348,6 @@ SKIP_TESTS=1 ./scripts/package_release.sh
 - `docs/ARCHITECTURE.md` — архитектура, решения, текущее состояние и план.
 - `docs/CROSS_ENGINE_BENCHMARKS.md` — сравнение с Duktape/QuickJS/MuJS/BESEN/Node.
 - `docs/PERFORMANCE_PROFILING.md` — журнал профилирования и найденные hotspots.
-- `docs/FUTURE_ES_FEATURES.md` — план/backlog за пределами реализованного подмножества.
 
 ## Лицензия
 

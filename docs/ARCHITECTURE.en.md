@@ -2191,8 +2191,8 @@ library statics), M60 (`Map`/`Set`/weak collections) and M61
 ASY-1 (§15.60) and `async/await` in ASY-2 (§15.61). At that time `Proxy`,
 `String.prototype.normalize`, and typed arrays remained separate large
 milestones; modules are implemented in §15.64; Unicode RegExp
-(practical scope) is covered by §15.59. Their backlog — dependencies, affected modules and
-acceptance criteria — is in `docs/FUTURE_ES_FEATURES.md`.
+(practical scope) is covered by §15.59. Their implementation and current
+status are in §15 and §24.10.
 
 **M59. Syntax and static/prototype methods (package A).**
 
@@ -3534,7 +3534,7 @@ Limits and accepted debt:
 
 ### 24.1. How to continue
 
-1. Read `AGENTS.md`, §0, §22 and `docs/FUTURE_ES_FEATURES.md` §11.
+1. Read `AGENTS.md`, §0, §22 and §24.10.
 2. For a new large stage, update the design here first.
 3. Implement in `src/`, add `tests/cases/*.js + .expected`.
 4. Before finishing: `./compile.sh`, `./tests/run_tests.sh`, relevant Test262
@@ -3542,7 +3542,7 @@ Limits and accepted debt:
 
 ### 24.10. Current plan and blockers
 
-Synchronized with `docs/FUTURE_ES_FEATURES.md` §11. The current base (ES5.1,
+The current base (ES5.1,
 ES2015–ES2026 subset, stage C, W4–W7, post-C performance and in-scope Test262
 fixes) is closed and is not reopened without a regression. The unblocked track
 is post-C stabilization and accepted debt; Stage D remains externally blocked.

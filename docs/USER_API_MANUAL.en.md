@@ -110,8 +110,8 @@ global/`importScripts` and immutable ArrayBuffer. Full CLDR/Intl is not on
 the plan: the built-in locales plus programmatic parameters/JSON are
 sufficient; remaining accepted debt is listed in §11 and `ARCHITECTURE.md`
 §24.10. ES2015 modules
-(`import`/`export`) and top-level await are implemented; the backlog for large
-stages is in `docs/FUTURE_ES_FEATURES.md`. Detailed examples for every feature
+(`import`/`export`) and top-level await are implemented; current status and
+plan are in `ARCHITECTURE.md` §24.10. Detailed examples for every feature
 group (with comments and expected results) are in §12.
 
 `FinalizationRegistry` cleanup callbacks never run inside `CollectGarbage`:

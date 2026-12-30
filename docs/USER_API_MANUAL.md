@@ -112,8 +112,8 @@ immutable ArrayBuffer. Полный CLDR/Intl в план не входит: д�
 встроенных локалей + программных параметров/JSON; остаточный accepted debt
 перечислен в §11 и `ARCHITECTURE.md` §24.10.
 ES2015-модули (`import`/`export`)
-и top-level await реализованы; backlog крупных этапов —
-`docs/FUTURE_ES_FEATURES.md`. Подробные примеры по каждой группе возможностей
+и top-level await реализованы; актуальный статус и план — `ARCHITECTURE.md`
+§24.10. Подробные примеры по каждой группе возможностей
 (с комментариями и ожидаемыми результатами) — §12.
 
 Cleanup callbacks `FinalizationRegistry` не выполняются внутри
