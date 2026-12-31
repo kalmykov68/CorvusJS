@@ -19,7 +19,8 @@ unit jsopcode;
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
   отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
   SlotNames для frame-slot locals и params, ModuleSpecifier — для динамического
-  import/import.meta, InClassFieldInitializer — для direct-eval ContainsArguments.
+  import/import.meta, InClassFieldInitializer — для direct-eval ContainsArguments,
+  IsEval — признак прототипа eval-кода для пропуска eval-кадров в legacy caller.
   opIsNullish реализует строгую проверку null/undefined для `??`/`?.`/`??=`
   (не Abstract Equality, чтобы [[IsHTMLDDA]] не считался nullish). Опкоды opDestruct* обслуживают iterator-деструктуризацию
   (GetIterator/Step/Rest/Close/ToPropertyKey) и RequireCoercible. TJSChunk
@@ -48,8 +49,9 @@ unit jsopcode;
   for each PC (important for breakpoints); line lookup caches PPointerList and
   checks neighbors before binary search. Instruction format stays 5 bytes;
   superinstructions are added as separate opcodes with one operand.
-  TJSFunctionProto stores UseLocalSlots/SlotNames for frame-slot locals/params
-  and ModuleSpecifier for dynamic import/import.meta.
+  TJSFunctionProto stores UseLocalSlots/SlotNames for frame-slot locals/params,
+  ModuleSpecifier for dynamic import/import.meta, and IsEval to skip eval frames
+  in legacy caller lookup.
   Links: produced by jscompiler, read by jsvm, jsdebug, and jsdisasm. }
 
 interface
@@ -246,6 +248,12 @@ type
     MaxStack: Integer;
     IsArrow: Boolean;
     IsMethod: Boolean;
+    // Прототип кода eval: кадр такого кода не является отдельным вызовом
+    // функции для legacy caller/arguments и должен пропускаться при поиске
+    // активного кадра.
+    // EN: Eval code prototype: its frame is not a separate function call for
+    // legacy caller/arguments and is skipped when locating an active frame.
+    IsEval: Boolean;
     IsDefaultDerived: Boolean;
     IsDerivedConstructor: Boolean;
     HasComplexParams: Boolean;
@@ -932,6 +940,7 @@ begin
   SourceName := '';
   MaxStack := 0;
   IsArrow := False;
+  IsEval := False;
   IsClassConstructor := False;
   IsMethod := False;
   IsDefaultDerived := False;

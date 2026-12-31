@@ -32,7 +32,8 @@ unit jscompiler;
   прототип для debug eval; проксирует ошибки через EJSCompileError;
   top-level let/const/class Script-goal размещаются в постоянном global
   lexical environment (FBindings глобального env), переживающем
-  Evaluate/ExecuteFile; eval/Function получают собственный env; field/static
+  Evaluate/ExecuteFile; eval/Function получают собственный env (eval-прототип
+  помечается IsEval); field/static
   initializer hidden-функции и лексически вложенные arrow получают
   InClassFieldInitializer для direct-eval ContainsArguments.
   Identifier-assignment/update в функциях без with/direct eval компилируются
@@ -3147,6 +3148,7 @@ var
 begin
   FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
   FProto.IsModule := FIsModule;
+  FProto.IsEval := FIsEvalCode;
   // Source name нужен как referrer для dynamic import не только в модулях:
   // в script-коде относительный import() разрешается от каталога скрипта.
   // Для eval FModuleReferrer сохраняет referrer вызывающего скрипта/модуля,

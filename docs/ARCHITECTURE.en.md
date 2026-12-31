@@ -265,6 +265,16 @@ Prototypes:
 - `arguments` — an array-like `Arguments`: indices, `length`, `callee`;
   non-strict indices are mapped to parameters, strict — without mapping and with a poison
   `callee` (M15).
+- `Function.prototype.caller`/`arguments` are the per-realm canonical
+  `%ThrowTypeError%` (created during `Setup`, frozen, shared with strict
+  `arguments.callee`); there is no late accessor replacement. Ordinary
+  non-strict script functions (not arrow/method/class/generator/async/eval)
+  get own non-enumerable/non-configurable `caller`/`arguments` accessors: the
+  `caller` getter reads `TJSFrame.CallerFunction` of the active frame (the
+  calling function of the frame whose bytecode performed the call; eval frames
+  are skipped via `TJSFunctionProto.IsEval`; native boundaries and
+  strict/newer caller kinds yield `null`); the `arguments` getter returns the
+  frame's active `arguments` object or `null`; the setter throws `TypeError`.
 - Call: creating an environment, binding parameters and `arguments`, normalizing `this`
   (strict: as passed; non-strict: null/undefined → the global object,
   primitives are wrapped in a wrapper per M58), recursive launch of `RunFrame`.
@@ -330,7 +340,8 @@ block, expression statement.
 - Forbidding assignment to `eval`/`arguments`.
 - `this` in a strict call is not replaced by the global object.
 - `arguments` in strict is not bound to parameters; `arguments.callee` in strict —
-  a poison accessor with `TypeError`.
+  a poison accessor with `TypeError` (the same canonical `%ThrowTypeError%`
+  used by `Function.prototype.caller/arguments`).
 - Assignment to an undeclared variable — `ReferenceError`.
 
 ## 9. Numbers
@@ -1156,6 +1167,10 @@ The next milestone after M14 closes three practical gaps in ES5.1.
   function, direct `eval`/`with` force the flag. The VM creates the object only
   when the flag is set; with an active debugger it always does so that the frame
   sees `arguments`. A parameter named `arguments` still suppresses the object.
+- Legacy `caller`/`arguments` properties live on non-strict script functions
+  themselves (see §6), so `Function.prototype.caller/arguments` can remain the
+  canonical `%ThrowTypeError%` without late replacement and without poisoning
+  sloppy functions after strict `eval`/strict `arguments`.
 
 #### Object.create / defineProperties
 
@@ -1847,8 +1862,13 @@ getter and class name inside a static block; the other `class*` green.
 - M50 introduced `#name` fields/methods as non-enumerable properties; M56 added
   unique per-class keys, lexical private-scope, brand markers,
   `opPrivateGet/Put/In` and prohibition of external access/`delete`.
-- Private methods/get/set are stored on the prototype or constructor with an internal
-  key; the instance/static brand is set before the respective initializers.
+- Private methods/get/set are created on the prototype/constructor with an
+  internal key; the instance/static brand is set before the respective
+  initializers. When the instance brand is added, missing private
+  methods/accessors are copied as own elements of the instance
+  (InitializeInstanceElements), so they also work on return-override objects;
+  adding a new private field/method/accessor/brand to a non-extensible object
+  throws TypeError.
 - Details and limitations — §15.45.
 
 Implemented and covered by `class_private.js` and `class_private_brand.js`.
@@ -1956,6 +1976,12 @@ rest, nested, member targets, catch and for-in; the other tests are green.
   `opPrivateGet/opPrivatePut`: the own brand is checked, then the property.
 - `#x in obj` is parsed as a separate `nkPrivateIn` and checks the own brand and
   the presence of the private slot; private `delete` is rejected.
+- PrivateFieldAdd/PrivateMethodOrAccessorAdd require an extensible object:
+  adding a new private element/brand to a non-extensible object throws
+  `TypeError`, while modifying an existing private field on a sealed/frozen
+  object is allowed. Private methods/accessors are own elements of each
+  instance (copied from HomeObject when the brand is added), so they work on
+  return-override objects too.
 - Limitations: the brand property is visible through `Object.getOwnPropertyNames` under
   an internal name (source code cannot name it); a private field,
   read before its field-initializer, yields `undefined`, not a separate
@@ -2483,6 +2509,9 @@ First slice of Wave 1 RegExp conformance.
   `Assigned`, `ASCII`. Names/values use exact UCD aliases (no loose matching).
   Data is Unicode 17.0, generated into `src/jsunicode.pas` by
   `scripts/gen_unicode_regex.py --ucd tmp/ucd-17.0.0 --ucd-version 17.0.0`.
+  The generator materializes `Cn`/`Assigned` before aggregating GC groups
+  (`C`/`Other` includes `Cn`) and treats explicit `ScriptExtensions.txt` ranges
+  as overriding the default `Script` value rather than appending to it.
 - **`v` mode:** class `&&` (intersection) and `--` (difference), nested classes
   and `\q{...}` alternatives. `\q{...}` is an ordinary ClassSetOperand: set
   operations over it are valid, a negated class with a multi-character/empty
@@ -2889,6 +2918,10 @@ First slice of Wave 1 RegExp conformance.
   `%TypedArray%` intrinsic, shared prototype, `BYTES_PER_ELEMENT`, `from`/`of`,
   indexed access and core methods (set/subarray/slice/map/filter/reduce,
   find/index/join/sort/fill/copyWithin/at, iterator, toReversed/toSorted/with).
+- `TypedArray.prototype.slice` copies raw bytes when source and result share an
+  element kind (preserving NaN/-0 bit patterns, including cross-realm views);
+  overlapping backing stores are copied byte-by-byte forward as required by the
+  spec's uint8 loop.
 - Constructors support length, typed array, ArrayBuffer+offset+length,
   iterable and array-like sources; BigInt views use `ToBigInt`, Number views
   use `ToNumber`/`ToUint8Clamp`; species routing honors
@@ -3477,7 +3510,7 @@ Base: ECMA-262 5.1; ES2015–ES2026 are implemented to the extent described in
   workers/GC/fs/modules/budget/memory/threaded runner and differential fuzzing.
 - ES5.1 Test262: 8087/8087 files, 15269/15269 runs
   (`tests/test262/report-es5.json`).
-- Curated ES2015–ES2026 supported subset: 7306/7306 files, 14419/14419 runs
+- Curated ES2015–ES2026 supported subset: 7321/7321 files, 14448/14448 runs
   (`tests/test262/report-es2015.json`).
 - Full Test262 with the `$262` harness (`--include-all`, rep54, 2026-12-28,
   Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
@@ -3639,8 +3672,10 @@ supports `--flag module` and the features `dynamic-import`, `import.meta`,
 `import-attributes`, `json-modules`, `top-level-await`,
 `arbitrary-module-namespace-names`, `export-star-as-namespace-from-module`;
 `import-defer`, `import-text`/`import-bytes`, `source-phase-imports`,
-`ShadowRealm`, `nonextensible-applies-to-private` remain
-`feature-not-implemented`, and `$262.AbstractModuleSource` is `host-required`.
+`ShadowRealm` remain `feature-not-implemented`, and
+`$262.AbstractModuleSource` is `host-required`;
+`nonextensible-applies-to-private` is implemented and included in
+`SUPPORTED_FEATURES`.
 
 **Current baseline (rep54, 2026-12-28).** The full run
 `--include-all --jobs 16 --timeout 300` (Test262 commit
@@ -3738,6 +3773,36 @@ during the audit:
   baseline.
 
 
+
+#### 24.10.10. Targeted Test262 fixes (2026-12-31)
+
+Closed the following defects in the claimed subset:
+
+- **Legacy caller/arguments:** `Function.prototype.caller/arguments` are the
+  per-realm canonical `%ThrowTypeError%`; own accessor properties on non-strict
+  script functions compute `caller` from `TJSFrame.CallerFunction` (eval frames
+  are skipped, native boundaries yield `null`). Closes 3 ES5 runs and staging
+  caller regressions.
+- **Unicode RegExp:** `scripts/gen_unicode_regex.py` now computes `Cn`/GC
+  aggregates in the right order and makes `ScriptExtensions.txt` override
+  `Scripts.txt`; `src/jsunicode.pas` was regenerated from UCD 17.0.0. Closes
+  `General_Category_-_Other`, `Script_Extensions_-_Common`,
+  `Script_Extensions_-_Inherited`.
+- **Private elements:** added `IsExtensible` checks for new private
+  fields/methods/accessors/brand; private methods/accessors are copied as own
+  instance elements when the brand is added (including return-override).
+  Closes `private-class-field-on-nonextensible-*` and
+  `staging/sm/PrivateName/modify-non-extensible.js`.
+- **TypedArray.prototype.slice:** same element kinds copy raw bytes preserving
+  NaN/-0; overlapping stores copy byte-by-byte forward per spec. Closes
+  `staging/sm/TypedArray/slice-bitwise-same.js`.
+
+Verification (2026-12-31): targeted files — 16/16 runs; `./tests/run_tests.sh`
+green; ES5.1 curated — 8087/8087 files (15269/15269 runs); ES2015–ES2026
+curated — 7321/7321 files (14448/14448 runs). Artifacts:
+`tmp/repro/fix_batch_targeted.log`, `tmp/repro/fix_batch_es5.json`, `tmp/repro/fix_batch_es2015_2.json`,
+`tmp/repro/fix_batch_local_tests3.log`. Full Test262 was not rerun; the
+`full_after_realm` baseline remains the latest full-suite measurement.
 
 ## 25. Multi-realm TJSRealm (2026-12-31)
 

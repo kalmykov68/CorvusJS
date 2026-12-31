@@ -7,7 +7,9 @@ used by RegExp property escapes, and simple case folding pairs (CaseFolding.txt
 statuses C/S) used by u/v ignoreCase matching. Emoji string properties
 (RGI_Emoji, Basic_Emoji, ...) still need the separate UCD sequence package
 (emoji-sequences.txt / emoji-zwj-sequences.txt) and are intentionally not
-included.
+included. General_Category aggregates are computed after Cn/Assigned are
+materialized (so C/Other includes Cn), and explicit ScriptExtensions.txt ranges
+override the Script default instead of being appended to it.
 
 Simple case folding is read from CaseFolding.txt when the UCD directory is
 available.  If that file is absent, the generator derives the same C/S pairs
@@ -202,6 +204,26 @@ def merge(ranges):
     out.append((lo, hi))
     return out
 
+def subtract_ranges(ranges, cuts):
+    """Return merged ranges with every interval in cuts removed."""
+    cuts = merge(cuts)
+    out = []
+    for lo, hi in merge(ranges):
+        cur = lo
+        for clo, chi in cuts:
+            if chi < cur:
+                continue
+            if clo > hi:
+                break
+            if clo > cur:
+                out.append((cur, min(hi, clo - 1)))
+            cur = max(cur, chi + 1)
+            if cur > hi:
+                break
+        if cur <= hi:
+            out.append((cur, hi))
+    return out
+
 def complement(ranges, maxcp=0x10FFFF):
     out = []
     cur = 0
@@ -238,6 +260,11 @@ for line in (UCD / 'UnicodeData.txt').read_text(encoding='utf-8').splitlines():
 for k in gc_ranges:
     gc_ranges[k] = merge(gc_ranges[k])
 
+# Cn (unassigned) and Assigned must be known before aggregating groups so
+# that the C/Other group includes Cn.
+gc_ranges['Cn'] = complement(assigned)
+gc_ranges['Assigned'] = merge(assigned)
+
 groups = {
     'L': ['Lu','Ll','Lt','Lm','Lo'],
     'LC': ['Lu','Ll','Lt'],
@@ -253,8 +280,6 @@ for g, subs in groups.items():
     for s in subs:
         rr.extend(gc_ranges.get(s, []))
     gc_ranges[g] = merge(rr)
-gc_ranges['Cn'] = complement(assigned)
-gc_ranges['Assigned'] = merge(assigned)
 
 # --- Scripts / Script_Extensions -------------------------------------------
 script_long_to_short = {}
@@ -286,8 +311,15 @@ all_script_ranges = []
 for rr in script_ranges.values():
     all_script_ranges.extend(rr)
 script_ranges['Zzzz'] = complement(all_script_ranges)
-script_ext = {k: list(v) for k, v in script_ranges.items()}
-for lo, hi, rest in parse_ucd(UCD / 'ScriptExtensions.txt'):
+# Explicit ScriptExtensions.txt entries override the Script default: a code
+# point listed there has exactly the listed scx set, even if its Script value
+# (the default scx) is not among them.  Remove all explicit ranges from the
+# default copies first, then assign them only to the listed scripts.
+explicit_scx = parse_ucd(UCD / 'ScriptExtensions.txt')
+explicit_scx_ranges = merge([(lo, hi) for lo, hi, rest in explicit_scx])
+script_ext = {k: subtract_ranges(v, explicit_scx_ranges)
+              for k, v in script_ranges.items()}
+for lo, hi, rest in explicit_scx:
     for name in rest[0].split():
         short = script_aliases.get(name, name)
         script_ext.setdefault(short, []).append((lo, hi))

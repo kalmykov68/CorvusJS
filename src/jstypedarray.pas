@@ -24,7 +24,9 @@ unit jstypedarray;
   проверок.
   EN: Design: reads/writes go through PByte with explicit little-endian for
   typed arrays; DataView honors littleEndian. The backing store is counted by
-  MemoryLimit and each view traces its buffer.
+  MemoryLimit and each view traces its buffer. `TypedArray.prototype.slice`
+  copies raw bytes when source and result share an element kind (preserving
+  NaN/-0 bits; overlapping same-store copies go byte-by-byte forward per spec).
   Связи: создаётся jsengine после jsstdlib; использует jscore/jsvm/jsbigint. }
 
 interface
@@ -354,6 +356,9 @@ type
   TTypedArrayGetterKind = (tagBuffer, tagByteLength, tagByteOffset, tagLength);
   TUint8ArrayOp = (u8FromBase64, u8ToBase64, u8FromHex, u8ToHex,
     u8SetFromBase64, u8SetFromHex);
+
+procedure LockSharedPair(A, B: TJSArrayBuffer); forward;
+procedure UnlockSharedPair(A, B: TJSArrayBuffer); forward;
 
 function TypedArrayKindName(AKind: TJSTypedArrayKind): UnicodeString;
 begin
@@ -3187,7 +3192,9 @@ var
   SrcObj: TJSObject;
   Sep: UnicodeString;
   I, J, StartPos, EndPos, Offset, Len, SrcLen, CapLen, CurLen: Int64;
-  Found, AutoEnd: Boolean;
+  ElemBytes, NBytes, SrcOff, DstOff, ByteI: Int64;
+  BS, BD: TJSArrayBuffer;
+  Found, AutoEnd, RawCopied: Boolean;
   Cmp: Integer;
   N1, N2: Double;
 
@@ -3439,8 +3446,65 @@ begin
           CurLen := T.LengthValue;
           if Len > CurLen - StartPos then
             Len := CurLen - StartPos;
-          for I := 0 to Len - 1 do
-            Res.SetElement(I, T.GetElement(StartPos + I));
+          if Len < 0 then
+            Len := 0;
+          RawCopied := False;
+          if Len > 0 then
+          begin
+            // Одинаковый элементный тип копируется побайтно, сохраняя битовые
+            // паттерны NaN/-0 (включая cross-realm views).
+            // EN: Same element kind is copied byte-wise, preserving NaN/-0 bit
+            // EN: patterns (including cross-realm views).
+            if Res.Kind = T.Kind then
+            begin
+              BS := T.Buffer;
+              BD := Res.Buffer;
+              if (BS <> nil) and (BD <> nil) then
+              begin
+                LockSharedPair(BS, BD);
+                try
+                  if (not BS.Detached) and (not BD.Detached) and
+                    (BS.Bytes <> nil) and (BD.Bytes <> nil) and
+                    (Res.LengthValue >= Len) and
+                    (T.LengthValue >= StartPos + Len) then
+                  begin
+                    ElemBytes := KindBytes(T.Kind);
+                    NBytes := Len * ElemBytes;
+                    SrcOff := T.ByteOffset + StartPos * ElemBytes;
+                    DstOff := Res.ByteOffset;
+                    if (SrcOff >= 0) and (DstOff >= 0) and (NBytes > 0) and
+                      (SrcOff <= BS.ByteLength - NBytes) and
+                      (DstOff <= BD.ByteLength - NBytes) then
+                    begin
+                      if (BS = BD) or
+                        ((BS.SharedData <> nil) and
+                         (BS.SharedData = BD.SharedData)) then
+                      begin
+                        // Общий/перекрывающийся backing store: спецификация
+                        // копирует побайтно вперёд (uint8-цикл), поэтому при
+                        // перекрытии изменение источника влияет на следующие
+                        // байты; снимок здесь недопустим.
+                        // EN: Shared/overlapping backing store: spec copies
+                        // byte-by-byte forward (uint8 loop), so overlapping
+                        // source mutations affect later bytes; a snapshot is
+                        // not allowed.
+                        for ByteI := 0 to NBytes - 1 do
+                          BD.Bytes[DstOff + ByteI] := BS.Bytes[SrcOff + ByteI];
+                      end
+                      else
+                        Move(BS.Bytes[SrcOff], BD.Bytes[DstOff], NBytes);
+                      RawCopied := True;
+                    end;
+                  end;
+                finally
+                  UnlockSharedPair(BS, BD);
+                end;
+              end;
+            end;
+            if not RawCopied then
+              for I := 0 to Len - 1 do
+                Res.SetElement(I, T.GetElement(StartPos + I));
+          end;
         end;
         Result := Res;
       end;

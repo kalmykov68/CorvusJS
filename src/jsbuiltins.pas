@@ -9,8 +9,9 @@ unit jsbuiltins;
   valueOf, hasOwnProperty, generic push/pop/join с ES2015 ToLength, isArray,
   print); Object.prototype.toString учитывает Symbol.toStringTag, включая
   примитивы через ToObject; __defineGetter__/__defineSetter__ — Annex B.
-  Function.prototype.caller/arguments: legacy non-strict функции читают null,
-  strict/bound/native/новые виды функций бросают TypeError.
+  Function.prototype.caller/arguments — канонический %ThrowTypeError% per-realm;
+  legacy caller/arguments живут собственными свойствами non-strict script-функций
+  (создаются в jsvm).
   Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
   чтобы все функции наследовали call/apply/toString.
@@ -25,6 +26,9 @@ unit jsbuiltins;
   Object/Array/Function/Error constructors and minimal methods (toString,
   valueOf, hasOwnProperty, generic push/pop/join, isArray, print);
   Object.prototype.toString honors Symbol.toStringTag.
+  Function.prototype.caller/arguments are the per-realm canonical
+  %ThrowTypeError%; legacy caller/arguments are own properties of non-strict
+  script functions (created in jsvm).
   Design: TJSBuiltins receives heap/global/env and creates native closure
   functions; order matters: Function.prototype is created before Object methods so
   all functions inherit call/apply/toString.
@@ -253,6 +257,8 @@ var
   FnProto, Thrower: TJSFunction;
   ObjCtor, ArrCtor, FnCtor: TJSFunction;
   ErrCtor: TJSFunction;
+  P: TJSProperty;
+  I: Integer;
 begin
   ObjProto := FHeap.NewObject(nil);
   FHeap.ObjectPrototype := ObjProto;
@@ -264,15 +270,22 @@ begin
   // EN: FunctionPrototype must be set before creating getter/setter functions,
   // otherwise their [[Prototype]] is nil and ToPrimitive/toString fails.
   FHeap.FunctionPrototype := FnProto;
-  // Единый accessor caller/arguments для Function.prototype. Для legacy
-  // non-strict ordinary functions возвращает null; strict/bound/native и
-  // новые виды функций бросают TypeError. jsvm при создании strict/unmapped
-  // arguments заменяет его на канонический %ThrowTypeError%.
-  // EN: One caller/arguments accessor for Function.prototype. Legacy
-  // non-strict ordinary functions return null; strict/bound/native and newer
-  // function kinds throw TypeError. jsvm replaces it with the canonical
-  // %ThrowTypeError% when strict/unmapped arguments are created.
+  // Канонический %ThrowTypeError% создаётся сразу при Setup realm:
+  // Function.prototype.caller/arguments и strict arguments.callee используют
+  // одну и ту же frozen-функцию; никакой поздней подмены accessor-ов нет.
+  // EN: The canonical %ThrowTypeError% is created eagerly during realm Setup:
+  // Function.prototype.caller/arguments and strict arguments.callee share the
+  // same frozen function; there is no late accessor replacement.
   Thrower := FHeap.NewNativeFunction('', 0, @FunctionRestrictedProperty, nil);
+  FHeap.CurrentRealm.ThrowTypeError := Thrower;
+  Thrower.PreventExtensions;
+  for I := 0 to Thrower.Properties.Count - 1 do
+  begin
+    P := Thrower.Properties.PropAt(I);
+    P.Configurable := False;
+    if P.Kind = jpkData then
+      P.Writable := False;
+  end;
   FnProto.DefineAccessorProperty('caller', Thrower, Thrower, False, True);
   FnProto.DefineAccessorProperty('arguments', Thrower, Thrower, False, True);
 
@@ -349,28 +362,15 @@ begin
   Result := FHeap.Undefined;
 end;
 
-// Legacy Function.prototype.caller/arguments getter/setter: только
-// non-strict ordinary function (script, не arrow/method/class/async/generator)
-// читает null; остальные виды функций обязаны бросать TypeError.
-// EN: Legacy Function.prototype.caller/arguments getter/setter: only a
-// non-strict ordinary function (script, not arrow/method/class/async/generator)
-// reads null; all other function kinds must throw TypeError.
+// %ThrowTypeError%: всегда бросает TypeError при вызове/чтении/записи.
+// Legacy non-strict функции перекрывают caller/arguments собственными
+// accessor-свойствами (см. jsvm.AttachLegacyFunctionProperties).
+// EN: %ThrowTypeError%: always throws TypeError on call/get/set. Legacy
+// non-strict functions shadow caller/arguments with own accessors (see
+// jsvm.AttachLegacyFunctionProperties).
 function TJSBuiltins.FunctionRestrictedProperty(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
-var
-  Fn: TJSFunction;
 begin
-  if AThis.IsObject and (AThis is TJSFunction) then
-  begin
-    Fn := TJSFunction(AThis);
-    if (Fn.FunctionKind = jfkScript) and (not Fn.StrictMode) and
-      (not Fn.IsArrow) and (not Fn.IsMethod) and
-      (not Fn.IsClassConstructor) and (Fn.HomeObject = nil) and
-      ((Fn.Proto = nil) or ((not Fn.Proto.IsStrict) and
-        (not Fn.Proto.IsGenerator) and (not Fn.Proto.IsAsync) and
-        (not Fn.Proto.IsClassConstructor))) then
-      Exit(FHeap.Null);
-  end;
   raise EJSThrow.Create('TypeError: restricted function property', nil, 0, 0);
 end;
 

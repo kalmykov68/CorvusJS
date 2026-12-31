@@ -16,7 +16,9 @@ unit jscore;
   Multi-realm: TJSRealm владеет global/global env и полным набором
   realm-интринсиков; TJSHeap хранит PrimaryRealm/CurrentRealm/Realms, а
   свойства XxxPrototype — алиасы CurrentRealm; функции/global-env/кадры несут
-  realm, GetFunctionRealm/GetPrototypeFromConstructor учитывают realm newTarget.
+  realm, GetFunctionRealm/GetPrototypeFromConstructor учитывают realm newTarget;
+  TJSRealm хранит канонический ThrowTypeError и per-realm getter-ы legacy
+  caller/arguments.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSThisBox хранит lexical this производного конструктора; TJSEnv разрешают
@@ -52,7 +54,9 @@ unit jscore;
   EN: Multi-realm: TJSRealm owns global/global env and the complete realm
   intrinsic set; TJSHeap keeps PrimaryRealm/CurrentRealm/Realms and XxxPrototype
   properties alias CurrentRealm; functions/global env/frames carry a realm,
-  GetFunctionRealm/GetPrototypeFromConstructor honor newTarget's realm.
+  GetFunctionRealm/GetPrototypeFromConstructor honor newTarget's realm;
+  TJSRealm stores the canonical ThrowTypeError and per-realm legacy
+  caller/arguments getters.
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
@@ -1158,6 +1162,12 @@ type
     AsyncGeneratorFunctionPrototype: TJSObject;
     AsyncGeneratorFunction: TJSFunction;
     ThrowTypeError: TJSFunction;
+    // Getter-функции legacy caller/arguments для non-strict script-функций;
+    // создаются лениво один раз на realm.
+    // EN: Legacy caller/arguments getters for non-strict script functions;
+    // created lazily once per realm.
+    LegacyCallerGetter: TJSFunction;
+    LegacyArgumentsGetter: TJSFunction;
     ErrorPrototype: TJSObject;
     EvalErrorPrototype: TJSObject;
     RangeErrorPrototype: TJSObject;
@@ -6963,6 +6973,9 @@ begin
   Services := nil;
   AsyncHost := nil;
   EvalFunction := nil;
+  ThrowTypeError := nil;
+  LegacyCallerGetter := nil;
+  LegacyArgumentsGetter := nil;
   TypedArrayPrototypes := TJSValueList.Create;
   TypedArrayConstructors := TJSValueList.Create;
   IntlPrototypes := TJSValueList.Create;
@@ -8160,6 +8173,8 @@ begin
   MarkValue(ARealm.AsyncGeneratorFunctionPrototype);
   MarkValue(ARealm.AsyncGeneratorFunction);
   MarkValue(ARealm.ThrowTypeError);
+  MarkValue(ARealm.LegacyCallerGetter);
+  MarkValue(ARealm.LegacyArgumentsGetter);
   MarkValue(ARealm.ErrorPrototype);
   MarkValue(ARealm.EvalErrorPrototype);
   MarkValue(ARealm.RangeErrorPrototype);

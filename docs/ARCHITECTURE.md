@@ -277,6 +277,16 @@ JS-путь `Object.defineProperty` использует полный `DefineOne
 - `arguments` — массивоподобный `Arguments`: индексы, `length`, `callee`;
   non-strict индексы mapped на параметры, strict — без mapping и с poison
   `callee` (M15).
+- `Function.prototype.caller`/`arguments` — канонический per-realm
+  `%ThrowTypeError%` (создаётся при `Setup`, frozen, общий с `callee` strict
+  `arguments`); поздней подмены accessor-ов нет. Обычные non-strict
+  script-функции (не arrow/method/class/generator/async/eval) получают
+  собственные non-enumerable/non-configurable accessor-свойства `caller` и
+  `arguments`: getter `caller` берёт `TJSFrame.CallerFunction` активного кадра
+  (вызывающую функцию кадра, из байт-кода которого выполнен вызов; eval-кадры
+  пропускаются по `TJSFunctionProto.IsEval`; native boundary и strict/новые
+  виды функций дают `null`), getter `arguments` возвращает активный
+  `arguments`-объект кадра или `null`; setter — `TypeError`.
 - Вызов: создание окружения, биндинг параметров и `arguments`, нормализация `this`
   (strict: как передано; non-strict: null/undefined → глобальный объект,
   примитивы оборачиваются в wrapper по M58), рекурсивный запуск `RunFrame`.
@@ -342,7 +352,8 @@ JS-путь `Object.defineProperty` использует полный `DefineOne
 - Запрет присваивания `eval`/`arguments`.
 - `this` в strict-вызове не заменяется на глобальный объект.
 - `arguments` в strict не связан с параметрами; `arguments.callee` в strict —
-  poison accessor с `TypeError`.
+  poison accessor с `TypeError` (он же канонический `%ThrowTypeError%`,
+  используемый `Function.prototype.caller/arguments`).
 - Присваивание необъявленной переменной — `ReferenceError`.
 
 ## 9. Числа
@@ -1172,6 +1183,10 @@ type
   non-arrow функции, direct `eval`/`with` форсируют флаг. VM создаёт объект
   только при флаге; при активном отладчике — всегда, чтобы кадр видел
   `arguments`. Параметр с именем `arguments` по-прежнему подавляет объект.
+- Legacy-свойства `caller`/`arguments` живут на самих non-strict
+  script-функциях (см. §6), поэтому `Function.prototype.caller/arguments`
+  могут быть каноническим `%ThrowTypeError%` без поздней подмены и без
+  «отравления» sloppy-функций после strict `eval`/strict `arguments`.
 
 #### Object.create / defineProperties
 
@@ -1854,8 +1869,12 @@ getter и class name внутри static block; остальные `class*` зе
 - M50 ввёл `#name` fields/methods как non-enumerable свойства; M56 добавил
   уникальные per-class ключи, лексический private-scope, brand-маркеры,
   `opPrivateGet/Put/In` и запрет внешнего доступа/`delete`.
-- Private методы/get/set хранятся на prototype или constructor с внутренним
+- Private методы/get/set создаются на prototype/constructor с внутренним
   ключом; instance/static brand ставится до соответствующих initializer-ов.
+  При добавлении instance-brand недостающие private-методы/аксессоры
+  копируются собственными элементами экземпляра (InitializeInstanceElements),
+  поэтому работают и на return-override объектах; добавление нового
+  private-поля/метода/аксессора/brand в non-extensible объект даёт TypeError.
 - Подробности и ограничения — §15.45.
 
 Реализовано и покрыто `class_private.js` и `class_private_brand.js`.
@@ -1962,6 +1981,12 @@ rest, nested, member targets, catch и for-in; остальные тесты з�
   `opPrivateGet/opPrivatePut`: проверяется own brand, затем свойство.
 - `#x in obj` разбирается как отдельный `nkPrivateIn` и проверяет own brand и
   наличие private-slot; private `delete` отклоняется.
+- PrivateFieldAdd/PrivateMethodOrAccessorAdd требуют расширяемый объект:
+  добавление нового private-элемента/brand в non-extensible объект даёт
+  `TypeError`, изменение уже существующего private-поля на sealed/frozen
+  объекте разрешено. Private-методы/аксессоры являются собственными
+  элементами каждого экземпляра (копируются с HomeObject при добавлении
+  brand), поэтому доступны и через return-override.
 - Ограничения: brand-свойство видно через `Object.getOwnPropertyNames` под
   внутренним именем (source-код не может его назвать); приватное поле,
   прочитанное до его field-initializer, даёт `undefined`, а не отдельную
@@ -2502,6 +2527,9 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `Assigned`, `ASCII`. Имена и значения сопоставляются точными алиасами UCD
   (loose matching не применяется). Данные — Unicode 17.0, сгенерированы в
   `src/jsunicode.pas` скриптом `scripts/gen_unicode_regex.py --ucd tmp/ucd-17.0.0 --ucd-version 17.0.0`.
+  Генератор вычисляет `Cn`/`Assigned` до агрегации GC-групп (`C`/`Other`
+  включает `Cn`) и трактует явные диапазоны `ScriptExtensions.txt` как
+  перекрытие `Script`-значения по умолчанию (а не как дополнение к нему).
 - **`v`-режим:** операции классов `&&` (intersection) и `--` (difference),
   вложенные классы и `\q{...}`-альтернативы. `\q{...}` — обычный
   ClassSetOperand: set-операции над ним валидны, negated-класс с
@@ -2921,6 +2949,10 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   `%TypedArray%` intrinsic, общий prototype, `BYTES_PER_ELEMENT`, `from`/`of`,
   indexed access и основные методы (set/subarray/slice/map/filter/reduce,
   find/index/join/sort/fill/copyWithin/at, iterator, toReversed/toSorted/with).
+- `TypedArray.prototype.slice` при совпадении element kind источника и
+  результата копирует сырые байты (сохраняя битовые паттерны NaN/-0, включая
+  cross-realm views); при перекрывающемся backing store копирование идёт
+  побайтно вперёд, как требует uint8-цикл спецификации.
 - Конструкторы поддерживают length, typed array, ArrayBuffer+offset+length,
   iterable и array-like источники; BigInt-виды используют `ToBigInt`, Number-
   виды — `ToNumber`/`ToUint8Clamp`; species-маршрутизация учитывает
@@ -3505,8 +3537,8 @@ README. Текущие проверки:
   workers/GC/fs/modules/budget/memory/threaded runner и differential-фаззинг.
 - ES5.1 Test262: 8087/8087 файлов, 15269/15269 запусков
   (`tests/test262/report-es5.json`).
-- Курируемый ES2015–ES2026 supported-subset: 7306/7306 файлов,
-  14419/14419 запусков (`tests/test262/report-es2015.json`).
+- Курируемый ES2015–ES2026 supported-subset: 7321/7321 файлов,
+  14448/14448 запусков (`tests/test262/report-es2015.json`).
 - Полный Test262 с `$262`-обвязкой (`--include-all`, rep54, 2026-12-28,
   Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
   **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
@@ -3669,9 +3701,10 @@ ES-модуль через локальный file-loader (`TCLIModuleLoader`); 
 фичи `dynamic-import`, `import.meta`, `import-attributes`, `json-modules`,
 `top-level-await`, `arbitrary-module-namespace-names`,
 `export-star-as-namespace-from-module`; `import-defer`,
-`import-text`/`import-bytes`, `source-phase-imports`, `ShadowRealm`,
-`nonextensible-applies-to-private` остаются `feature-not-implemented`,
-`$262.AbstractModuleSource` — `host-required`.
+`import-text`/`import-bytes`, `source-phase-imports`, `ShadowRealm`
+остаются `feature-not-implemented`, `$262.AbstractModuleSource` —
+`host-required`; `nonextensible-applies-to-private` реализован и включён в
+`SUPPORTED_FEATURES`.
 
 **Актуальный baseline (rep54, 2026-12-28).** Полный прогон
 `--include-all --jobs 16 --timeout 300` (Test262 commit
@@ -3772,6 +3805,36 @@ normal-mode исключении.
   (2026-12-28) остаётся актуальным измерением полного набора.
 
 
+
+#### 24.10.10. Точечные исправления Test262 (2026-12-31)
+
+Закрыты следующие дефекты заявленного подмножества:
+
+- **Legacy caller/arguments:** `Function.prototype.caller/arguments` —
+  канонический per-realm `%ThrowTypeError%`; собственные accessor-свойства
+  non-strict script-функций вычисляют `caller` через
+  `TJSFrame.CallerFunction` (eval-кадры пропускаются, native boundary даёт
+  `null`). Закрыты 3 ES5-запуска и staging caller-регрессии.
+- **Unicode RegExp:** в `scripts/gen_unicode_regex.py` исправлены порядок
+  вычисления `Cn`/GC-агрегатов и перекрытие `ScriptExtensions.txt` над
+  `Scripts.txt`; таблицы `src/jsunicode.pas` перегенерированы из UCD 17.0.0.
+  Закрыты `General_Category_-_Other`, `Script_Extensions_-_Common`,
+  `Script_Extensions_-_Inherited`.
+- **Private-элементы:** добавлены проверки `IsExtensible` для новых private
+  полей/методов/аксессоров/brand; private-методы/аксессоры копируются
+  собственными элементами экземпляра при добавлении brand (включая
+  return-override). Закрыты `private-class-field-on-nonextensible-*` и
+  `staging/sm/PrivateName/modify-non-extensible.js`.
+- **TypedArray.prototype.slice:** для одинакового element kind выполняется
+  побайтовое копирование с сохранением NaN/-0; перекрывающийся store копируется
+  побайтно вперёд по спецификации. Закрыт `staging/sm/TypedArray/slice-bitwise-same.js`.
+
+Проверка (2026-12-31): целевые файлы — 16/16 запусков; `./tests/run_tests.sh`
+зелёный; ES5.1 curated — 8087/8087 файлов (15269/15269 запусков); ES2015–ES2026
+curated — 7321/7321 файлов (14448/14448 запусков). Артефакты:
+`tmp/repro/fix_batch_targeted.log`, `tmp/repro/fix_batch_es5.json`, `tmp/repro/fix_batch_es2015_2.json`,
+`tmp/repro/fix_batch_local_tests3.log`. Полный Test262 не перезапускался;
+baseline `full_after_realm` остаётся актуальным измерением полного набора.
 
 ## 25. Multi-realm TJSRealm (2026-12-31)
 

@@ -4152,7 +4152,10 @@ backend остаётся ответственностью host-а. Глобал�
 - Не полагайтесь на внутренние имена private storage/brand (`$p...$#x`):
   синтаксис `#x` к ним не привязан, но строковый доступ и
   `Object.getOwnPropertyNames` могут их показать. Это диагностическая деталь,
-  не API и не средство безопасности.
+  не API и не средство безопасности. Private-методы/аксессоры являются
+  собственными элементами каждого экземпляра; добавление нового
+  private-элемента/brand в non-extensible объект бросает `TypeError`,
+  изменение существующего private-поля на sealed/frozen объекте разрешено.
 - Отладчик не является remote-сервером: `OnDebugPause` синхронный и
   однопоточный. `TJSEngineRunner` (§8.5) выносит движок в отдельный поток;
   для сетевого протокола нужен собственный host-адаптер (DAP не реализован).
@@ -4181,8 +4184,10 @@ backend остаётся ответственностью host-а. Глобал�
   `isConcatSpreadable`/`unscopables` учитываются встроенными путями.
 - `Promise` репортит unhandled rejection через `OnUnhandledRejection`/счётчик
   после drain микрозадач; `LastError` остаётся каналом синхронной границы.
-- Unicode RegExp: данные UCD 15.1; emoji string properties (`RGI_Emoji`,
-  `Basic_Emoji`) требуют отсутствующего UCD-пакета и не входят; `u` и `v`
+- Unicode RegExp: данные UCD 17.0; генератор корректно включает `Cn` в
+  GC-агрегаты (`Other`) и трактует явные `Script_Extensions` как перекрытие
+  `Script`; emoji string properties (`RGI_Emoji`, `Basic_Emoji`) требуют
+  отсутствующего UCD-пакета и не входят; `u` и `v`
   взаимоисключающие; simple case folding для `i` реализован, включая non-BMP
   (литералы, классы, property escapes, lookaround/backrefs и v-mode string
   classes). Forward named references, статическая проверка duplicate named

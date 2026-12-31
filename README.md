@@ -43,7 +43,9 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   claim; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31,
   see `docs/ARCHITECTURE.md` §25); full Test262 after TJSRealm: **87 213
   passed / 16 757 failed / 103 970 runs (83.88%)**, timeout 0, crash 0,
-  parse-error 553, 295 fixtures, 0 regressions vs rep54 on common runs.
+  parse-error 553, 295 fixtures, 0 regressions vs rep54 on common runs. Targeted fixes on 2026-12-31 (legacy caller/arguments, UCD
+  generator, private extensibility, TypedArray slice) are documented in
+  `docs/ARCHITECTURE.md` §24.10.10; full Test262 was not rerun after them.
 - Not implemented / out of plan: browser `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, full CLDR/Intl (out of plan: six built-in locales +
   programmatic parameters/JSON/default locale), Stage D (`Temporal`,

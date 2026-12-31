@@ -12,8 +12,8 @@ The absolute numbers here are indicative: the practical reference point is the
 application-level scenario and the gap to BESEN, not the precision of
 micro-benchmarks.
 
-Functional check on 2026-12-23: ES5.1 Test262 8087/8087 (15269/15269),
-supported subset 7306/7306 (14419/14419); the measurement numbers below are a
+Functional check on 2026-12-31: ES5.1 Test262 8087/8087 (15269/15269),
+supported subset 7321/7321 (14448/14448); the measurement numbers below are a
 historical slice and were not recomputed for the latest changes.
 
 ## Environment

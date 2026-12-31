@@ -103,6 +103,7 @@ SUPPORTED_FEATURES = {
     "class-methods-private", "class-static-methods-private",
     "class-static-fields-public", "class-static-fields-private",
     "class-static-block", "explicit-resource-management",
+    "nonextensible-applies-to-private",
     # Generators/async/iterators.
     "generators", "async-functions", "async-iteration", "iterator-helpers",
     # Typed arrays / binary / shared memory.

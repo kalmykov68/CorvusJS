@@ -36,9 +36,15 @@ unit jsvm;
   TJSNameReference обновляется на глобальное окружение (RefGlobalEnv) и
   последующая запись идёт в материализованное свойство; поддерживает замыкания, lazy arguments
   (создаются только при использовании функцией) с mapped-параметрами
-  (non-strict) и poison callee (strict), вызовы/конструкторы, with,
+  (non-strict) и poison callee (strict), legacy caller/arguments собственными
+  accessor-свойствами non-strict script-функций (getter вычисляет caller по
+  стеку кадров, пропуская eval-кадры; native boundary даёт null), вызовы/
+  конструкторы, with,
   for-in, lexical scopes/TDZ, классы и arrows, default/rest/pattern-параметры,
-  destructuring через pattern-opcodes, private brand-checks, генераторы
+  destructuring через pattern-opcodes, private brand-checks (private-методы и
+  аксессоры копируются собственными элементами экземпляра при добавлении
+  brand; добавление новых private-элементов в non-extensible объект даёт
+  TypeError), генераторы
   (resumable RunFrameCore, TJSGenerator/TJSAsyncContext/TJSAsyncGenerator,
   SuspendedStack, TJSAsyncHost, очередь async-generator запросов, async
   module evaluation с completion Promise, opImport/opImportMeta через
@@ -233,6 +239,11 @@ type
   public
     Proto: TJSFunctionProto;
     FunctionValue: TJSFunction;
+    // Legacy caller этого вызова: функция кадра, из байт-кода которого
+    // выполнен вызов; nil для native boundary/внутренних вызовов VM.
+    // EN: Legacy caller of this invocation: the function frame whose bytecode
+    // performed the call; nil for native boundaries/internal VM calls.
+    CallerFunction: TJSFunction;
     Realm: TJSRealm;
     Env: TJSEnv;
     VarEnv: TJSEnv;
@@ -598,6 +609,8 @@ type
       ALine, AColumn: Integer);
     function PrivateFindMember(AObj: TJSObject; const AKey: UnicodeString;
       out AOwner: TJSObject): TJSProperty;
+    procedure CopyPrivateMembersForBrand(AObj: TJSObject;
+      const ABrandName: UnicodeString; AFrame: TJSFrame);
     function GetCachedProperty(AProto: TJSFunctionProto;
       AConstIndex: Integer; const AObj: TJSValue): TJSValue;
     procedure SetPropertyValue(const AObject: TJSValue;
@@ -632,12 +645,15 @@ type
       AArgs: TJSValueList; ABase: Integer): TJSFrame;
     function CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList; AConstructing: Boolean = False;
-      const ANewTarget: TJSValue = nil): TJSValue;
+      const ANewTarget: TJSValue = nil;
+      ACaller: TJSFunction = nil): TJSValue;
     function CallFunctionBody(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList; AConstructing: Boolean = False;
-      const ANewTarget: TJSValue = nil): TJSValue;
+      const ANewTarget: TJSValue = nil;
+      ACaller: TJSFunction = nil): TJSValue;
     function ConstructFunction(AFunction: TJSFunction;
-      AArgs: TJSValueList; const ANewTarget: TJSValue = nil): TJSValue;
+      AArgs: TJSValueList; const ANewTarget: TJSValue = nil;
+      ACaller: TJSFunction = nil): TJSValue;
     function MakeArguments(AArgs: TJSValueList; AFunction: TJSFunction;
       AEnv: TJSEnv; AProto: TJSFunctionProto): TJSArray;
     function CreateClosureValue(AProto: TJSFunctionProto; AConstIndex: Integer;
@@ -647,12 +663,22 @@ type
     function ArgumentsCalleeSetter(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function GetThrowTypeError: TJSFunction;
+    function IsLegacyOrdinaryFunction(AFunction: TJSFunction): Boolean;
+    procedure EnsureLegacyGetters(ARealm: TJSRealm);
+    function FindActiveFunctionFrameIndex(AFunction: TJSFunction): Integer;
+    function LegacyCallerValue(AFunction: TJSFunction): TJSValue;
+    function LegacyArgumentsValue(AFunction: TJSFunction): TJSValue;
+    procedure AttachLegacyFunctionProperties(AFunction: TJSFunction);
+    function LegacyCallerGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+    function LegacyArgumentsGetter(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function GetAsyncHost: TJSAsyncHost;
     function RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
       const AThis: TJSValue; AFunction: TJSFunction = nil;
       const ANewTarget: TJSValue = nil;
       AArgs: TJSValueList = nil; AVarEnv: TJSEnv = nil;
-      AThisBox: TJSThisBox = nil): TJSValue;
+      AThisBox: TJSThisBox = nil; ACaller: TJSFunction = nil): TJSValue;
     function RunFrameCore(AFrame: TJSFrame;
       AStopAtGeneratorStart: Boolean): TJSValue;
     function RunFrameCoreBody(AFrame: TJSFrame;
@@ -1588,6 +1614,52 @@ begin
   Result := nil;
 end;
 
+// Private-методы/аксессоры определяются на прототипе класса при его оценке,
+// но по спецификации InitializeInstanceElements добавляет их собственными
+// элементами каждого экземпляра (важно для return-override от base-конструктора,
+// чей prototype не совпадает с prototype класса). При добавлении brand
+// копируем недостающие private-элементы с HomeObject скрытого initializer-а.
+// EN: Private methods/accessors are created on the class prototype during class
+// evaluation, but spec InitializeInstanceElements adds them as own elements of
+// every instance (important for a return-override object whose prototype is not
+// the class prototype). When adding the brand, copy missing private elements
+// from the hidden initializer's HomeObject.
+procedure TJSVM.CopyPrivateMembersForBrand(AObj: TJSObject;
+  const ABrandName: UnicodeString; AFrame: TJSFrame);
+var
+  P: Integer;
+  Prefix: UnicodeString;
+  Source: TJSObject;
+  Prop: TJSProperty;
+  I: Integer;
+begin
+  P := Pos('#', ABrandName);
+  if P <= 0 then
+    Exit;
+  Prefix := Copy(ABrandName, 1, P - 1);
+  if (AFrame = nil) or (AFrame.FunctionValue = nil) then
+    Exit;
+  Source := AFrame.FunctionValue.HomeObject;
+  if (Source = nil) or (Source = AObj) then
+    Exit;
+  for I := 0 to Source.Properties.Count - 1 do
+  begin
+    Prop := Source.Properties.PropAt(I);
+    if (Length(Prop.Name) <= Length(Prefix)) or
+      (Copy(Prop.Name, 1, Length(Prefix)) <> Prefix) or
+      (Prop.Name = ABrandName) then
+      Continue;
+    if AObj.GetOwnPropertyDirect(Prop.Name) <> nil then
+      Continue;
+    if Prop.Kind = jpkData then
+      AObj.DefineDataPropertyDirect(Prop.Name, Prop.Value, Prop.Writable,
+        Prop.Enumerable, Prop.Configurable)
+    else
+      AObj.DefineAccessorPropertyDirect(Prop.Name, Prop.Getter, Prop.Setter,
+        Prop.Enumerable, Prop.Configurable);
+  end;
+end;
+
 // Выбирает самый внутренний обработчик, содержащий APC. Порядок добавления
 // не подходит: внешний catch добавляется после вложенного finally, но не
 // должен перехватывать исключение раньше него.
@@ -1651,6 +1723,7 @@ begin
   inherited Create;
   Proto := AProto;
   FunctionValue := AFunction;
+  CallerFunction := nil;
   Realm := nil;
   if Proto <> nil then
     Proto.AddRef;
@@ -1740,6 +1813,7 @@ begin
     Proto := AProto;
   end;
   FunctionValue := AFunction;
+  CallerFunction := nil;
   Realm := nil;
   Env := AEnv;
   VarEnv := AEnv;
@@ -1857,6 +1931,8 @@ begin
         AHeap.MarkValue(Slots.ValueAt(I));
   if FunctionValue <> nil then
     AHeap.MarkValue(FunctionValue);
+  if CallerFunction <> nil then
+    AHeap.MarkValue(CallerFunction);
   if Completion <> nil then
     AHeap.MarkValue(Completion);
   if SuperCtor <> nil then
@@ -4867,41 +4943,19 @@ function TJSVM.GetThrowTypeError: TJSFunction;
 var
   I: Integer;
   P: TJSProperty;
-  OldEnumerable, OldConfigurable: Boolean;
 begin
+  // Обычно %ThrowTypeError% уже создан при Setup realm (jsbuiltins).
+  // Fallback нужен только для defensive-случаев без полного Setup; при этом
+  // Function.prototype accessors не подменяются — они с самого начала
+  // указывают на этот же канонический thrower.
+  // EN: Usually %ThrowTypeError% is already created during realm Setup
+  // (jsbuiltins). The fallback is only defensive; Function.prototype
+  // accessors are not replaced — they point to this canonical thrower from
+  // the start.
   if FHeap.CurrentRealm.ThrowTypeError <> nil then
     Exit(FHeap.CurrentRealm.ThrowTypeError);
   FHeap.CurrentRealm.ThrowTypeError := FHeap.NewNativeFunction('', 0,
     @FHeap.RestrictedFunctionThrower, nil);
-  // Function.prototype.caller/arguments создаются в jsbuiltins отдельными
-  // restricted-thrower функциями; заменяем их на канонический TTE, сохраняя
-  // атрибуты accessor-свойств.
-  // EN: Function.prototype.caller/arguments are created in jsbuiltins with
-  // separate restricted-thrower functions; replace them with canonical TTE
-  // while preserving accessor attributes.
-  if FHeap.FunctionPrototype <> nil then
-  begin
-    P := FHeap.FunctionPrototype.GetOwnProperty('caller');
-    if (P <> nil) and P.Configurable then
-    begin
-      OldEnumerable := P.Enumerable;
-      OldConfigurable := P.Configurable;
-      FHeap.FunctionPrototype.DefineAccessorProperty('caller',
-        FHeap.CurrentRealm.ThrowTypeError, FHeap.CurrentRealm.ThrowTypeError, OldEnumerable, OldConfigurable);
-    end;
-    P := FHeap.FunctionPrototype.GetOwnProperty('arguments');
-    if (P <> nil) and P.Configurable then
-    begin
-      OldEnumerable := P.Enumerable;
-      OldConfigurable := P.Configurable;
-      FHeap.FunctionPrototype.DefineAccessorProperty('arguments',
-        FHeap.CurrentRealm.ThrowTypeError, FHeap.CurrentRealm.ThrowTypeError, OldEnumerable, OldConfigurable);
-    end;
-  end;
-  // Полная заморозка: все собственные свойства non-configurable/non-writable,
-  // объект не расширяем (Object.isFrozen == true).
-  // EN: Full freeze: all own properties non-configurable/non-writable and
-  // object non-extensible (Object.isFrozen == true).
   FHeap.CurrentRealm.ThrowTypeError.PreventExtensions;
   for I := 0 to FHeap.CurrentRealm.ThrowTypeError.Properties.Count - 1 do
   begin
@@ -4911,6 +4965,177 @@ begin
       P.Writable := False;
   end;
   Result := FHeap.CurrentRealm.ThrowTypeError;
+end;
+
+// Legacy caller/arguments применяются только к обычным non-strict script-
+// функциям (не strict/arrow/method/class/generator/async/eval).
+// EN: Legacy caller/arguments apply only to ordinary non-strict script
+// functions (not strict/arrow/method/class/generator/async/eval).
+function TJSVM.IsLegacyOrdinaryFunction(AFunction: TJSFunction): Boolean;
+var
+  Proto: TJSFunctionProto;
+begin
+  Result := False;
+  if AFunction = nil then
+    Exit;
+  if AFunction.FunctionKind <> jfkScript then
+    Exit;
+  if AFunction.StrictMode or AFunction.IsArrow or AFunction.IsMethod or
+    AFunction.IsClassConstructor or (AFunction.HomeObject <> nil) then
+    Exit;
+  if not (AFunction.Proto is TJSFunctionProto) then
+    Exit;
+  Proto := TJSFunctionProto(AFunction.Proto);
+  if Proto.IsStrict or Proto.IsGenerator or Proto.IsAsync or
+    Proto.IsClassConstructor or Proto.IsEval then
+    Exit;
+  Result := True;
+end;
+
+// Создаёт per-realm getter-функции legacy caller/arguments один раз.
+// EN: Lazily creates per-realm legacy caller/arguments getter functions.
+procedure TJSVM.EnsureLegacyGetters(ARealm: TJSRealm);
+var
+  OldRealm: TJSRealm;
+begin
+  if (ARealm = nil) or
+    ((ARealm.LegacyCallerGetter <> nil) and
+     (ARealm.LegacyArgumentsGetter <> nil)) then
+    Exit;
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := ARealm;
+  try
+    if ARealm.LegacyCallerGetter = nil then
+      ARealm.LegacyCallerGetter := FHeap.NewNativeFunction('get caller', 0,
+        @LegacyCallerGetter, nil);
+    if ARealm.LegacyArgumentsGetter = nil then
+      ARealm.LegacyArgumentsGetter := FHeap.NewNativeFunction('get arguments', 0,
+        @LegacyArgumentsGetter, nil);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
+end;
+
+// Ищет верхний активный кадр реального вызова AFunction, пропуская eval-
+// кадры (у них FunctionValue указывает на лексическую функцию).
+// EN: Finds the topmost active real call frame of AFunction, skipping eval
+// frames (their FunctionValue points to the lexical function).
+function TJSVM.FindActiveFunctionFrameIndex(AFunction: TJSFunction): Integer;
+var
+  I: Integer;
+  F: TJSFrame;
+begin
+  Result := -1;
+  for I := FFrames.Count - 1 downto 0 do
+  begin
+    F := FFrames.FrameAt(I);
+    if F.FunctionValue <> AFunction then
+      Continue;
+    if (F.Proto <> nil) and (F.Proto is TJSFunctionProto) and
+      TJSFunctionProto(F.Proto).IsEval then
+      Continue;
+    Exit(I);
+  end;
+end;
+
+// Вычисляет legacy fn.caller по стеку кадров: вызывающая функция кадра ниже
+// активного вызова, но только если она сама является legacy-функцией.
+// Вызовы через native boundary (map/apply/bind/async/generator/host) дают null.
+// EN: Computes legacy fn.caller from the frame stack: the caller function of
+// the frame below the active call, only if it is itself a legacy function.
+// Calls through a native boundary (map/apply/bind/async/generator/host) yield null.
+function TJSVM.LegacyCallerValue(AFunction: TJSFunction): TJSValue;
+var
+  I: Integer;
+  Caller: TJSFunction;
+begin
+  Result := FHeap.Null;
+  I := FindActiveFunctionFrameIndex(AFunction);
+  if I < 0 then
+    Exit;
+  Caller := FFrames.FrameAt(I).CallerFunction;
+  if (Caller <> nil) and IsLegacyOrdinaryFunction(Caller) then
+    Result := Caller;
+end;
+
+// Legacy fn.arguments: активный arguments-объект кадра, если он уже создан
+// в собственном окружении вызова; вне вызова или без материализации — null.
+// EN: Legacy fn.arguments: the frame's active arguments object if already
+// created in the call's own environment; null outside a call or if unmaterialized.
+function TJSVM.LegacyArgumentsValue(AFunction: TJSFunction): TJSValue;
+var
+  I: Integer;
+  F: TJSFrame;
+begin
+  Result := FHeap.Null;
+  I := FindActiveFunctionFrameIndex(AFunction);
+  if I < 0 then
+    Exit;
+  F := FFrames.FrameAt(I);
+  // Slot-функции не имеют собственного declarative env; не читаем arguments
+  // из внешнего замыкания.
+  // EN: Slot functions have no own declarative env; do not read arguments
+  // from the outer closure.
+  if (F.Proto is TJSFunctionProto) and
+    TJSFunctionProto(F.Proto).UseLocalSlots then
+    Exit;
+  if (F.Env <> nil) and F.Env.HasOwnBinding('arguments') then
+  begin
+    try
+      Result := F.Env.GetBindingValue('arguments', False);
+    except
+      on EJSThrow do
+        Result := FHeap.Null;
+    end;
+    if Result = nil then
+      Result := FHeap.Null;
+  end;
+end;
+
+// Вешает на legacy-функцию собственные non-enumerable/non-configurable
+// accessors caller/arguments; setter — канонический %ThrowTypeError%.
+// EN: Defines own non-enumerable/non-configurable caller/arguments accessors
+// on a legacy function; the setter is the canonical %ThrowTypeError%.
+procedure TJSVM.AttachLegacyFunctionProperties(AFunction: TJSFunction);
+var
+  Realm: TJSRealm;
+  Setter: TJSValue;
+begin
+  if not IsLegacyOrdinaryFunction(AFunction) then
+    Exit;
+  Realm := AFunction.Realm;
+  if Realm = nil then
+    Realm := FHeap.CurrentRealm;
+  if Realm = nil then
+    Exit;
+  EnsureLegacyGetters(Realm);
+  Setter := Realm.ThrowTypeError;
+  if Setter = nil then
+    Setter := GetThrowTypeError;
+  AFunction.DefineAccessorProperty('caller', Realm.LegacyCallerGetter, Setter,
+    False, False);
+  AFunction.DefineAccessorProperty('arguments', Realm.LegacyArgumentsGetter,
+    Setter, False, False);
+end;
+
+function TJSVM.LegacyCallerGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if (AThis is TJSFunction) and
+    IsLegacyOrdinaryFunction(TJSFunction(AThis)) then
+    Result := LegacyCallerValue(TJSFunction(AThis))
+  else
+    raise EJSThrow.Create('TypeError: restricted function property', nil, 0, 0);
+end;
+
+function TJSVM.LegacyArgumentsGetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+begin
+  if (AThis is TJSFunction) and
+    IsLegacyOrdinaryFunction(TJSFunction(AThis)) then
+    Result := LegacyArgumentsValue(TJSFunction(AThis))
+  else
+    raise EJSThrow.Create('TypeError: restricted function property', nil, 0, 0);
 end;
 
 // Создаёт arguments: индексы и length, mapped-параметры для non-strict,
@@ -5145,7 +5370,7 @@ end;
 // EN: own declarative env, params, arguments, and TJSFrame.
 function TJSVM.CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
   AArgs: TJSValueList; AConstructing: Boolean;
-  const ANewTarget: TJSValue): TJSValue;
+  const ANewTarget: TJSValue; ACaller: TJSFunction): TJSValue;
 var
   OldRealm, CalleeRealm, SavedCallerRealm: TJSRealm;
 begin
@@ -5172,7 +5397,7 @@ begin
     try
       FDerivedReturnInvalidFlag := False;
       Result := CallFunctionBody(AFunction, AThis, AArgs, AConstructing,
-        ANewTarget);
+        ANewTarget, ACaller);
     except
       on E: EJSThrow do
       begin
@@ -5193,7 +5418,7 @@ end;
 
 function TJSVM.CallFunctionBody(AFunction: TJSFunction; const AThis: TJSValue;
   AArgs: TJSValueList; AConstructing: Boolean;
-  const ANewTarget: TJSValue): TJSValue;
+  const ANewTarget: TJSValue; ACaller: TJSFunction): TJSValue;
 var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
@@ -5224,7 +5449,7 @@ begin
     else
       EffectiveNewTarget := AFunction;
     Result := CallFunction(TJSFunction(AFunction.Prototype), AThis,
-      AArgs, True, EffectiveNewTarget);
+      AArgs, True, EffectiveNewTarget, ACaller);
     // Default derived constructor использует this, возвращённый super():
     // поля/brand инициализируются на нём, а не на исходном this.
     // EN: The default derived constructor uses the this returned by super():
@@ -5370,7 +5595,7 @@ begin
   else
     EffectiveNewTarget := nil;
   Result := RunFrame(Proto, Env, ThisValue, AFunction, EffectiveNewTarget,
-    AArgs, CalleeEnv, ThisBox);
+    AArgs, CalleeEnv, ThisBox, ACaller);
   if FDerivedReturnInvalidFlag then
   begin
     FDerivedReturnInvalidFlag := False;
@@ -5385,7 +5610,8 @@ end;
 // EN: new: creates object with function prototype and calls function as constructor; bound delegates
 // EN: to target constructor.
 function TJSVM.ConstructFunction(AFunction: TJSFunction;
-  AArgs: TJSValueList; const ANewTarget: TJSValue): TJSValue;
+  AArgs: TJSValueList; const ANewTarget: TJSValue;
+  ACaller: TJSFunction): TJSValue;
 var
   ProtoObj: TJSObject;
   Obj: TJSObject;
@@ -5420,7 +5646,7 @@ begin
     // Встроенный конструктор проверит аргументы и создаст объект сам.
     // EN: The built-in constructor validates arguments and creates the object.
     Obj := nil;
-    R := CallFunction(AFunction, FHeap.Undefined, AArgs, True, NT);
+    R := CallFunction(AFunction, FHeap.Undefined, AArgs, True, NT, ACaller);
     // Встроенный конструктор мог сам читать newTarget.prototype (например
     // Promise), поэтому дополнительный Get здесь не делаем — только
     // валидацию realm/revoked proxy по спеке GetFunctionRealm.
@@ -5434,7 +5660,7 @@ begin
   begin
     ProtoObj := FHeap.GetPrototypeFromConstructor(NT, FHeap.ObjectPrototype);
     Obj := FHeap.NewObject(ProtoObj);
-    R := CallFunction(AFunction, Obj, AArgs, True, NT);
+    R := CallFunction(AFunction, Obj, AArgs, True, NT, ACaller);
   end;
   if R.IsObject then
     Result := R
@@ -6250,6 +6476,7 @@ begin
       Fn.ArrowNewTarget := nil;
   end;
   FHeap.Register(Fn);
+  Self.AttachLegacyFunctionProperties(Fn);
   Result := Fn;
 end;
 
@@ -6301,6 +6528,7 @@ var
   KeyValue: TJSValue;
   C: TJSConstant;
   Args: TJSValueList;
+  SetArgs: TJSValueList;
   Fn: TJSFunction;
   B, B2: TJSBinding;
   E: TJSEnv;
@@ -8077,7 +8305,12 @@ begin
             if (P = nil) or (P.Kind <> jpkAccessor) or
               (not (P.Getter is TJSFunction)) then
               ThrowError('TypeError: private accessor has no getter', Line, Col);
-            Push(TJSObject(SourceObj).GetWithReceiver(Name, Obj));
+            // Getter вызывается напрямую с this=Obj: private-аксессор на
+            // proxy-объекте не должен проходить через пользовательскую
+            // get-ловушку Proxy.
+            // EN: Invoke the getter directly with this=Obj: a private accessor
+            // on a proxy object must not go through the Proxy get trap.
+            Push(CallFunction(TJSFunction(P.Getter), Obj, nil, False));
           end;
         opPrivateFieldPut:
           begin
@@ -8112,7 +8345,15 @@ begin
             if (P = nil) or (P.Kind <> jpkAccessor) or
               (not (P.Setter is TJSFunction)) then
               ThrowError('TypeError: private accessor has no setter', Line, Col);
-            TJSObject(SourceObj).SetWithReceiver(Name, V, Obj, True);
+            // Setter вызывается напрямую с this=Obj (без Proxy set-ловушки).
+            // EN: Invoke the setter directly with this=Obj (without Proxy set trap).
+            SetArgs := TJSValueList.Create;
+            try
+              SetArgs.AddValue(V);
+              CallFunction(TJSFunction(P.Setter), Obj, SetArgs, False);
+            finally
+              SetArgs.Free;
+            end;
             Push(V);
           end;
         opPrivateFieldAdd:
@@ -8121,6 +8362,13 @@ begin
             Obj := Pop;
             RequirePrivateObject(Obj, Line, Col);
             Name := ResolvePrivateKey(AProto, A, Env);
+            // Новое private-поле нельзя добавить в нерасширяемый объект
+            // (PrivateFieldAdd); изменение уже существующего разрешено.
+            // EN: A new private field cannot be added to a non-extensible
+            // object (PrivateFieldAdd); modifying an existing one is allowed.
+            if not TJSObject(Obj).IsExtensible then
+              ThrowError('TypeError: cannot add private field to a non-extensible object',
+                Line, Col);
             if TJSObject(Obj).GetOwnPropertyDirect(Name) <> nil then
               ThrowError('TypeError: private field already initialized', Line, Col);
             TJSObject(Obj).DefineDataPropertyDirect(Name, V, True, False, False);
@@ -8131,6 +8379,13 @@ begin
             Obj := Pop;
             RequirePrivateObject(Obj, Line, Col);
             Name := ResolvePrivateKey(AProto, A, Env);
+            // PrivateMethodOrAccessorAdd: новое private-свойство требует
+            // расширяемый объект.
+            // EN: PrivateMethodOrAccessorAdd: a new private element requires
+            // an extensible object.
+            if not TJSObject(Obj).IsExtensible then
+              ThrowError('TypeError: cannot add private method to a non-extensible object',
+                Line, Col);
             if TJSObject(Obj).GetOwnPropertyDirect(Name) <> nil then
               ThrowError('TypeError: private method already defined', Line, Col);
             if V is TJSFunction then
@@ -8143,20 +8398,29 @@ begin
             Obj := Pop;
             RequirePrivateObject(Obj, Line, Col);
             Name := ResolvePrivateKey(AProto, A, Env);
-            if V is TJSFunction then
-              TJSFunction(V).HomeObject := TJSObject(Obj);
             P := TJSObject(Obj).GetOwnPropertyDirect(Name);
             if P = nil then
             begin
+              // Новая private-аксессорная пара требует расширяемый объект;
+              // вторая половина уже существующего аксессора — нет.
+              // EN: A new private accessor pair requires an extensible object;
+              // the second half of an existing accessor does not.
+              if not TJSObject(Obj).IsExtensible then
+                ThrowError('TypeError: cannot add private accessor to a non-extensible object',
+                  Line, Col);
+              if V is TJSFunction then
+                TJSFunction(V).HomeObject := TJSObject(Obj);
               if Op = opPrivateGetterDefine then
                 TJSObject(Obj).DefineAccessorPropertyDirect(Name, V, nil, False, False)
               else
                 TJSObject(Obj).DefineAccessorPropertyDirect(Name, nil, V, False, False);
-              end
+            end
             else
             begin
               if P.Kind <> jpkAccessor then
                 ThrowError('TypeError: duplicate private accessor', Line, Col);
+              if V is TJSFunction then
+                TJSFunction(V).HomeObject := TJSObject(Obj);
               if Op = opPrivateGetterDefine then
                 P.Getter := V
               else
@@ -8168,8 +8432,14 @@ begin
             Obj := Pop;
             RequirePrivateObject(Obj, Line, Col);
             Name := ResolvePrivateKey(AProto, A, Env);
+            // Brand — тоже новый private-элемент, эквивалентный полю.
+            // EN: The brand is also a new private element, equivalent to a field.
+            if not TJSObject(Obj).IsExtensible then
+              ThrowError('TypeError: cannot add private brand to a non-extensible object',
+                Line, Col);
             if TJSObject(Obj).GetOwnPropertyDirect(Name) <> nil then
               ThrowError('TypeError: private brand already initialized', Line, Col);
+            CopyPrivateMembersForBrand(TJSObject(Obj), Name, Frame);
             TJSObject(Obj).DefineDataPropertyDirect(Name, FHeap.TrueValue, False,
               False, False);
           end;
@@ -8942,6 +9212,7 @@ begin
                 Frame.PC := NextPC;
                 NewFrame := AcquireFrame(TJSFunctionProto(Fn.Proto), Fn,
                   Fn.Env, NewThis, NewNewTarget, NewBase, nil);
+                NewFrame.CallerFunction := Frame.FunctionValue;
                 NewFrame.ThisBox := NewThisBox;
                 for I := 0 to TJSFunctionProto(Fn.Proto).ParamNames.Count - 1 do
                   if I < Argc then
@@ -8966,7 +9237,7 @@ begin
               if not (V is TJSFunction) then
                 ThrowError('TypeError: value is not a function', Line, Col);
               Fn := TJSFunction(V);
-              V3 := CallFunction(Fn, V2, Args);
+              V3 := CallFunction(Fn, V2, Args, False, nil, Frame.FunctionValue);
               Push(V3);
             finally
               ReleaseArgsList(Args);
@@ -8990,7 +9261,8 @@ begin
                 (V = FHeap.CurrentRealm.EvalFunction) then
                 V3 := DirectEval(Args, Op = opCallEvalStrict)
               else
-                V3 := CallFunction(TJSFunction(V), V2, Args);
+                V3 := CallFunction(TJSFunction(V), V2, Args, False, nil,
+                  Frame.FunctionValue);
               Push(V3);
               if (Frame.ThisBox <> nil) and
                 (not Frame.ThisBox.Uninitialized) then
@@ -9024,6 +9296,7 @@ begin
               begin
                 FTailFrame := CreateScriptFrame(TJSFunction(V), V2, Args,
                   Frame.Base);
+                FTailFrame.CallerFunction := Frame.CallerFunction;
                 Result := FHeap.Undefined;
                 if FFrames.Count > InitialFramesCount then
                 begin
@@ -9055,7 +9328,8 @@ begin
                 // HasDynamicScope as the direct-eval marker.
                 Result := DirectEval(Args)
               else
-                Result := CallFunction(TJSFunction(V), V2, Args, False);
+                Result := CallFunction(TJSFunction(V), V2, Args, False, nil,
+                  Frame.FunctionValue);
             finally
               ReleaseArgsList(Args);
             end;
@@ -9088,7 +9362,8 @@ begin
                  (AProto.IsArrow and AProto.HasDynamicScope)) then
                 V3 := DirectEval(Args, Op = opCallSpreadStrict)
               else
-                V3 := CallFunction(TJSFunction(V2), Obj, Args);
+                V3 := CallFunction(TJSFunction(V2), Obj, Args, False, nil,
+                  Frame.FunctionValue);
               Push(V3);
             finally
               ReleaseArgsList(Args);
@@ -9124,7 +9399,7 @@ begin
               // super() invokes the parent constructor and then throws ReferenceError.
               V3 := CallFunction(
                 TJSFunction(Obj),
-                ThisVal, Args, True, Frame.NewTarget);
+                ThisVal, Args, True, Frame.NewTarget, Frame.FunctionValue);
               if ThisWasInitialized then
                 ThrowError('ReferenceError: this is already initialized',
                   Line, Col);
@@ -9175,7 +9450,7 @@ begin
                 (not Frame.ThisBox.Uninitialized);
               V3 := CallFunction(
                 TJSFunction(Obj),
-                ThisVal, Args, True, Frame.NewTarget);
+                ThisVal, Args, True, Frame.NewTarget, Frame.FunctionValue);
               if ThisWasInitialized then
                 ThrowError('ReferenceError: this is already initialized',
                   Line, Col);
@@ -9207,7 +9482,8 @@ begin
             Args := AcquireArgsList;
             try
               ExpandArgs(V, Args);
-              V3 := ConstructFunction(TJSFunction(V2), Args);
+              V3 := ConstructFunction(TJSFunction(V2), Args, nil,
+                Frame.FunctionValue);
               Push(V3);
             finally
               ReleaseArgsList(Args);
@@ -9226,7 +9502,8 @@ begin
               V := Pop;
               if not (V is TJSFunction) then
                 ThrowError('TypeError: value is not a constructor', Line, Col);
-              V3 := ConstructFunction(TJSFunction(V), Args);
+              V3 := ConstructFunction(TJSFunction(V), Args, nil,
+                Frame.FunctionValue);
               Push(V3);
             finally
               ReleaseArgsList(Args);
@@ -11931,7 +12208,7 @@ end;
 function TJSVM.RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
   const AThis: TJSValue; AFunction: TJSFunction;
   const ANewTarget: TJSValue; AArgs: TJSValueList; AVarEnv: TJSEnv;
-  AThisBox: TJSThisBox): TJSValue;
+  AThisBox: TJSThisBox; ACaller: TJSFunction): TJSValue;
 var
   Frame: TJSFrame;
   Base: Integer;
@@ -11946,6 +12223,7 @@ begin
   Base := FStack.Length;
   Frame := AcquireFrame(AProto, AFunction, AEnv, AThis, ANewTarget,
     Base, AArgs);
+  Frame.CallerFunction := ACaller;
   if AVarEnv <> nil then
     Frame.VarEnv := AVarEnv;
   Frame.ThisBox := AThisBox;

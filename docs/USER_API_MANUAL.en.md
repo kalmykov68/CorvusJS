@@ -4148,8 +4148,10 @@ external/out-of-plan features.
   limitations; fractional `Number.toString` for radix ≠ 10 is
   implementation-defined and limited to 32 digits; `Date.parse` does not accept
   extended/abbreviated non-ES5 ISO forms.
-- Unicode RegExp: UCD 15.1; emoji string properties need an absent UCD package
-  and are out of scope; `u` and `v` are mutually exclusive; simple case folding
+- Unicode RegExp: UCD 17.0; the generator includes `Cn` in GC aggregates
+  (`Other`) and treats explicit `Script_Extensions` as overriding `Script`;
+  emoji string properties need an absent UCD package and are out of scope;
+  `u` and `v` are mutually exclusive; simple case folding
   for `i` is implemented, including non-BMP (literals, classes, property
   escapes, lookaround/backrefs and v-mode string classes). Forward named
   references, static duplicate named-group validation, and `\q` with set

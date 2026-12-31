@@ -44,7 +44,9 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   `$262.createRealm` реализован через `TJSRealm` (2026-12-31, см.
   `docs/ARCHITECTURE.md` §25); полный Test262 после TJSRealm: **87 213 passed /
   16 757 failed / 103 970 run (83.88%)**, timeout 0, crash 0, parse-error 553,
-  295 fixture, регрессий к rep54 на общих запусках 0.
+  295 fixture, регрессий к rep54 на общих запусках 0. Точечные исправления 2026-12-31 (legacy caller/arguments,
+  UCD-генератор, private extensibility, TypedArray slice) отражены в
+  `docs/ARCHITECTURE.md` §24.10.10; полный Test262 после них не перезапускался.
 - Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
   локалей + программные параметры/JSON/default locale), Stage D (`Temporal`,
