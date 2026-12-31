@@ -39,6 +39,11 @@ if ! "$ROOT/tests/module_cli_test.sh"; then
 else
   echo "ok: module_cli"
 fi
+if ! "$ROOT/exttest/run_exttests.sh"; then
+  FAILED=1
+else
+  echo "ok: exttest"
+fi
 rm -f "$OUT"
 if command -v python3 >/dev/null 2>&1; then
   if command -v node >/dev/null 2>&1; then

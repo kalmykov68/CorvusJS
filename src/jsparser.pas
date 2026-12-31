@@ -22,9 +22,15 @@ unit jsparser;
   (cooked=undefined, raw сохраняется). Строковые `ModuleExportName` (с запретом unpaired
   surrogate), `export * as`, проверка unescaped-ключевых слов и `await` как
   binding/label в module goal, `new.target` только внутри функций, дубликаты
-  меток и ModuleDeclarationInstantiation early errors. Разбор using/await
-  using в statement и for-head, ранние ошибки rest/default и strict-целей
+  меток, проверка ImportedBinding без `as` (включая `import {if}`/`{default}`),
+  конфликтов import/export-объявлений с lexical/var в parser;
+  уникальность exported names и разрешимость локальных экспортов
+  проверяются в jsmodules. Разбор using/await
+  using в statement и for-head (lookahead `using of` — только identifier,
+  кроме C-style `using of = ...`), ранние ошибки rest/default и strict-целей
   в patterns, запрет using в switch-клаузах и destructuring-binding patterns.
+  `+In` восстанавливается внутри call/new arguments, computed member,
+  template substitutions; lookahead get/set учитывает `=`.
   Early errors single-statement деклараций (generator/async/class/lexical;
   Annex B FunctionDeclaration в if/labeled только в sloppy), дубликатов
   LexicallyDeclaredNames и конфликтов с VarDeclaredNames в Block/CaseBlock/
@@ -36,7 +42,10 @@ unit jsparser;
   разбираются по приоритетам операторов; директивы "use strict" включают
   строгие проверки (octal, with, delete имени, дубли параметров); regexp-
   литералы при необходимости пересканируются лексером; ASI реализована через
-  NewlineBefore и ExpectSemicolon.
+  NewlineBefore и ExpectSemicolon. Глубина рекурсивного спуска ограничена
+  PARSER_MAX_DEPTH (SyntaxError вместо переполнения стека). Parse освобождает
+  TJSProgram/AST и временные списки при ошибке; ParseArrowBody забирает
+  AParams в арену FunctionNode и сам освобождает их до передачи.
   Связи: использует jslexer и jsast; результат — TJSProgram для jscompiler.
   EN: Purpose: builds AST for ES5.1 grammar plus selected ES6 features.
   EN: Design: one-token lookahead + FNext buffer; precedence parsing; strict-mode checks;
@@ -61,7 +70,13 @@ unit jsparser;
   Early errors: single-statement declarations (Annex B sloppy FunctionDeclaration
   only in if/labeled), Block/CaseBlock/FunctionBody/Script lexical duplicates and
   var conflicts, function parameter vs FunctionBody lexical conflicts, class
-  method yield parameters, and full async-parameter await traversal.
+  method yield parameters, and full async-parameter await traversal. ImportedBinding
+  without `as` is validated as a BindingIdentifier; import/export declarations
+  participate in parser lexical/var conflict checks (exported-name uniqueness and
+  local export resolution stay in jsmodules). +In is restored in call/new
+  arguments, computed member access and template substitutions. Recursion depth
+  is bounded by PARSER_MAX_DEPTH; Parse/ParseArrowBody own and release lists on
+  error paths so syntax errors do not leak or double-free AST lists.
   Links: uses jslexer and jsast; result is TJSProgram for jscompiler. }
 
 interface
@@ -132,6 +147,7 @@ type
     // become an ObjectAssignmentPattern.
     FDuplicateProtoProps: TJSNodeList;
     FBlockDepth: Integer;
+    FRecursionDepth: Integer;
     FInSwitchClause: Boolean;
     FInStatementListItem: Boolean;
     FAllowAnnexBFunctionDecl: Boolean;
@@ -139,6 +155,7 @@ type
     FAllowSuperCall: Boolean;
     FInitialAllowSuperProperty: Boolean;
     FInitialAllowSuperCall: Boolean;
+    procedure PushNesting;
     function IsPunct(const AText: UnicodeString): Boolean;
     function IsKeyword(const AText: UnicodeString): Boolean;
     function IsContextualKeyword(const AText: UnicodeString): Boolean;
@@ -273,7 +290,7 @@ type
     function ParseObjectLiteral: TJSNode;
     function ParsePropertyName: UnicodeString;
     procedure CheckAssignmentTarget(ATarget: TJSNode;
-      AAllowSloppyCall: Boolean = True);
+      AAllowSloppyCall: Boolean = True; AAllowPattern: Boolean = False);
     procedure CheckStrictBindingName(const AName: UnicodeString;
       ALine, AColumn: Integer);
     function IsAssignmentOperator(const AText: UnicodeString): Boolean;
@@ -288,6 +305,9 @@ type
   end;
 
 implementation
+
+const
+  PARSER_MAX_DEPTH = 1000;
 
 // ModuleExportName не допускает непарные UTF-16 surrogate code units.
 // EN: ModuleExportName does not allow unpaired UTF-16 surrogate code units.
@@ -368,6 +388,7 @@ begin
   FCoverInits := TJSNodeList.Create;
   FDuplicateProtoProps := TJSNodeList.Create;
   FBlockDepth := 0;
+  FRecursionDepth := 0;
   FInSwitchClause := False;
   FInStatementListItem := False;
   FAllowAnnexBFunctionDecl := False;
@@ -413,55 +434,68 @@ var
 begin
   Result := TJSProgram.Create;
   FArena := Result.Arena;
-  Result.SourceName := FSourceName;
-  Result.IsModule := FModuleGoal;
-  FStrictMode := FStrictContext;
-  FInAllowed := True;
-  FNewTargetAllowed := FInitialNewTargetAllowed;
-  FLabelBase := 0;
-  while FLabels.Count > 0 do
-  begin
-    TJSParserLabelEntry(FLabels[FLabels.Count - 1]).Free;
-    FLabels.Delete(FLabels.Count - 1);
+  Result.Body.Free;
+  Result.Body := nil;
+  BodyList := nil;
+  try
+    Result.SourceName := FSourceName;
+    Result.IsModule := FModuleGoal;
+    FStrictMode := FStrictContext;
+    FInAllowed := True;
+    FNewTargetAllowed := FInitialNewTargetAllowed;
+    FLabelBase := 0;
+    while FLabels.Count > 0 do
+    begin
+      TJSParserLabelEntry(FLabels[FLabels.Count - 1]).Free;
+      FLabels.Delete(FLabels.Count - 1);
+    end;
+    FInGenerator := False;
+    FInGeneratorParams := False;
+    FInAsync := False;
+    FInAsyncParams := False;
+    FHasTopLevelAwait := False;
+    FInClassInitializerDepth := 0;
+    FInStaticBlock := False;
+    while FCoverInits.Count > 0 do
+      FCoverInits.Delete(FCoverInits.Count - 1);
+    while FDuplicateProtoProps.Count > 0 do
+      FDuplicateProtoProps.Delete(FDuplicateProtoProps.Count - 1);
+    FBlockDepth := 0;
+    FRecursionDepth := 0;
+    FInSwitchClause := False;
+    FInStatementListItem := False;
+    FAllowAnnexBFunctionDecl := False;
+    FAllowSuperProperty := FInitialAllowSuperProperty;
+    FAllowSuperCall := FInitialAllowSuperCall;
+    FLastIdentifierEscaped := False;
+    FArgumentsTrailingComma := False;
+    FCurrent := FLexer.NextToken;
+    FNext := nil;
+    FNext2 := nil;
+    BodyList := ParseDirectiveStatementList('', SawStrict, FModuleGoal);
+    Result.Body := BodyList;
+    BodyList := nil;
+    ValidateStatementListDeclarations(Result.Body, not FModuleGoal,
+      FStrictMode, 'script');
+    if FCoverInits.Count > 0 then
+      ErrorAt('initialized name is not allowed in object literal',
+        TJSPropertyNode(FCoverInits.NodeAt(0)).Line,
+        TJSPropertyNode(FCoverInits.NodeAt(0)).Column);
+    if FDuplicateProtoProps.Count > 0 then
+      ErrorAt('duplicate __proto__ property in object literal',
+        TJSPropertyNode(FDuplicateProtoProps.NodeAt(0)).Line,
+        TJSPropertyNode(FDuplicateProtoProps.NodeAt(0)).Column);
+    Result.HasTopLevelAwait := FHasTopLevelAwait;
+    Result.IsStrict := FStrictMode;
+    if FCurrent.Kind <> tkEOF then
+      Error('unexpected token');
+  except
+    BodyList.Free;
+    Result.Free;
+    Result := nil;
+    FArena := nil;
+    raise;
   end;
-  FInGenerator := False;
-  FInGeneratorParams := False;
-  FInAsync := False;
-  FInAsyncParams := False;
-  FHasTopLevelAwait := False;
-  FInClassInitializerDepth := 0;
-  FInStaticBlock := False;
-  while FCoverInits.Count > 0 do
-    FCoverInits.Delete(FCoverInits.Count - 1);
-  while FDuplicateProtoProps.Count > 0 do
-    FDuplicateProtoProps.Delete(FDuplicateProtoProps.Count - 1);
-  FBlockDepth := 0;
-  FInSwitchClause := False;
-  FInStatementListItem := False;
-  FAllowAnnexBFunctionDecl := False;
-  FAllowSuperProperty := FInitialAllowSuperProperty;
-  FAllowSuperCall := FInitialAllowSuperCall;
-  FLastIdentifierEscaped := False;
-  FArgumentsTrailingComma := False;
-  FCurrent := FLexer.NextToken;
-  FNext := nil;
-  FNext2 := nil;
-  BodyList := ParseDirectiveStatementList('', SawStrict, FModuleGoal);
-  ValidateStatementListDeclarations(BodyList, not FModuleGoal, FStrictMode,
-    'script');
-  if FCoverInits.Count > 0 then
-    ErrorAt('initialized name is not allowed in object literal',
-      TJSPropertyNode(FCoverInits.NodeAt(0)).Line,
-      TJSPropertyNode(FCoverInits.NodeAt(0)).Column);
-  if FDuplicateProtoProps.Count > 0 then
-    ErrorAt('duplicate __proto__ property in object literal',
-      TJSPropertyNode(FDuplicateProtoProps.NodeAt(0)).Line,
-      TJSPropertyNode(FDuplicateProtoProps.NodeAt(0)).Column);
-  Result.Body := BodyList;
-  Result.HasTopLevelAwait := FHasTopLevelAwait;
-  Result.IsStrict := FStrictMode;
-  if FCurrent.Kind <> tkEOF then
-    Error('unexpected token');
 end;
 
 function TJSParser.IsPunct(const AText: UnicodeString): Boolean;
@@ -662,14 +696,26 @@ begin
 end;
 
 function TJSParser.IsAsyncArrowSingleParamStart: Boolean;
+var
+  T: TToken;
 begin
   Result := (FCurrent <> nil) and (FCurrent.Kind = tkIdentifier) and
     (FCurrent.Text = 'async') and (not FCurrent.HasEscape);
   if not Result then
     Exit;
-  Result := (PeekToken.Kind = tkIdentifier) and
-    (not PeekToken.NewlineBefore) and
-    (PeekToken2.Kind = tkPunctuator) and (PeekToken2.Text = '=>');
+  T := PeekToken;
+  // В sloppy-режиме strict-reserved слова (yield/let/static/...) являются
+  // валидными BindingIdentifier, в том числе в escaped-форме.
+  // EN: In sloppy mode strict-reserved words (yield/let/static/...) are valid
+  // BindingIdentifiers, including escaped spellings.
+  Result := (T <> nil) and (not T.NewlineBefore) and
+    (((T.Kind = tkIdentifier) and
+      ((Length(T.Text) = 0) or (T.Text[1] <> '#'))) or
+     ((T.Kind = tkKeyword) and (not FStrictMode) and
+      IsStrictReservedWord(T.Text)));
+  if not Result then
+    Exit;
+  Result := (PeekToken2.Kind = tkPunctuator) and (PeekToken2.Text = '=>');
 end;
 
 procedure TJSParser.Error(const AMessage: AnsiString);
@@ -681,6 +727,17 @@ procedure TJSParser.ErrorAt(const AMessage: AnsiString;
   ALine, AColumn: Integer);
 begin
   raise EJSSyntaxError.Create(AMessage, ALine, AColumn, FSourceName);
+end;
+
+// Ограничивает глубину рекурсии рекурсивного спуска, чтобы глубоко вложенный
+// вход давал SyntaxError вместо переполнения нативного стека.
+// EN: Bounds recursive-descent nesting so deeply nested input raises
+// SyntaxError instead of overflowing the native stack.
+procedure TJSParser.PushNesting;
+begin
+  if FRecursionDepth >= PARSER_MAX_DEPTH then
+    Error('maximum nesting depth exceeded');
+  Inc(FRecursionDepth);
 end;
 
 // Все созданные узлы попадают в арену программы (TJSProgram.Arena), чтобы
@@ -755,24 +812,29 @@ var
   OuterList: Boolean;
 begin
   Result := TJSNodeList.Create;
-  while True do
-  begin
-    if AEndPunct = '' then
+  try
+    while True do
     begin
-      if FCurrent.Kind = tkEOF then
+      if AEndPunct = '' then
+      begin
+        if FCurrent.Kind = tkEOF then
+          Break;
+      end
+      else if IsPunct(AEndPunct) then
         Break;
-    end
-    else if IsPunct(AEndPunct) then
-      Break;
-    OuterList := FInStatementListItem;
-    FInStatementListItem := True;
-    try
-      Result.AddNode(Self.ParseStatement);
-    finally
-      FInStatementListItem := OuterList;
+      OuterList := FInStatementListItem;
+      FInStatementListItem := True;
+      try
+        Result.AddNode(Self.ParseStatement);
+      finally
+        FInStatementListItem := OuterList;
+      end;
     end;
+    ValidateUsingList(Result, nil);
+  except
+    Result.Free;
+    raise;
   end;
-  ValidateUsingList(Result, nil);
 end;
 
 // Разбирает список операторов и распознаёт директивный пролог: строковый
@@ -795,62 +857,67 @@ begin
   InPrologue := True;
   OctalLine := 0;
   OctalCol := 0;
-  while True do
-  begin
-    if AEndPunct = '' then
+  try
+    while True do
     begin
-      if FCurrent.Kind = tkEOF then
-        Break;
-    end
-    else if IsPunct(AEndPunct) then
-      Break;
-    OuterList := FInStatementListItem;
-    FInStatementListItem := True;
-    try
-      if AModuleItems and
-        (IsKeyword('import') or IsKeyword('export')) then
-        Stmt := ParseModuleItem
-      else
-        Stmt := ParseStatement;
-    finally
-      FInStatementListItem := OuterList;
-    end;
-    Result.AddNode(Stmt);
-    if InPrologue then
-    begin
-      if Stmt is TJSExpressionStatement then
+      if AEndPunct = '' then
       begin
-        ExprStmt := TJSExpressionStatement(Stmt);
-        if (ExprStmt.Expression is TJSLiteral) and
-          (not ExprStmt.Expression.Parenthesized) then
+        if FCurrent.Kind = tkEOF then
+          Break;
+      end
+      else if IsPunct(AEndPunct) then
+        Break;
+      OuterList := FInStatementListItem;
+      FInStatementListItem := True;
+      try
+        if AModuleItems and
+          (IsKeyword('import') or IsKeyword('export')) then
+          Stmt := ParseModuleItem
+        else
+          Stmt := ParseStatement;
+      finally
+        FInStatementListItem := OuterList;
+      end;
+      Result.AddNode(Stmt);
+      if InPrologue then
+      begin
+        if Stmt is TJSExpressionStatement then
         begin
-          Lit := TJSLiteral(ExprStmt.Expression);
-          if Lit.LiteralKind = lkString then
+          ExprStmt := TJSExpressionStatement(Stmt);
+          if (ExprStmt.Expression is TJSLiteral) and
+            (not ExprStmt.Expression.Parenthesized) then
           begin
-            if Lit.HasOctalEscape and (OctalLine = 0) then
+            Lit := TJSLiteral(ExprStmt.Expression);
+            if Lit.LiteralKind = lkString then
             begin
-              OctalLine := Lit.Line;
-              OctalCol := Lit.Column;
-            end;
-            if (Lit.StringValue = 'use strict') and (not Lit.HasEscape) then
-            begin
-              FStrictMode := True;
-              ASawStrict := True;
-            end;
+              if Lit.HasOctalEscape and (OctalLine = 0) then
+              begin
+                OctalLine := Lit.Line;
+                OctalCol := Lit.Column;
+              end;
+              if (Lit.StringValue = 'use strict') and (not Lit.HasEscape) then
+              begin
+                FStrictMode := True;
+                ASawStrict := True;
+              end;
+            end
+            else
+              InPrologue := False;
           end
           else
             InPrologue := False;
         end
         else
           InPrologue := False;
-      end
-      else
-        InPrologue := False;
+      end;
     end;
+    if ASawStrict and (OctalLine <> 0) then
+      ErrorAt('octal escape in strict mode', OctalLine, OctalCol);
+    ValidateUsingList(Result, nil);
+  except
+    Result.Free;
+    raise;
   end;
-  if ASawStrict and (OctalLine <> 0) then
-    ErrorAt('octal escape in strict mode', OctalLine, OctalCol);
-  ValidateUsingList(Result, nil);
 end;
 
 // ModuleItem: import/export разрешены только на верхнем уровне module goal;
@@ -937,10 +1004,11 @@ function TJSParser.ParseImportSpecifier: TJSNode;
 var
   L, C: Integer;
   ImportedName, LocalName: UnicodeString;
-  IsString: Boolean;
+  IsString, CanBind: Boolean;
 begin
   L := FCurrent.Line;
   C := FCurrent.Column;
+  CanBind := (FCurrent.Kind <> tkString) and IsIdentifierToken;
   ImportedName := ParseModuleExportName(IsString);
   if IsContextualKeyword('as') then
   begin
@@ -951,6 +1019,8 @@ begin
   begin
     if IsString then
       ErrorAt('string module export name requires as', L, C);
+    if not CanBind then
+      ErrorAt('import binding must be an identifier', L, C);
     LocalName := ImportedName;
   end;
   CheckStrictBindingName(LocalName, L, C);
@@ -1181,6 +1251,8 @@ function TJSParser.ParseStatement: TJSNode;
 var
   L, C, SourceStart: Integer;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   if IsPunct('{') then
@@ -1292,6 +1364,9 @@ begin
     (PeekToken.Text = ':') then
     Exit(ParseLabeledStatement);
   Result := ParseExpressionStatement;
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 // Single-statement позиции (if/loop/label/with body) не являются
@@ -1348,6 +1423,8 @@ begin
   C := FCurrent.Column;
   ExpectPunct('{');
   Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
+  Result.Body.Free;
+  Result.Body := nil;
   Inc(FBlockDepth);
   OuterSwitch := FInSwitchClause;
   FInSwitchClause := False;
@@ -1403,6 +1480,8 @@ var
   L, C: Integer;
   Name: UnicodeString;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   if IsPunct('[') then
@@ -1414,6 +1493,9 @@ begin
   Name := ParseIdentifier;
   CheckStrictBindingName(Name, L, C);
   Result := Track(TJSIdentifier.Create(L, C, Name));
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 // BindingElement: pattern с необязательным `= default`.
@@ -1470,6 +1552,7 @@ begin
         if not IsPunct(']') then
           ExpectPunct(',');
       end;
+      ExpectPunct(']');
     except
       Arr.Free;
       raise;
@@ -1477,8 +1560,8 @@ begin
   finally
     FInAllowed := OuterIn;
   end;
-  ExpectPunct(']');
   Result := Track(TJSArrayLiteral.Create(L, C));
+  TJSArrayLiteral(Result).Elements.Free;
   TJSArrayLiteral(Result).Elements := Arr;
 end;
 
@@ -1548,6 +1631,7 @@ begin
       if not IsPunct('}') then
         ExpectPunct(',');
     end;
+      ExpectPunct('}');
     except
       Props.Free;
       raise;
@@ -1555,8 +1639,8 @@ begin
   finally
     FInAllowed := OuterIn;
   end;
-  ExpectPunct('}');
   Result := Track(TJSObjectLiteral.Create(L, C));
+  TJSObjectLiteral(Result).Properties.Free;
   TJSObjectLiteral(Result).Properties := Props;
 end;
 
@@ -1802,6 +1886,8 @@ begin
       end;
     nkWith:
       CollectVarDeclaredNames(TJSWithStatement(ANode).Body, AList);
+    nkExportNamed, nkExportDefault:
+      CollectVarDeclaredNames(TJSExportDeclaration(ANode).Declaration, AList);
   end;
 end;
 
@@ -1915,6 +2001,16 @@ var
                 Fn.Line, Fn.Column);
           end;
         end;
+      nkImportDeclaration:
+        for K := 0 to TJSImportDeclaration(ANode).Specifiers.Count - 1 do
+          AddLexicalName(
+            TJSImportSpecifier(TJSImportDeclaration(ANode).Specifiers.NodeAt(K)).LocalName,
+            False,
+            TJSImportSpecifier(TJSImportDeclaration(ANode).Specifiers.NodeAt(K)).Line,
+            TJSImportSpecifier(TJSImportDeclaration(ANode).Specifiers.NodeAt(K)).Column);
+      nkExportNamed, nkExportDefault:
+        if TJSExportDeclaration(ANode).Declaration <> nil then
+          AddLexicalDecl(TJSExportDeclaration(ANode).Declaration);
     end;
   end;
 
@@ -2298,7 +2394,16 @@ begin
         ErrorAt('const declaration requires initializer', Decl.Line, Decl.Column);
     end;
   if AExpectSemicolon then
+  begin
+    for I := 0 to Result.Declarations.Count - 1 do
+    begin
+      Decl := TJSVariableDeclarator(Result.Declarations.NodeAt(I));
+      if (Decl.Target <> nil) and (Decl.Init = nil) then
+        ErrorAt('destructuring declaration requires initializer',
+          Decl.Line, Decl.Column);
+    end;
     ExpectSemicolon;
+  end;
 end;
 
 // using [no newline] BindingIdentifier = Initializer [, ...];
@@ -2568,60 +2673,67 @@ begin
   SavedLabelBase := FLabelBase;
   SavedLabelCount := FLabels.Count;
   FLabelBase := SavedLabelCount;
+  BodyList := nil;
   Inc(FFunctionDepth);
   Inc(FBlockDepth);
   try
-    BodyList := ParseDirectiveStatementList('}', SawStrict);
-    ValidateUsingList(BodyList, AFunction.Params);
-    ValidateStatementListDeclarations(BodyList, True, FStrictMode,
-      'function body');
-  finally
-    while FLabels.Count > SavedLabelCount do
-    begin
-      TJSParserLabelEntry(FLabels[FLabels.Count - 1]).Free;
-      FLabels.Delete(FLabels.Count - 1);
+    try
+      BodyList := ParseDirectiveStatementList('}', SawStrict);
+      ValidateUsingList(BodyList, AFunction.Params);
+      ValidateStatementListDeclarations(BodyList, True, FStrictMode,
+        'function body');
+    finally
+      while FLabels.Count > SavedLabelCount do
+      begin
+        TJSParserLabelEntry(FLabels[FLabels.Count - 1]).Free;
+        FLabels.Delete(FLabels.Count - 1);
+      end;
+      FLabelBase := SavedLabelBase;
+      FNewTargetAllowed := OuterNewTarget;
+      Dec(FBlockDepth);
+      Dec(FFunctionDepth);
+      FInAllowed := OuterIn;
+      FStrictMode := OuterStrict;
+      FInGenerator := OuterGenerator;
+      FInAsync := OuterAsync;
+      FInGeneratorParams := OuterGeneratorParams;
+      FInAsyncParams := OuterAsyncParams;
+      FInClassInitializerDepth := OuterClassInit;
+      FInStaticBlock := OuterStaticBlock;
+      FInSwitchClause := OuterSwitch;
     end;
-    FLabelBase := SavedLabelBase;
-    FNewTargetAllowed := OuterNewTarget;
-    Dec(FBlockDepth);
-    Dec(FFunctionDepth);
-    FInAllowed := OuterIn;
-    FStrictMode := OuterStrict;
-    FInGenerator := OuterGenerator;
-    FInAsync := OuterAsync;
-    FInGeneratorParams := OuterGeneratorParams;
-    FInAsyncParams := OuterAsyncParams;
-    FInClassInitializerDepth := OuterClassInit;
-    FInStaticBlock := OuterStaticBlock;
-    FInSwitchClause := OuterSwitch;
+    ExpectPunct('}');
+    Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
+    Result.Body.Free;
+    Result.Body := BodyList;
+    BodyList := nil;
+    AFunction.Body := Result;
+    AFunction.IsStrict := OuterStrict or SawStrict;
+    if AFunction.IsStrict then
+      ValidateFunctionStrict(AFunction);
+    if not ParamsAreSimple(AFunction) then
+    begin
+      if SawStrict then
+        ErrorAt('use strict is not allowed with non-simple parameters',
+          AFunction.Line, AFunction.Column);
+      ValidateNonSimpleParams(AFunction);
+    end;
+    // Arrows и методы используют UniqueFormalParameters: дубли BoundNames
+    // запрещены даже для простых параметров в sloppy-режиме.
+    // EN: Arrows and methods use UniqueFormalParameters: duplicate BoundNames
+    // are forbidden even for simple parameters in sloppy mode.
+    if AFunction.IsArrow or AFunction.IsMethod then
+      ValidateNonSimpleParams(AFunction);
+    if AFunction.IsAsync then
+    begin
+      ValidateAsyncParams(AFunction);
+      ValidateAsyncFunctionEarly(AFunction);
+    end
+    else
+      ValidateFunctionLexicalParams(AFunction);
+  finally
+    BodyList.Free;
   end;
-  ExpectPunct('}');
-  Result := TJSBlockStatement(Track(TJSBlockStatement.Create(L, C)));
-  Result.Body := BodyList;
-  AFunction.Body := Result;
-  AFunction.IsStrict := OuterStrict or SawStrict;
-  if AFunction.IsStrict then
-    ValidateFunctionStrict(AFunction);
-  if not ParamsAreSimple(AFunction) then
-  begin
-    if SawStrict then
-      ErrorAt('use strict is not allowed with non-simple parameters',
-        AFunction.Line, AFunction.Column);
-    ValidateNonSimpleParams(AFunction);
-  end;
-  // Arrows и методы используют UniqueFormalParameters: дубли BoundNames
-  // запрещены даже для простых параметров в sloppy-режиме.
-  // EN: Arrows and methods use UniqueFormalParameters: duplicate BoundNames
-  // are forbidden even for simple parameters in sloppy mode.
-  if AFunction.IsArrow or AFunction.IsMethod then
-    ValidateNonSimpleParams(AFunction);
-  if AFunction.IsAsync then
-  begin
-    ValidateAsyncParams(AFunction);
-    ValidateAsyncFunctionEarly(AFunction);
-  end
-  else
-    ValidateFunctionLexicalParams(AFunction);
 end;
 
 // ContainsAwaitNode: статическая проверка await в параметрах async-функций.
@@ -3587,8 +3699,8 @@ begin
       end;
     end
     else if IsUsingDeclarationStart and
-      not ((PeekToken.Text = 'of') and (PeekToken2.Kind = tkIdentifier) and
-        (PeekToken2.Text = 'of')) then
+      ((PeekToken.Text <> 'of') or
+       ((PeekToken2.Kind = tkPunctuator) and (PeekToken2.Text = '='))) then
     begin
       SaveIn := FInAllowed;
       FInAllowed := False;
@@ -3652,7 +3764,7 @@ begin
         end;
       end
       else if Init <> nil then
-        CheckAssignmentTarget(Init);
+        CheckAssignmentTarget(Init, True, True);
       Right := ParseExpression;
       // Annex B B.3.6: initializer вычисляется один раз и присваивается
       // var-binding до вычисления RHS. Lowering в Sequence сохраняет
@@ -3718,7 +3830,7 @@ begin
             Error('for-of declaration cannot have initializer');
       end
       else if Init <> nil then
-        CheckAssignmentTarget(Init);
+        CheckAssignmentTarget(Init, True, True);
       // for-of RHS — AssignmentExpression, а не Expression (без запятой).
       // EN: for-of RHS is an AssignmentExpression, not an Expression.
       Right := ParseAssignmentExpression;
@@ -3747,15 +3859,16 @@ begin
         for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
           if TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I)).Init = nil then
             Error('const declaration requires initializer');
-      // Деструктурирующее лексическое объявление требует initializer.
-      // EN: A destructuring lexical declaration requires an initializer.
-      if TJSVariableStatement(Init).DeclarationKind in [dkLet, dkConst] then
-        for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
-        begin
-          D := TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I));
-          if (D.Target <> nil) and (D.Init = nil) then
-            Error('destructuring declaration requires initializer');
-        end;
+      // Деструктурирующее объявление в C-style for-head требует initializer
+      // (var/let/const; using не имеет destructuring).
+      // EN: A destructuring declaration in a C-style for-head requires an
+      // initializer (var/let/const; using has no destructuring).
+      for I := 0 to TJSVariableStatement(Init).Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(TJSVariableStatement(Init).Declarations.NodeAt(I));
+        if (D.Target <> nil) and (D.Init = nil) then
+          Error('destructuring declaration requires initializer');
+      end;
     end;
     ExpectPunct(';');
   end;
@@ -3849,7 +3962,7 @@ end;
 
 function TJSParser.ParseSwitchStatement: TJSNode;
 var
-  L, C: Integer;
+  L, C, CL, CC: Integer;
   Disc: TJSNode;
   ResultNode: TJSSwitchStatement;
   CaseNode: TJSSwitchCase;
@@ -3874,19 +3987,23 @@ begin
   begin
     if IsKeyword('case') then
     begin
+      CL := FCurrent.Line;
+      CC := FCurrent.Column;
       Advance;
       Test := ParseExpression;
       ExpectPunct(':');
-      CaseNode := TJSSwitchCase(Track(TJSSwitchCase.Create(L, C, Test)));
+      CaseNode := TJSSwitchCase(Track(TJSSwitchCase.Create(CL, CC, Test)));
     end
     else if IsKeyword('default') then
     begin
       if DefaultSeen then
         Error('duplicate default clause');
       DefaultSeen := True;
+      CL := FCurrent.Line;
+      CC := FCurrent.Column;
       Advance;
       ExpectPunct(':');
-      CaseNode := TJSSwitchCase(Track(TJSSwitchCase.Create(L, C, nil)));
+      CaseNode := TJSSwitchCase(Track(TJSSwitchCase.Create(CL, CC, nil)));
     end
     else
       Error('expected case or default');
@@ -4152,10 +4269,14 @@ end;
 // EN: Annex B B.3.1 for plain/compound assignment and update, but not for
 // EN: logical assignment, whose early error requires a simple target.
 procedure TJSParser.CheckAssignmentTarget(ATarget: TJSNode;
-  AAllowSloppyCall: Boolean);
+  AAllowSloppyCall: Boolean; AAllowPattern: Boolean);
 begin
-  if not (ATarget.Kind in [nkIdentifier, nkMember, nkArrayLiteral,
-    nkObjectLiteral]) then
+  if ATarget.Kind in [nkArrayLiteral, nkObjectLiteral] then
+  begin
+    if not AAllowPattern then
+      ErrorAt('invalid assignment target', ATarget.Line, ATarget.Column);
+  end
+  else if not (ATarget.Kind in [nkIdentifier, nkMember]) then
   begin
     // Annex B B.3.1: в sloppy CallExpression как цель присваивания/update
     // синтаксически допустим, ошибка ReferenceError возникает в рантайме.
@@ -4285,56 +4406,70 @@ var
   OuterGenerator, OuterAsync, OuterAsyncParams: Boolean;
   OuterClassInit: Integer;
   OuterStaticBlock: Boolean;
+  Adopted: Boolean;
 begin
-  ExpectPunct('=>');
-  Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(ALine, AColumn, '', False)));
-  Fn.Params.Free;
-  Fn.Params := AParams;
-  Fn.IsArrow := True;
-  Fn.IsAsync := AIsAsync;
-  if IsPunct('{') then
-  begin
-    ParseFunctionBody(Fn);
-    Fn.SourceText := SourceSlice(ASourceStart, FLastTokenEnd);
-  end
-  else
-  begin
-    OuterGenerator := FInGenerator;
-    OuterAsync := FInAsync;
-    OuterAsyncParams := FInAsyncParams;
-    OuterClassInit := FInClassInitializerDepth;
-    OuterStaticBlock := FInStaticBlock;
-    FInGenerator := False;
-    FInAsync := AIsAsync;
-    FInAsyncParams := False;
-    FInClassInitializerDepth := 0;
-    // Тело стрелки — граница static block, параметры — нет.
-    // EN: An arrow body is a static-block boundary, parameters are not.
-    FInStaticBlock := False;
-    try
-      Expr := ParseAssignmentExpression;
-    finally
-      FInGenerator := OuterGenerator;
-      FInAsync := OuterAsync;
-      FInAsyncParams := OuterAsyncParams;
-      FInClassInitializerDepth := OuterClassInit;
-      FInStaticBlock := OuterStaticBlock;
-    end;
-    Fn.SourceText := SourceSlice(ASourceStart, FLastTokenEnd);
-    Body := TJSBlockStatement(Track(TJSBlockStatement.Create(ALine, AColumn)));
-    Ret := TJSReturnStatement(Track(TJSReturnStatement.Create(Expr.Line,
-      Expr.Column, Expr)));
-    Body.Body.AddNode(Ret);
-    Fn.Body := Body;
-    Fn.IsStrict := FStrictMode;
-    ValidateNonSimpleParams(Fn);
-    if Fn.IsAsync then
+  Fn := nil;
+  Adopted := False;
+  try
+    ExpectPunct('=>');
+    Fn := TJSFunctionNode(Track(TJSFunctionNode.Create(ALine, AColumn, '', False)));
+    Fn.Params.Free;
+    Fn.Params := AParams;
+    Adopted := True;
+    Fn.IsArrow := True;
+    Fn.IsAsync := AIsAsync;
+    if IsPunct('{') then
     begin
-      ValidateAsyncParams(Fn);
-      ValidateAsyncFunctionEarly(Fn);
+      ParseFunctionBody(Fn);
+      Fn.SourceText := SourceSlice(ASourceStart, FLastTokenEnd);
+    end
+    else
+    begin
+      OuterGenerator := FInGenerator;
+      OuterAsync := FInAsync;
+      OuterAsyncParams := FInAsyncParams;
+      OuterClassInit := FInClassInitializerDepth;
+      OuterStaticBlock := FInStaticBlock;
+      FInGenerator := False;
+      FInAsync := AIsAsync;
+      FInAsyncParams := False;
+      FInClassInitializerDepth := 0;
+      // Тело стрелки — граница static block, параметры — нет.
+      // EN: An arrow body is a static-block boundary, parameters are not.
+      FInStaticBlock := False;
+      Inc(FFunctionDepth);
+      try
+        Expr := ParseAssignmentExpression;
+      finally
+        Dec(FFunctionDepth);
+        FInGenerator := OuterGenerator;
+        FInAsync := OuterAsync;
+        FInAsyncParams := OuterAsyncParams;
+        FInClassInitializerDepth := OuterClassInit;
+        FInStaticBlock := OuterStaticBlock;
+      end;
+      Fn.SourceText := SourceSlice(ASourceStart, FLastTokenEnd);
+      Body := TJSBlockStatement(Track(TJSBlockStatement.Create(ALine, AColumn)));
+      Ret := TJSReturnStatement(Track(TJSReturnStatement.Create(Expr.Line,
+        Expr.Column, Expr)));
+      Body.Body.AddNode(Ret);
+      Fn.Body := Body;
+      Fn.IsStrict := FStrictMode;
+      if Fn.IsStrict then
+        ValidateFunctionStrict(Fn);
+      ValidateNonSimpleParams(Fn);
+      if Fn.IsAsync then
+      begin
+        ValidateAsyncParams(Fn);
+        ValidateAsyncFunctionEarly(Fn);
+      end;
     end;
+    Result := Fn;
+  except
+    if not Adopted then
+      AParams.Free;
+    raise;
   end;
-  Result := Fn;
 end;
 
 // YieldExpression: `yield`, `yield expr`, `yield* expr`. Перевод строки
@@ -4371,20 +4506,30 @@ end;
 
 function TJSParser.ParseAssignmentExpression: TJSNode;
 var
-  L, C, StartIdx: Integer;
+  L, C, StartIdx, PL, PC: Integer;
   Left, Right: TJSNode;
-  Op: UnicodeString;
+  Op, Name: UnicodeString;
   Params: TJSNodeList;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   StartIdx := FCurrent.StartIndex;
   if IsAsyncArrowSingleParamStart then
   begin
     Advance;
+    PL := FCurrent.Line;
+    PC := FCurrent.Column;
+    Name := ParseIdentifier;
+    CheckStrictBindingName(Name, PL, PC);
     Params := TJSNodeList.Create;
-    Params.AddNode(Track(TJSIdentifier.Create(FCurrent.Line, FCurrent.Column,
-      ParseIdentifier)));
+    try
+      Params.AddNode(Track(TJSIdentifier.Create(PL, PC, Name)));
+    except
+      Params.Free;
+      raise;
+    end;
     Exit(ParseArrowBody(Params, L, C, True, StartIdx));
   end;
   if FInGenerator and IsKeyword('yield') then
@@ -4405,27 +4550,25 @@ begin
     if FCurrent.NewlineBefore then
       Error('line terminator is not allowed before =>');
     if (Left.Kind = nkCall) and
+      (not Left.Parenthesized) and
+      (not TJSCallExpression(Left).Optional) and
       (not TJSCallExpression(Left).ParenNewline) and
       (TJSCallExpression(Left).Callee.Kind = nkIdentifier) and
+      (not TJSCallExpression(Left).Callee.Parenthesized) and
       (TJSIdentifier(TJSCallExpression(Left).Callee).Name = 'async') and
       (not TJSIdentifier(TJSCallExpression(Left).Callee).HasEscape) then
     begin
       Params := AsyncCallToParams(TJSCallExpression(Left));
-      try
-        Exit(ParseArrowBody(Params, L, C, True, StartIdx));
-      except
-        Params.Free;
-        raise;
-      end;
+      Exit(ParseArrowBody(Params, L, C, True, StartIdx));
     end;
     Params := TJSNodeList.Create;
     try
       ArrowParamsFromExpression(Left, Params);
-      Exit(ParseArrowBody(Params, L, C, False, StartIdx));
     except
       Params.Free;
       raise;
     end;
+    Exit(ParseArrowBody(Params, L, C, False, StartIdx));
   end;
   if (FCurrent.Kind = tkPunctuator) and IsAssignmentOperator(FCurrent.Text) then
   begin
@@ -4433,12 +4576,15 @@ begin
     if (Op = '=') and (Left.Kind in [nkArrayLiteral, nkObjectLiteral]) then
       Left := ConvertToPattern(Left, True);
     CheckAssignmentTarget(Left,
-      not ((Op = '&&=') or (Op = '||=') or (Op = '??=')));
+      not ((Op = '&&=') or (Op = '||=') or (Op = '??=')), Op = '=');
     Advance;
     Right := Self.ParseAssignmentExpression;
     Exit(Track(TJSAssignmentExpression.Create(L, C, Op, Left, Right)));
   end;
   Result := Left;
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 function TJSParser.ParseConditionalExpression: TJSNode;
@@ -4781,6 +4927,8 @@ var
   Op: UnicodeString;
   Arg: TJSNode;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   if FInAsync and (FCurrent.Kind = tkIdentifier) and
@@ -4827,9 +4975,23 @@ begin
     Arg := Self.ParseUnaryExpression;
     if (Op = 'delete') and FStrictMode and (Arg.Kind = nkIdentifier) then
       ErrorAt('delete of an unqualified identifier in strict mode', L, C);
+    // Early error MemberExpression.PrivateName / CallExpression.PrivateName:
+    // удаление private-поля запрещено (в т.ч. в скобках — Parenthesized
+    // остаётся на том же узле).
+    // EN: Early error for delete of a private member (including parenthesized).
+    if (Op = 'delete') and (Arg <> nil) and (Arg.Kind = nkMember) and
+      (not TJSMemberExpression(Arg).Computed) and
+      (TJSMemberExpression(Arg).PropertyExpr <> nil) and
+      (TJSMemberExpression(Arg).PropertyExpr.Kind = nkIdentifier) and
+      (Length(TJSIdentifier(TJSMemberExpression(Arg).PropertyExpr).Name) > 0) and
+      (TJSIdentifier(TJSMemberExpression(Arg).PropertyExpr).Name[1] = '#') then
+      ErrorAt('private fields cannot be deleted', L, C);
     Exit(Track(TJSUnaryExpression.Create(L, C, Op, Arg)));
   end;
   Result := ParsePostfixExpression;
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 function TJSParser.ParsePostfixExpression: TJSNode;
@@ -4859,7 +5021,10 @@ var
   Args: TJSNodeList;
   Name: UnicodeString;
   L, C: Integer;
+  OuterIn: Boolean;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   if IsKeyword('new') then
@@ -4884,7 +5049,13 @@ begin
       if IsPunct('[') then
       begin
         Advance;
-        Prop := ParseExpression;
+        OuterIn := FInAllowed;
+        FInAllowed := True;
+        try
+          Prop := ParseExpression;
+        finally
+          FInAllowed := OuterIn;
+        end;
         ExpectPunct(']');
         Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
         TJSMemberExpression(Expr).Optional := True;
@@ -4894,6 +5065,7 @@ begin
         Args := ParseArguments;
         Expr := TJSCallExpression(Track(
           TJSCallExpression.Create(L, C, Expr)));
+        TJSCallExpression(Expr).Arguments.Free;
         TJSCallExpression(Expr).Arguments := Args;
         TJSCallExpression(Expr).Optional := True;
       end
@@ -4924,7 +5096,13 @@ begin
       L := FCurrent.Line;
       C := FCurrent.Column;
       Advance;
-      Prop := ParseExpression;
+      OuterIn := FInAllowed;
+      FInAllowed := True;
+      try
+        Prop := ParseExpression;
+      finally
+        FInAllowed := OuterIn;
+      end;
       ExpectPunct(']');
       Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
     end
@@ -4935,6 +5113,7 @@ begin
       Expr := TJSCallExpression(Track(TJSCallExpression.Create(L, C, Expr)));
       TJSCallExpression(Expr).ParenNewline := FCurrent.NewlineBefore;
       Args := ParseArguments;
+      TJSCallExpression(Expr).Arguments.Free;
       TJSCallExpression(Expr).Arguments := Args;
       TJSCallExpression(Expr).TrailingComma := FArgumentsTrailingComma;
     end
@@ -4948,6 +5127,9 @@ begin
       Break;
   end;
   Result := Expr;
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 // Есть ли в непарентезированной цепочке new-callee dynamic import:
@@ -5017,6 +5199,7 @@ begin
   else
     Args := TJSNodeList.Create;
   Result := TJSNewExpression(Track(TJSNewExpression.Create(L, C, Callee)));
+  TJSNewExpression(Result).Arguments.Free;
   TJSNewExpression(Result).Arguments := Args;
 end;
 
@@ -5026,7 +5209,10 @@ var
   Prop: TJSNode;
   Name: UnicodeString;
   L, C: Integer;
+  OuterIn: Boolean;
 begin
+  PushNesting;
+  try
   L := FCurrent.Line;
   C := FCurrent.Column;
   if IsKeyword('new') then
@@ -5047,7 +5233,13 @@ begin
       if IsPunct('[') then
       begin
         Advance;
-        Prop := ParseExpression;
+        OuterIn := FInAllowed;
+        FInAllowed := True;
+        try
+          Prop := ParseExpression;
+        finally
+          FInAllowed := OuterIn;
+        end;
         ExpectPunct(']');
         Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
         TJSMemberExpression(Expr).Optional := True;
@@ -5079,7 +5271,13 @@ begin
       L := FCurrent.Line;
       C := FCurrent.Column;
       Advance;
-      Prop := ParseExpression;
+      OuterIn := FInAllowed;
+      FInAllowed := True;
+      try
+        Prop := ParseExpression;
+      finally
+        FInAllowed := OuterIn;
+      end;
       ExpectPunct(']');
       Expr := Track(TJSMemberExpression.Create(L, C, Expr, Prop, True));
     end
@@ -5097,6 +5295,9 @@ begin
       Break;
   end;
   Result := Expr;
+  finally
+    Dec(FRecursionDepth);
+  end;
 end;
 
 // Первичные выражения и литералы. Если текущий токен '/' был распознан как
@@ -5389,32 +5590,44 @@ end;
 function TJSParser.ParseArguments: TJSNodeList;
 var
   ArgL, ArgC: Integer;
+  OuterIn: Boolean;
 begin
   Result := TJSNodeList.Create;
-  FArgumentsTrailingComma := False;
-  ExpectPunct('(');
-  if not IsPunct(')') then
-  begin
-    repeat
-      if IsPunct('...') then
-      begin
-        ArgL := FCurrent.Line;
-        ArgC := FCurrent.Column;
-        Advance;
-        Result.AddNode(Track(TJSSpreadExpression.Create(ArgL, ArgC,
-          ParseAssignmentExpression)));
-      end
-      else
-        Result.AddNode(ParseAssignmentExpression);
+  OuterIn := FInAllowed;
+  try
+    try
+      FInAllowed := True;
+      FArgumentsTrailingComma := False;
+      ExpectPunct('(');
       if not IsPunct(')') then
       begin
-        ExpectPunct(',');
-        if IsPunct(')') then
-          FArgumentsTrailingComma := True;
+        repeat
+          if IsPunct('...') then
+          begin
+            ArgL := FCurrent.Line;
+            ArgC := FCurrent.Column;
+            Advance;
+            Result.AddNode(Track(TJSSpreadExpression.Create(ArgL, ArgC,
+              ParseAssignmentExpression)));
+          end
+          else
+            Result.AddNode(ParseAssignmentExpression);
+          if not IsPunct(')') then
+          begin
+            ExpectPunct(',');
+            if IsPunct(')') then
+              FArgumentsTrailingComma := True;
+          end;
+        until IsPunct(')');
       end;
-    until IsPunct(')');
+      ExpectPunct(')');
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    FInAllowed := OuterIn;
   end;
-  ExpectPunct(')');
 end;
 
 // Template literal после backtick/`${`. ATag <> nil для tagged template.
@@ -5425,6 +5638,7 @@ var
   Tpl: TJSTemplateLiteral;
   Expr: TJSNode;
   NewToken: TToken;
+  OuterIn: Boolean;
 
   // Добавляет quasi/raw часть токена шаблона; invalid escape допустим только
   // в tagged template (cooked=undefined, raw сохраняется), в untagged — SyntaxError.
@@ -5458,7 +5672,13 @@ begin
     Advance;
     while True do
     begin
-      Expr := ParseExpression;
+      OuterIn := FInAllowed;
+      FInAllowed := True;
+      try
+        Expr := ParseExpression;
+      finally
+        FInAllowed := OuterIn;
+      end;
       Tpl.Expressions.AddNode(Expr);
       if (FCurrent.Kind <> tkPunctuator) or (FCurrent.Text <> '}') then
         Error('expected } in template literal');
@@ -5648,7 +5868,7 @@ begin
       Peek := PeekToken;
       if not ((Peek.Kind = tkPunctuator) and
         ((Peek.Text = ':') or (Peek.Text = ',') or (Peek.Text = '}') or
-         (Peek.Text = '('))) then
+         (Peek.Text = '(') or (Peek.Text = '='))) then
       begin
         IsAccessor := True;
         AccessorKind := FCurrent.Text;

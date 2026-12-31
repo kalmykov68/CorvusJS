@@ -15,7 +15,7 @@ helpers, RegExp `s`/named groups/lookbehind/`d`/`u`/`v`/`\p{...}`, host
 tooling и CLI module mode). Подробный состав — §15 и README.
 
 Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков); курируемый
-ES2015–ES2026 supported-subset — 7306/7306 файлов (14419/14419 запусков).
+ES2015–ES2026 supported-subset — 7321/7321 файлов (14448/14448 запусков на текущем checkout, 2026-12-31).
 Полный Test262 с `$262`-обвязкой (`run_full.py --include-all`, rep54,
 2026-12-28, Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
 FPC 3.2.2): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
@@ -36,7 +36,9 @@ timeout 0, crash 0, parse-error 581, исключено 294 fixture (0 non-fixtu
 ./tests/run_tests.sh
 ```
 `run_tests.sh` собирает CLI, прогоняет `tests/cases/*.js` против `.expected`,
-pipe-сессии REPL/debug_cli, differential-фаззинг против Node и запускает
+pipe-сессии REPL/debug_cli, регрессии внешнего аудита `exttest/run_exttests.sh`
+(включая heaptrc-проверки утечек парсера/компилятора), differential-фаззинг
+против Node и запускает
 `thread_test`, `workers_test`, `gc_test`, `host_test`, `deferred_test`,
 `unhandled_test`, `debug_test`, `threaded_runner_test`, `budget_test`,
 `events_test`, `protect_test`, `fs_test`, `intl_file_test`,
@@ -3731,4 +3733,41 @@ normal-mode исключении.
   `--timeout 60` (3 известных медленных `TypedArray/copyWithin/*detached*`
   при 40 s); медленные property-escape/Date-DST тесты классифицированы как
   slow-heavy, а не зависания.
+
+#### 24.10.9. Внешний аудит парсера/памяти и регрессии exttest (2026-12-31)
+
+Закрыты замечания `bugs/bugrep.txt` и дополнительные скрытые дефекты,
+найденные при аудите:
+
+- **Парсер/early errors:** `FInAllowed` (+In) восстанавливается в call/new
+  arguments, computed member (включая `?.[...]`) и template substitutions;
+  lookahead `get`/`set` учитывает `=`; `for (using of ...)` трактуется как
+  for-of с LHS `using`, кроме C-style `using of = ...` (включая for-await);
+  expression-body стрелки увеличивает `FFunctionDepth` (module top-level
+  await); async single-param валидирует BindingIdentifier и принимает
+  strict-reserved имена в sloppy (включая escaped); `(async(x))`/`(async)(x)`/
+  `async?.(x)` не считаются async arrow; `CheckAssignmentTarget` запрещает
+  array/object patterns для compound/logical/update; destructuring требует
+  initializer для var/let и C-style for-head; `delete` private member запрещён
+  в парсере; `import {if}`/`{default}`/`{class}` без `as` отклоняются;
+  import/export declarations участвуют в проверках конфликтов lexical/var;
+  позиции case/default исправлены; добавлен `PARSER_MAX_DEPTH = 1000`.
+- **Память:** `Parse` освобождает `TJSProgram`/временные списки при ошибке;
+  `ParseArrowBody` владеет `AParams` и освобождает их до передачи, вызывающие
+  больше не делают double free; устранены перезаписи списков, созданных
+  конструкторами (Program/Body/Elements/Properties/Arguments, synthetic
+  using-blocks); `TJSStringList` владеет `TJSStringEntry` (Clear/Destroy);
+  `TJSFunctionProto.Destroy` освобождает `PrivateKinds`; `TJSProxyState` кеширует
+  и трассирует descriptors [[GetOwnProperty]] и synthetic Array.length, не
+  отдавая владение вызывающим.
+- **Регрессии:** `exttest/cases/*.js`, `exttest/modules/*.mjs`,
+  `exttest/parser_ext_test.lpr`, `exttest/parser_mem_test.lpr`,
+  `exttest/engine_mem_test.lpr`; `exttest/run_exttests.sh` включён в
+  `tests/run_tests.sh`.
+- **Проверка (2026-12-31):** `./tests/run_tests.sh` зелёный (включая exttest и
+  differential-фаззинг); ES5.1 curated — 8087/8087 файлов (15269/15269 запусков);
+  курируемый ES2015–ES2026 на текущем checkout — 7321/7321 файлов
+  (14448/14448 запусков) с `--timeout 120`; точечные Test262-файлы using/
+  module/delete прошли. Полный Test262 не перезапускался; baseline rep54
+  (2026-12-28) остаётся актуальным измерением полного набора.
 

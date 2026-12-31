@@ -8,8 +8,12 @@ unit jsproxy;
   `Proxy.revocable`.
   Устройство: TJSProxy/TJSProxyFunction хранят target/handler в
   TJSProxyState; property-операции делегируются в state, который вызывает
-  handler-ловушки через TJSVM. Обычные объекты не меняют fast-path; конструктор
-  выставляет битовый флаг jofIsProxy для горячих проверок.
+  handler-ловушки через TJSVM. Дескрипторы, выдаваемые [[GetOwnProperty]]
+  прокси, кешируются по имени в TJSProxyState (обновляются на месте и
+  трассируются GC); synthetic Array.length descriptor также принадлежит
+  состоянию, поэтому вызывающие не освобождают TJSProperty. Обычные объекты не
+  меняют fast-path; конструктор выставляет битовый флаг jofIsProxy для горячих
+  проверок.
   Связи: создаётся jsengine после stdlib; использует jscore/jsvm. }
 
 interface
@@ -24,8 +28,20 @@ type
     VM: TJSVM;
     Target, Handler: TJSValue;
     Revoked: Boolean;
+    // Дескрипторы, возвращаемые [[GetOwnProperty]] прокси, принадлежат
+    // состоянию (кеш по имени), а не вызывающему: обычные объекты отдают
+    // внутренний TJSProperty без владения.
+    // EN: Descriptors returned by proxy [[GetOwnProperty]] are owned by the
+    // state (cached by name), not by callers: ordinary objects return internal
+    // TJSProperty pointers without ownership transfer.
+    FDescriptorCache: TJSPropertyMap;
+    FArrayLengthProp: TJSProperty;
     constructor Create(AHeap: TJSHeap; AVM: TJSVM; const ATarget,
       AHandler: TJSValue);
+    destructor Destroy; override;
+    procedure Trace(AHeap: TJSHeap);
+    function CacheDescriptor(const AName: UnicodeString;
+      AProp: TJSProperty): TJSProperty;
     procedure Check;
     function Trap(const AName: UnicodeString): TJSValue;
     function KeyValueFor(const AName: UnicodeString): TJSValue;
@@ -191,6 +207,65 @@ begin
   Target := ATarget;
   Handler := AHandler;
   Revoked := False;
+  FDescriptorCache := TJSPropertyMap.Create(nil, nil);
+  FArrayLengthProp := nil;
+end;
+
+destructor TJSProxyState.Destroy;
+begin
+  FArrayLengthProp.Free;
+  FDescriptorCache.Free;
+  inherited Destroy;
+end;
+
+procedure TJSProxyState.Trace(AHeap: TJSHeap);
+var
+  I: Integer;
+  P: TJSProperty;
+begin
+  AHeap.MarkValue(Target);
+  AHeap.MarkValue(Handler);
+  if FArrayLengthProp <> nil then
+    AHeap.MarkValue(FArrayLengthProp.Value);
+  for I := 0 to FDescriptorCache.Count - 1 do
+  begin
+    P := FDescriptorCache.PropAt(I);
+    if P <> nil then
+    begin
+      AHeap.MarkValue(P.Value);
+      AHeap.MarkValue(P.Getter);
+      AHeap.MarkValue(P.Setter);
+    end;
+  end;
+end;
+
+function TJSProxyState.CacheDescriptor(const AName: UnicodeString;
+  AProp: TJSProperty): TJSProperty;
+var
+  Existing: TJSProperty;
+begin
+  if AProp = nil then
+    Exit(nil);
+  Existing := FDescriptorCache.Find(AName);
+  if Existing = nil then
+  begin
+    FDescriptorCache.Put(AProp);
+    Exit(AProp);
+  end;
+  // Обновляем существующий объект на месте, чтобы ранее выданный указатель
+  // оставался валидным до конца нативного вызова.
+  // EN: Update in place so a previously returned pointer stays valid for the
+  // current native call.
+  Existing.Kind := AProp.Kind;
+  Existing.Value := AProp.Value;
+  Existing.Getter := AProp.Getter;
+  Existing.Setter := AProp.Setter;
+  Existing.Writable := AProp.Writable;
+  Existing.Enumerable := AProp.Enumerable;
+  Existing.Configurable := AProp.Configurable;
+  Existing.NameId := AProp.NameId;
+  AProp.Free;
+  Result := Existing;
 end;
 
 procedure TJSProxyState.Check;
@@ -216,9 +291,19 @@ var
 begin
   if (Target is TJSArray) and TJSArray(Target).IsArrayObject and
     (AName = 'length') and (not JSArrayIndex(AName, Idx)) then
-    Exit(TJSProperty.CreateData('length',
-      Heap.NewNumber(TJSArray(Target).LengthValue),
-      TJSArray(Target).LengthWritable, False, False));
+  begin
+    if FArrayLengthProp = nil then
+      FArrayLengthProp := TJSProperty.CreateData('length', nil, True, False,
+        False);
+    FArrayLengthProp.Value := Heap.NewNumber(TJSArray(Target).LengthValue);
+    FArrayLengthProp.Writable := TJSArray(Target).LengthWritable;
+    FArrayLengthProp.Enumerable := False;
+    FArrayLengthProp.Configurable := False;
+    FArrayLengthProp.Kind := jpkData;
+    FArrayLengthProp.Getter := nil;
+    FArrayLengthProp.Setter := nil;
+    Exit(FArrayLengthProp);
+  end;
   Result := TJSObject(Target).GetOwnProperty(AName);
 end;
 
@@ -549,7 +634,8 @@ begin
   Check;
   Fn := Trap('getOwnPropertyDescriptor');
   if not (Fn is TJSFunction) then
-    Exit(CloneProperty(Heap, TargetOwnProperty(AName)));
+    Exit(CacheDescriptor(AName,
+      CloneProperty(Heap, TargetOwnProperty(AName))));
   Args := TJSValueList.Create;
   try
     Args.AddValue(Target);
@@ -570,7 +656,8 @@ begin
   if not R.IsObject then
     raise EJSThrow.Create('TypeError: proxy descriptor trap returned non-object',
       nil, 0, 0);
-  Result := DescriptorProperty(Heap, AName, TJSObject(R));
+  Result := CacheDescriptor(AName,
+    DescriptorProperty(Heap, AName, TJSObject(R)));
   if (P = nil) and (not TJSObject(Target).IsExtensible) then
     raise EJSThrow.Create('TypeError: proxy descriptor violates non-extensible target',
       nil, 0, 0);
@@ -1281,10 +1368,7 @@ end;
 procedure TJSProxy.TraceChildren(AHeap: TJSHeap);
 begin
   if FState <> nil then
-  begin
-    AHeap.MarkValue(FState.Target);
-    AHeap.MarkValue(FState.Handler);
-  end;
+    FState.Trace(AHeap);
   inherited TraceChildren(AHeap);
 end;
 
@@ -1477,10 +1561,7 @@ end;
 procedure TJSProxyFunction.TraceChildren(AHeap: TJSHeap);
 begin
   if FState <> nil then
-  begin
-    AHeap.MarkValue(FState.Target);
-    AHeap.MarkValue(FState.Handler);
-  end;
+    FState.Trace(AHeap);
   inherited TraceChildren(AHeap);
 end;
 

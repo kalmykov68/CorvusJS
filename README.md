@@ -1,4 +1,4 @@
-**Last updated:** 2026-12-28
+**Last updated:** 2026-12-31
 
 > English version. Russian original: [README.ru.md](README.ru.md).
 
@@ -35,7 +35,7 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   by the engine (weak per-engine cache), lazy property resolution uses
   `OnResolveUnknownProperty`, and indexed Pascal properties (`Page[12]`,
   getter/setter, compound operations) use `BindIndexedProperty`.
-- Curated ES2015–ES2026 Test262 slice: **7306/7306 files, 14419/14419 runs**.
+- Curated ES2015–ES2026 Test262 slice: **7321/7321 files, 14448/14448 runs** (current Test262 checkout, 2026-12-31).
   Full Test262 with the explicit `$262` harness (`--include-all`, rep54,
   2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
   timeout 0, crash 0, parse-error 581, 294 fixtures excluded. This is a
@@ -230,6 +230,11 @@ example is in `docs/USER_API_MANUAL.en.md` §8.3.14.
 ```sh
 ./tests/run_tests.sh
 ```
+
+The external-audit regression suite is `exttest/run_exttests.sh` (parser/module
+early errors, `+In`, async arrows, `using`/`get`/`set` lookahead, nesting
+limit, parser/compiler leaks checked with heaptrc). It is also invoked by
+`tests/run_tests.sh`.
 
 Test262 runs separately (requires an external Test262 checkout):
 

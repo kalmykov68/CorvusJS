@@ -1,4 +1,4 @@
-**Последнее обновление:** 2026-12-28
+**Последнее обновление:** 2026-12-31
 
 > Русская версия. English version: [README.md](README.md).
 
@@ -36,8 +36,8 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   (слабый per-engine кэш), ленивое разрешение свойств — `OnResolveUnknownProperty`,
   индексированные Pascal-свойства (`Page[12]`, getter/setter, составные
   операции) — `BindIndexedProperty`.
-- Курируемый Test262-срез ES2015–ES2026: **7306/7306 файлов, 14419/14419
-  запусков**. Полный Test262 с явной `$262`-обвязкой (`--include-all`, rep54,
+- Курируемый Test262-срез ES2015–ES2026: **7321/7321 файлов, 14448/14448
+  запусков** (текущий checkout Test262, 2026-12-31). Полный Test262 с явной `$262`-обвязкой (`--include-all`, rep54,
   2026-12-28): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
   timeout 0, crash 0, parse-error 581, исключено 294 fixture. Это измерение
   всего набора тестов, включая out-of-scope, а не заявление о 100% ES2026;
@@ -231,6 +231,11 @@ print(document.body.children[0].children[0].textContent); // Hello, DOM!
 ```sh
 ./tests/run_tests.sh
 ```
+
+Дополнительный регрессионный пакет внешнего аудита — `exttest/run_exttests.sh`
+(ранние ошибки парсера/модулей, `+In`, async arrows, lookahead `using`/`get`/`set`,
+предел вложенности, утечки парсера/компилятора через heaptrc). Он также
+запускается из `tests/run_tests.sh`.
 
 Test262 запускается отдельно (нужен внешний checkout Test262):
 

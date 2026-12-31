@@ -8,6 +8,7 @@
 /tests/lib/
 /tests/.test262_tmp/
 /tests/.actual.out
+/exttest/build/
 /tests/thread_test
 /tests/gc_test
 /tests/host_test

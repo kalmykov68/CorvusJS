@@ -1,0 +1,6 @@
+paren SyntaxError
+unary SyntaxError
+array SyntaxError
+block SyntaxError
+binding SyntaxError
+survived

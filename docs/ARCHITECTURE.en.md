@@ -17,7 +17,7 @@ arrays, ES2015 modules, `using`/`await using`, `DisposableStack`/
 for details.
 
 Test262: ES5.1 — 8087/8087 files (15269/15269 runs); curated ES2015–ES2026
-supported subset — 7306/7306 files (14419/14419 runs). Full Test262 with the
+supported subset — 7321/7321 files (14448/14448 runs on the current checkout, 2026-12-31). Full Test262 with the
 explicit `$262` harness (`run_full.py --include-all`, rep54, 2026-12-28,
 Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
 **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**, timeout 0, crash 0,
@@ -3702,4 +3702,38 @@ outcomes:
   `--timeout 60` (3 known slow `TypedArray/copyWithin/*detached*` tests at
   40 s); slow property-escape/Date-DST tests are classified as slow-heavy, not
   hangs.
+
+#### 24.10.9. External parser/memory audit and exttest regressions (2026-12-31)
+
+Closed all findings of `bugs/bugrep.txt` plus additional hidden defects found
+during the audit:
+
+- **Parser/early errors:** `FInAllowed` (+In) is restored in call/new arguments,
+  computed members (including `?.[...]`) and template substitutions; `get`/`set`
+  lookahead excludes `=`; `for (using of ...)` is for-of with `using` LHS except
+  C-style `using of = ...` (also for-await); arrow expression bodies increment
+  `FFunctionDepth`; async single-param validates BindingIdentifier and accepts
+  sloppy strict-reserved names (including escaped); `(async(x))`/`(async)(x)`/
+  `async?.(x)` are not async arrows; assignment target patterns are allowed only
+  for `=`; destructuring requires an initializer for var/let and C-style for-head;
+  `delete` of a private member is rejected by the parser; `import {if}`/
+  `{default}`/`{class}` without `as` are rejected; import/export declarations
+  participate in lexical/var conflict checks; case/default positions fixed;
+  `PARSER_MAX_DEPTH = 1000` bounds recursion.
+- **Memory:** `Parse` frees `TJSProgram`/temporary lists on errors; `ParseArrowBody`
+  owns `AParams` (no double free in callers); constructor-created list overwrite
+  leaks fixed (Program/Body/Elements/Properties/Arguments and synthetic
+  using-blocks); `TJSStringList` owns `TJSStringEntry` via Clear/Destroy;
+  `TJSFunctionProto.Destroy` frees `PrivateKinds`; `TJSProxyState` caches and
+  traces [[GetOwnProperty]]/Array.length descriptors instead of leaking them.
+- **Regressions:** `exttest/cases/*.js`, `exttest/modules/*.mjs`,
+  `exttest/parser_ext_test.lpr`, `exttest/parser_mem_test.lpr`,
+  `exttest/engine_mem_test.lpr`; `exttest/run_exttests.sh` is part of
+  `tests/run_tests.sh`.
+- **Verification (2026-12-31):** `./tests/run_tests.sh` green (including exttest
+  and differential fuzzing); curated ES5.1 — 8087/8087 files (15269/15269 runs);
+  curated ES2015–ES2026 on the current checkout — 7321/7321 files (14448/14448
+  runs) with `--timeout 120`; targeted Test262 using/module/delete files passed.
+  Full Test262 was not rerun; rep54 (2026-12-28) remains the latest full-suite
+  baseline.
 

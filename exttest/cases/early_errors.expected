@@ -1,0 +1,12 @@
+arr-compound SyntaxError
+obj-compound SyntaxError
+arr-logical SyntaxError
+obj-logical SyntaxError
+obj-update SyntaxError
+var-pattern SyntaxError
+let-pattern SyntaxError
+for-var-pattern SyntaxError
+for-let-pattern SyntaxError
+delete-private SyntaxError
+class-delete-private SyntaxError
+valid 5

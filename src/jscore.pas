@@ -43,7 +43,8 @@ unit jscore;
   вместо VMT/виртуальных вызовов (jofIsHTMLDDA даёт Annex B typeof/ToBoolean
   semantics для `$262.IsHTMLDDA`). TJSProperty хранит NameId, TJSPropertyMap
   ищет по целочисленному id, а TJSObject.ShapeVersion инвалидирует property
-  cache при изменении формы/прототипа.
+  cache при изменении формы/прототипа. TJSStringList владеет
+  TJSStringEntry: Clear/Destroy освобождают элементы вместе со списком.
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
@@ -64,6 +65,7 @@ unit jscore;
   EN: are refcounted and retained by functions. [[Prototype]] assignment validates the chain and
   EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
+  EN: TJSStringList owns its TJSStringEntry items: Clear/Destroy free entries.
   Связи: используется всеми модулями движка; не зависит от CLI и VM.
   EN: Links: used by all engine modules; does not depend on CLI or VM.
   Host-wrapper cache is a per-heap weak list (pruned before sweep);
@@ -815,6 +817,8 @@ type
 
   TJSStringList = class(TList)
   public
+    destructor Destroy; override;
+    procedure Clear; override;
     function NameAt(AIndex: Integer): UnicodeString;
     function AddName(const AName: UnicodeString): Integer;
     function HasName(const AName: UnicodeString): Boolean;
@@ -5589,6 +5593,24 @@ begin
   inherited TraceChildren(AHeap);
   if FMatchGroups <> nil then
     AHeap.MarkValue(FMatchGroups);
+end;
+
+destructor TJSStringList.Destroy;
+begin
+  Clear;
+  inherited Destroy;
+end;
+
+// Очистка списка освобождает принадлежащие ему TJSStringEntry.
+// EN: Clearing the list releases its owned TJSStringEntry objects.
+procedure TJSStringList.Clear;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if Items[I] <> nil then
+      TJSStringEntry(Items[I]).Free;
+  inherited Clear;
 end;
 
 function TJSStringList.NameAt(AIndex: Integer): UnicodeString;

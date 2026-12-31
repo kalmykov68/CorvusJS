@@ -10,7 +10,9 @@ unit jsopcode;
   TJSConstantList; TJSFunctionProto наследует refcount-базу TJSFunctionCode из
   jscore, владеет chunk/handlers, хранит ParamNames/ParamNameIds/HasComplexParams/
   HasDynamicScope/NeedsArguments и трассирует константы для
-  GC; private storage/brand-ключи передаются как имена констант chunk-а. В ckValue разрешены только
+  GC; private storage/brand-ключи передаются как имена констант chunk-а;
+  TJSFunctionProto.Destroy освобождает ParamNames/SlotNames/PrivateSources/
+  PrivateTargets/PrivateKinds вместе с TJSStringEntry и ModuleFunctionInits. В ckValue разрешены только
   примитивы; функции и regexp — отдельные виды констант. Таблица строк хранит
   самую внутреннюю метку для каждого PC (важно для breakpoint-ов); line lookup
   кэширует PPointerList и проверяет соседние записи перед бинарным поиском.
@@ -1020,34 +1022,17 @@ begin
   Handlers.Free;
   Chunk.Free;
   if ParamNames <> nil then
-  begin
-    while ParamNames.Count > 0 do
-    begin
-      TJSStringEntry(ParamNames.Items[0]).Free;
-      ParamNames.Delete(0);
-    end;
     ParamNames.Free;
-  end;
   ParamNameIds.Free;
-  while SlotNames.Count > 0 do
-  begin
-    TJSStringEntry(SlotNames.Items[0]).Free;
-    SlotNames.Delete(0);
-  end;
-  SlotNames.Free;
+  if SlotNames <> nil then
+    SlotNames.Free;
   SlotNameIds.Free;
-  while PrivateSources.Count > 0 do
-  begin
-    TJSStringEntry(PrivateSources.Items[0]).Free;
-    PrivateSources.Delete(0);
-  end;
-  PrivateSources.Free;
-  while PrivateTargets.Count > 0 do
-  begin
-    TJSStringEntry(PrivateTargets.Items[0]).Free;
-    PrivateTargets.Delete(0);
-  end;
-  PrivateTargets.Free;
+  if PrivateSources <> nil then
+    PrivateSources.Free;
+  if PrivateTargets <> nil then
+    PrivateTargets.Free;
+  if PrivateKinds <> nil then
+    PrivateKinds.Free;
   while ModuleFunctionInits.Count > 0 do
   begin
     ModuleFunctionInits.InitAt(0).Free;

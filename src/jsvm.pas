@@ -1412,11 +1412,7 @@ begin
 end;
 
 destructor TJSForInIterator.Destroy;
-var
-  I: Integer;
 begin
-  for I := 0 to Names.Count - 1 do
-    TJSStringEntry(Names.Items[I]).Free;
   Names.Free;
   inherited Destroy;
 end;
@@ -1501,8 +1497,6 @@ begin
       O := O.GetPrototypeForTraversal;
     end;
   finally
-    for J := 0 to Seen.Count - 1 do
-      TJSStringEntry(Seen.Items[J]).Free;
     Keys.Free;
     Seen.Free;
   end;
@@ -2814,19 +2808,6 @@ begin
   end;
 end;
 
-// Освобождает TJSStringList вместе с элементами TJSStringEntry.
-// EN: Frees a TJSStringList together with its TJSStringEntry items.
-procedure FreeEvalStringList(AList: TJSStringList);
-var
-  I: Integer;
-begin
-  if AList = nil then
-    Exit;
-  for I := 0 to AList.Count - 1 do
-    TJSStringEntry(AList.Items[I]).Free;
-  AList.Free;
-end;
-
 // Имя скрытого compiler-temp, который не является catch-параметром.
 // EN: Hidden compiler temp name (not a catch parameter).
 function IsEvalHiddenName(const AName: UnicodeString): Boolean;
@@ -2965,7 +2946,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
       end;
     nkIf:
@@ -2996,7 +2977,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
       end;
     nkForIn:
@@ -3014,7 +2995,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
       end;
     nkWith:
@@ -3042,7 +3023,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
       end;
     nkSwitchCase:
@@ -3058,7 +3039,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
       end;
     nkTry:
@@ -3081,7 +3062,7 @@ begin
             EvalPopNames(AActive, Local);
           end;
         finally
-          FreeEvalStringList(Local);
+          Local.Free;
         end;
         AnalyzeAnnexBEvalNode(TJSTryStatement(ANode).FinallyBlock, AActive,
           ASkipped, False);
@@ -3113,8 +3094,8 @@ begin
       EvalPopNames(Active, Local);
     end;
   finally
-    FreeEvalStringList(Local);
-    FreeEvalStringList(Active);
+    Local.Free;
+    Active.Free;
   end;
 end;
 
@@ -3267,7 +3248,7 @@ begin
               ''' has already been declared', 0, 0);
         end;
       finally
-        FreeEvalStringList(LexNames);
+        LexNames.Free;
       end;
       VarNames := TJSStringList.Create;
       try
@@ -3290,7 +3271,7 @@ begin
               AnsiString(VarNames.NameAt(I)) + '''', 0, 0);
         end;
       finally
-        FreeEvalStringList(VarNames);
+        VarNames.Free;
       end;
     end
     else if not StrictEval then
@@ -3343,7 +3324,7 @@ begin
           end;
         end;
       finally
-        FreeEvalStringList(VarNames);
+        VarNames.Free;
       end;
     end;
     // EvalDeclarationInstantiation: CanDeclareGlobalFunction для
@@ -3390,8 +3371,8 @@ begin
     if ProgramNode <> nil then
       ProgramNode.Free;
     Parser.Free;
-    FreeEvalStringList(SkippedNames);
-    FreeEvalStringList(EvalFnNames);
+    SkippedNames.Free;
+    EvalFnNames.Free;
   end;
 end;
 
@@ -4797,7 +4778,6 @@ var
   SourceObj: TJSObject;
   KeyList: TJSStringList;
   KeyName: UnicodeString;
-  KeyEntry: TJSStringEntry;
   KeyVal, V2: TJSValue;
   OwnProp: TJSProperty;
   I, J: Integer;
@@ -4851,11 +4831,6 @@ begin
           ThrowError('TypeError: cannot define property', ALine, AColumn);
       end;
     finally
-      for I := 0 to KeyList.Count - 1 do
-      begin
-        KeyEntry := TJSStringEntry(KeyList[I]);
-        KeyEntry.Free;
-      end;
       KeyList.Free;
     end;
   finally
@@ -6284,7 +6259,6 @@ var
   UsingFlag: Boolean;
   KeyList: TJSStringList;
   KeyName: UnicodeString;
-  KeyEntry: TJSStringEntry;
   OwnProp: TJSProperty;
   Excluded: Boolean;
   Target: Integer;

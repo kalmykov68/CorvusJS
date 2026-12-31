@@ -3539,9 +3539,11 @@ var
 begin
   Block := TJSBlockStatement.Create(0, 0);
   Block.NoLexicalScope := True;
+  Block.Body.Free;
   Block.Body := ABody;
   FinBlock := TJSBlockStatement.Create(0, 0);
   FinBlock.NoLexicalScope := True;
+  FinBlock.Body.Free;
   FinBlock.Body := TJSNodeList.Create;
   DisposeNode := TJSUsingDisposeStatement.Create(0, 0, AHiddenName, AIsAwait);
   FinBlock.Body.AddNode(DisposeNode);
@@ -4281,10 +4283,12 @@ var
 begin
   BlockNode := TJSBlockStatement.Create(0, 0);
   BlockNode.NoLexicalScope := True;
+  BlockNode.Body.Free;
   BlockNode.Body := TJSNodeList.Create;
   BlockNode.Body.AddNode(ABody);
   FinBlock := TJSBlockStatement.Create(0, 0);
   FinBlock.NoLexicalScope := True;
+  FinBlock.Body.Free;
   FinBlock.Body := TJSNodeList.Create;
   DisposeNode := TJSUsingDisposeStatement.Create(0, 0, AHiddenName,
     AIsAwait);

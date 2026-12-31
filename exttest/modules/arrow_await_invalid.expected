@@ -1,0 +1,1 @@
+SyntaxError: await is only valid at module top level or inside async functions at 1:17

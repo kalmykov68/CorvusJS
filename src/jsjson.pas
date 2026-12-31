@@ -428,13 +428,9 @@ begin
                 Inc(Count);
               end;
             finally
-              for I := 0 to FilteredKeys.Count - 1 do
-                TJSStringEntry(FilteredKeys[I]).Free;
               FilteredKeys.Free;
             end;
           finally
-            for I := 0 to Keys.Count - 1 do
-              TJSStringEntry(Keys[I]).Free;
             Keys.Free;
           end;
         end;
@@ -532,11 +528,7 @@ begin
   finally
     Stack.Free;
     if Allowed <> nil then
-    begin
-      for I := 0 to Allowed.Count - 1 do
-        TJSStringEntry(Allowed.Items[I]).Free;
       Allowed.Free;
-    end;
   end;
   if S = '' then
     Result := FHeap.Undefined
@@ -874,13 +866,9 @@ begin
               True, True, True);
         end;
       finally
-        for I := 0 to Keys.Count - 1 do
-          TJSStringEntry(Keys[I]).Free;
         Keys.Free;
       end;
     finally
-      for I := 0 to OwnKeys.Count - 1 do
-        TJSStringEntry(OwnKeys[I]).Free;
       OwnKeys.Free;
     end;
   end;
