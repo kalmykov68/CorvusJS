@@ -2,6 +2,8 @@ unit jsdate;
 {$mode objfpc}{$H+}
 
 { jsdate — объект Date и преобразования времени.
+  Per-realm: DateSupport создаётся на каждый realm; DatePrototype/конструктор принадлежат своему realm и newTarget realm учитывается.
+  Per-realm: DateSupport is created per realm; DatePrototype/constructor belong to their realm and newTarget realm is honored.
   Назначение: TJSDate с time value в миллисекундах от эпохи, конструктор Date,
   UTC/local getters, toString/toUTCString/toISOString/toJSON, Date.now/parse/UTC.
   Устройство: хранит Double time value; календарное разложение UTC и локального
@@ -1099,6 +1101,7 @@ begin
     True, False, True);
   Fn.DefineDataProperty('UTC', FHeap.NewNativeFunction('UTC', 7, @DateUTC, nil),
     True, False, True);
+  FHeap.CurrentRealm.DatePrototype := TJSObject(Fn.Get('prototype'));
   FGlobal.DefineDataProperty('Date', Fn, True, False, True);
 end;
 

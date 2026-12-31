@@ -2,6 +2,8 @@ unit jsproxy;
 {$mode objfpc}{$H+}
 
 { jsproxy — ECMAScript Proxy и revocable-обёртки.
+  Per-realm: ProxySupport создаётся на каждый realm; GetFunctionRealm прокси делегирует target и проверяет revoked state.
+  Per-realm: ProxySupport is created per realm; proxy GetFunctionRealm delegates to target and validates revoked state.
   Назначение: object/function proxy с ловушками get/set/has/deleteProperty/
   ownKeys/getOwnPropertyDescriptor/defineProperty/getPrototypeOf/
   setPrototypeOf/isExtensible/preventExtensions/apply/construct и
@@ -118,6 +120,7 @@ type
     function PreventExtensions: Boolean; override;
     function IsArrayObject: Boolean; override;
     procedure CheckFunctionRealm; override;
+    function GetFunctionRealm: TJSRealm; override;
     procedure PropertyDefined(const AName: UnicodeString;
       const AValue: TJSValue; AIsAccessor: Boolean); override;
     procedure TraceChildren(AHeap: TJSHeap); override;
@@ -169,6 +172,7 @@ type
     function PreventExtensions: Boolean; override;
     function IsArrayObject: Boolean; override;
     procedure CheckFunctionRealm; override;
+    function GetFunctionRealm: TJSRealm; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
     property State: TJSProxyState read FState;
   end;
@@ -1354,9 +1358,16 @@ end;
 
 procedure TJSProxy.CheckFunctionRealm;
 begin
+  GetFunctionRealm;
+end;
+
+function TJSProxy.GetFunctionRealm: TJSRealm;
+begin
   FState.Check;
   if FState.Target is TJSObject then
-    TJSObject(FState.Target).CheckFunctionRealm;
+    Result := TJSObject(FState.Target).GetFunctionRealm
+  else
+    Result := nil;
 end;
 
 procedure TJSProxy.PropertyDefined(const AName: UnicodeString;
@@ -1553,9 +1564,16 @@ end;
 
 procedure TJSProxyFunction.CheckFunctionRealm;
 begin
+  GetFunctionRealm;
+end;
+
+function TJSProxyFunction.GetFunctionRealm: TJSRealm;
+begin
   FState.Check;
   if FState.Target is TJSObject then
-    TJSObject(FState.Target).CheckFunctionRealm;
+    Result := TJSObject(FState.Target).GetFunctionRealm
+  else
+    Result := nil;
 end;
 
 procedure TJSProxyFunction.TraceChildren(AHeap: TJSHeap);

@@ -2,6 +2,8 @@ unit jsbuiltins;
 {$mode objfpc}{$H+}
 
 { jsbuiltins — базовые встроенные объекты и прототипы.
+  Per-realm: Setup вызывается для каждого TJSRealm; Error-прототипы/конструкторы и ObjectCtor сохраняются в TJSRealm.
+  Per-realm: Setup runs per TJSRealm; Error prototypes/constructors and ObjectCtor are stored in TJSRealm.
   Назначение: создаёт Object.prototype, Function.prototype, Array.prototype,
   конструкторы Object/Array/Function/Error и минимальные методы (toString,
   valueOf, hasOwnProperty, generic push/pop/join с ES2015 ToLength, isArray,
@@ -200,9 +202,44 @@ begin
   Proto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
   DefineMethod(Proto, 'toString', @ErrorToString, 0);
   Fn := NewConstructor(AName, @ErrorConstructor, Proto, 1);
+  // Error конструкторы сами читают newTarget.prototype после конверсии
+  // message; VM не должен делать дополнительный observable Get.
+  // EN: Error constructors read newTarget.prototype only after message
+  // conversion; the VM must not perform an extra observable Get.
+  Fn.DeferPrototypeLookup := True;
   // Конструкторы подтипов наследуют от Error (ES5 15.11.3).
   // EN: Subtype constructors inherit from Error (ES5 15.11.3).
   Fn.Prototype := AParentCtor;
+  if AName = 'EvalError' then
+  begin
+    FHeap.CurrentRealm.EvalErrorPrototype := Proto;
+    FHeap.CurrentRealm.EvalErrorCtor := Fn;
+  end
+  else if AName = 'RangeError' then
+  begin
+    FHeap.CurrentRealm.RangeErrorPrototype := Proto;
+    FHeap.CurrentRealm.RangeErrorCtor := Fn;
+  end
+  else if AName = 'ReferenceError' then
+  begin
+    FHeap.CurrentRealm.ReferenceErrorPrototype := Proto;
+    FHeap.CurrentRealm.ReferenceErrorCtor := Fn;
+  end
+  else if AName = 'SyntaxError' then
+  begin
+    FHeap.CurrentRealm.SyntaxErrorPrototype := Proto;
+    FHeap.CurrentRealm.SyntaxErrorCtor := Fn;
+  end
+  else if AName = 'TypeError' then
+  begin
+    FHeap.CurrentRealm.TypeErrorPrototype := Proto;
+    FHeap.CurrentRealm.TypeErrorCtor := Fn;
+  end
+  else if AName = 'URIError' then
+  begin
+    FHeap.CurrentRealm.URIErrorPrototype := Proto;
+    FHeap.CurrentRealm.URIErrorCtor := Fn;
+  end;
   DefineGlobal(AName, Fn, True);
 end;
 
@@ -272,14 +309,17 @@ begin
 
   ObjCtor := NewConstructor('Object', @ObjectConstructor, ObjProto, 1);
   FObjectCtor := ObjCtor;
+  FHeap.CurrentRealm.ObjectCtor := ObjCtor;
   DefineGlobal('Object', ObjCtor, True);
 
   ArrCtor := NewConstructor('Array', @ArrayConstructor, ArrProto, 1);
+  FHeap.CurrentRealm.ArrayCtor := ArrCtor;
   ArrCtor.DefineDataProperty('isArray',
     FHeap.NewNativeFunction('isArray', 1, @ArrayIsArray, nil), True, False, True);
   DefineGlobal('Array', ArrCtor, True);
 
   FnCtor := NewConstructor('Function', @EmptyFunction, FnProto, 1);
+  FHeap.CurrentRealm.FunctionCtor := FnCtor;
   DefineGlobal('Function', FnCtor, True);
 
   ErrProto := FHeap.NewObject(ObjProto);
@@ -287,6 +327,9 @@ begin
   ErrProto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
   DefineMethod(ErrProto, 'toString', @ErrorToString, 0);
   ErrCtor := NewConstructor('Error', @ErrorConstructor, ErrProto, 1);
+  ErrCtor.DeferPrototypeLookup := True;
+  FHeap.CurrentRealm.ErrorPrototype := ErrProto;
+  FHeap.CurrentRealm.ErrorCtor := ErrCtor;
   ErrCtor.DefineDataProperty('isError',
     FHeap.NewNativeFunction('isError', 1, @ErrorIsError, nil),
     True, False, True);

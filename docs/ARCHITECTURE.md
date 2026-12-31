@@ -21,8 +21,8 @@ ES2015–ES2026 supported-subset — 7321/7321 файлов (14448/14448 зап�
 FPC 3.2.2): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
 timeout 0, crash 0, parse-error 581, исключено 294 fixture (0 non-fixture).
 Это измерение всего набора тестов, а не заявление о 100% ES2026;
-`$262.createRealm` — `manual_review`, запланирован отдельной multi-realm
-сессией. Остаток out-of-scope/accepted debt — §22 и §24.10.
+`$262.createRealm` реализован через `TJSRealm` (2026-12-31, §25); rep54 —
+исторический baseline до TJSRealm. Остаток out-of-scope/accepted debt — §22 и §24.10.
 
 Публичный API движка — `TJSEngine` (`src/jsengine.pas`), worker host-API —
 `TJSWorker` (`src/jsworker.pas`); host-обёртка потока — `TJSEngineRunner`
@@ -3579,7 +3579,7 @@ in-scope исправления Test262) закрыта и не переоткр
 | Категория | Что относится | Правило |
 |---|---|---|
 | **Closed / текущая база** | реализованные возможности из §15 и зелёные срезы из §22 | не переоткрывать без регрессии |
-| **Planned / deferred (separate session)** | `$262.createRealm`: multi-realm `TJSRealm` refactor (отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`), L, 2–4 сессии. По сканированию rep54: 275 файлов / 533 expected run в обычном режиме; в полном `--include-all` 551 failed run с createRealm в source/features (394 с feature `cross-realm`) | не подменять фейковым realm; не входит в текущий критический путь; до реализации тесты остаются `manual_review`/failing |
+| **Closed / текущая база (TJSRealm, 2026-12-31)** | multi-realm `TJSRealm`: отдельные global/intrinsics/env/Error-прототипы, realm-ссылки на функциях, `GetFunctionRealm`, cross-realm `instanceof`/прототипы/ошибки, `other.evalScript`, `$262.createRealm` (§25, `plan/TJSRealm.md`) | не переоткрывать без регрессии; targeted cross-realm 388/398 (остаток — ShadowRealm/Error.stack вне подмножества) |
 | **Accepted debt (unblocked)** | RegExp emoji string properties/lookbehind lazy/generated property tests; Windows symlink runtime untested (win64 compile ok); true parallel FS backend; DAP/remote, UI run history/open tabs; source maps external `url` sections и Error.stack synthesis; Intl practical plural/CLDR limits (включая stub-ограничения новых классов §15.81); GC generations/incremental и shape transitions | можно планировать без внешних блокеров; каждый пункт должен иметь тест и явное описание в документации |
 | **Out of scope / external** | Stage D (`Temporal`, decorators, source phase imports, immutable AB, browser `Worker`/`importScripts`, полная realm/async тестовая обвязка кроме запланированного `$262.createRealm`), полный CLDR/IANA tz, 100% ES2026 | не является блокером для accepted debt и не входит в текущий критический путь |
 
@@ -3591,8 +3591,8 @@ in-scope исправления Test262) закрыта и не переоткр
   подмножества; host worker runtime и transferable buffers реализованы.
 - Полный CLDR/Intl — вне плана (решение 2026-12-22); используются встроенные
   локали, программные параметры/JSON и `IntlDefaultLocale`.
-- `$262.createRealm` — не Stage D, а отдельная запланированная multi-realm
-  сессия (см. матрицу).
+- `$262.createRealm` реализован через `TJSRealm` (§25); ShadowRealm остаётся
+  вне подмножества.
 
 #### 24.10.4. Post-C performance: текущее состояние
 
@@ -3637,9 +3637,9 @@ host-объект `$262` со свойствами `global`, `evalScript`,
 временный native-hook CLI) и `IsHTMLDDA` (через hidden-hook
 `__corvus_test262_ishtmldda__`). `print` оборачивается для фиксации
 `Test262:AsyncTestComplete`/`Test262:AsyncTestFailure`. Недоступные
-возможности (`createRealm`, `agent`, `AbstractModuleSource`) не подменяются
-заглушками: тесты, требующие их, исключаются с явной причиной;
-`$262.createRealm` — `manual_review` до отдельной multi-realm сессии.
+возможности (`agent`, `AbstractModuleSource`) не подменяются заглушками:
+тесты, требующие их, исключаются с явной причиной. `$262.createRealm`
+реализован через `TJSRealm` (§25) и в исключения больше не попадает.
 
 **CLI.** `JScript --test262-harness harness.js test.js` создаёт движок,
 регистрирует временный native `gc` (`TJSEngine.CollectGarbage`), выполняет
@@ -3652,7 +3652,7 @@ host-объект `$262` со свойствами `global`, `evalScript`,
 `known_failure_by_feature`, `run_categories`, `failure_buckets`) и в
 артефактах `--results-out` (JSONL), `--excluded-out` (CSV),
 `--failures-out` (CSV), `--log-out` (LOG). Категории/причины: `fixture`;
-`host-required` (`$262.createRealm/cross-realm`, `$262.agent`,
+`host-required` (`$262.agent`,
 `$262.AbstractModuleSource`); `harness-limitation` (`flag:...`,
 `flag:raw+async`); `feature-not-implemented` (`feature:...`,
 `feature:Intl402/full-Intl`); `parse-error` (`decode:utf-8`). При
@@ -3771,3 +3771,61 @@ normal-mode исключении.
   module/delete прошли. Полный Test262 не перезапускался; baseline rep54
   (2026-12-28) остаётся актуальным измерением полного набора.
 
+
+
+## 25. Multi-realm TJSRealm (2026-12-31)
+
+Реализована поддержка нескольких ECMAScript realm в одном `TJSEngine`/heap
+(план и итог — `plan/TJSRealm.md`):
+
+- `TJSRealm` (`src/jscore.pas`) владеет `Global`, `GlobalEnv` и полным набором
+  realm-интринсиков (прототипы/конструкторы Object/Function/Array/String/
+  Number/BigInt/Boolean/Symbol/RegExp/Date/Error-типов/коллекций/Promise/
+  TypedArrays/Intl/Iterator/generator/async и др.). `TJSHeap` хранит
+  `PrimaryRealm`, `CurrentRealm` и список realm; старые свойства
+  `ObjectPrototype`/`FunctionPrototype`/... являются алиасами `CurrentRealm`.
+  Well-known symbols и `Symbol.for` остаются общими на agent/heap.
+- `TJSFunction` имеет `FRealm`; `TJSEnv` (global) и `TJSFrame` — realm;
+  `GetFunctionRealm` проходит bound/proxy-цепочку и валидирует revoked proxy.
+  `GetPrototypeFromConstructor` берёт fallback-прототип из realm `newTarget`
+  (`FindEquivalentIntrinsic`), а не из realm вызывающего builtin.
+- `TJSEngine` создаёт per-realm сервисы (`TJSRealmServices`: Builtins, Stdlib,
+  Collections, TypedArrays, Atomics, Proxy, Promise, Json, Date, Intl, RegExp,
+  Modules) — их `FGlobal`/прототипы/конструкторы принадлежат своему realm;
+  `Intl`-локали синхронизируются между realm; Promise unhandled и Atomics
+  async pump обходятся по всем realm. Хост-расширения (таймеры/console/fs)
+  устанавливаются на primary realm; стандартные встроенные объекты создаются
+  в каждом realm.
+- Выполнение переключает `CurrentRealm` с восстановлением в `try/finally`:
+  script/native-вызовы (кроме proxy/bound, чьи внутренние операции идут в
+  текущем execution context), `ConstructFunction`, генераторы/async-контексты,
+  eval, `Function`-конструкторы, модули. Direct eval распознаётся только для
+  `%eval%` своего realm; косвенный eval и `Function` используют global env
+  своего realm; ошибки создаются в realm выполняющегося кода/функции
+  (`ErrorValueForRealm` для boundary-ошибок derived-конструкторов).
+- Модули: `TJSModuleManager` per-realm; dynamic import/import.meta/TLA
+  используют realm вызывающего кода; `EvaluateModuleInRealm` — явный realm.
+- RegExp legacy-статики стали accessor-свойствами с per-realm состоянием и
+  проверкой точного receiver; `ArraySpeciesCreate` учитывает cross-realm
+  `%Array%`; Intl-конструкторы honor `newTarget` realm.
+- Публичный API `TJSEngine`: `CreateRealm`, `RealmGlobal`, `EvaluateInRealm`,
+  `EvaluateModuleInRealm`, `RegisterFunctionInRealm`, `SetRealmGlobalValue`,
+  `NewIsHTMLDDAFunctionInRealm`; `Global`/`Evaluate`/`EvaluateModule`/
+  `GetGlobal`/`SetGlobal` остаются primary realm. Документация —
+  `docs/USER_API_MANUAL.md` §4a.
+- Test262: `tests/test262/harness/262.js` реализует настоящий
+  `$262.createRealm` (включая вложенный, `evalScript`, gc, IsHTMLDDA,
+  detachArrayBuffer), `run_full.py` больше не исключает createRealm/cross-realm.
+  Targeted `--feature cross-realm --include-all`: 388/398 runs; остаток —
+  `ShadowRealm` (вне подмножества) и `Error.stack` accessor (accepted debt
+  tooling). `exttest/realm_ext_test.lpr` и `exttest/realm_mem_test.lpr`
+  (heaptrc) входят в `exttest/run_exttests.sh`. Полный Test262 после TJSRealm
+  (2026-12-31, `--include-all --jobs 8 --timeout 300`, Test262 dir без
+  git-метаданных, FPC 3.2.2): **87 213 passed / 16 757 failed / 103 970 run
+  (83.88%)**, timeout 0, crash 0, parse-error 553, 295 fixture; артефакты
+  `tmp/repro/full_after_realm.*`. На общих с rep54 103 722 запусках регрессий
+  0, исправлено 870; 248 новых запусков — дрейф Test262 (40 failed: новые
+  RegExp buffer-boundaries/Intl/Temporal вне подмножества). rep54 остаётся
+  историческим baseline до TJSRealm.
+- Вне этой задачи: `ShadowRealm`, сборка/освобождение отдельных realm во время
+  жизни движка (realm живут до `TJSEngine.Destroy` и являются GC-корнями).

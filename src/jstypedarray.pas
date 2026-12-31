@@ -3,6 +3,8 @@ unit jstypedarray;
 
 { jstypedarray — ArrayBuffer, DataView и типизированные массивы. /
   ArrayBuffer, DataView, and typed arrays.
+  Per-realm: ArrayBuffer/DataView/TypedArray прототипы и конструкторы создаются в Setup каждого realm и хранятся в TJSRealm.
+  Per-realm: ArrayBuffer/DataView/TypedArray prototypes and constructors are created by each realm Setup and kept in TJSRealm.
   Назначение: ES2015 binary data и BigInt-виды BIN-4. ArrayBuffer владеет
   выделенным byte backing store; SharedArrayBuffer использует refcounted
   shared store; DataView и typed arrays — view-объекты, которые трассируют
@@ -2088,16 +2090,10 @@ begin
 end;
 
 function TJSTypedArrays.PrototypeForNewTarget(ADefault: TJSObject): TJSObject;
-var
-  V: TJSValue;
 begin
   Result := ADefault;
-  if FHeap.NativeNewTarget is TJSFunction then
-  begin
-    V := TJSFunction(FHeap.NativeNewTarget).Get('prototype');
-    if V.IsObject then
-      Result := TJSObject(V);
-  end;
+  if FHeap.NativeNewTarget <> nil then
+    Result := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget, ADefault);
 end;
 
 function TJSTypedArrays.NewArrayBuffer(AByteLength: Int64;
@@ -4151,6 +4147,7 @@ var
 begin
   FSharedArrayBufferPrototype := FHeap.NewObjectWithClass(FHeap.ObjectPrototype,
     'SharedArrayBuffer');
+  FHeap.CurrentRealm.SharedArrayBufferPrototype := FSharedArrayBufferPrototype;
   FSharedArrayBufferPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('SharedArrayBuffer'),
     False, False, True);
@@ -4187,6 +4184,7 @@ begin
   P := FHeap.NewObjectWithClass(FHeap.ObjectPrototype, 'DataView');
   FDataViewPrototype := P;
   FHeap.DataViewPrototype := P;
+  FHeap.CurrentRealm.DataViewPrototype := P;
   P.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('DataView'), False, False, True);
   Fn := FHeap.NewNativeFunction('get buffer', 0, @DataViewGetter,
@@ -4255,6 +4253,7 @@ begin
   P := FHeap.NewObjectWithClass(FHeap.ObjectPrototype, 'TypedArray');
   FTypedArrayPrototype := P;
   FHeap.TypedArrayPrototype := P;
+  FHeap.CurrentRealm.TypedArrayPrototype := P;
   FTypedArrayCtor := FHeap.NewNativeFunction('TypedArray', 0,
     @TypedArrayConstructor, Pointer(PtrInt(-1)));
   FTypedArrayCtor.IsConstructor := True;
@@ -4264,7 +4263,7 @@ begin
     @TypedArrayToStringTagGetter, nil);
   P.DefineAccessorProperty(FHeap.SymbolToStringTag.StringValue, Fn, nil, False,
     True);
-  FHeap.TypedArrayPrototypes.AddValue(FTypedArrayCtor);
+  FHeap.CurrentRealm.TypedArrayCtor := FTypedArrayCtor;
   Fn := FHeap.NewNativeFunction('get buffer', 0, @TypedArrayGetter,
     Pointer(PtrInt(Ord(tagBuffer))));
   P.DefineAccessorProperty('buffer', Fn, nil, False, True);
@@ -4363,7 +4362,8 @@ begin
       FHeap.NewNumber(KindBytes(Kind)), False, False, False);
     FConstructors[Kind] := Ctor;
     DefineGlobal(KindName(Kind), Ctor);
-    FHeap.TypedArrayPrototypes.AddValue(P);
+    FHeap.CurrentRealm.TypedArrayPrototypes.AddValue(P);
+    FHeap.CurrentRealm.TypedArrayConstructors.AddValue(Ctor);
   end;
   P := FPrototypes[takUint8];
   Ctor := FConstructors[takUint8];

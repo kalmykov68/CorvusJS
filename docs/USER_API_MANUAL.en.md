@@ -628,6 +628,48 @@ E.RegisterFunction('add', @Host.Add, nil);
   avoid it unless necessary, and arrange deferred work via
   `PostCall`/`SetTimeout`.
 
+## 4a. Multiple realms (TJSRealm)
+
+```pascal
+type
+  TJSRealm = jscore.TJSRealm; // re-exported by jsengine
+
+function CreateRealm: TJSRealm;
+function RealmGlobal(ARealm: TJSRealm): TJSObject;
+function EvaluateInRealm(ARealm: TJSRealm;
+  const ASource, ASourceName: UnicodeString): TJSValue;
+function EvaluateModuleInRealm(ARealm: TJSRealm;
+  const ASource, ASpecifier: UnicodeString): TJSValue;
+procedure RegisterFunctionInRealm(ARealm: TJSRealm;
+  const AName: UnicodeString; ACallback: TJSFunctionCallback;
+  AUserData: Pointer = nil);
+procedure SetRealmGlobalValue(ARealm: TJSRealm;
+  const AName: UnicodeString; AValue: TJSValue);
+function NewIsHTMLDDAFunctionInRealm(ARealm: TJSRealm): TJSFunction;
+```
+
+`CreateRealm` creates a real separate ECMAScript realm in the same heap: its
+own `global`, global environment and full standard intrinsic set (Object,
+Function, Array, String, Number, BigInt, Boolean, Symbol, RegExp, Date, Error
+types, Promise, Map/Set/WeakMap/WeakSet, typed arrays, Intl, Iterator/async,
+DisposableStack, etc.). Well-known symbols and `Symbol.for` are shared per
+agent; `Symbol`/`Symbol.prototype` are per realm. A realm lives until
+`TJSEngine.Destroy` and is a GC root.
+
+`Global`, `Evaluate`, `EvaluateModule`, `GetGlobal`, `SetGlobal` and
+`RegisterFunction` keep using the primary realm. Use `RealmGlobal`,
+`EvaluateInRealm`, `EvaluateModuleInRealm`, `RegisterFunctionInRealm` and
+`SetRealmGlobalValue` for another realm. `EvaluateInRealm` compiles/executes a
+script in that realm's global env; errors, non-strict `this`, direct/indirect
+`eval` and the Function constructors use the realm of the running code/function.
+Test262 `$262.createRealm` is built on this API. `ShadowRealm` is not part of
+the public API; realms are not individually destroyed before engine shutdown.
+
+Standard intrinsics exist in every realm; host extensions (timers, `console`,
+`fs`) stay on the primary realm and can be installed on another realm with
+`RegisterFunctionInRealm`/`SetRealmGlobalValue`. The host-defined `print` is
+present in every realm.
+
 ## 5. Value factory
 
 ```pascal

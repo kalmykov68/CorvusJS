@@ -2,6 +2,8 @@ unit jsatomics;
 {$mode objfpc}{$H+}
 
 { jsatomics — SharedArrayBuffer/Atomics (BIN-3).
+  Per-realm: AtomicsSupport создаётся на каждый realm; async-wait очереди и PumpAsync обходятся по всем realm.
+  Per-realm: AtomicsSupport is created per realm; async-wait queues and PumpAsync are processed across all realms.
   Назначение: атомарные операции над integer typed arrays и ожидание/notify
   для общих буферов. Backing store делится между движками через
   TJSSharedBufferData в jstypedarray; операции над одним store сериализуются

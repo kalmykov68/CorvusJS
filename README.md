@@ -40,12 +40,16 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
   timeout 0, crash 0, parse-error 581, 294 fixtures excluded. This is a
   whole-corpus measurement including out-of-scope tests, not a 100% ES2026
-  claim; `$262.createRealm` is `manual_review` (a separate multi-realm session).
+  claim; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31,
+  see `docs/ARCHITECTURE.md` §25); full Test262 after TJSRealm: **87 213
+  passed / 16 757 failed / 103 970 runs (83.88%)**, timeout 0, crash 0,
+  parse-error 553, 295 fixtures, 0 regressions vs rep54 on common runs.
 - Not implemented / out of plan: browser `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, full CLDR/Intl (out of plan: six built-in locales +
   programmatic parameters/JSON/default locale), Stage D (`Temporal`,
-  decorators, source phase imports), the full cross-realm/async Test262 harness
-  and full ES2026 conformance. Unicode RegExp is implemented to the practical
+  decorators, source phase imports), and full ES2026 conformance. Multi-realm
+  `TJSRealm` and `$262.createRealm` are implemented (2026-12-31), including
+  nested realms and realm-correct eval/Function/modules/errors. Unicode RegExp is implemented to the practical
   UCD 17.0 scope without emoji string properties; `Intl` has stub limits
   (`Segmenter` is simplified, `Locale.maximize/minimize` → `self`). RegExp uses
   the tagged Pike VM for backref-free/lookaround-free/non-Unicode patterns and
@@ -263,7 +267,7 @@ python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
 Current baseline (rep54, 2026-12-28): **86 165 passed / 17 587 failed /
 103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures
 excluded. This is the whole corpus with `--include-all` (including out-of-scope
-tests), not 100% ES2026; `$262.createRealm` remains `manual_review`. Artifacts —
+tests), not 100% ES2026; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31, §25 ARCHITECTURE). Artifacts —
 `tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`.
 
 Differential fuzzing against Node (skipped if `node` is absent):

@@ -13,6 +13,10 @@ unit jscore;
   EN: with a canonical decimal string; foundation for parser/compiler/VM.
   EN: PropertyKey uses IntToStr for canonical array indices. TJSArray stores normal
   EN: indices in a dense list and materializes them into property map on demand.
+  Multi-realm: TJSRealm владеет global/global env и полным набором
+  realm-интринсиков; TJSHeap хранит PrimaryRealm/CurrentRealm/Realms, а
+  свойства XxxPrototype — алиасы CurrentRealm; функции/global-env/кадры несут
+  realm, GetFunctionRealm/GetPrototypeFromConstructor учитывают realm newTarget.
   Устройство: значения — классы в арене TJSHeap; объекты хранят свойства в
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSThisBox хранит lexical this производного конструктора; TJSEnv разрешают
@@ -45,6 +49,10 @@ unit jscore;
   ищет по целочисленному id, а TJSObject.ShapeVersion инвалидирует property
   cache при изменении формы/прототипа. TJSStringList владеет
   TJSStringEntry: Clear/Destroy освобождают элементы вместе со списком.
+  EN: Multi-realm: TJSRealm owns global/global env and the complete realm
+  intrinsic set; TJSHeap keeps PrimaryRealm/CurrentRealm/Realms and XxxPrototype
+  properties alias CurrentRealm; functions/global env/frames carry a realm,
+  GetFunctionRealm/GetPrototypeFromConstructor honor newTarget's realm.
   EN: Design: values are classes in TJSHeap arena; objects store properties in TJSPropertyMap (hash over TList),
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
@@ -111,6 +119,7 @@ type
   TJSFunctionHost = class;
   TJSArray = class;
   TJSEnv = class;
+  TJSRealm = class;
   TJSHeap = class;
   TJSValueList = class;
   TJSStringList = class;
@@ -329,6 +338,11 @@ type
     // EN: implementation is a no-op; the jsproxy override throws TypeError for
     // EN: a revoked proxy newTarget.
     procedure CheckFunctionRealm; virtual;
+    // Realm функции (GetFunctionRealm): для ordinary function — её [[Realm]],
+    // bound/proxy делегируют цели; nil для не-функций.
+    // EN: Function realm (GetFunctionRealm): ordinary functions return
+    // [[Realm]], bound/proxy delegate to target; nil for non-functions.
+    function GetFunctionRealm: TJSRealm; virtual;
     // True для host-wrapper-а, который ссылается на AObject и не detached.
     // EN: True for a host wrapper that references AObject and is not detached.
     function MatchesHostObject(AObject: TObject): Boolean; virtual;
@@ -625,6 +639,7 @@ type
     FBoundTarget: TJSFunction;
     FBoundThis: TJSValue;
     FBoundArgs: TJSValueList;
+    FRealm: TJSRealm;
   public
     constructor CreateNative(AHeap: TJSHeap; const AName: UnicodeString;
       ALength: Integer; ACallback: TJSFunctionCallback;
@@ -641,6 +656,7 @@ type
     // EN: A bound function delegates the realm check to its target; other
     // kinds keep TJSObject's base no-op implementation.
     procedure CheckFunctionRealm; override;
+    function GetFunctionRealm: TJSRealm; override;
     function Construct(AArgs: TJSValueList): TJSValue; virtual;
     function ConstructWithNewTarget(AArgs: TJSValueList;
       const ANewTarget: TJSValue): TJSValue; virtual;
@@ -681,6 +697,7 @@ type
     // EN: Raw native callback payload; for closures that must survive GC the
     // EN: owner stores a traced object in a hidden function property.
     property UserData: Pointer read FUserData write FUserData;
+    property Realm: TJSRealm read FRealm write FRealm;
   end;
 
   TJSFunctionHost = class
@@ -907,6 +924,7 @@ type
     // Увеличивается при add/delete binding-а; инвалидирует кэш Reference.
     // EN: Incremented on binding add/delete; invalidates Reference cache.
     FVersion: Integer;
+    FRealm: TJSRealm;
   public
     constructor CreateDeclarative(AHeap: TJSHeap; AOuter: TJSEnv);
     constructor CreateObjectEnv(AHeap: TJSHeap; AObject: TJSObject;
@@ -962,6 +980,7 @@ type
     property Kind: TJSEnvKind read FKind;
     property BindingObject: TJSObject read FObject;
     property Version: Integer read FVersion;
+    property Realm: TJSRealm read FRealm write FRealm;
   end;
 
   TJSEnvList = class(TList)
@@ -1062,6 +1081,118 @@ type
     procedure PruneUnmarked;
   end;
 
+  // TJSRealm — отдельное ECMAScript-пространство (realm): собственный global,
+  // global env и полный набор встроенных прототипов/конструкторов. Realm
+  // принадлежит heap-у, живёт до уничтожения движка и трассируется GC как
+  // сильный корень. Текущий realm выполнения хранится в TJSHeap.CurrentRealm;
+  // свойства TJSHeap.XxxPrototype являются алиасами CurrentRealm.
+  // EN: TJSRealm — an ECMAScript realm: own global, global env and a complete
+  // intrinsic set. Owned by the heap, kept alive until engine destruction and
+  // traced as a strong GC root. Current execution realm lives in
+  // TJSHeap.CurrentRealm; TJSHeap.XxxPrototype properties alias CurrentRealm.
+  TJSRealm = class
+  public
+    Heap: TJSHeap;
+    Global: TJSObject;
+    GlobalEnv: TJSEnv;
+    // Указатели на per-realm сервисы движка (jsengine) и TJSAsyncHost
+    // (jspromise): jscore не зависит от этих юнитов.
+    // EN: Pointers to per-realm engine services (jsengine) and TJSAsyncHost
+    // (jspromise): jscore does not depend on those units.
+    Services: TObject;
+    AsyncHost: TObject;
+    EvalFunction: TJSFunction;
+    ObjectCtor: TJSFunction;
+    ObjectPrototype: TJSObject;
+    FunctionCtor: TJSFunction;
+    FunctionPrototype: TJSObject;
+    ArrayCtor: TJSFunction;
+    ArrayPrototype: TJSObject;
+    ArrayIteratorFunction: TJSValue;
+    StringCtor: TJSFunction;
+    StringPrototype: TJSObject;
+    ArrayIteratorPrototype: TJSObject;
+    StringIteratorPrototype: TJSObject;
+    MapIteratorPrototype: TJSObject;
+    SetIteratorPrototype: TJSObject;
+    RegExpStringIteratorPrototype: TJSObject;
+    IteratorPrototype: TJSObject;
+    IteratorHelperPrototype: TJSObject;
+    WrapForValidIteratorPrototype: TJSObject;
+    IteratorCtor: TJSFunction;
+    AsyncIteratorPrototype: TJSObject;
+    AsyncIteratorHelperPrototype: TJSObject;
+    AsyncIteratorCtor: TJSFunction;
+    NumberPrototype: TJSObject;
+    BigIntPrototype: TJSObject;
+    BooleanPrototype: TJSObject;
+    RegExpPrototype: TJSObject;
+    RegExpCtor: TJSFunction;
+    DatePrototype: TJSObject;
+    ArrayBufferPrototype: TJSObject;
+    SharedArrayBufferPrototype: TJSObject;
+    DataViewPrototype: TJSObject;
+    TypedArrayPrototype: TJSObject;
+    TypedArrayCtor: TJSFunction;
+    TypedArrayPrototypes: TJSValueList;
+    TypedArrayConstructors: TJSValueList;
+    WeakRefPrototype: TJSObject;
+    FinalizationRegistryPrototype: TJSObject;
+    SymbolCtor: TJSFunction;
+    SymbolPrototype: TJSObject;
+    MapPrototype: TJSObject;
+    SetPrototype: TJSObject;
+    WeakMapPrototype: TJSObject;
+    WeakSetPrototype: TJSObject;
+    PromisePrototype: TJSObject;
+    PromiseCtor: TJSFunction;
+    DisposableStackPrototype: TJSObject;
+    AsyncDisposableStackPrototype: TJSObject;
+    GeneratorPrototype: TJSObject;
+    GeneratorFunctionPrototype: TJSObject;
+    GeneratorFunction: TJSFunction;
+    AsyncFunctionPrototype: TJSObject;
+    AsyncFunction: TJSFunction;
+    AsyncFromSyncIteratorPrototype: TJSObject;
+    AsyncGeneratorPrototype: TJSObject;
+    AsyncGeneratorFunctionPrototype: TJSObject;
+    AsyncGeneratorFunction: TJSFunction;
+    ThrowTypeError: TJSFunction;
+    ErrorPrototype: TJSObject;
+    EvalErrorPrototype: TJSObject;
+    RangeErrorPrototype: TJSObject;
+    ReferenceErrorPrototype: TJSObject;
+    SyntaxErrorPrototype: TJSObject;
+    TypeErrorPrototype: TJSObject;
+    URIErrorPrototype: TJSObject;
+    AggregateErrorPrototype: TJSObject;
+    SuppressedErrorPrototype: TJSObject;
+    ErrorCtor: TJSFunction;
+    EvalErrorCtor: TJSFunction;
+    RangeErrorCtor: TJSFunction;
+    ReferenceErrorCtor: TJSFunction;
+    SyntaxErrorCtor: TJSFunction;
+    TypeErrorCtor: TJSFunction;
+    URIErrorCtor: TJSFunction;
+    AggregateErrorCtor: TJSFunction;
+    SuppressedErrorCtor: TJSFunction;
+    IntlPrototypes: TJSValueList;
+    LegacyInput: TJSValue;
+    LegacyLastMatch: TJSValue;
+    LegacyLeftContext: TJSValue;
+    LegacyRightContext: TJSValue;
+    LegacyLastParen: TJSValue;
+    LegacyParens: array[1..9] of TJSValue;
+    constructor Create(AHeap: TJSHeap);
+    destructor Destroy; override;
+  end;
+
+  TJSRealmList = class(TList)
+  public
+    function RealmAt(AIndex: Integer): TJSRealm; inline;
+    procedure AddRealm(ARealm: TJSRealm); inline;
+  end;
+
   TJSHeap = class
   private
     FValues: TJSValueList;
@@ -1079,28 +1210,9 @@ type
     FNull: TJSValue;
     FTrue: TJSValue;
     FFalse: TJSValue;
-    FGlobal: TJSObject;
-    FObjectPrototype: TJSObject;
-    FFunctionPrototype: TJSObject;
-    FArrayPrototype: TJSObject;
-    FArrayIteratorFunction: TJSValue;
-    FStringPrototype: TJSObject;
-    FArrayIteratorPrototype: TJSObject;
-    FStringIteratorPrototype: TJSObject;
-    FMapIteratorPrototype: TJSObject;
-    FSetIteratorPrototype: TJSObject;
-    FRegExpStringIteratorPrototype: TJSObject;
-    FIteratorPrototype: TJSObject;
-    FNumberPrototype: TJSObject;
-    FBigIntPrototype: TJSObject;
-    FBooleanPrototype: TJSObject;
-    FRegExpPrototype: TJSObject;
-    FArrayBufferPrototype: TJSObject;
-    FDataViewPrototype: TJSObject;
-    FTypedArrayPrototype: TJSObject;
-    FTypedArrayPrototypes: TJSValueList;
-    FWeakRefPrototype: TJSObject;
-    FFinalizationRegistryPrototype: TJSObject;
+    FPrimaryRealm: TJSRealm;
+    FCurrentRealm: TJSRealm;
+    FRealms: TJSRealmList;
     FNextProtectToken: Int64;
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
@@ -1147,11 +1259,57 @@ type
     FPeakMemory: Int64;
     FRegExpStackLimit: Int64;
     FRegExpStepLimit: Int64;
+    function GetObjectPrototype: TJSObject;
+    procedure SetObjectPrototype(AValue: TJSObject);
+    function GetFunctionPrototype: TJSObject;
+    procedure SetFunctionPrototype(AValue: TJSObject);
+    function GetArrayPrototype: TJSObject;
+    procedure SetArrayPrototype(AValue: TJSObject);
+    function GetStringPrototype: TJSObject;
+    procedure SetStringPrototype(AValue: TJSObject);
+    function GetArrayIteratorPrototype: TJSObject;
+    procedure SetArrayIteratorPrototype(AValue: TJSObject);
+    function GetStringIteratorPrototype: TJSObject;
+    procedure SetStringIteratorPrototype(AValue: TJSObject);
+    function GetMapIteratorPrototype: TJSObject;
+    procedure SetMapIteratorPrototype(AValue: TJSObject);
+    function GetSetIteratorPrototype: TJSObject;
+    procedure SetSetIteratorPrototype(AValue: TJSObject);
+    function GetRegExpStringIteratorPrototype: TJSObject;
+    procedure SetRegExpStringIteratorPrototype(AValue: TJSObject);
+    function GetIteratorPrototype: TJSObject;
+    procedure SetIteratorPrototypeValue(AValue: TJSObject);
+    function GetNumberPrototype: TJSObject;
+    procedure SetNumberPrototype(AValue: TJSObject);
+    function GetBigIntPrototype: TJSObject;
+    procedure SetBigIntPrototype(AValue: TJSObject);
+    function GetBooleanPrototype: TJSObject;
+    procedure SetBooleanPrototype(AValue: TJSObject);
+    function GetRegExpPrototype: TJSObject;
+    procedure SetRegExpPrototype(AValue: TJSObject);
+    function GetArrayBufferPrototype: TJSObject;
+    procedure SetArrayBufferPrototype(AValue: TJSObject);
+    function GetDataViewPrototype: TJSObject;
+    procedure SetDataViewPrototype(AValue: TJSObject);
+    function GetTypedArrayPrototype: TJSObject;
+    procedure SetTypedArrayPrototype(AValue: TJSObject);
+    function GetWeakRefPrototype: TJSObject;
+    procedure SetWeakRefPrototype(AValue: TJSObject);
+    function GetFinalizationRegistryPrototype: TJSObject;
+    procedure SetFinalizationRegistryPrototype(AValue: TJSObject);
+    function GetSymbolPrototype: TJSObject;
+    procedure SetSymbolPrototype(AValue: TJSObject);
+    function GetGlobal: TJSObject;
+    procedure SetGlobal(AValue: TJSObject);
+    function GetArrayIteratorFunction: TJSValue;
+    procedure SetArrayIteratorFunction(AValue: TJSValue);
+    function GetTypedArrayPrototypes: TJSValueList;
     procedure SetMemoryLimit(AValue: Int64);
     procedure SetRegExpStackLimit(AValue: Int64);
     procedure SetRegExpStepLimit(AValue: Int64);
     function EstimateValueMemory(AValue: TJSValue): Int64;
     function EstimateEnvMemory(AEnv: TJSEnv): Int64;
+    procedure MarkRealmRoots(ARealm: TJSRealm);
     procedure MarkFixedRoots;
     procedure ProcessMarkWork;
     function Sweep: Int64;
@@ -1159,6 +1317,15 @@ type
   public
     constructor Create;
     destructor Destroy; override;
+    function CreateRealm: TJSRealm;
+    procedure AddRealm(ARealm: TJSRealm);
+    function GetFunctionRealm(AValue: TJSValue): TJSRealm;
+    function GetEnvRealm(AEnv: TJSEnv): TJSRealm;
+    function FindEquivalentIntrinsic(AFromRealm, AToRealm: TJSRealm;
+      APrototype: TJSObject): TJSObject;
+    property PrimaryRealm: TJSRealm read FPrimaryRealm;
+    property CurrentRealm: TJSRealm read FCurrentRealm write FCurrentRealm;
+    property Realms: TJSRealmList read FRealms;
     function NewPrivateId: Int64;
     procedure Register(AValue: TJSValue);
     procedure RegisterEnv(AEnv: TJSEnv);
@@ -1234,6 +1401,11 @@ type
     // proxy newTarget) and returns AFallback.
     function GetPrototypeFromConstructor(ANewTarget: TJSValue;
       AFallback: TJSObject): TJSObject;
+    // Создаёт JS-объект ошибки текущего realm по сообщению "TypeError: ..."
+    // (нужен нижним модулям при прямых native-вызовах).
+    // EN: Creates a JS error object of the current realm from a
+    // "TypeError: ..." message (needed by lower modules in direct native calls).
+    function MakeErrorValue(const AMessage: AnsiString): TJSValue;
 
     procedure MarkValue(AValue: TJSValue);
     procedure MarkEnv(AEnv: TJSEnv);
@@ -1329,42 +1501,46 @@ type
     property SymbolUnscopables: TJSValue read FSymbolUnscopables;
     property SymbolDispose: TJSValue read FSymbolDispose;
     property SymbolAsyncDispose: TJSValue read FSymbolAsyncDispose;
-    property SymbolPrototype: TJSObject read FSymbolPrototype
-      write FSymbolPrototype;
+    property SymbolPrototype: TJSObject read GetSymbolPrototype
+      write SetSymbolPrototype;
     property Undefined: TJSValue read FUndefined;
     property Null: TJSValue read FNull;
     property TrueValue: TJSValue read FTrue;
     property FalseValue: TJSValue read FFalse;
-    property Global: TJSObject read FGlobal write FGlobal;
-    property ObjectPrototype: TJSObject read FObjectPrototype write FObjectPrototype;
-    property FunctionPrototype: TJSObject read FFunctionPrototype write FFunctionPrototype;
-    property ArrayPrototype: TJSObject read FArrayPrototype write FArrayPrototype;
-    property ArrayIteratorFunction: TJSValue read FArrayIteratorFunction
-      write FArrayIteratorFunction;
-    property StringPrototype: TJSObject read FStringPrototype write FStringPrototype;
-    property MapIteratorPrototype: TJSObject read FMapIteratorPrototype
-      write FMapIteratorPrototype;
-    property SetIteratorPrototype: TJSObject read FSetIteratorPrototype
-      write FSetIteratorPrototype;
+    property Global: TJSObject read GetGlobal write SetGlobal;
+    property ObjectPrototype: TJSObject read GetObjectPrototype write SetObjectPrototype;
+    property FunctionPrototype: TJSObject read GetFunctionPrototype write SetFunctionPrototype;
+    property ArrayPrototype: TJSObject read GetArrayPrototype write SetArrayPrototype;
+    property ArrayIteratorFunction: TJSValue read GetArrayIteratorFunction
+      write SetArrayIteratorFunction;
+    property StringPrototype: TJSObject read GetStringPrototype write SetStringPrototype;
+    property ArrayIteratorPrototype: TJSObject
+      read GetArrayIteratorPrototype write SetArrayIteratorPrototype;
+    property StringIteratorPrototype: TJSObject
+      read GetStringIteratorPrototype write SetStringIteratorPrototype;
+    property MapIteratorPrototype: TJSObject read GetMapIteratorPrototype
+      write SetMapIteratorPrototype;
+    property SetIteratorPrototype: TJSObject read GetSetIteratorPrototype
+      write SetSetIteratorPrototype;
     property RegExpStringIteratorPrototype: TJSObject
-      read FRegExpStringIteratorPrototype write FRegExpStringIteratorPrototype;
-    property IteratorPrototype: TJSObject read FIteratorPrototype
-      write FIteratorPrototype;
-    property NumberPrototype: TJSObject read FNumberPrototype write FNumberPrototype;
-    property BigIntPrototype: TJSObject read FBigIntPrototype write FBigIntPrototype;
-    property BooleanPrototype: TJSObject read FBooleanPrototype write FBooleanPrototype;
-    property RegExpPrototype: TJSObject read FRegExpPrototype write FRegExpPrototype;
-    property ArrayBufferPrototype: TJSObject read FArrayBufferPrototype
-      write FArrayBufferPrototype;
-    property DataViewPrototype: TJSObject read FDataViewPrototype
-      write FDataViewPrototype;
-    property TypedArrayPrototype: TJSObject read FTypedArrayPrototype
-      write FTypedArrayPrototype;
-    property TypedArrayPrototypes: TJSValueList read FTypedArrayPrototypes;
-    property WeakRefPrototype: TJSObject read FWeakRefPrototype
-      write FWeakRefPrototype;
+      read GetRegExpStringIteratorPrototype write SetRegExpStringIteratorPrototype;
+    property IteratorPrototype: TJSObject read GetIteratorPrototype
+      write SetIteratorPrototypeValue;
+    property NumberPrototype: TJSObject read GetNumberPrototype write SetNumberPrototype;
+    property BigIntPrototype: TJSObject read GetBigIntPrototype write SetBigIntPrototype;
+    property BooleanPrototype: TJSObject read GetBooleanPrototype write SetBooleanPrototype;
+    property RegExpPrototype: TJSObject read GetRegExpPrototype write SetRegExpPrototype;
+    property ArrayBufferPrototype: TJSObject read GetArrayBufferPrototype
+      write SetArrayBufferPrototype;
+    property DataViewPrototype: TJSObject read GetDataViewPrototype
+      write SetDataViewPrototype;
+    property TypedArrayPrototype: TJSObject read GetTypedArrayPrototype
+      write SetTypedArrayPrototype;
+    property TypedArrayPrototypes: TJSValueList read GetTypedArrayPrototypes;
+    property WeakRefPrototype: TJSObject read GetWeakRefPrototype
+      write SetWeakRefPrototype;
     property FinalizationRegistryPrototype: TJSObject
-      read FFinalizationRegistryPrototype write FFinalizationRegistryPrototype;
+      read GetFinalizationRegistryPrototype write SetFinalizationRegistryPrototype;
   end;
 
 function JSIsWhitespaceChar(C: WideChar): Boolean;
@@ -2977,6 +3153,12 @@ end;
 
 procedure TJSObject.CheckFunctionRealm;
 begin
+  GetFunctionRealm;
+end;
+
+function TJSObject.GetFunctionRealm: TJSRealm;
+begin
+  Result := nil;
 end;
 
 function TJSObject.MatchesHostObject(AObject: TObject): Boolean;
@@ -3951,6 +4133,7 @@ constructor TJSFunction.CreateNative(AHeap: TJSHeap; const AName: UnicodeString;
 begin
   inherited Create(AHeap, AHeap.FunctionPrototype, 'Function');
   FObjFlags := FObjFlags or jofIsFunction;
+  FRealm := AHeap.CurrentRealm;
   FFunctionKind := jfkNative;
   FProto := nil;
   FEnv := nil;
@@ -4007,6 +4190,7 @@ var
 begin
   inherited Create(AHeap, APrototype, 'Function');
   FObjFlags := FObjFlags or jofIsFunction;
+  FRealm := AHeap.CurrentRealm;
   FFunctionKind := jfkScript;
   FProto := AProto;
   if FProto <> nil then
@@ -4091,6 +4275,10 @@ begin
     BProto := AHeap.FunctionPrototype;
   inherited Create(AHeap, BProto, 'Function');
   FObjFlags := FObjFlags or jofIsFunction;
+  if ATarget <> nil then
+    FRealm := ATarget.GetFunctionRealm
+  else
+    FRealm := AHeap.CurrentRealm;
   FFunctionKind := jfkBound;
   FProto := nil;
   FEnv := nil;
@@ -4192,8 +4380,15 @@ end;
 // EN: A bound function inherits its target's realm; ordinary functions do nothing.
 procedure TJSFunction.CheckFunctionRealm;
 begin
+  GetFunctionRealm;
+end;
+
+function TJSFunction.GetFunctionRealm: TJSRealm;
+begin
   if (FFunctionKind = jfkBound) and (FBoundTarget <> nil) then
-    FBoundTarget.CheckFunctionRealm;
+    Result := FBoundTarget.GetFunctionRealm
+  else
+    Result := FRealm;
 end;
 
 // Native/bound вызовы выполняются под native-depth, поэтому GC не может
@@ -4205,17 +4400,35 @@ function TJSFunction.Call(const AThis: TJSValue;
 var
   I: Integer;
   Args: TJSValueList;
+  OldRealm, TargetRealm: TJSRealm;
 begin
   case FFunctionKind of
     jfkNative:
       begin
-        FHeap.EnterNative;
+        OldRealm := FHeap.CurrentRealm;
+        TargetRealm := GetFunctionRealm;
+        if TargetRealm <> nil then
+          FHeap.CurrentRealm := TargetRealm;
         try
-          Result := FNative(AThis, AArgs, FUserData);
-          if Result = nil then
-            Result := FHeap.Undefined;
+          FHeap.EnterNative;
+          try
+            try
+              Result := FNative(AThis, AArgs, FUserData);
+              if Result = nil then
+                Result := FHeap.Undefined;
+            except
+              on E: EJSThrow do
+              begin
+                if E.Value = nil then
+                  E.Value := FHeap.MakeErrorValue(E.Message);
+                raise;
+              end;
+            end;
+          finally
+            FHeap.LeaveNative;
+          end;
         finally
-          FHeap.LeaveNative;
+          FHeap.CurrentRealm := OldRealm;
         end;
       end;
     jfkBound:
@@ -4580,26 +4793,30 @@ begin
   // Function.prototype, которого нет в момент TJSHeap.Create.
   // EN: Created lazily: NewNativeFunction needs Function.prototype, which is
   // EN: not available during TJSHeap.Create.
-  if FArrayIteratorPrototype <> nil then
+  if (FCurrentRealm = nil) or (FCurrentRealm.ArrayIteratorPrototype <> nil) then
     Exit;
-  if FIteratorPrototype <> nil then
-    BaseProto := FIteratorPrototype
+  if FCurrentRealm.IteratorPrototype <> nil then
+    BaseProto := FCurrentRealm.IteratorPrototype
   else
-    BaseProto := FObjectPrototype;
-  FArrayIteratorPrototype := NewObject(BaseProto);
-  FArrayIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
-    NewString('Array Iterator'), False, False, True);
-  FArrayIteratorPrototype.DefineDataProperty('next',
+    BaseProto := FCurrentRealm.ObjectPrototype;
+  FCurrentRealm.ArrayIteratorPrototype := NewObject(BaseProto);
+  FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty(
+    FSymbolToStringTag.StringValue, NewString('Array Iterator'), False, False,
+    True);
+  FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty('next',
     NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
-  FArrayIteratorPrototype.DefineDataProperty(FSymbolIterator.StringValue,
+  FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty(
+    FSymbolIterator.StringValue,
     NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
     True, False, True);
-  FStringIteratorPrototype := NewObject(BaseProto);
-  FStringIteratorPrototype.DefineDataProperty(FSymbolToStringTag.StringValue,
-    NewString('String Iterator'), False, False, True);
-  FStringIteratorPrototype.DefineDataProperty('next',
+  FCurrentRealm.StringIteratorPrototype := NewObject(BaseProto);
+  FCurrentRealm.StringIteratorPrototype.DefineDataProperty(
+    FSymbolToStringTag.StringValue, NewString('String Iterator'), False, False,
+    True);
+  FCurrentRealm.StringIteratorPrototype.DefineDataProperty('next',
     NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
-  FStringIteratorPrototype.DefineDataProperty(FSymbolIterator.StringValue,
+  FCurrentRealm.StringIteratorPrototype.DefineDataProperty(
+    FSymbolIterator.StringValue,
     NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
     True, False, True);
 end;
@@ -4613,9 +4830,9 @@ begin
   Iter := TJSArrayIterator.Create(Self, ATarget, AKind);
   Iter.StringCodePoints := AStringCodePoints;
   if AStringCodePoints then
-    Iter.Prototype := FStringIteratorPrototype
+    Iter.Prototype := FCurrentRealm.StringIteratorPrototype
   else
-    Iter.Prototype := FArrayIteratorPrototype;
+    Iter.Prototype := FCurrentRealm.ArrayIteratorPrototype;
   Register(Iter);
   Result := Iter;
 end;
@@ -6727,6 +6944,380 @@ begin
   end;
 end;
 
+function TJSRealmList.RealmAt(AIndex: Integer): TJSRealm;
+begin
+  Result := TJSRealm(Items[AIndex]);
+end;
+
+procedure TJSRealmList.AddRealm(ARealm: TJSRealm);
+begin
+  Add(Pointer(ARealm));
+end;
+
+constructor TJSRealm.Create(AHeap: TJSHeap);
+begin
+  inherited Create;
+  Heap := AHeap;
+  Global := nil;
+  GlobalEnv := nil;
+  Services := nil;
+  AsyncHost := nil;
+  EvalFunction := nil;
+  TypedArrayPrototypes := TJSValueList.Create;
+  TypedArrayConstructors := TJSValueList.Create;
+  IntlPrototypes := TJSValueList.Create;
+end;
+
+destructor TJSRealm.Destroy;
+begin
+  TypedArrayPrototypes.Free;
+  TypedArrayConstructors.Free;
+  IntlPrototypes.Free;
+  inherited Destroy;
+end;
+
+function TJSHeap.GetObjectPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.ObjectPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetObjectPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.ObjectPrototype := AValue;
+end;
+
+function TJSHeap.GetFunctionPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.FunctionPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetFunctionPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.FunctionPrototype := AValue;
+end;
+
+function TJSHeap.GetArrayPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.ArrayPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetArrayPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.ArrayPrototype := AValue;
+end;
+
+function TJSHeap.GetStringPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.StringPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetStringPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.StringPrototype := AValue;
+end;
+
+function TJSHeap.GetArrayIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.ArrayIteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetArrayIteratorPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.ArrayIteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetStringIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.StringIteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetStringIteratorPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.StringIteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetMapIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.MapIteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetMapIteratorPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.MapIteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetSetIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.SetIteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetSetIteratorPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.SetIteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetRegExpStringIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.RegExpStringIteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetRegExpStringIteratorPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.RegExpStringIteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetIteratorPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.IteratorPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetIteratorPrototypeValue(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.IteratorPrototype := AValue;
+end;
+
+function TJSHeap.GetNumberPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.NumberPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetNumberPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.NumberPrototype := AValue;
+end;
+
+function TJSHeap.GetBigIntPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.BigIntPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetBigIntPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.BigIntPrototype := AValue;
+end;
+
+function TJSHeap.GetBooleanPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.BooleanPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetBooleanPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.BooleanPrototype := AValue;
+end;
+
+function TJSHeap.GetRegExpPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.RegExpPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetRegExpPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.RegExpPrototype := AValue;
+end;
+
+function TJSHeap.GetArrayBufferPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.ArrayBufferPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetArrayBufferPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.ArrayBufferPrototype := AValue;
+end;
+
+function TJSHeap.GetDataViewPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.DataViewPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetDataViewPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.DataViewPrototype := AValue;
+end;
+
+function TJSHeap.GetTypedArrayPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.TypedArrayPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetTypedArrayPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.TypedArrayPrototype := AValue;
+end;
+
+function TJSHeap.GetWeakRefPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.WeakRefPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetWeakRefPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.WeakRefPrototype := AValue;
+end;
+
+function TJSHeap.GetFinalizationRegistryPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.FinalizationRegistryPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetFinalizationRegistryPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.FinalizationRegistryPrototype := AValue;
+end;
+
+function TJSHeap.GetSymbolPrototype: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.SymbolPrototype else Result := nil;
+end;
+
+procedure TJSHeap.SetSymbolPrototype(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.SymbolPrototype := AValue;
+end;
+
+function TJSHeap.GetGlobal: TJSObject;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.Global else Result := nil;
+end;
+
+procedure TJSHeap.SetGlobal(AValue: TJSObject);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.Global := AValue;
+end;
+
+function TJSHeap.GetArrayIteratorFunction: TJSValue;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.ArrayIteratorFunction else Result := nil;
+end;
+
+procedure TJSHeap.SetArrayIteratorFunction(AValue: TJSValue);
+begin
+  if FCurrentRealm <> nil then FCurrentRealm.ArrayIteratorFunction := AValue;
+end;
+
+function TJSHeap.GetTypedArrayPrototypes: TJSValueList;
+begin
+  if FCurrentRealm <> nil then Result := FCurrentRealm.TypedArrayPrototypes else Result := nil;
+end;
+
+procedure TJSHeap.AddRealm(ARealm: TJSRealm);
+begin
+  if ARealm = nil then Exit;
+  FRealms.AddRealm(ARealm);
+  if FPrimaryRealm = nil then FPrimaryRealm := ARealm;
+  if FCurrentRealm = nil then FCurrentRealm := ARealm;
+end;
+
+function TJSHeap.CreateRealm: TJSRealm;
+begin
+  Result := TJSRealm.Create(Self);
+  Result.Global := NewObject(nil);
+  Result.GlobalEnv := TJSEnv.CreateGlobal(Self, Result.Global);
+  Result.GlobalEnv.Realm := Result;
+  RegisterEnv(Result.GlobalEnv);
+  AddRealm(Result);
+end;
+
+function TJSHeap.GetEnvRealm(AEnv: TJSEnv): TJSRealm;
+var
+  E: TJSEnv;
+begin
+  E := AEnv;
+  while E <> nil do
+  begin
+    if E.Realm <> nil then
+      Exit(E.Realm);
+    E := E.Outer;
+  end;
+  if FCurrentRealm <> nil then
+    Result := FCurrentRealm
+  else
+    Result := FPrimaryRealm;
+end;
+
+function TJSHeap.GetFunctionRealm(AValue: TJSValue): TJSRealm;
+begin
+  if (AValue <> nil) and AValue.IsObject then
+    Result := TJSObject(AValue).GetFunctionRealm
+  else
+    Result := nil;
+  if Result = nil then
+  begin
+    if FCurrentRealm <> nil then
+      Result := FCurrentRealm
+    else
+      Result := FPrimaryRealm;
+  end;
+end;
+
+function TJSHeap.FindEquivalentIntrinsic(AFromRealm, AToRealm: TJSRealm;
+  APrototype: TJSObject): TJSObject;
+var
+  I: Integer;
+begin
+  Result := APrototype;
+  if (AFromRealm = nil) or (AToRealm = nil) or (APrototype = nil) or
+    (AFromRealm = AToRealm) then
+    Exit;
+  if APrototype = AFromRealm.ObjectPrototype then Exit(AToRealm.ObjectPrototype);
+  if APrototype = AFromRealm.FunctionPrototype then Exit(AToRealm.FunctionPrototype);
+  if APrototype = AFromRealm.ArrayPrototype then Exit(AToRealm.ArrayPrototype);
+  if APrototype = AFromRealm.StringPrototype then Exit(AToRealm.StringPrototype);
+  if APrototype = AFromRealm.NumberPrototype then Exit(AToRealm.NumberPrototype);
+  if APrototype = AFromRealm.BigIntPrototype then Exit(AToRealm.BigIntPrototype);
+  if APrototype = AFromRealm.BooleanPrototype then Exit(AToRealm.BooleanPrototype);
+  if APrototype = AFromRealm.SymbolPrototype then Exit(AToRealm.SymbolPrototype);
+  if APrototype = AFromRealm.RegExpPrototype then Exit(AToRealm.RegExpPrototype);
+  if APrototype = AFromRealm.DatePrototype then Exit(AToRealm.DatePrototype);
+  if APrototype = AFromRealm.ArrayBufferPrototype then Exit(AToRealm.ArrayBufferPrototype);
+  if APrototype = AFromRealm.SharedArrayBufferPrototype then Exit(AToRealm.SharedArrayBufferPrototype);
+  if APrototype = AFromRealm.DataViewPrototype then Exit(AToRealm.DataViewPrototype);
+  if APrototype = AFromRealm.TypedArrayPrototype then Exit(AToRealm.TypedArrayPrototype);
+  if APrototype = AFromRealm.WeakRefPrototype then Exit(AToRealm.WeakRefPrototype);
+  if APrototype = AFromRealm.FinalizationRegistryPrototype then Exit(AToRealm.FinalizationRegistryPrototype);
+  if APrototype = AFromRealm.MapPrototype then Exit(AToRealm.MapPrototype);
+  if APrototype = AFromRealm.SetPrototype then Exit(AToRealm.SetPrototype);
+  if APrototype = AFromRealm.WeakMapPrototype then Exit(AToRealm.WeakMapPrototype);
+  if APrototype = AFromRealm.WeakSetPrototype then Exit(AToRealm.WeakSetPrototype);
+  if APrototype = AFromRealm.PromisePrototype then Exit(AToRealm.PromisePrototype);
+  if APrototype = AFromRealm.IteratorPrototype then Exit(AToRealm.IteratorPrototype);
+  if APrototype = AFromRealm.IteratorHelperPrototype then Exit(AToRealm.IteratorHelperPrototype);
+  if APrototype = AFromRealm.WrapForValidIteratorPrototype then Exit(AToRealm.WrapForValidIteratorPrototype);
+  if APrototype = AFromRealm.AsyncIteratorPrototype then Exit(AToRealm.AsyncIteratorPrototype);
+  if APrototype = AFromRealm.AsyncIteratorHelperPrototype then Exit(AToRealm.AsyncIteratorHelperPrototype);
+  if APrototype = AFromRealm.ArrayIteratorPrototype then Exit(AToRealm.ArrayIteratorPrototype);
+  if APrototype = AFromRealm.StringIteratorPrototype then Exit(AToRealm.StringIteratorPrototype);
+  if APrototype = AFromRealm.MapIteratorPrototype then Exit(AToRealm.MapIteratorPrototype);
+  if APrototype = AFromRealm.SetIteratorPrototype then Exit(AToRealm.SetIteratorPrototype);
+  if APrototype = AFromRealm.RegExpStringIteratorPrototype then Exit(AToRealm.RegExpStringIteratorPrototype);
+  if APrototype = AFromRealm.GeneratorPrototype then Exit(AToRealm.GeneratorPrototype);
+  if APrototype = AFromRealm.GeneratorFunctionPrototype then Exit(AToRealm.GeneratorFunctionPrototype);
+  if APrototype = AFromRealm.AsyncFunctionPrototype then Exit(AToRealm.AsyncFunctionPrototype);
+  if APrototype = AFromRealm.AsyncFromSyncIteratorPrototype then Exit(AToRealm.AsyncFromSyncIteratorPrototype);
+  if APrototype = AFromRealm.AsyncGeneratorPrototype then Exit(AToRealm.AsyncGeneratorPrototype);
+  if APrototype = AFromRealm.AsyncGeneratorFunctionPrototype then Exit(AToRealm.AsyncGeneratorFunctionPrototype);
+  if APrototype = AFromRealm.DisposableStackPrototype then Exit(AToRealm.DisposableStackPrototype);
+  if APrototype = AFromRealm.AsyncDisposableStackPrototype then Exit(AToRealm.AsyncDisposableStackPrototype);
+  if APrototype = AFromRealm.ErrorPrototype then Exit(AToRealm.ErrorPrototype);
+  if APrototype = AFromRealm.EvalErrorPrototype then Exit(AToRealm.EvalErrorPrototype);
+  if APrototype = AFromRealm.RangeErrorPrototype then Exit(AToRealm.RangeErrorPrototype);
+  if APrototype = AFromRealm.ReferenceErrorPrototype then Exit(AToRealm.ReferenceErrorPrototype);
+  if APrototype = AFromRealm.SyntaxErrorPrototype then Exit(AToRealm.SyntaxErrorPrototype);
+  if APrototype = AFromRealm.TypeErrorPrototype then Exit(AToRealm.TypeErrorPrototype);
+  if APrototype = AFromRealm.URIErrorPrototype then Exit(AToRealm.URIErrorPrototype);
+  if APrototype = AFromRealm.AggregateErrorPrototype then Exit(AToRealm.AggregateErrorPrototype);
+  if APrototype = AFromRealm.SuppressedErrorPrototype then Exit(AToRealm.SuppressedErrorPrototype);
+  for I := 0 to AFromRealm.TypedArrayPrototypes.Count - 1 do
+    if (I < AToRealm.TypedArrayPrototypes.Count) and
+      (APrototype = TJSObject(AFromRealm.TypedArrayPrototypes.ValueAt(I))) then
+      Exit(TJSObject(AToRealm.TypedArrayPrototypes.ValueAt(I)));
+  for I := 0 to AFromRealm.IntlPrototypes.Count - 1 do
+    if (I < AToRealm.IntlPrototypes.Count) and
+      (APrototype = TJSObject(AFromRealm.IntlPrototypes.ValueAt(I))) then
+      Exit(TJSObject(AToRealm.IntlPrototypes.ValueAt(I)));
+end;
+
 constructor TJSHeap.Create;
 begin
   inherited Create;
@@ -6741,7 +7332,9 @@ begin
   FMarkValues := TJSValueList.Create;
   FMarkEnvs := TJSEnvList.Create;
   FWeakContainers := TJSObjectList.Create;
-  FTypedArrayPrototypes := TJSValueList.Create;
+  FRealms := TJSRealmList.Create;
+  FPrimaryRealm := nil;
+  FCurrentRealm := nil;
   FUndefined := TJSValue.Create(jvkUndefined);
   FValues.AddValue(FUndefined);
   FNull := TJSValue.Create(jvkNull);
@@ -6752,27 +7345,6 @@ begin
   FFalse := TJSValue.Create(jvkBoolean);
   FFalse.FBoolValue := False;
   FValues.AddValue(FFalse);
-  FGlobal := nil;
-  FObjectPrototype := nil;
-  FFunctionPrototype := nil;
-  FArrayPrototype := nil;
-  FArrayIteratorFunction := nil;
-  FStringPrototype := nil;
-  FArrayIteratorPrototype := nil;
-  FStringIteratorPrototype := nil;
-  FMapIteratorPrototype := nil;
-  FSetIteratorPrototype := nil;
-  FRegExpStringIteratorPrototype := nil;
-  FIteratorPrototype := nil;
-  FNumberPrototype := nil;
-  FBigIntPrototype := nil;
-  FBooleanPrototype := nil;
-  FRegExpPrototype := nil;
-  FArrayBufferPrototype := nil;
-  FDataViewPrototype := nil;
-  FTypedArrayPrototype := nil;
-  FWeakRefPrototype := nil;
-  FFinalizationRegistryPrototype := nil;
   FNextProtectToken := 0;
   FNextPrivateId := 0;
   FNextSymbolId := 0;
@@ -6893,16 +7465,16 @@ begin
   end;
   if AValue = nil then
     AValue := FUndefined;
-  if FGlobal <> nil then
+  if (FCurrentRealm <> nil) and (FCurrentRealm.Global <> nil) then
   begin
-    if FGlobal.HasProperty(AName) then
-      AValue := FGlobal.Get(AName)
+    if FCurrentRealm.Global.HasProperty(AName) then
+      AValue := FCurrentRealm.Global.Get(AName)
     else
       // Возврат False (non-extensible global) означает отсутствие кэширования:
       // значение всё равно возвращается вызывающему для текущего чтения.
       // EN: False return (non-extensible global) means no caching: the value is
       // still returned to the caller for this read.
-      FGlobal.DefineDataProperty(AName, AValue, True, True, True);
+      FCurrentRealm.Global.DefineDataProperty(AName, AValue, True, True, True);
   end;
 end;
 
@@ -6951,7 +7523,12 @@ begin
   FMarkValues.Free;
   FMarkEnvs.Free;
   FWeakContainers.Free;
-  FTypedArrayPrototypes.Free;
+  if FRealms <> nil then
+  begin
+    for I := 0 to FRealms.Count - 1 do
+      FRealms.RealmAt(I).Free;
+    FRealms.Free;
+  end;
   for I := 0 to FEnvs.Count - 1 do
     FEnvs.EnvAt(I).Free;
   FEnvs.Free;
@@ -7318,7 +7895,7 @@ function TJSHeap.NewStringObject(const AValue: UnicodeString): TJSStringObject;
 var
   I: Integer;
 begin
-  Result := TJSStringObject.Create(Self, FStringPrototype, AValue);
+  Result := TJSStringObject.Create(Self, FCurrentRealm.StringPrototype, AValue);
   Register(Result);
   Result.DefineDataProperty('length', NewNumber(Length(AValue)), False, False,
     False);
@@ -7329,19 +7906,19 @@ end;
 
 function TJSHeap.NewNumberObject(const AValue: Double): TJSNumberObject;
 begin
-  Result := TJSNumberObject.Create(Self, FNumberPrototype, AValue);
+  Result := TJSNumberObject.Create(Self, FCurrentRealm.NumberPrototype, AValue);
   Register(Result);
 end;
 
 function TJSHeap.NewBigIntObject(const AValue: UnicodeString): TJSBigIntObject;
 begin
-  Result := TJSBigIntObject.Create(Self, FBigIntPrototype, AValue);
+  Result := TJSBigIntObject.Create(Self, FCurrentRealm.BigIntPrototype, AValue);
   Register(Result);
 end;
 
 function TJSHeap.NewBooleanObject(const AValue: Boolean): TJSBooleanObject;
 begin
-  Result := TJSBooleanObject.Create(Self, FBooleanPrototype, AValue);
+  Result := TJSBooleanObject.Create(Self, FCurrentRealm.BooleanPrototype, AValue);
   Register(Result);
 end;
 
@@ -7361,7 +7938,7 @@ end;
 
 function TJSHeap.NewSymbolObject(const AValue: TJSValue): TJSymbolObject;
 begin
-  Result := TJSymbolObject.Create(Self, FSymbolPrototype, AValue);
+  Result := TJSymbolObject.Create(Self, FCurrentRealm.SymbolPrototype, AValue);
   Register(Result);
 end;
 
@@ -7406,10 +7983,54 @@ end;
 // CheckFunctionRealm runs (the jsproxy override throws TypeError for a revoked
 // proxy) and AFallback is returned. CheckFunctionRealm is a no-op for ordinary
 // functions.
+function TJSHeap.MakeErrorValue(const AMessage: AnsiString): TJSValue;
+var
+  Msg, Name, Rest: UnicodeString;
+  ProtoVal: TJSValue;
+  Obj: TJSObject;
+  P: Integer;
+begin
+  Msg := UnicodeString(AMessage);
+  Name := 'Error';
+  P := Pos(':', Msg);
+  if P > 0 then
+    Name := Copy(Msg, 1, P - 1);
+  if not (Name = 'Error') and not (Name = 'EvalError') and
+    not (Name = 'RangeError') and not (Name = 'ReferenceError') and
+    not (Name = 'SyntaxError') and not (Name = 'TypeError') and
+    not (Name = 'URIError') then
+  begin
+    Name := 'Error';
+    P := 0;
+  end;
+  ProtoVal := nil;
+  if FCurrentRealm <> nil then
+  begin
+    if Name = 'EvalError' then ProtoVal := FCurrentRealm.EvalErrorPrototype
+    else if Name = 'RangeError' then ProtoVal := FCurrentRealm.RangeErrorPrototype
+    else if Name = 'ReferenceError' then ProtoVal := FCurrentRealm.ReferenceErrorPrototype
+    else if Name = 'SyntaxError' then ProtoVal := FCurrentRealm.SyntaxErrorPrototype
+    else if Name = 'TypeError' then ProtoVal := FCurrentRealm.TypeErrorPrototype
+    else if Name = 'URIError' then ProtoVal := FCurrentRealm.URIErrorPrototype
+    else ProtoVal := FCurrentRealm.ErrorPrototype;
+  end;
+  if ProtoVal is TJSObject then
+    Obj := NewObjectWithClass(TJSObject(ProtoVal), Name)
+  else
+    Obj := NewObjectWithClass(ObjectPrototype, Name);
+  if P > 0 then
+    Rest := UnicodeString(Copy(AMessage, P + 2, Length(AMessage)))
+  else
+    Rest := Msg;
+  Obj.DefineDataProperty('message', NewString(Rest), True, False, True);
+  Result := Obj;
+end;
+
 function TJSHeap.GetPrototypeFromConstructor(ANewTarget: TJSValue;
   AFallback: TJSObject): TJSObject;
 var
   P: TJSValue;
+  R: TJSRealm;
 begin
   Result := AFallback;
   if (ANewTarget = nil) or (not ANewTarget.IsObject) then
@@ -7420,7 +8041,14 @@ begin
     if (P <> nil) and P.IsObject then
       Exit(TJSObject(P));
   end;
+  // GetFunctionRealm валидирует revoked proxy и выбирает fallback-прототип
+  // из realm newTarget, а не из realm вызывающего builtin.
+  // EN: GetFunctionRealm validates revoked proxies and selects the fallback
+  // prototype from newTarget's realm, not the caller builtin realm.
   TJSObject(ANewTarget).CheckFunctionRealm;
+  R := TJSObject(ANewTarget).GetFunctionRealm;
+  if (R <> nil) and (FCurrentRealm <> nil) then
+    Result := FindEquivalentIntrinsic(FCurrentRealm, R, AFallback);
 end;
 
 // Примитив только помечается, объект дополнительно ставится в worklist для
@@ -7465,6 +8093,102 @@ end;
 
 // Фиксированные корни heap и значения, защищённые хостом через Protect.
 // EN: Fixed heap roots and values protected by host via Protect.
+procedure TJSHeap.MarkRealmRoots(ARealm: TJSRealm);
+var
+  I: Integer;
+begin
+  if ARealm = nil then
+    Exit;
+  MarkValue(ARealm.Global);
+  MarkEnv(ARealm.GlobalEnv);
+  MarkValue(ARealm.EvalFunction);
+  MarkValue(ARealm.ObjectCtor);
+  MarkValue(ARealm.ObjectPrototype);
+  MarkValue(ARealm.FunctionCtor);
+  MarkValue(ARealm.FunctionPrototype);
+  MarkValue(ARealm.ArrayCtor);
+  MarkValue(ARealm.ArrayPrototype);
+  MarkValue(ARealm.ArrayIteratorFunction);
+  MarkValue(ARealm.StringCtor);
+  MarkValue(ARealm.StringPrototype);
+  MarkValue(ARealm.ArrayIteratorPrototype);
+  MarkValue(ARealm.StringIteratorPrototype);
+  MarkValue(ARealm.MapIteratorPrototype);
+  MarkValue(ARealm.SetIteratorPrototype);
+  MarkValue(ARealm.RegExpStringIteratorPrototype);
+  MarkValue(ARealm.IteratorPrototype);
+  MarkValue(ARealm.IteratorHelperPrototype);
+  MarkValue(ARealm.WrapForValidIteratorPrototype);
+  MarkValue(ARealm.IteratorCtor);
+  MarkValue(ARealm.AsyncIteratorPrototype);
+  MarkValue(ARealm.AsyncIteratorHelperPrototype);
+  MarkValue(ARealm.AsyncIteratorCtor);
+  MarkValue(ARealm.NumberPrototype);
+  MarkValue(ARealm.BigIntPrototype);
+  MarkValue(ARealm.BooleanPrototype);
+  MarkValue(ARealm.RegExpPrototype);
+  MarkValue(ARealm.RegExpCtor);
+  MarkValue(ARealm.DatePrototype);
+  MarkValue(ARealm.ArrayBufferPrototype);
+  MarkValue(ARealm.SharedArrayBufferPrototype);
+  MarkValue(ARealm.DataViewPrototype);
+  MarkValue(ARealm.TypedArrayPrototype);
+  MarkValue(ARealm.TypedArrayCtor);
+  for I := 0 to ARealm.TypedArrayPrototypes.Count - 1 do
+    MarkValue(ARealm.TypedArrayPrototypes.ValueAt(I));
+  for I := 0 to ARealm.TypedArrayConstructors.Count - 1 do
+    MarkValue(ARealm.TypedArrayConstructors.ValueAt(I));
+  MarkValue(ARealm.WeakRefPrototype);
+  MarkValue(ARealm.FinalizationRegistryPrototype);
+  MarkValue(ARealm.SymbolCtor);
+  MarkValue(ARealm.SymbolPrototype);
+  MarkValue(ARealm.MapPrototype);
+  MarkValue(ARealm.SetPrototype);
+  MarkValue(ARealm.WeakMapPrototype);
+  MarkValue(ARealm.WeakSetPrototype);
+  MarkValue(ARealm.PromisePrototype);
+  MarkValue(ARealm.PromiseCtor);
+  MarkValue(ARealm.DisposableStackPrototype);
+  MarkValue(ARealm.AsyncDisposableStackPrototype);
+  MarkValue(ARealm.GeneratorPrototype);
+  MarkValue(ARealm.GeneratorFunctionPrototype);
+  MarkValue(ARealm.GeneratorFunction);
+  MarkValue(ARealm.AsyncFunctionPrototype);
+  MarkValue(ARealm.AsyncFunction);
+  MarkValue(ARealm.AsyncFromSyncIteratorPrototype);
+  MarkValue(ARealm.AsyncGeneratorPrototype);
+  MarkValue(ARealm.AsyncGeneratorFunctionPrototype);
+  MarkValue(ARealm.AsyncGeneratorFunction);
+  MarkValue(ARealm.ThrowTypeError);
+  MarkValue(ARealm.ErrorPrototype);
+  MarkValue(ARealm.EvalErrorPrototype);
+  MarkValue(ARealm.RangeErrorPrototype);
+  MarkValue(ARealm.ReferenceErrorPrototype);
+  MarkValue(ARealm.SyntaxErrorPrototype);
+  MarkValue(ARealm.TypeErrorPrototype);
+  MarkValue(ARealm.URIErrorPrototype);
+  MarkValue(ARealm.AggregateErrorPrototype);
+  MarkValue(ARealm.SuppressedErrorPrototype);
+  MarkValue(ARealm.ErrorCtor);
+  MarkValue(ARealm.EvalErrorCtor);
+  MarkValue(ARealm.RangeErrorCtor);
+  MarkValue(ARealm.ReferenceErrorCtor);
+  MarkValue(ARealm.SyntaxErrorCtor);
+  MarkValue(ARealm.TypeErrorCtor);
+  MarkValue(ARealm.URIErrorCtor);
+  MarkValue(ARealm.AggregateErrorCtor);
+  MarkValue(ARealm.SuppressedErrorCtor);
+  for I := 0 to ARealm.IntlPrototypes.Count - 1 do
+    MarkValue(ARealm.IntlPrototypes.ValueAt(I));
+  MarkValue(ARealm.LegacyInput);
+  MarkValue(ARealm.LegacyLastMatch);
+  MarkValue(ARealm.LegacyLeftContext);
+  MarkValue(ARealm.LegacyRightContext);
+  MarkValue(ARealm.LegacyLastParen);
+  for I := 1 to 9 do
+    MarkValue(ARealm.LegacyParens[I]);
+end;
+
 procedure TJSHeap.MarkFixedRoots;
 var
   I, J: Integer;
@@ -7475,29 +8199,9 @@ begin
   MarkValue(FNull);
   MarkValue(FTrue);
   MarkValue(FFalse);
-  MarkValue(FGlobal);
-  MarkValue(FObjectPrototype);
-  MarkValue(FFunctionPrototype);
-  MarkValue(FArrayPrototype);
-  MarkValue(FArrayIteratorFunction);
-  MarkValue(FStringPrototype);
-  MarkValue(FArrayIteratorPrototype);
-  MarkValue(FStringIteratorPrototype);
-  MarkValue(FMapIteratorPrototype);
-  MarkValue(FSetIteratorPrototype);
-  MarkValue(FRegExpStringIteratorPrototype);
-  MarkValue(FIteratorPrototype);
-  MarkValue(FNumberPrototype);
-  MarkValue(FBigIntPrototype);
-  MarkValue(FBooleanPrototype);
-  MarkValue(FRegExpPrototype);
-  MarkValue(FArrayBufferPrototype);
-  MarkValue(FDataViewPrototype);
-  MarkValue(FTypedArrayPrototype);
-  MarkValue(FWeakRefPrototype);
-  MarkValue(FFinalizationRegistryPrototype);
-  for I := 0 to FTypedArrayPrototypes.Count - 1 do
-    MarkValue(FTypedArrayPrototypes.ValueAt(I));
+  if FRealms <> nil then
+    for I := 0 to FRealms.Count - 1 do
+      MarkRealmRoots(FRealms.RealmAt(I));
   MarkValue(FSymbolIterator);
   MarkValue(FSymbolAsyncIterator);
   MarkValue(FSymbolToPrimitive);
@@ -7513,7 +8217,6 @@ begin
   MarkValue(FSymbolUnscopables);
   MarkValue(FSymbolDispose);
   MarkValue(FSymbolAsyncDispose);
-  MarkValue(FSymbolPrototype);
   for I := 0 to FGlobalSymbols.Count - 1 do
     MarkValue(FGlobalSymbols.EntryAt(I).Value);
   // Незарегистрированные Symbol не являются безусловными корнями: они

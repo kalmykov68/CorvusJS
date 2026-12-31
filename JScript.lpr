@@ -74,6 +74,8 @@ type
   public
     function GCFunction(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function CreateRealmFunction(const AThis: TJSValue;
+      AArgs: TJSValueList; AUserData: Pointer): TJSValue;
   end;
 
 function TTest262Host.GCFunction(const AThis: TJSValue;
@@ -84,6 +86,23 @@ begin
   Engine := TJSEngine(AUserData);
   Engine.CollectGarbage;
   Result := Engine.UndefinedValue;
+end;
+
+function TTest262Host.CreateRealmFunction(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  Engine: TJSEngine;
+  R: TJSRealm;
+begin
+  Engine := TJSEngine(AUserData);
+  R := Engine.CreateRealm;
+  Engine.RegisterFunctionInRealm(R, '__corvus_test262_gc__',
+    @GCFunction, Pointer(Engine));
+  Engine.RegisterFunctionInRealm(R, '__corvus_test262_create_realm__',
+    @Self.CreateRealmFunction, Pointer(Engine));
+  Engine.SetRealmGlobalValue(R, '__corvus_test262_ishtmldda__',
+    Engine.NewIsHTMLDDAFunctionInRealm(R));
+  Result := Engine.RealmGlobal(R);
 end;
 
 procedure RunFile(const AFileName: string);
@@ -972,6 +991,8 @@ begin
   try
     Engine.RegisterFunction('__corvus_test262_gc__', @Host.GCFunction,
       Pointer(Engine));
+    Engine.RegisterFunction('__corvus_test262_create_realm__',
+      @Host.CreateRealmFunction, Pointer(Engine));
     Engine.SetGlobal('__corvus_test262_ishtmldda__',
       Engine.Global.Heap.NewIsHTMLDDAFunction);
     try
@@ -1068,6 +1089,8 @@ begin
   try
     Engine.RegisterFunction('__corvus_test262_gc__', @Host.GCFunction,
       Pointer(Engine));
+    Engine.RegisterFunction('__corvus_test262_create_realm__',
+      @Host.CreateRealmFunction, Pointer(Engine));
     Engine.SetGlobal('__corvus_test262_ishtmldda__',
       Engine.Global.Heap.NewIsHTMLDDAFunction);
     try

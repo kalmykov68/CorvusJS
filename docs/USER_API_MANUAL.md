@@ -629,6 +629,63 @@ E.RegisterFunction('add', @Host.Add, nil);
   без необходимости его избегайте, а отложенную работу оформляйте через
   `PostCall`/`SetTimeout`.
 
+## 4a. Несколько realm (TJSRealm)
+
+```pascal
+type
+  TJSRealm = jscore.TJSRealm; // реэкспортируется jsengine
+
+function CreateRealm: TJSRealm;
+function RealmGlobal(ARealm: TJSRealm): TJSObject;
+function EvaluateInRealm(ARealm: TJSRealm;
+  const ASource, ASourceName: UnicodeString): TJSValue;
+function EvaluateModuleInRealm(ARealm: TJSRealm;
+  const ASource, ASpecifier: UnicodeString): TJSValue;
+procedure RegisterFunctionInRealm(ARealm: TJSRealm;
+  const AName: UnicodeString; ACallback: TJSFunctionCallback;
+  AUserData: Pointer = nil);
+procedure SetRealmGlobalValue(ARealm: TJSRealm;
+  const AName: UnicodeString; AValue: TJSValue);
+function NewIsHTMLDDAFunctionInRealm(ARealm: TJSRealm): TJSFunction;
+```
+
+`CreateRealm` создаёт настоящий отдельный ECMAScript realm в том же heap:
+свои `global`, global environment и полный стандартный набор встроенных
+объектов/прототипов/конструкторов (Object, Function, Array, String, Number,
+BigInt, Boolean, Symbol, RegExp, Date, Error-типы, Promise, Map/Set/WeakMap/
+WeakSet, typed arrays, Intl, Iterator/async, DisposableStack и т.д.).
+Well-known symbols (`Symbol.iterator` и др.) и `Symbol.for` общие на agent;
+`Symbol`/`Symbol.prototype` — свои в каждом realm. Realm живёт до
+`TJSEngine.Destroy` и является GC-корнем.
+
+`Global`, `Evaluate`, `EvaluateModule`, `GetGlobal`, `SetGlobal`,
+`RegisterFunction` продолжают работать с primary realm. Для нового realm
+используйте `RealmGlobal`, `EvaluateInRealm`, `EvaluateModuleInRealm`,
+`RegisterFunctionInRealm`, `SetRealmGlobalValue`. `EvaluateInRealm`
+компилирует и исполняет script в global env указанного realm; ошибки,
+`this` нестрогих функций, прямое/косвенное `eval` и `Function`-конструктор
+используют realm соответствующего кода/функции. `$262.createRealm` в Test262
+построен на этом API. `ShadowRealm` в публичный API не входит; реальные
+realm не освобождаются до уничтожения движка.
+
+Стандартные встроенные объекты создаются в каждом realm; host-расширения
+(`setTimeout`/`setInterval`, `console`, `fs`, таймеры) остаются на primary
+realm. Для нового realm их можно установить через `RegisterFunctionInRealm`/
+`SetRealmGlobalValue`. Встроенный `print` присутствует в каждом realm
+(host-определённый CLI/Test262-глобал).
+
+```pascal
+var
+  R: TJSRealm;
+begin
+  R := E.CreateRealm;
+  E.EvaluateInRealm(R, 'var x = 41;', 'realm.js');
+  WriteLn(E.EvaluateInRealm(R, 'x + 1', 'realm.js').ToNumber); // 42
+  E.SetGlobal('other', E.RealmGlobal(R));
+  E.Evaluate('other.x', 'primary.js'); // 41
+end;
+```
+
 ## 5. Фабрика значений
 
 ```pascal

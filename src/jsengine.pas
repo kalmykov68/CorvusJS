@@ -5,6 +5,10 @@ unit jsengine;
   Назначение: единственный публичный класс TJSEngine, подключаемый к
   пользовательским программам на Lazarus/FPC.
   EN: Single public TJSEngine class for embedding in Lazarus/FPC applications.
+  Multi-realm: CreateRealm создаёт TJSRealm с отдельными global/env/интринсиками
+  и per-realm TJSRealmServices; EvaluateInRealm/EvaluateModuleInRealm,
+  RegisterFunctionInRealm/SetRealmGlobalValue/NewIsHTMLDDAFunctionInRealm;
+  primary API (Global/Evaluate/RegisterFunction) остаётся для primary realm.
   Устройство: экземпляр владеет TJSHeap, глобальным объектом, TJSEnv, TJSVM и
   встроенными библиотеками (jscollections/jspromise/jstypedarray/jsatomics);
   Evaluate/
@@ -40,6 +44,10 @@ unit jsengine;
   (`jsfs.pas`) включается EnableFileSystem и ставит sandboxed `fs`; по умолчанию
   выключено. Глобального изменяемого состояния нет, поэтому разные экземпляры
   изолированы и могут работать в разных потоках.
+  EN: Multi-realm: CreateRealm creates a TJSRealm with its own global/env/
+  intrinsics and per-realm TJSRealmServices; EvaluateInRealm/
+  EvaluateModuleInRealm and realm host-install helpers are available; the
+  primary API (Global/Evaluate/RegisterFunction) targets the primary realm.
   EN: The instance owns TJSHeap, global object, TJSEnv, TJSVM and built-in
   libraries (including typed arrays and Atomics); Evaluate/ExecuteFile parse/compile/execute code, drain Promise
   microtasks and the FinalizationRegistry cleanup queue at idle boundaries,
@@ -98,6 +106,7 @@ type
   end;
 
   TJSEngine = class;
+  TJSRealm = jscore.TJSRealm;
   TJSModuleResolveEvent = procedure(AEngine: TJSEngine;
     const ASpecifier, AReferrer: UnicodeString;
     var AResolved: UnicodeString) of object;
@@ -167,9 +176,35 @@ const
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
 
 type
+  // Per-realm набор встроенных библиотек. Каждый TJSRealm владеет своими
+  // экземплярами support-классов, поэтому их FGlobal/прототипы/конструкторы
+  // относятся именно к этому realm; engine хранит список для GC-корней,
+  // ProcessDeferred и Intl-конфигурации.
+  // EN: Per-realm built-in library set. Each TJSRealm owns its support
+  // instances, so their FGlobal/prototypes/constructors belong to that realm;
+  // engine keeps the list for GC roots, ProcessDeferred and Intl configuration.
+  TJSRealmServices = class
+  public
+    Realm: TJSRealm;
+    Builtins: TJSBuiltins;
+    Stdlib: TJSStdlib;
+    Collections: TJSCollections;
+    TypedArrays: TJSTypedArrays;
+    Atomics: TJSAtomicsSupport;
+    Proxy: TJSProxySupport;
+    Promise: TJSPromiseSupport;
+    Json: TJSJson;
+    Date: TJSDateSupport;
+    Intl: TJSIntlSupport;
+    RegExp: TRegExpSupport;
+    Modules: TJSModuleManager;
+    procedure FreeAll;
+  end;
+
   TJSEngine = class
   private
     FHeap: TJSHeap;
+    FPrimaryRealm: TJSRealm;
     FGlobal: TJSObject;
     FGlobalEnv: TJSEnv;
     FVM: TJSVM;
@@ -187,6 +222,8 @@ type
     FDate: TJSDateSupport;
     FRegExp: TRegExpSupport;
     FProtos: TList;
+    FServices: TList;
+    FPrimaryServices: TJSRealmServices;
     FDeferred: TJSDeferredList;
     FDeferredLock: TCriticalSection;
     FCurrentDeferred: TJSDeferredEntry;
@@ -222,6 +259,14 @@ type
     // событием; инициализирует AValue := nil перед вызовом.
     // EN: Trampoline between the TJSHeap hook (independent of jsengine) and
     // the public event; initializes AValue := nil before the call.
+    function CreateRealmServices(ARealm: TJSRealm): TJSRealmServices;
+    function ServicesForRealm(ARealm: TJSRealm): TJSRealmServices;
+    function CurrentServices: TJSRealmServices;
+    function VMOnDynamicImport(const ASpecifier: TJSValue;
+      const AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
+    function VMOnImportMeta(const AModuleSpecifier: UnicodeString): TJSValue;
+    function PumpAllAtomics: Boolean;
+    procedure CheckAllUnhandledRejections;
     function ResolveUnknownIdentifierHook(const AName: UnicodeString;
       out AValue: TJSValue): Boolean;
     function ResolveUnknownPropertyHook(AOwner: TJSObject;
@@ -319,6 +364,16 @@ type
   public
     constructor Create;
     destructor Destroy; override;
+    // Создаёт новый realm с полным стандартным набором встроенных объектов;
+    // realm живёт до Destroy движка и участвует в GC-корнях.
+    // EN: Creates a new realm with a full standard intrinsic set; the realm
+    // lives until engine destruction and participates in GC roots.
+    function CreateRealm: TJSRealm;
+    function RealmGlobal(ARealm: TJSRealm): TJSObject;
+    function EvaluateInRealm(ARealm: TJSRealm;
+      const ASource, ASourceName: UnicodeString): TJSValue;
+    function EvaluateModuleInRealm(ARealm: TJSRealm;
+      const ASource, ASpecifier: UnicodeString): TJSValue;
     function Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
     function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
     function ExecuteFile(const AFileName: UTF8String): TJSValue;
@@ -393,6 +448,16 @@ type
       ASpaces: Integer = 0): TJSValue;
     procedure RegisterFunction(const AName: UnicodeString;
       ACallback: TJSFunctionCallback; AUserData: Pointer = nil);
+    // Установка host-функции/значения в конкретном realm (текущий realm
+    // временно переключается и восстанавливается).
+    // EN: Installs a host function/value in a specific realm (current realm
+    // is temporarily switched and restored).
+    procedure RegisterFunctionInRealm(ARealm: TJSRealm;
+      const AName: UnicodeString; ACallback: TJSFunctionCallback;
+      AUserData: Pointer = nil);
+    procedure SetRealmGlobalValue(ARealm: TJSRealm;
+      const AName: UnicodeString; AValue: TJSValue);
+    function NewIsHTMLDDAFunctionInRealm(ARealm: TJSRealm): TJSFunction;
     function GetGlobal(const AName: UnicodeString): TJSValue;
     procedure SetGlobal(const AName: UnicodeString; const AValue: TJSValue);
 
@@ -1150,8 +1215,140 @@ begin
 end;
 
 function TEngineModuleHost.ParseJSON(const ASource: UnicodeString): TJSValue;
+var
+  S: TJSRealmServices;
 begin
-  Result := FEngine.FJson.ParseJSON(ASource);
+  S := FEngine.CurrentServices;
+  if (S <> nil) and (S.Json <> nil) then
+    Result := S.Json.ParseJSON(ASource)
+  else
+    Result := FEngine.FJson.ParseJSON(ASource);
+end;
+
+procedure TJSRealmServices.FreeAll;
+begin
+  if Modules <> nil then Modules.Free;
+  if RegExp <> nil then RegExp.Free;
+  if Intl <> nil then Intl.Free;
+  if Date <> nil then Date.Free;
+  if Json <> nil then Json.Free;
+  if Promise <> nil then Promise.Free;
+  if Proxy <> nil then Proxy.Free;
+  if Atomics <> nil then Atomics.Free;
+  if TypedArrays <> nil then TypedArrays.Free;
+  if Collections <> nil then Collections.Free;
+  if Stdlib <> nil then Stdlib.Free;
+  if Builtins <> nil then Builtins.Free;
+end;
+
+function TJSEngine.ServicesForRealm(ARealm: TJSRealm): TJSRealmServices;
+begin
+  if (ARealm <> nil) and (ARealm.Services <> nil) then
+    Result := TJSRealmServices(ARealm.Services)
+  else
+    Result := FPrimaryServices;
+end;
+
+function TJSEngine.CurrentServices: TJSRealmServices;
+begin
+  Result := ServicesForRealm(FHeap.CurrentRealm);
+end;
+
+function TJSEngine.PumpAllAtomics: Boolean;
+var
+  I: Integer;
+  S: TJSRealmServices;
+begin
+  Result := False;
+  if FServices = nil then
+    Exit;
+  for I := 0 to FServices.Count - 1 do
+  begin
+    S := TJSRealmServices(FServices[I]);
+    if (S.Atomics <> nil) and S.Atomics.PumpAsync then
+      Result := True;
+  end;
+end;
+
+procedure TJSEngine.CheckAllUnhandledRejections;
+var
+  I: Integer;
+  S: TJSRealmServices;
+begin
+  if FServices = nil then
+    Exit;
+  for I := 0 to FServices.Count - 1 do
+  begin
+    S := TJSRealmServices(FServices[I]);
+    if S.Promise <> nil then
+      S.Promise.CheckUnhandledRejections;
+  end;
+end;
+
+function TJSEngine.VMOnDynamicImport(const ASpecifier: TJSValue;
+  const AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
+var
+  S: TJSRealmServices;
+begin
+  S := CurrentServices;
+  if (S = nil) or (S.Modules = nil) then
+    raise EJSThrow.Create('TypeError: module loader is unavailable', nil, 0, 0);
+  Result := S.Modules.HandleDynamicImport(ASpecifier, AReferrer, AOptions);
+end;
+
+function TJSEngine.VMOnImportMeta(const AModuleSpecifier: UnicodeString): TJSValue;
+var
+  S: TJSRealmServices;
+begin
+  S := CurrentServices;
+  if (S = nil) or (S.Modules = nil) then
+    raise EJSThrow.Create('TypeError: module metadata is unavailable', nil, 0, 0);
+  Result := S.Modules.HandleImportMeta(AModuleSpecifier);
+end;
+
+function TJSEngine.CreateRealmServices(ARealm: TJSRealm): TJSRealmServices;
+var
+  OldRealm: TJSRealm;
+begin
+  Result := TJSRealmServices.Create;
+  Result.Realm := ARealm;
+  ARealm.Services := Result;
+  FServices.Add(Result);
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := ARealm;
+  try
+    Result.Builtins := TJSBuiltins.Create(FHeap, ARealm.GlobalEnv, ARealm.Global);
+    Result.Builtins.Setup;
+    Result.Stdlib := TJSStdlib.Create(FHeap, ARealm.GlobalEnv, ARealm.Global, FVM);
+    Result.Stdlib.Setup;
+    Result.Collections := TJSCollections.Create(FHeap, ARealm.Global, FVM);
+    Result.Collections.Setup;
+    Result.TypedArrays := TJSTypedArrays.Create(FHeap, ARealm.Global, FVM);
+    Result.TypedArrays.Setup;
+    Result.Atomics := TJSAtomicsSupport.Create(FHeap, ARealm.Global, FVM);
+    if (FPrimaryServices <> nil) and (FPrimaryServices.Atomics <> nil) then
+      Result.Atomics.AllowWait := FPrimaryServices.Atomics.AllowWait;
+    Result.Proxy := TJSProxySupport.Create(FHeap, ARealm.Global, FVM);
+    Result.Proxy.Setup;
+    Result.Promise := TJSPromiseSupport.Create(FHeap, ARealm.Global, FVM);
+    Result.Promise.Setup;
+    Result.Promise.OnUnhandledRejection := @PromiseUnhandled;
+    ARealm.AsyncHost := Result.Promise;
+    Result.Json := TJSJson.Create(FHeap, FVM, ARealm.Global);
+    Result.Json.Setup;
+    Result.Date := TJSDateSupport.Create(FHeap, ARealm.Global);
+    Result.Date.Setup;
+    Result.Intl := TJSIntlSupport.Create(FHeap, ARealm.Global, FVM);
+    Result.RegExp := TRegExpSupport.Create(FHeap, ARealm.Global);
+    Result.RegExp.Host := FVM;
+    Result.RegExp.Setup;
+    Result.Modules := TJSModuleManager.Create(FHeap, FVM, ARealm.GlobalEnv,
+      FModuleHost);
+    if FPrimaryServices <> nil then
+      Result.Intl.CopyLocalesFrom(FPrimaryServices.Intl);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
 end;
 
 constructor TJSEngine.Create;
@@ -1178,44 +1375,37 @@ begin
   FHeap := TJSHeap.Create;
   FHeap.OnResolveUnknownIdentifier := @ResolveUnknownIdentifierHook;
   FHeap.OnResolveUnknownProperty := @ResolveUnknownPropertyHook;
-  FGlobal := FHeap.NewObject(nil);
-  FGlobalEnv := TJSEnv.CreateGlobal(FHeap, FGlobal);
-  FHeap.RegisterEnv(FGlobalEnv);
-  FBuiltins := TJSBuiltins.Create(FHeap, FGlobalEnv, FGlobal);
-  FBuiltins.Setup;
+  FServices := TList.Create;
+  FPrimaryRealm := FHeap.CreateRealm;
+  FGlobal := FPrimaryRealm.Global;
+  FGlobalEnv := FPrimaryRealm.GlobalEnv;
   FVM := TJSVM.Create(FHeap, FGlobalEnv, FDebugger);
-  FStdlib := TJSStdlib.Create(FHeap, FGlobalEnv, FGlobal, FVM);
-  FStdlib.Setup;
-  FCollections := TJSCollections.Create(FHeap, FGlobal, FVM);
-  FCollections.Setup;
-  FTypedArrays := TJSTypedArrays.Create(FHeap, FGlobal, FVM);
-  FTypedArrays.Setup;
-  FAtomics := TJSAtomicsSupport.Create(FHeap, FGlobal, FVM);
-  FProxy := TJSProxySupport.Create(FHeap, FGlobal, FVM);
-  FProxy.Setup;
-  FPromise := TJSPromiseSupport.Create(FHeap, FGlobal, FVM);
-  FPromise.Setup;
-  FVM.AsyncHost := FPromise;
-  FJson := TJSJson.Create(FHeap, FVM, FGlobal);
-  FJson.Setup;
-  FDate := TJSDateSupport.Create(FHeap, FGlobal);
-  FDate.Setup;
-  FIntl := TJSIntlSupport.Create(FHeap, FGlobal, FVM);
-  FConsole := TJSConsoleSupport.Create(FHeap, FGlobal, FVM);
-  FConsole.Setup;
-  FSourceMaps := TJSSourceMapRegistry.Create;
-  FRegExp := TRegExpSupport.Create(FHeap, FGlobal);
-  FRegExp.Host := FVM;
-  FRegExp.Setup;
   FOnModuleResolve := nil;
   FOnModuleLoad := nil;
   FOnModuleImportMeta := nil;
   FOnUnhandledRejection := nil;
   FUnhandledRejectionCount := 0;
   FOnProfileSample := nil;
-  FPromise.OnUnhandledRejection := @PromiseUnhandled;
   FModuleHost := TEngineModuleHost.Create(Self);
-  FModules := TJSModuleManager.Create(FHeap, FVM, FGlobalEnv, FModuleHost);
+  FPrimaryServices := CreateRealmServices(FPrimaryRealm);
+  FBuiltins := FPrimaryServices.Builtins;
+  FStdlib := FPrimaryServices.Stdlib;
+  FCollections := FPrimaryServices.Collections;
+  FTypedArrays := FPrimaryServices.TypedArrays;
+  FAtomics := FPrimaryServices.Atomics;
+  FProxy := FPrimaryServices.Proxy;
+  FPromise := FPrimaryServices.Promise;
+  FJson := FPrimaryServices.Json;
+  FDate := FPrimaryServices.Date;
+  FIntl := FPrimaryServices.Intl;
+  FRegExp := FPrimaryServices.RegExp;
+  FModules := FPrimaryServices.Modules;
+  FVM.AsyncHost := FPromise;
+  FVM.OnDynamicImport := @VMOnDynamicImport;
+  FVM.OnImportMeta := @VMOnImportMeta;
+  FConsole := TJSConsoleSupport.Create(FHeap, FGlobal, FVM);
+  FConsole.Setup;
+  FSourceMaps := TJSSourceMapRegistry.Create;
   SetupTimerFunctions;
   FHeap.OnMarkRoots := @MarkExtraRoots;
   FLastError := '';
@@ -1238,20 +1428,16 @@ begin
   for I := 0 to FEventHandlers.Count - 1 do
     TJSEventHandler(FEventHandlers[I]).Free;
   FEventHandlers.Free;
-  FRegExp.Free;
-  FSourceMaps.Free;
   FConsole.Free;
-  FIntl.Free;
-  FDate.Free;
-  FJson.Free;
-  FPromise.Free;
-  FProxy.Free;
-  FAtomics.Free;
-  FTypedArrays.Free;
-  FCollections.Free;
-  FStdlib.Free;
-  FBuiltins.Free;
-  FModules.Free;
+  FSourceMaps.Free;
+  if FServices <> nil then
+  begin
+    for I := FServices.Count - 1 downto 0 do
+      TJSRealmServices(FServices[I]).FreeAll;
+    for I := 0 to FServices.Count - 1 do
+      TJSRealmServices(FServices[I]).Free;
+    FServices.Free;
+  end;
   FModuleHost.Free;
   FVM.Free;
   FDebugger.Free;
@@ -1361,8 +1547,14 @@ begin
 end;
 
 procedure TJSEngine.SetAtomicsWaitAllowed(AValue: Boolean);
+var
+  I: Integer;
 begin
   FAtomics.AllowWait := AValue;
+  if FServices <> nil then
+    for I := 0 to FServices.Count - 1 do
+      if TJSRealmServices(FServices[I]).Atomics <> nil then
+        TJSRealmServices(FServices[I]).Atomics.AllowWait := AValue;
 end;
 
 function TJSEngine.GetDebugEnabled: Boolean;
@@ -1520,26 +1712,25 @@ end;
 procedure TJSEngine.MarkExtraRoots(AHeap: TJSHeap);
 var
   I: Integer;
+  S: TJSRealmServices;
 begin
   AHeap.MarkEnv(FGlobalEnv);
   for I := 0 to FProtos.Count - 1 do
     TJSFunctionProto(FProtos[I]).Trace(AHeap);
-  if FStdlib <> nil then
-    FStdlib.MarkRoots(AHeap);
-  if FCollections <> nil then
-    FCollections.MarkRoots(AHeap);
-  if FIntl <> nil then
-    FIntl.MarkRoots(AHeap);
-  if FTypedArrays <> nil then
-    FTypedArrays.MarkRoots(AHeap);
+  if FServices <> nil then
+    for I := 0 to FServices.Count - 1 do
+    begin
+      S := TJSRealmServices(FServices[I]);
+      if S.Stdlib <> nil then S.Stdlib.MarkRoots(AHeap);
+      if S.Collections <> nil then S.Collections.MarkRoots(AHeap);
+      if S.Intl <> nil then S.Intl.MarkRoots(AHeap);
+      if S.TypedArrays <> nil then S.TypedArrays.MarkRoots(AHeap);
+      if S.Modules <> nil then S.Modules.MarkRoots(AHeap);
+      if S.Promise <> nil then S.Promise.MarkRoots(AHeap);
+      if S.Atomics <> nil then S.Atomics.MarkRoots(AHeap);
+    end;
   if FVM <> nil then
     FVM.MarkRoots;
-  if FModules <> nil then
-    FModules.MarkRoots(AHeap);
-  if FPromise <> nil then
-    FPromise.MarkRoots(AHeap);
-  if FAtomics <> nil then
-    FAtomics.MarkRoots(AHeap);
   if FFileSystem <> nil then
     FFileSystem.Trace(AHeap);
   MarkDeferredRoots(AHeap);
@@ -1637,9 +1828,8 @@ begin
           Job.Free;
         end;
       end;
-      if FPromise <> nil then
-        FPromise.CheckUnhandledRejections;
-    until (not FAtomics.PumpAsync) and (not DrainFinalizationJobs);
+      CheckAllUnhandledRejections;
+    until (not PumpAllAtomics) and (not DrainFinalizationJobs);
   finally
     // Все KeptObjects из WeakRef.deref действуют только до конца job.
     // EN: All WeakRef.deref KeptObjects live only until the end of the job.
@@ -2071,22 +2261,61 @@ begin
   Result := Processed;
 end;
 
+function TJSEngine.CreateRealm: TJSRealm;
+var
+  OldRealm: TJSRealm;
+begin
+  OldRealm := FHeap.CurrentRealm;
+  Result := FHeap.CreateRealm;
+  try
+    FHeap.CurrentRealm := Result;
+    CreateRealmServices(Result);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
+end;
+
+function TJSEngine.RealmGlobal(ARealm: TJSRealm): TJSObject;
+begin
+  if ARealm = nil then
+    Result := FGlobal
+  else
+    Result := ARealm.Global;
+end;
+
 function TJSEngine.Evaluate(const ASource, ASourceName: UnicodeString): TJSValue;
+begin
+  Result := EvaluateInRealm(FPrimaryRealm, ASource, ASourceName);
+end;
+
+function TJSEngine.EvaluateInRealm(ARealm: TJSRealm;
+  const ASource, ASourceName: UnicodeString): TJSValue;
 var
   Parser: TJSParser;
   ProgramNode: TJSProgram;
   Compiler: TJSCompiler;
   Proto: TJSFunctionProto;
+  TargetRealm: TJSRealm;
+  TargetEnv: TJSEnv;
+  TargetGlobal: TJSObject;
+  OldRealm: TJSRealm;
 begin
-  if FDebugger.Paused then
-    raise EInvalidOp.Create('Evaluate: engine is paused in debugger');
-  SetLastError('');
-  if FVM.CanCollect then
-    ReleasePendingProtos;
-  FDebugger.RegisterSource(ASourceName, ASource);
-  Parser := TJSParser.Create(ASource, ASourceName);
+  TargetRealm := ARealm;
+  if TargetRealm = nil then TargetRealm := FPrimaryRealm;
+  TargetEnv := TargetRealm.GlobalEnv;
+  TargetGlobal := TargetRealm.Global;
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := TargetRealm;
+  Parser := nil;
   ProgramNode := nil;
   try
+    if FDebugger.Paused then
+      raise EInvalidOp.Create('Evaluate: engine is paused in debugger');
+    SetLastError('');
+    if FVM.CanCollect then
+      ReleasePendingProtos;
+    FDebugger.RegisterSource(ASourceName, ASource);
+    Parser := TJSParser.Create(ASource, ASourceName);
     try
       ProgramNode := Parser.Parse;
       Compiler := TJSCompiler.Create(FHeap, ASourceName, not FDebugger.Enabled);
@@ -2098,7 +2327,7 @@ begin
       FProtos.Add(Pointer(Proto));
       FVM.BeginExecutionBudget;
       try
-        Result := FVM.Execute(Proto, FGlobalEnv, FGlobal);
+        Result := FVM.Execute(Proto, TargetEnv, TargetGlobal);
         DrainMicrotasks;
       finally
         FVM.EndExecutionBudget;
@@ -2135,8 +2364,10 @@ begin
   finally
     if ProgramNode <> nil then
       ProgramNode.Free;
-    Parser.Free;
+    if Parser <> nil then
+      Parser.Free;
     FHeap.ClearKeptValues;
+    FHeap.CurrentRealm := OldRealm;
   end;
 end;
 
@@ -2151,35 +2382,53 @@ end;
 function TJSEngine.EvaluateModule(const ASource,
   ASpecifier: UnicodeString): TJSValue;
 begin
-  if FDebugger.Paused then
-    raise EInvalidOp.Create('EvaluateModule: engine is paused in debugger');
-  SetLastError('');
-  if FVM.CanCollect then
-    ReleasePendingProtos;
+  Result := EvaluateModuleInRealm(FPrimaryRealm, ASource, ASpecifier);
+end;
+
+function TJSEngine.EvaluateModuleInRealm(ARealm: TJSRealm;
+  const ASource, ASpecifier: UnicodeString): TJSValue;
+var
+  TargetRealm: TJSRealm;
+  S: TJSRealmServices;
+  OldRealm: TJSRealm;
+begin
+  if ARealm = nil then TargetRealm := FPrimaryRealm else TargetRealm := ARealm;
+  S := ServicesForRealm(TargetRealm);
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := TargetRealm;
   try
-    FVM.BeginExecutionBudget;
+    if FDebugger.Paused then
+      raise EInvalidOp.Create('EvaluateModule: engine is paused in debugger');
+    SetLastError('');
+    if FVM.CanCollect then
+      ReleasePendingProtos;
     try
-      Result := FModules.EvaluateModule(ASource, ASpecifier);
-      DrainMicrotasks;
-    finally
-      FVM.EndExecutionBudget;
+      FVM.BeginExecutionBudget;
+      try
+        Result := S.Modules.EvaluateModule(ASource, ASpecifier);
+        DrainMicrotasks;
+      finally
+        FVM.EndExecutionBudget;
+      end;
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value <> nil then
+          SetLastErrorAt(E.Value.ToString, ASpecifier, E.Line, E.Column)
+        else
+          SetLastErrorAt(UnicodeString(E.Message), ASpecifier, E.Line,
+            E.Column);
+        FVM.ExceptionActive := False;
+        raise;
+      end;
+      on E: Exception do
+      begin
+        SetLastErrorAt(UnicodeString(E.Message), ASpecifier, 0, 0);
+        raise;
+      end;
     end;
-  except
-    on E: EJSThrow do
-    begin
-      if E.Value <> nil then
-        SetLastErrorAt(E.Value.ToString, ASpecifier, E.Line, E.Column)
-      else
-        SetLastErrorAt(UnicodeString(E.Message), ASpecifier, E.Line,
-          E.Column);
-      FVM.ExceptionActive := False;
-      raise;
-    end;
-    on E: Exception do
-    begin
-      SetLastErrorAt(UnicodeString(E.Message), ASpecifier, 0, 0);
-      raise;
-    end;
+  finally
+    FHeap.CurrentRealm := OldRealm;
   end;
 end;
 
@@ -2213,28 +2462,80 @@ end;
 // EN: UserData is not traced by GC.
 procedure TJSEngine.RegisterFunction(const AName: UnicodeString;
   ACallback: TJSFunctionCallback; AUserData: Pointer);
+begin
+  RegisterFunctionInRealm(FPrimaryRealm, AName, ACallback, AUserData);
+end;
+
+procedure TJSEngine.RegisterFunctionInRealm(ARealm: TJSRealm;
+  const AName: UnicodeString; ACallback: TJSFunctionCallback;
+  AUserData: Pointer);
 var
   Fn: TJSFunction;
+  TargetRealm: TJSRealm;
+  OldRealm: TJSRealm;
 begin
-  Fn := FHeap.NewNativeFunction(AName, 0, ACallback, AUserData);
-  FGlobal.DefineDataProperty(AName, Fn, True, True, True);
+  if ARealm = nil then TargetRealm := FPrimaryRealm else TargetRealm := ARealm;
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := TargetRealm;
+  try
+    Fn := FHeap.NewNativeFunction(AName, 0, ACallback, AUserData);
+    TargetRealm.Global.DefineDataProperty(AName, Fn, True, True, True);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
+end;
+
+procedure TJSEngine.SetRealmGlobalValue(ARealm: TJSRealm;
+  const AName: UnicodeString; AValue: TJSValue);
+var
+  TargetRealm: TJSRealm;
+begin
+  if ARealm = nil then TargetRealm := FPrimaryRealm else TargetRealm := ARealm;
+  TargetRealm.Global.DefineDataProperty(AName, AValue, True, False, True);
+end;
+
+function TJSEngine.NewIsHTMLDDAFunctionInRealm(ARealm: TJSRealm): TJSFunction;
+var
+  TargetRealm: TJSRealm;
+  OldRealm: TJSRealm;
+begin
+  if ARealm = nil then TargetRealm := FPrimaryRealm else TargetRealm := ARealm;
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := TargetRealm;
+  try
+    Result := FHeap.NewIsHTMLDDAFunction;
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
 end;
 
 // Host JSON.parse: ошибки парсера приходят как EJSThrow и попадают в LastError.
 // EN: Host JSON.parse: parser errors arrive as EJSThrow and are stored in LastError.
 procedure TJSEngine.RegisterIntlLocaleJSON(const AJson: UnicodeString);
+var
+  I: Integer;
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('RegisterIntlLocaleJSON: engine is paused in debugger');
   FIntl.RegisterLocaleJSON(AJson);
+  if FServices <> nil then
+    for I := 0 to FServices.Count - 1 do
+      if TJSRealmServices(FServices[I]) <> FPrimaryServices then
+        TJSRealmServices(FServices[I]).Intl.RegisterLocaleJSON(AJson);
 end;
 
 procedure TJSEngine.RegisterIntlLocale(const ALocale: UnicodeString;
   const AParams: TJSIntlLocaleParams);
+var
+  I: Integer;
 begin
   if FDebugger.Paused then
     raise EInvalidOp.Create('RegisterIntlLocale: engine is paused in debugger');
   FIntl.RegisterLocale(ALocale, AParams);
+  if FServices <> nil then
+    for I := 0 to FServices.Count - 1 do
+      if TJSRealmServices(FServices[I]) <> FPrimaryServices then
+        TJSRealmServices(FServices[I]).Intl.RegisterLocale(ALocale, AParams);
 end;
 
 function DefaultIntlLocaleParams: TJSIntlLocaleParams;
@@ -2248,8 +2549,14 @@ begin
 end;
 
 procedure TJSEngine.SetIntlDefaultLocale(const AValue: UnicodeString);
+var
+  I: Integer;
 begin
   FIntl.SetDefaultLocale(AValue);
+  if FServices <> nil then
+    for I := 0 to FServices.Count - 1 do
+      if TJSRealmServices(FServices[I]) <> FPrimaryServices then
+        TJSRealmServices(FServices[I]).Intl.SetDefaultLocale(AValue);
 end;
 
 procedure TJSEngine.LoadIntlLocale(const AFileName: UnicodeString);

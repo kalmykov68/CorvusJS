@@ -2,6 +2,8 @@ unit jspromise;
 {$mode objfpc}{$H+}
 
 { jspromise — ES2015 Promise и queueMicrotask.
+  Per-realm: PromiseSupport создаётся на каждый realm (PromisePrototype/Ctor в TJSRealm, AsyncHost realm); unhandled-очередь проверяется по всем realm.
+  Per-realm: PromiseSupport is created per realm (PromisePrototype/Ctor in TJSRealm, realm AsyncHost); unhandled queue is checked across all realms.
   Назначение: конструктор Promise, then/catch, Promise.resolve/reject/all/race;
   реакции и queueMicrotask выполняются через очередь микрозадач TJSHeap,
   которую движок опустошает на idle-границе (Evaluate/ProcessDeferred).
@@ -953,12 +955,9 @@ begin
     raise EJSThrow.Create('TypeError: Promise executor is not a function',
       nil, 0, 0);
   Proto := FPromisePrototype;
-  if FHeap.NativeNewTarget is TJSFunction then
-  begin
-    ProtoVal := TJSFunction(FHeap.NativeNewTarget).Get('prototype');
-    if ProtoVal.IsObject then
-      Proto := TJSObject(ProtoVal);
-  end;
+  if FHeap.NativeNewTarget <> nil then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FPromisePrototype);
   P := TJSPromiseObject.Create(FHeap, Proto);
   P.Owner := Self;
   FHeap.Register(P);
@@ -2018,12 +2017,14 @@ var
 begin
   Proto := FHeap.NewObject(FHeap.ObjectPrototype);
   FPromisePrototype := Proto;
+  FHeap.CurrentRealm.PromisePrototype := Proto;
   DefineNative(Proto, 'then', @ThenCallback, 2, nil);
   DefineNative(Proto, 'catch', @CatchCallback, 1, nil);
   DefineNative(Proto, 'finally', @FinallyCallback, 1, nil);
   Proto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('Promise'), False, False, True);
   FCtor := NewConstructor('Promise', @PromiseConstructor, Proto, 1);
+  FHeap.CurrentRealm.PromiseCtor := FCtor;
   FCtor.DeferPrototypeLookup := True;
   FCtor.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
     FHeap.NewNativeFunction('get [Symbol.species]', 0,

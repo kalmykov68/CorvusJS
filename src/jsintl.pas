@@ -33,6 +33,12 @@ unit jsintl;
   данные jsintldata; set локалей остаётся 6 встроенных.
   Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate/
   jsintldata.
+  Per-realm: прототипы Intl хранятся в TJSRealm, конструкторы учитывают
+  newTarget realm; локали/параметры синхронизируются между realm через
+  CopyLocalesFrom при создании realm.
+  EN: Per-realm: Intl prototypes live in TJSRealm, constructors honor the
+  newTarget realm; locales/parameters are synchronized across realms via
+  CopyLocalesFrom on realm creation.
   EN: Full Intl API (INT-CORE): Locale, RelativeTimeFormat, ListFormat,
   DisplayNames, Segmenter (with Segments iterator), DurationFormat,
   supportedValuesOf/__corvusStub, selectRange, NumberFormat extensions
@@ -385,6 +391,7 @@ type
     function NewConstructor(const AName: AnsiString;
       ACallback: TJSFunctionCallback; APrototype: TJSObject;
       ALength: Integer): TJSFunction;
+    function NewTargetPrototype(ADefault: TJSObject): TJSObject;
     procedure DefineNative(AObject: TJSObject; const AName: AnsiString;
       ACallback: TJSFunctionCallback; ALength: Integer; AUserData: Pointer);
     procedure Setup;
@@ -396,6 +403,11 @@ type
       const AParams: TJSIntlLocaleParams);
     procedure SetDefaultLocale(const AName: UnicodeString);
     function GetDefaultLocale: UnicodeString;
+    // Копирует программно/JSON-зарегистрированные локали и default locale
+    // из primary realm в новый realm (встроенные локали уже добавлены).
+    // EN: Copies programmatic/JSON locales and the default locale from the
+    // primary realm into a new realm (built-in locales are already present).
+    procedure CopyLocalesFrom(ASource: TJSIntlSupport);
     // GC-корни Intl-прототипов, используемых support-ом при создании
     // NumberFormat/DateTimeFormat/Collator/PluralRules.
     // EN: GC roots for Intl prototypes used by support when creating
@@ -2821,6 +2833,14 @@ begin
     Result := 'other';
 end;
 
+function TJSIntlSupport.NewTargetPrototype(ADefault: TJSObject): TJSObject;
+begin
+  Result := ADefault;
+  if FHeap.NativeNewTarget <> nil then
+    Result := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      ADefault);
+end;
+
 function TJSIntlSupport.NewConstructor(const AName: AnsiString;
   ACallback: TJSFunctionCallback; APrototype: TJSObject;
   ALength: Integer): TJSFunction;
@@ -2894,7 +2914,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlNumberFormat.Create(FHeap, FNumberFormatPrototype);
+  Obj := TJSIntlNumberFormat.Create(FHeap, NewTargetPrototype(FNumberFormatPrototype));
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
@@ -2989,7 +3009,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlDateTimeFormat.Create(FHeap, FDateTimeFormatPrototype);
+  Obj := TJSIntlDateTimeFormat.Create(FHeap, NewTargetPrototype(FDateTimeFormatPrototype));
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
@@ -3070,7 +3090,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlCollator.Create(FHeap, FCollatorPrototype);
+  Obj := TJSIntlCollator.Create(FHeap, NewTargetPrototype(FCollatorPrototype));
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
@@ -3117,7 +3137,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlPluralRules.Create(FHeap, FPluralRulesPrototype);
+  Obj := TJSIntlPluralRules.Create(FHeap, NewTargetPrototype(FPluralRulesPrototype));
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
@@ -3225,7 +3245,7 @@ begin
   V := OptionRawValue(Opt, 'numeric');
   if V <> nil then
     Numeric := V.ToBoolean;
-  Obj := TJSIntlLocale.Create(FHeap, FLocalePrototype, 'Intl.Locale');
+  Obj := TJSIntlLocale.Create(FHeap, NewTargetPrototype(FLocalePrototype), 'Intl.Locale');
   Heap.Register(Obj);
   Obj.Language := Lang;
   Obj.Script := Script;
@@ -3308,7 +3328,7 @@ begin
   end;
   Opt := OptionsObject(OptionsArg);
   Obj := TJSIntlRelativeTimeFormat.Create(FHeap,
-    FRelativeTimeFormatPrototype, 'Intl.RelativeTimeFormat');
+    NewTargetPrototype(FRelativeTimeFormatPrototype), 'Intl.RelativeTimeFormat');
   Heap.Register(Obj);
   Obj.Owner := Self;
   Obj.Locale := ResolveLocale(LocaleFromArg(LocaleArg, FDefaultLocale));
@@ -3379,7 +3399,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlListFormat.Create(FHeap, FListFormatPrototype,
+  Obj := TJSIntlListFormat.Create(FHeap, NewTargetPrototype(FListFormatPrototype),
     'Intl.ListFormat');
   Heap.Register(Obj);
   Obj.Owner := Self;
@@ -3475,7 +3495,7 @@ begin
   if (Opt = nil) or Opt.Get('type').IsUndefined then
     raise EJSThrow.Create(
       'TypeError: Intl.DisplayNames requires options.type', nil, 0, 0);
-  Obj := TJSIntlDisplayNames.Create(FHeap, FDisplayNamesPrototype,
+  Obj := TJSIntlDisplayNames.Create(FHeap, NewTargetPrototype(FDisplayNamesPrototype),
     'Intl.DisplayNames');
   Heap.Register(Obj);
   Obj.Owner := Self;
@@ -3545,7 +3565,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlSegmenter.Create(FHeap, FSegmenterPrototype,
+  Obj := TJSIntlSegmenter.Create(FHeap, NewTargetPrototype(FSegmenterPrototype),
     'Intl.Segmenter');
   Heap.Register(Obj);
   Obj.Owner := Self;
@@ -3724,7 +3744,7 @@ begin
     LocaleArg := Heap.Undefined;
   end;
   Opt := OptionsObject(OptionsArg);
-  Obj := TJSIntlDurationFormat.Create(FHeap, FDurationFormatPrototype,
+  Obj := TJSIntlDurationFormat.Create(FHeap, NewTargetPrototype(FDurationFormatPrototype),
     'Intl.DurationFormat');
   Heap.Register(Obj);
   Obj.Owner := Self;
@@ -4162,6 +4182,37 @@ end;
 // Устанавливает локаль по умолчанию только из уже зарегистрированных;
 // неизвестная локаль — EInvalidOp, чтобы хост не получил неожиданный fallback.
 // EN: Sets the default locale from registered locales only.
+procedure TJSIntlSupport.CopyLocalesFrom(ASource: TJSIntlSupport);
+var
+  I, J: Integer;
+  Src, Dst: TIntlLocaleInfo;
+begin
+  if (ASource = nil) or (ASource = Self) then
+    Exit;
+  for I := 0 to FLocales.Count - 1 do
+    TObject(FLocales.Items[I]).Free;
+  FLocales.Clear;
+  for I := 0 to ASource.FLocales.Count - 1 do
+  begin
+    Src := TIntlLocaleInfo(ASource.FLocales.Items[I]);
+    Dst := TIntlLocaleInfo.Create(Src.Name, Src.Data);
+    Dst.NumberingSystem := Src.NumberingSystem;
+    Dst.Calendar := Src.Calendar;
+    Dst.HourCycle := Src.HourCycle;
+    Dst.Currencies.Assign(Src.Currencies);
+    for J := 0 to High(Dst.PluralCardinal) do
+    begin
+      Dst.PluralCardinal[J] := Src.PluralCardinal[J];
+      Dst.PluralOrdinal[J] := Src.PluralOrdinal[J];
+    end;
+    Dst.CollationOrder := Src.CollationOrder;
+    Dst.CollationCaseFirst := Src.CollationCaseFirst;
+    Dst.CollationNumeric := Src.CollationNumeric;
+    FLocales.Add(Dst);
+  end;
+  FDefaultLocale := ASource.FDefaultLocale;
+end;
+
 procedure TJSIntlSupport.SetDefaultLocale(const AName: UnicodeString);
 var
   C: UnicodeString;
@@ -4540,6 +4591,7 @@ begin
 
   NFProto := Heap.NewObject(Heap.ObjectPrototype);
   FNumberFormatPrototype := NFProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(NFProto);
   NFProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.NumberFormat'), False, False, True);
   Fn := Heap.NewNativeFunction('get format', 0, @FormatGetter, nil);
@@ -4558,6 +4610,7 @@ begin
 
   DTProto := Heap.NewObject(Heap.ObjectPrototype);
   FDateTimeFormatPrototype := DTProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(DTProto);
   DTProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.DateTimeFormat'), False, False, True);
   Fn := Heap.NewNativeFunction('get format', 0, @FormatGetter, nil);
@@ -4576,6 +4629,7 @@ begin
 
   ColProto := Heap.NewObject(Heap.ObjectPrototype);
   FCollatorPrototype := ColProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(ColProto);
   ColProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.Collator'), False, False, True);
   Fn := Heap.NewNativeFunction('get compare', 0, @CompareGetter, nil);
@@ -4590,6 +4644,7 @@ begin
 
   PRProto := Heap.NewObject(Heap.ObjectPrototype);
   FPluralRulesPrototype := PRProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(PRProto);
   PRProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.PluralRules'), False, False, True);
   DefineNative(PRProto, 'select', @Select, 1, nil);
@@ -4605,6 +4660,7 @@ begin
   // Intl.Locale
   LProto := Heap.NewObject(Heap.ObjectPrototype);
   FLocalePrototype := LProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(LProto);
   LProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.Locale'), False, False, True);
   DefineNative(LProto, 'toString', @LocaleToString, 0, nil);
@@ -4649,6 +4705,7 @@ begin
   // Intl.RelativeTimeFormat
   RProto := Heap.NewObject(Heap.ObjectPrototype);
   FRelativeTimeFormatPrototype := RProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(RProto);
   RProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.RelativeTimeFormat'), False, False, True);
   DefineNative(RProto, 'format', @RelativeTimeFormatMethod, 2, nil);
@@ -4664,6 +4721,7 @@ begin
   // Intl.ListFormat
   LFProto := Heap.NewObject(Heap.ObjectPrototype);
   FListFormatPrototype := LFProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(LFProto);
   LFProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.ListFormat'), False, False, True);
   DefineNative(LFProto, 'format', @ListFormatMethod, 1, nil);
@@ -4678,6 +4736,7 @@ begin
   // Intl.DisplayNames
   DNProto := Heap.NewObject(Heap.ObjectPrototype);
   FDisplayNamesPrototype := DNProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(DNProto);
   DNProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.DisplayNames'), False, False, True);
   DefineNative(DNProto, 'of', @DisplayNamesOf, 1, nil);
@@ -4691,6 +4750,7 @@ begin
   // Intl.Segmenter + Intl.Segments
   SegProto := Heap.NewObject(Heap.ObjectPrototype);
   FSegmenterPrototype := SegProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(SegProto);
   SegProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.Segmenter'), False, False, True);
   Fn := Heap.NewNativeFunction('get granularity', 0,
@@ -4706,6 +4766,7 @@ begin
 
   SegsProto := Heap.NewObject(Heap.ObjectPrototype);
   FSegmentsPrototype := SegsProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(SegsProto);
   SegsProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.Segments'), False, False, True);
   DefineNative(SegsProto, 'next', @SegmentsNext, 0, nil);
@@ -4717,6 +4778,7 @@ begin
   // Intl.DurationFormat
   DProto := Heap.NewObject(Heap.ObjectPrototype);
   FDurationFormatPrototype := DProto;
+  FHeap.CurrentRealm.IntlPrototypes.AddValue(DProto);
   DProto.DefineDataProperty(Heap.SymbolToStringTag.StringValue,
     Heap.NewString('Intl.DurationFormat'), False, False, True);
   DefineNative(DProto, 'format', @DurationFormatMethod, 1, nil);

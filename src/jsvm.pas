@@ -2,6 +2,10 @@ unit jsvm;
 {$mode objfpc}{$H+}
 
 { jsvm — стековая виртуальная машина. / Stack-based virtual machine.
+  Multi-realm: CallFunction/RunFrameCore/генераторы/async/eval переключают
+  TJSHeap.CurrentRealm на realm функции/кадра с восстановлением в finally;
+  ошибки создаются в realm текущего кода (ErrorValueForRealm — для boundary
+  derived-конструкторов); direct eval — только %eval% своего realm.
   Назначение: исполняет байт-код TJSFunctionProto в изолированном окружении;
   арифметика/сравнения/инкремент поддерживают BigInt через jsbigint.
   Direct eval наследует лексический HomeObject/SuperFunc/ThisBox/NewTarget
@@ -12,6 +16,10 @@ unit jsvm;
   EN: Direct eval inherits the caller frame's lexical HomeObject/SuperFunc/
   ThisBox/NewTarget (including arrows and derived constructors); super()
   initializes the shared this-box and lexical constructor fields.
+  EN: Multi-realm: CallFunction/RunFrameCore/generators/async/eval switch
+  TJSHeap.CurrentRealm to the function/frame realm with finally restoration;
+  errors are created in the running code realm; direct eval only for the
+  current realm's %eval%.
   EN: Executes TJSFunctionProto bytecode in an isolated environment; arithmetic,
   EN: comparison, and increment support BigInt through jsbigint.
   Strict-sensitive operations have *Strict opcode variants (class heritage and
@@ -225,6 +233,7 @@ type
   public
     Proto: TJSFunctionProto;
     FunctionValue: TJSFunction;
+    Realm: TJSRealm;
     Env: TJSEnv;
     VarEnv: TJSEnv;
     ThisValue: TJSValue;
@@ -493,19 +502,8 @@ type
     FCurrentEnv: TJSEnv;
     FCurrentVarEnv: TJSEnv;
     FFrames: TJSFrameList;
-    FGeneratorPrototype: TJSObject;
-    FGeneratorFunctionPrototype: TJSObject;
-    FGeneratorFunction: TJSFunction;
-    FAsyncFunctionPrototype: TJSObject;
-    FAsyncFunction: TJSFunction;
-    FAsyncFromSyncIteratorPrototype: TJSObject;
-    FAsyncIteratorPrototype: TJSObject;
-    FAsyncGeneratorPrototype: TJSObject;
-    FAsyncGeneratorFunctionPrototype: TJSObject;
-    FAsyncGeneratorFunction: TJSFunction;
     // Канонический %ThrowTypeError% (один на realm/engine).
     // EN: Canonical %ThrowTypeError% (one per realm/engine).
-    FThrowTypeError: TJSFunction;
     // Имена Annex B block-functions, отклонённых early-error проверкой
     // eval-кода, и имена function declarations активного eval (для
     // CreateGlobalFunctionBinding). Стек сохраняется/восстанавливается
@@ -517,6 +515,8 @@ type
     FCurrentEvalFnNames: TJSStringList;
     FScriptEvalGoal: Boolean;
     FAsyncHost: TJSAsyncHost;
+    FCurrentCallerRealm: TJSRealm;
+    FDerivedReturnInvalidFlag: Boolean;
     FOnDynamicImport: TJSImportEvent;
     FOnImportMeta: TJSImportMetaEvent;
     FHelperCounter: Integer;
@@ -573,6 +573,8 @@ type
     procedure ReleaseFrame(AFrame: TJSFrame); inline;
     procedure ThrowError(const AMessage: AnsiString; ALine, AColumn: Integer);
     function ErrorValueForMessage(const AMessage: AnsiString): TJSValue;
+    function ErrorValueForRealm(ADestRealm: TJSRealm;
+      const AMessage: AnsiString): TJSValue;
     function GetIterator(const AValue: TJSValue): TJSValue;
     function IteratorStep(const AIterator: TJSValue; out ADone: Boolean): TJSValue;
     function DestructGetIterator(const AValue: TJSValue): TJSValue;
@@ -631,6 +633,9 @@ type
     function CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
       AArgs: TJSValueList; AConstructing: Boolean = False;
       const ANewTarget: TJSValue = nil): TJSValue;
+    function CallFunctionBody(AFunction: TJSFunction; const AThis: TJSValue;
+      AArgs: TJSValueList; AConstructing: Boolean = False;
+      const ANewTarget: TJSValue = nil): TJSValue;
     function ConstructFunction(AFunction: TJSFunction;
       AArgs: TJSValueList; const ANewTarget: TJSValue = nil): TJSValue;
     function MakeArguments(AArgs: TJSValueList; AFunction: TJSFunction;
@@ -642,12 +647,15 @@ type
     function ArgumentsCalleeSetter(const AThis: TJSValue;
       AArgs: TJSValueList; AUserData: Pointer): TJSValue;
     function GetThrowTypeError: TJSFunction;
+    function GetAsyncHost: TJSAsyncHost;
     function RunFrame(AProto: TJSFunctionProto; AEnv: TJSEnv;
       const AThis: TJSValue; AFunction: TJSFunction = nil;
       const ANewTarget: TJSValue = nil;
       AArgs: TJSValueList = nil; AVarEnv: TJSEnv = nil;
       AThisBox: TJSThisBox = nil): TJSValue;
     function RunFrameCore(AFrame: TJSFrame;
+      AStopAtGeneratorStart: Boolean): TJSValue;
+    function RunFrameCoreBody(AFrame: TJSFrame;
       AStopAtGeneratorStart: Boolean): TJSValue;
     procedure SuspendFrame(AFrame: TJSFrame; AKind: TJSFrameSuspendKind;
       APC: Integer);
@@ -881,7 +889,7 @@ type
     property ProfileSampleCount: Int64 read FProfileSamples;
     property OnProfileSample: TJSProfileSampleEvent read FOnProfileSample
       write FOnProfileSample;
-    property AsyncHost: TJSAsyncHost read FAsyncHost write FAsyncHost;
+    property AsyncHost: TJSAsyncHost read GetAsyncHost write FAsyncHost;
     property OnDynamicImport: TJSImportEvent read FOnDynamicImport
       write FOnDynamicImport;
     property OnImportMeta: TJSImportMetaEvent read FOnImportMeta
@@ -1643,6 +1651,7 @@ begin
   inherited Create;
   Proto := AProto;
   FunctionValue := AFunction;
+  Realm := nil;
   if Proto <> nil then
     Proto.AddRef;
   Env := AEnv;
@@ -1731,6 +1740,7 @@ begin
     Proto := AProto;
   end;
   FunctionValue := AFunction;
+  Realm := nil;
   Env := AEnv;
   VarEnv := AEnv;
   ThisValue := AThis;
@@ -2355,21 +2365,12 @@ begin
   FCurrentVarEnv := AGlobalEnv;
   FStack := TJSValueStack.Create;
   FFrames := TJSFrameList.Create;
-  FGeneratorPrototype := nil;
-  FGeneratorFunctionPrototype := nil;
-  FGeneratorFunction := nil;
-  FAsyncFunctionPrototype := nil;
-  FAsyncFunction := nil;
-  FAsyncFromSyncIteratorPrototype := nil;
-  FAsyncIteratorPrototype := nil;
-  FAsyncGeneratorPrototype := nil;
-  FAsyncGeneratorFunctionPrototype := nil;
-  FAsyncGeneratorFunction := nil;
-  FThrowTypeError := nil;
   FAnnexBSkipNames := nil;
   FCurrentEvalFnNames := nil;
   FScriptEvalGoal := False;
   FAsyncHost := nil;
+  FCurrentCallerRealm := nil;
+  FDerivedReturnInvalidFlag := False;
   FOnDynamicImport := nil;
   FOnImportMeta := nil;
   FTailFrame := nil;
@@ -2405,28 +2406,6 @@ begin
   FProfileExpectedPC := -1;
   FProfileDepth := -1;
   {$ENDIF}
-  // Error-конструкторы сами выполняют GetPrototypeFromConstructor после
-  // валидации/конверсии message; ConstructFunction не должен читать prototype
-  // заранее (иначе observable Get дублируется).
-  // EN: Error constructors perform GetPrototypeFromConstructor themselves
-  // after message conversion; ConstructFunction must not pre-read prototype.
-  if FHeap.Global <> nil then
-  begin
-    V := FHeap.Global.Get('Error');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('EvalError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('RangeError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('ReferenceError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('SyntaxError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('TypeError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-    V := FHeap.Global.Get('URIError');
-    if V is TJSFunction then TJSFunction(V).DeferPrototypeLookup := True;
-  end;
 end;
 
 destructor TJSVM.Destroy;
@@ -2607,28 +2586,6 @@ begin
     FHeap.MarkValue(FStack.ValueAt(I));
   for I := 0 to FFrames.Count - 1 do
     FFrames.FrameAt(I).Trace(FHeap);
-  if FGeneratorPrototype <> nil then
-    FHeap.MarkValue(FGeneratorPrototype);
-  if FGeneratorFunctionPrototype <> nil then
-    FHeap.MarkValue(FGeneratorFunctionPrototype);
-  if FGeneratorFunction <> nil then
-    FHeap.MarkValue(FGeneratorFunction);
-  if FAsyncFunctionPrototype <> nil then
-    FHeap.MarkValue(FAsyncFunctionPrototype);
-  if FAsyncFunction <> nil then
-    FHeap.MarkValue(FAsyncFunction);
-  if FAsyncFromSyncIteratorPrototype <> nil then
-    FHeap.MarkValue(FAsyncFromSyncIteratorPrototype);
-  if FAsyncIteratorPrototype <> nil then
-    FHeap.MarkValue(FAsyncIteratorPrototype);
-  if FAsyncGeneratorPrototype <> nil then
-    FHeap.MarkValue(FAsyncGeneratorPrototype);
-  if FAsyncGeneratorFunctionPrototype <> nil then
-    FHeap.MarkValue(FAsyncGeneratorFunctionPrototype);
-  if FAsyncGeneratorFunction <> nil then
-    FHeap.MarkValue(FAsyncGeneratorFunction);
-  if FThrowTypeError <> nil then
-    FHeap.MarkValue(FThrowTypeError);
 end;
 
 // Собирает BoundNames binding pattern-а (для VarDeclaredNames eval-кода).
@@ -3141,7 +3098,12 @@ var
   PrevScriptGoal: Boolean;
   I: Integer;
   StrictEval: Boolean;
+  TargetRealm: TJSRealm;
+  TargetGlobalEnv: TJSEnv;
 begin
+  TargetRealm := FHeap.GetEnvRealm(AEnv);
+  if TargetRealm <> nil then TargetGlobalEnv := TargetRealm.GlobalEnv
+  else TargetGlobalEnv := FGlobalEnv;
   if FDebugger <> nil then
     FDebugger.RegisterSource(ASourceName, ASource);
   Parser := TJSParser.Create(ASource, ASourceName, AStrict, False,
@@ -3214,8 +3176,8 @@ begin
     // bindings there.
     if AScriptGoal then
     begin
-      EvalEnv := FGlobalEnv;
-      VarEnv := FGlobalEnv;
+      EvalEnv := TargetGlobalEnv;
+      VarEnv := TargetGlobalEnv;
     end
     else
     begin
@@ -3231,13 +3193,13 @@ begin
     if AScriptGoal then
     begin
       // GlobalDeclarationInstantiation (Script goal).
-      GObj := FGlobalEnv.BindingObject;
+      GObj := TargetGlobalEnv.BindingObject;
       LexNames := TJSStringList.Create;
       try
         CollectEvalLexicalDecls(ProgramNode.Body, LexNames);
         for I := 0 to LexNames.Count - 1 do
         begin
-          if FGlobalEnv.HasOwnLexicalBinding(LexNames.NameAt(I)) then
+          if TargetGlobalEnv.HasOwnLexicalBinding(LexNames.NameAt(I)) then
             ThrowError('SyntaxError: Identifier ''' +
               AnsiString(LexNames.NameAt(I)) +
               ''' has already been declared', 0, 0);
@@ -3261,7 +3223,7 @@ begin
           end;
         for I := 0 to VarNames.Count - 1 do
         begin
-          if FGlobalEnv.HasOwnLexicalBinding(VarNames.NameAt(I)) then
+          if TargetGlobalEnv.HasOwnLexicalBinding(VarNames.NameAt(I)) then
             ThrowError('SyntaxError: Identifier ''' +
               AnsiString(VarNames.NameAt(I)) +
               ''' has already been declared', 0, 0);
@@ -3740,6 +3702,7 @@ function TJSVM.EvalIndirect(const ASource: UnicodeString): TJSValue;
 var
   F: TJSFrame;
   ScriptGoal: Boolean;
+  TargetGE: TJSEnv;
 begin
   // Test262 host harness реализует $262.evalScript как JS-обёртку
   // `(0, eval)(source)`; для неё требуется Script goal (persistent global
@@ -3755,11 +3718,15 @@ begin
       (F.Proto.Name = 'evalScript') then
       ScriptGoal := True;
   end;
-  if ScriptGoal then
-    Result := EvalInEnvEx(ASource, FGlobalEnv, '<eval>', FHeap.Global,
-      False, nil, FGlobalEnv, nil, nil, nil, False, False, '', False, True)
+  if FHeap.CurrentRealm <> nil then
+    TargetGE := FHeap.CurrentRealm.GlobalEnv
   else
-    Result := EvalInEnv(ASource, FGlobalEnv, '<eval>');
+    TargetGE := FGlobalEnv;
+  if ScriptGoal then
+    Result := EvalInEnvEx(ASource, TargetGE, '<eval>', FHeap.Global,
+      False, nil, TargetGE, nil, nil, nil, False, False, '', False, True)
+  else
+    Result := EvalInEnv(ASource, TargetGE, '<eval>');
 end;
 
 // Direct eval получает текущее окружение вызывающего кода.
@@ -3881,7 +3848,10 @@ begin
   Name := '$fn' + UnicodeString(IntToStr(FHelperCounter));
   Source := 'var ' + Name + ' = function(' + AParams + #10 + ') {' +
     #10 + ABody + #10 + '};';
-  EvalInEnv(Source, FGlobalEnv, '<Function>');
+  if FHeap.CurrentRealm <> nil then
+    EvalInEnv(Source, FHeap.CurrentRealm.GlobalEnv, '<Function>')
+  else
+    EvalInEnv(Source, FGlobalEnv, '<Function>');
   Fn := FHeap.Global.Get(Name);
   if Fn is TJSFunction then
   begin
@@ -3988,12 +3958,17 @@ begin
     Name := 'Error';
     P := 0;
   end;
-  Ctor := nil;
-  if FHeap.Global <> nil then
-    Ctor := FHeap.Global.Get(Name);
   ProtoVal := nil;
-  if Ctor is TJSFunction then
-    ProtoVal := TJSFunction(Ctor).Get('prototype');
+  if FHeap.CurrentRealm <> nil then
+  begin
+    if Name = 'EvalError' then ProtoVal := FHeap.CurrentRealm.EvalErrorPrototype
+    else if Name = 'RangeError' then ProtoVal := FHeap.CurrentRealm.RangeErrorPrototype
+    else if Name = 'ReferenceError' then ProtoVal := FHeap.CurrentRealm.ReferenceErrorPrototype
+    else if Name = 'SyntaxError' then ProtoVal := FHeap.CurrentRealm.SyntaxErrorPrototype
+    else if Name = 'TypeError' then ProtoVal := FHeap.CurrentRealm.TypeErrorPrototype
+    else if Name = 'URIError' then ProtoVal := FHeap.CurrentRealm.URIErrorPrototype
+    else ProtoVal := FHeap.CurrentRealm.ErrorPrototype;
+  end;
   if ProtoVal is TJSObject then
     Obj := FHeap.NewObjectWithClass(TJSObject(ProtoVal), Name)
   else
@@ -4004,6 +3979,22 @@ begin
     Rest := Msg;
   Obj.DefineDataProperty('message', FHeap.NewString(Rest), True, False, True);
   Result := Obj;
+end;
+
+function TJSVM.ErrorValueForRealm(ADestRealm: TJSRealm;
+  const AMessage: AnsiString): TJSValue;
+var
+  OldRealm: TJSRealm;
+begin
+  if ADestRealm = nil then
+    Exit(ErrorValueForMessage(AMessage));
+  OldRealm := FHeap.CurrentRealm;
+  FHeap.CurrentRealm := ADestRealm;
+  try
+    Result := ErrorValueForMessage(AMessage);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
 end;
 
 procedure TJSVM.ThrowError(const AMessage: AnsiString;
@@ -4863,15 +4854,24 @@ end;
 // length/name {writable:false,enumerable:false,configurable:false}; it is
 // also used as get/set for Function.prototype.caller/arguments and callee of
 // unmapped arguments.
+function TJSVM.GetAsyncHost: TJSAsyncHost;
+begin
+  if (FHeap.CurrentRealm <> nil) and
+    (FHeap.CurrentRealm.AsyncHost <> nil) then
+    Result := TJSAsyncHost(FHeap.CurrentRealm.AsyncHost)
+  else
+    Result := FAsyncHost;
+end;
+
 function TJSVM.GetThrowTypeError: TJSFunction;
 var
   I: Integer;
   P: TJSProperty;
   OldEnumerable, OldConfigurable: Boolean;
 begin
-  if FThrowTypeError <> nil then
-    Exit(FThrowTypeError);
-  FThrowTypeError := FHeap.NewNativeFunction('', 0,
+  if FHeap.CurrentRealm.ThrowTypeError <> nil then
+    Exit(FHeap.CurrentRealm.ThrowTypeError);
+  FHeap.CurrentRealm.ThrowTypeError := FHeap.NewNativeFunction('', 0,
     @FHeap.RestrictedFunctionThrower, nil);
   // Function.prototype.caller/arguments создаются в jsbuiltins отдельными
   // restricted-thrower функциями; заменяем их на канонический TTE, сохраняя
@@ -4887,7 +4887,7 @@ begin
       OldEnumerable := P.Enumerable;
       OldConfigurable := P.Configurable;
       FHeap.FunctionPrototype.DefineAccessorProperty('caller',
-        FThrowTypeError, FThrowTypeError, OldEnumerable, OldConfigurable);
+        FHeap.CurrentRealm.ThrowTypeError, FHeap.CurrentRealm.ThrowTypeError, OldEnumerable, OldConfigurable);
     end;
     P := FHeap.FunctionPrototype.GetOwnProperty('arguments');
     if (P <> nil) and P.Configurable then
@@ -4895,22 +4895,22 @@ begin
       OldEnumerable := P.Enumerable;
       OldConfigurable := P.Configurable;
       FHeap.FunctionPrototype.DefineAccessorProperty('arguments',
-        FThrowTypeError, FThrowTypeError, OldEnumerable, OldConfigurable);
+        FHeap.CurrentRealm.ThrowTypeError, FHeap.CurrentRealm.ThrowTypeError, OldEnumerable, OldConfigurable);
     end;
   end;
   // Полная заморозка: все собственные свойства non-configurable/non-writable,
   // объект не расширяем (Object.isFrozen == true).
   // EN: Full freeze: all own properties non-configurable/non-writable and
   // object non-extensible (Object.isFrozen == true).
-  FThrowTypeError.PreventExtensions;
-  for I := 0 to FThrowTypeError.Properties.Count - 1 do
+  FHeap.CurrentRealm.ThrowTypeError.PreventExtensions;
+  for I := 0 to FHeap.CurrentRealm.ThrowTypeError.Properties.Count - 1 do
   begin
-    P := FThrowTypeError.Properties.PropAt(I);
+    P := FHeap.CurrentRealm.ThrowTypeError.Properties.PropAt(I);
     P.Configurable := False;
     if P.Kind = jpkData then
       P.Writable := False;
   end;
-  Result := FThrowTypeError;
+  Result := FHeap.CurrentRealm.ThrowTypeError;
 end;
 
 // Создаёт arguments: индексы и length, mapped-параметры для non-strict,
@@ -5147,6 +5147,54 @@ function TJSVM.CallFunction(AFunction: TJSFunction; const AThis: TJSValue;
   AArgs: TJSValueList; AConstructing: Boolean;
   const ANewTarget: TJSValue): TJSValue;
 var
+  OldRealm, CalleeRealm, SavedCallerRealm: TJSRealm;
+begin
+  OldRealm := FHeap.CurrentRealm;
+  // Proxy/bound [[Call]]/[[Construct]] сами не меняют realm: их внутренние
+  // операции (например, создание arguments-массива для trap) выполняются в
+  // realm текущего execution context, а target/trap переключают realm при
+  // собственном вызове.
+  // EN: Proxy/bound [[Call]]/[[Construct]] do not switch realm by themselves:
+  // their internal operations (e.g. creating the trap arguments array) run in
+  // the current execution context realm; target/trap switch on their own call.
+  if (AFunction.FunctionKind <> jfkBound) and
+    ((AFunction.Flags and jofIsProxy) = 0) then
+  begin
+    CalleeRealm := AFunction.GetFunctionRealm;
+    if CalleeRealm = nil then
+      CalleeRealm := OldRealm;
+    if CalleeRealm <> nil then
+      FHeap.CurrentRealm := CalleeRealm;
+  end;
+  SavedCallerRealm := FCurrentCallerRealm;
+  FCurrentCallerRealm := OldRealm;
+  try
+    try
+      FDerivedReturnInvalidFlag := False;
+      Result := CallFunctionBody(AFunction, AThis, AArgs, AConstructing,
+        ANewTarget);
+    except
+      on E: EJSThrow do
+      begin
+        // Ошибка без готового Value получает Error-объект realm вызываемой
+        // функции, пока CurrentRealm ещё не восстановлен.
+        // EN: An error without a prepared Value gets an Error object of the
+        // callee realm while CurrentRealm has not been restored yet.
+        if E.Value = nil then
+          E.Value := ErrorValueForMessage(E.Message);
+        raise;
+      end;
+    end;
+  finally
+    FCurrentCallerRealm := SavedCallerRealm;
+    FHeap.CurrentRealm := OldRealm;
+  end;
+end;
+
+function TJSVM.CallFunctionBody(AFunction: TJSFunction; const AThis: TJSValue;
+  AArgs: TJSValueList; AConstructing: Boolean;
+  const ANewTarget: TJSValue): TJSValue;
+var
   Proto: TJSFunctionProto;
   Env: TJSEnv;
   CalleeEnv: TJSEnv;
@@ -5323,6 +5371,13 @@ begin
     EffectiveNewTarget := nil;
   Result := RunFrame(Proto, Env, ThisValue, AFunction, EffectiveNewTarget,
     AArgs, CalleeEnv, ThisBox);
+  if FDerivedReturnInvalidFlag then
+  begin
+    FDerivedReturnInvalidFlag := False;
+    raise EJSThrow.Create('TypeError: derived constructor returned non-object',
+      ErrorValueForRealm(FCurrentCallerRealm,
+        'TypeError: derived constructor returned non-object'), 0, 0);
+  end;
 end;
 
 // new: создаёт объект с prototype функции и вызывает функцию как конструктор;
@@ -5462,7 +5517,10 @@ var
   Args: TJSValueList;
 begin
   Ctor := nil;
-  if FHeap.Global <> nil then
+  if (FHeap.CurrentRealm <> nil) and
+    (FHeap.CurrentRealm.SuppressedErrorCtor <> nil) then
+    Ctor := FHeap.CurrentRealm.SuppressedErrorCtor
+  else if FHeap.Global <> nil then
     Ctor := FHeap.Global.Get('SuppressedError');
   if Ctor is TJSFunction then
   begin
@@ -5485,7 +5543,7 @@ var
 begin
   State := TJSAsyncDisposeState(AUserData);
   State.AwaitPromise := nil;
-  FAsyncHost.AsyncSettle(State.ResultPromise, FHeap.Undefined, False);
+  AsyncHost.AsyncSettle(State.ResultPromise, FHeap.Undefined, False);
   Result := FHeap.Undefined;
 end;
 
@@ -5501,12 +5559,12 @@ begin
     Value := AArgs.ValueAt(0);
   State.AwaitPromise := nil;
   if not State.HasPending then
-    FAsyncHost.AsyncSettle(State.ResultPromise, Value, True)
+    AsyncHost.AsyncSettle(State.ResultPromise, Value, True)
   else if State.PendingError <> nil then
-    FAsyncHost.AsyncSettle(State.ResultPromise,
+    AsyncHost.AsyncSettle(State.ResultPromise,
       MakeSuppressedError(Value, State.PendingError), True)
   else
-    FAsyncHost.AsyncSettle(State.ResultPromise,
+    AsyncHost.AsyncSettle(State.ResultPromise,
       MakeSuppressedError(Value, FHeap.Undefined), True);
   Result := FHeap.Undefined;
 end;
@@ -5530,7 +5588,7 @@ end;
 function TJSVM.GetAsyncIteratorPrototype: TJSObject;
 begin
   EnsureAsyncGeneratorPrototype;
-  Result := FAsyncIteratorPrototype;
+  Result := FHeap.CurrentRealm.AsyncIteratorPrototype;
 end;
 
 function TJSVM.IteratorStepValue(const AIterator: TJSValue;
@@ -6098,7 +6156,7 @@ begin
   begin
     Fn.IsConstructor := False;
     Self.EnsureAsyncGeneratorPrototype;
-    Fn.Prototype := FAsyncGeneratorFunctionPrototype;
+    Fn.Prototype := FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype;
     if Fn.GetOwnProperty('prototype') = nil then
     begin
       // Generator/async-generator methods тоже имеют собственный prototype
@@ -6107,37 +6165,37 @@ begin
       // EN: Generator/async-generator methods also have an own prototype
       // (writable, non-enumerable, non-configurable) whose [[Prototype]] is
       // %AsyncGeneratorPrototype%.
-      V := FHeap.NewObject(FAsyncGeneratorPrototype);
+      V := FHeap.NewObject(FHeap.CurrentRealm.AsyncGeneratorPrototype);
       Fn.DefineDataProperty('prototype', V, True, False, False);
     end
     else
     begin
       V := Fn.Get('prototype');
       if V is TJSObject then
-        TJSObject(V).Prototype := FAsyncGeneratorPrototype;
+        TJSObject(V).Prototype := FHeap.CurrentRealm.AsyncGeneratorPrototype;
     end;
   end
   else if C.FunctionProto.IsGenerator then
   begin
     Fn.IsConstructor := False;
     Self.EnsureGeneratorPrototype;
-    Fn.Prototype := FGeneratorFunctionPrototype;
+    Fn.Prototype := FHeap.CurrentRealm.GeneratorFunctionPrototype;
     if Fn.GetOwnProperty('prototype') = nil then
     begin
-      V := FHeap.NewObject(FGeneratorPrototype);
+      V := FHeap.NewObject(FHeap.CurrentRealm.GeneratorPrototype);
       Fn.DefineDataProperty('prototype', V, True, False, False);
     end
     else
     begin
       V := Fn.Get('prototype');
       if V is TJSObject then
-        TJSObject(V).Prototype := FGeneratorPrototype;
+        TJSObject(V).Prototype := FHeap.CurrentRealm.GeneratorPrototype;
     end;
   end
   else if C.FunctionProto.IsAsync then
   begin
     Self.EnsureAsyncFunctionPrototype;
-    Fn.Prototype := FAsyncFunctionPrototype;
+    Fn.Prototype := FHeap.CurrentRealm.AsyncFunctionPrototype;
   end;
   if Fn.IsArrow and (AFrame <> nil) and (AFrame.FunctionValue <> nil) then
   begin
@@ -6206,6 +6264,30 @@ begin
 end;
 
 function TJSVM.RunFrameCore(AFrame: TJSFrame;
+  AStopAtGeneratorStart: Boolean): TJSValue;
+var
+  OldRealm: TJSRealm;
+begin
+  if AFrame.Realm = nil then
+  begin
+    if AFrame.FunctionValue <> nil then
+      AFrame.Realm := AFrame.FunctionValue.GetFunctionRealm
+    else
+      AFrame.Realm := FHeap.GetEnvRealm(AFrame.Env);
+    if AFrame.Realm = nil then
+      AFrame.Realm := FHeap.CurrentRealm;
+  end;
+  OldRealm := FHeap.CurrentRealm;
+  if AFrame.Realm <> nil then
+    FHeap.CurrentRealm := AFrame.Realm;
+  try
+    Result := RunFrameCoreBody(AFrame, AStopAtGeneratorStart);
+  finally
+    FHeap.CurrentRealm := OldRealm;
+  end;
+end;
+
+function TJSVM.RunFrameCoreBody(AFrame: TJSFrame;
   AStopAtGeneratorStart: Boolean): TJSValue;
 var
   AProto: TJSFunctionProto;
@@ -8816,6 +8898,7 @@ begin
               else
                 Fn := nil;
               if (Fn <> nil) and (Fn.FunctionKind = jfkScript) and
+                (Fn.GetFunctionRealm = FHeap.CurrentRealm) and
                 (Fn.Proto <> nil) and (not Fn.IsClassConstructor) and
                 (not Fn.IsDerivedConstructor) and
                 (not Fn.IsDefaultDerived) and
@@ -8903,7 +8986,8 @@ begin
               V2 := Pop;
               if not (V is TJSFunction) then
                 ThrowError('TypeError: value is not a function', Line, Col);
-              if TJSFunction(V).IsEval then
+              if TJSFunction(V).IsEval and
+                (V = FHeap.CurrentRealm.EvalFunction) then
                 V3 := DirectEval(Args, Op = opCallEvalStrict)
               else
                 V3 := CallFunction(TJSFunction(V), V2, Args);
@@ -8932,6 +9016,7 @@ begin
               // PTC only for ordinary sync script functions; other callables use
               // the normal path and return their result as this frame's result.
               if (TJSFunction(V).FunctionKind = jfkScript) and
+                (TJSFunction(V).GetFunctionRealm = FHeap.CurrentRealm) and
                 (TJSFunction(V).Proto <> nil) and
                 (not TJSFunction(V).IsClassConstructor) and
                 (not TJSFunctionProto(TJSFunction(V).Proto).IsGenerator) and
@@ -8954,6 +9039,7 @@ begin
                 end;
               end
               else if TJSFunction(V).IsEval and
+                (V = FHeap.CurrentRealm.EvalFunction) and
                 (AProto.NeedsArguments or
                  (AProto.IsArrow and AProto.HasDynamicScope)) then
                 // Compiler помечает direct eval через NeedsArguments
@@ -8997,6 +9083,7 @@ begin
             try
               ExpandArgs(V, Args);
               if TJSFunction(V2).IsEval and
+                (V2 = FHeap.CurrentRealm.EvalFunction) and
                 ((Op = opCallSpreadStrict) or AProto.NeedsArguments or
                  (AProto.IsArrow and AProto.HasDynamicScope)) then
                 V3 := DirectEval(Args, Op = opCallSpreadStrict)
@@ -9591,11 +9678,11 @@ begin
                 end;
                 if (V <> nil) and V.ToBoolean then
                 begin
-                  PromiseVal := FAsyncHost.AsyncNewPromise;
+                  PromiseVal := AsyncHost.AsyncNewPromise;
                   DisposeState := TJSAsyncDisposeState.Create(FHeap,
                     FHeap.ObjectPrototype, PromiseVal, V2, HasPending);
                   FHeap.Register(DisposeState);
-                  Src := FAsyncHost.AsyncResolveValue(Src);
+                  Src := AsyncHost.AsyncResolveValue(Src);
                   DisposeState.AwaitPromise := Src;
                   Fn := FHeap.NewNativeFunction('', 1, @AsyncDisposeFulfilled,
                     DisposeState);
@@ -9605,7 +9692,7 @@ begin
                     @AsyncDisposeRejected, DisposeState);
                   DisposeR.DefineDataProperty('@@async', DisposeState, False,
                     False, False);
-                  FAsyncHost.AsyncThen(Src, Fn, DisposeR);
+                  AsyncHost.AsyncThen(Src, Fn, DisposeR);
                   Push(PromiseVal);
                 end
                 else
@@ -9621,11 +9708,11 @@ begin
                     Obj := Ex.Value
                   else
                     Obj := ErrorValueForMessage(Ex.Message);
-                  PromiseVal := FAsyncHost.AsyncNewPromise;
+                  PromiseVal := AsyncHost.AsyncNewPromise;
                   if not HasPending then
-                    FAsyncHost.AsyncSettle(PromiseVal, Obj, True)
+                    AsyncHost.AsyncSettle(PromiseVal, Obj, True)
                   else
-                    FAsyncHost.AsyncSettle(PromiseVal,
+                    AsyncHost.AsyncSettle(PromiseVal,
                       MakeSuppressedError(Obj, V2), True);
                   Push(PromiseVal);
                 end;
@@ -9655,8 +9742,10 @@ begin
                 if Frame.ThisBox <> nil then
                 begin
                   if Frame.ThisBox.Uninitialized then
-                    ThrowError('ReferenceError: this is not initialized',
-                      Line, Col);
+                    raise EJSThrow.Create(
+                      'ReferenceError: this is not initialized',
+                      ErrorValueForRealm(FCurrentCallerRealm,
+                        'ReferenceError: this is not initialized'), Line, Col);
                   Result := Frame.ThisBox.Value;
                 end
                 else
@@ -9794,19 +9883,19 @@ var
   Base: TJSObject;
   Ctor: TJSValue;
 begin
-  if FGeneratorPrototype <> nil then
+  if FHeap.CurrentRealm.GeneratorPrototype <> nil then
     Exit;
   Base := FHeap.IteratorPrototype;
   if Base = nil then
     Base := FHeap.ObjectPrototype;
-  FGeneratorPrototype := FHeap.NewObject(Base);
-  FGeneratorPrototype.DefineDataProperty('next',
+  FHeap.CurrentRealm.GeneratorPrototype := FHeap.NewObject(Base);
+  FHeap.CurrentRealm.GeneratorPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 1, @GeneratorNext, nil), True, False, True);
-  FGeneratorPrototype.DefineDataProperty('return',
+  FHeap.CurrentRealm.GeneratorPrototype.DefineDataProperty('return',
     FHeap.NewNativeFunction('return', 1, @GeneratorReturn, nil), True, False, True);
-  FGeneratorPrototype.DefineDataProperty('throw',
+  FHeap.CurrentRealm.GeneratorPrototype.DefineDataProperty('throw',
     FHeap.NewNativeFunction('throw', 1, @GeneratorThrow, nil), True, False, True);
-  FGeneratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.GeneratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Generator'),
     False, False, True);
 
@@ -9814,28 +9903,28 @@ begin
   // generator-функция -> GeneratorFunction.prototype -> Function.prototype.
   // EN: %GeneratorFunction% and %GeneratorFunction.prototype%: generator
   // function -> GeneratorFunction.prototype -> Function.prototype.
-  FGeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
-  FGeneratorFunction := FHeap.NewNativeFunction('GeneratorFunction', 1,
+  FHeap.CurrentRealm.GeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FHeap.CurrentRealm.GeneratorFunction := FHeap.NewNativeFunction('GeneratorFunction', 1,
     @GeneratorFunctionConstructor, nil);
-  FGeneratorFunction.IsConstructor := True;
-  FGeneratorFunction.DeferPrototypeLookup := True;
+  FHeap.CurrentRealm.GeneratorFunction.IsConstructor := True;
+  FHeap.CurrentRealm.GeneratorFunction.DeferPrototypeLookup := True;
   if FHeap.Global <> nil then
   begin
     Ctor := FHeap.Global.Get('Function');
     if Ctor is TJSObject then
-      FGeneratorFunction.Prototype := TJSObject(Ctor);
+      FHeap.CurrentRealm.GeneratorFunction.Prototype := TJSObject(Ctor);
   end;
-  FGeneratorFunction.DefineDataProperty('prototype',
-    FGeneratorFunctionPrototype, False, False, False);
-  FGeneratorFunctionPrototype.DefineDataProperty('constructor',
-    FGeneratorFunction, False, False, True);
-  FGeneratorFunctionPrototype.DefineDataProperty('prototype',
-    FGeneratorPrototype, False, False, True);
-  FGeneratorFunctionPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.GeneratorFunction.DefineDataProperty('prototype',
+    FHeap.CurrentRealm.GeneratorFunctionPrototype, False, False, False);
+  FHeap.CurrentRealm.GeneratorFunctionPrototype.DefineDataProperty('constructor',
+    FHeap.CurrentRealm.GeneratorFunction, False, False, True);
+  FHeap.CurrentRealm.GeneratorFunctionPrototype.DefineDataProperty('prototype',
+    FHeap.CurrentRealm.GeneratorPrototype, False, False, True);
+  FHeap.CurrentRealm.GeneratorFunctionPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('GeneratorFunction'),
     False, False, True);
-  FGeneratorPrototype.DefineDataProperty('constructor',
-    FGeneratorFunctionPrototype, False, False, True);
+  FHeap.CurrentRealm.GeneratorPrototype.DefineDataProperty('constructor',
+    FHeap.CurrentRealm.GeneratorFunctionPrototype, False, False, True);
 end;
 
 // Dynamic GeneratorFunction: исходник оборачивается в generator function
@@ -9858,52 +9947,52 @@ procedure TJSVM.EnsureAsyncGeneratorPrototype;
 var
   Ctor: TJSValue;
 begin
-  if FAsyncGeneratorPrototype <> nil then
+  if FHeap.CurrentRealm.AsyncGeneratorPrototype <> nil then
     Exit;
-  FAsyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
-  FAsyncIteratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.CurrentRealm.AsyncIteratorPrototype.DefineDataProperty(
     FHeap.SymbolAsyncIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0,
       @AsyncGeneratorSelf, nil), True, False, True);
-  FAsyncIteratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncIteratorPrototype.DefineDataProperty(
     FHeap.SymbolAsyncDispose.StringValue,
     FHeap.NewNativeFunction('[Symbol.asyncDispose]', 0,
       @AsyncIteratorAsyncDispose, nil), True, False, True);
-  FAsyncGeneratorPrototype := FHeap.NewObject(FAsyncIteratorPrototype);
-  FAsyncGeneratorPrototype.DefineDataProperty('next',
+  FHeap.CurrentRealm.AsyncGeneratorPrototype := FHeap.NewObject(FHeap.CurrentRealm.AsyncIteratorPrototype);
+  FHeap.CurrentRealm.AsyncGeneratorPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 1, @AsyncGeneratorNext, nil),
     True, False, True);
-  FAsyncGeneratorPrototype.DefineDataProperty('return',
+  FHeap.CurrentRealm.AsyncGeneratorPrototype.DefineDataProperty('return',
     FHeap.NewNativeFunction('return', 1, @AsyncGeneratorReturn, nil),
     True, False, True);
-  FAsyncGeneratorPrototype.DefineDataProperty('throw',
+  FHeap.CurrentRealm.AsyncGeneratorPrototype.DefineDataProperty('throw',
     FHeap.NewNativeFunction('throw', 1, @AsyncGeneratorThrow, nil),
     True, False, True);
-  FAsyncGeneratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncGeneratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncGenerator'),
     False, False, True);
-  FAsyncGeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
-  FAsyncGeneratorFunction := FHeap.NewNativeFunction('AsyncGeneratorFunction',
+  FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FHeap.CurrentRealm.AsyncGeneratorFunction := FHeap.NewNativeFunction('AsyncGeneratorFunction',
     1, @AsyncGeneratorConstructor, nil);
-  FAsyncGeneratorFunction.IsConstructor := True;
-  FAsyncGeneratorFunction.DeferPrototypeLookup := True;
+  FHeap.CurrentRealm.AsyncGeneratorFunction.IsConstructor := True;
+  FHeap.CurrentRealm.AsyncGeneratorFunction.DeferPrototypeLookup := True;
   if FHeap.Global <> nil then
   begin
     Ctor := FHeap.Global.Get('Function');
     if Ctor is TJSObject then
-      FAsyncGeneratorFunction.Prototype := TJSObject(Ctor);
+      FHeap.CurrentRealm.AsyncGeneratorFunction.Prototype := TJSObject(Ctor);
   end;
-  FAsyncGeneratorFunction.DefineDataProperty('prototype',
-    FAsyncGeneratorFunctionPrototype, False, False, False);
-  FAsyncGeneratorFunctionPrototype.DefineDataProperty('prototype',
-    FAsyncGeneratorPrototype, False, False, True);
-  FAsyncGeneratorFunctionPrototype.DefineDataProperty('constructor',
-    FAsyncGeneratorFunction, False, False, True);
-  FAsyncGeneratorFunctionPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncGeneratorFunction.DefineDataProperty('prototype',
+    FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype, False, False, False);
+  FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype.DefineDataProperty('prototype',
+    FHeap.CurrentRealm.AsyncGeneratorPrototype, False, False, True);
+  FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype.DefineDataProperty('constructor',
+    FHeap.CurrentRealm.AsyncGeneratorFunction, False, False, True);
+  FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncGeneratorFunction'),
     False, False, True);
-  FAsyncGeneratorPrototype.DefineDataProperty('constructor',
-    FAsyncGeneratorFunctionPrototype, False, False, True);
+  FHeap.CurrentRealm.AsyncGeneratorPrototype.DefineDataProperty('constructor',
+    FHeap.CurrentRealm.AsyncGeneratorFunctionPrototype, False, False, True);
 end;
 
 function TJSVM.CreateAsyncGeneratorFromSource(const AParams,
@@ -9918,7 +10007,10 @@ begin
   Name := '$asyncgenfn' + UnicodeString(IntToStr(FHelperCounter));
   Source := 'var ' + Name + ' = async function*(' + AParams +
     #10 + ') {' + #10 + ABody + #10 + '};';
-  EvalInEnv(Source, FGlobalEnv, '<AsyncGeneratorFunction>');
+  if FHeap.CurrentRealm <> nil then
+    EvalInEnv(Source, FHeap.CurrentRealm.GlobalEnv, '<AsyncGeneratorFunction>')
+  else
+    EvalInEnv(Source, FGlobalEnv, '<AsyncGeneratorFunction>');
   Result := FHeap.Global.Get(Name);
   if Result is TJSFunction then
   begin
@@ -9960,24 +10052,24 @@ procedure TJSVM.EnsureAsyncFunctionPrototype;
 var
   Ctor: TJSValue;
 begin
-  if FAsyncFunctionPrototype <> nil then
+  if FHeap.CurrentRealm.AsyncFunctionPrototype <> nil then
     Exit;
-  FAsyncFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
-  FAsyncFunction := FHeap.NewNativeFunction('AsyncFunction', 1,
+  FHeap.CurrentRealm.AsyncFunctionPrototype := FHeap.NewObject(FHeap.FunctionPrototype);
+  FHeap.CurrentRealm.AsyncFunction := FHeap.NewNativeFunction('AsyncFunction', 1,
     @AsyncFunctionConstructor, nil);
-  FAsyncFunction.IsConstructor := True;
-  FAsyncFunction.DeferPrototypeLookup := True;
+  FHeap.CurrentRealm.AsyncFunction.IsConstructor := True;
+  FHeap.CurrentRealm.AsyncFunction.DeferPrototypeLookup := True;
   if FHeap.Global <> nil then
   begin
     Ctor := FHeap.Global.Get('Function');
     if Ctor is TJSObject then
-      FAsyncFunction.Prototype := TJSObject(Ctor);
+      FHeap.CurrentRealm.AsyncFunction.Prototype := TJSObject(Ctor);
   end;
-  FAsyncFunction.DefineDataProperty('prototype', FAsyncFunctionPrototype,
+  FHeap.CurrentRealm.AsyncFunction.DefineDataProperty('prototype', FHeap.CurrentRealm.AsyncFunctionPrototype,
     False, False, False);
-  FAsyncFunctionPrototype.DefineDataProperty('constructor', FAsyncFunction,
+  FHeap.CurrentRealm.AsyncFunctionPrototype.DefineDataProperty('constructor', FHeap.CurrentRealm.AsyncFunction,
     False, False, True);
-  FAsyncFunctionPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncFunctionPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('AsyncFunction'),
     False, False, True);
 end;
@@ -9994,7 +10086,10 @@ begin
   Name := '$asyncfn' + UnicodeString(IntToStr(FHelperCounter));
   Source := 'var ' + Name + ' = async function(' + AParams +
     #10 + ') {' + #10 + ABody + #10 + '};';
-  EvalInEnv(Source, FGlobalEnv, '<AsyncFunction>');
+  if FHeap.CurrentRealm <> nil then
+    EvalInEnv(Source, FHeap.CurrentRealm.GlobalEnv, '<AsyncFunction>')
+  else
+    EvalInEnv(Source, FGlobalEnv, '<AsyncFunction>');
   Result := FHeap.Global.Get(Name);
   if Result is TJSFunction then
   begin
@@ -10034,20 +10129,20 @@ end;
 
 procedure TJSVM.EnsureAsyncFromSyncPrototype;
 begin
-  if FAsyncFromSyncIteratorPrototype <> nil then
+  if FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype <> nil then
     Exit;
-  FAsyncFromSyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
-  FAsyncFromSyncIteratorPrototype.DefineDataProperty('next',
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype := FHeap.NewObject(FHeap.ObjectPrototype);
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 1, @AsyncFromSyncNext, nil), True, False, True);
-  FAsyncFromSyncIteratorPrototype.DefineDataProperty('return',
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype.DefineDataProperty('return',
     FHeap.NewNativeFunction('return', 1, @AsyncFromSyncReturn, nil), True, False, True);
-  FAsyncFromSyncIteratorPrototype.DefineDataProperty('throw',
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype.DefineDataProperty('throw',
     FHeap.NewNativeFunction('throw', 1, @AsyncFromSyncThrow, nil), True, False, True);
-  FAsyncFromSyncIteratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype.DefineDataProperty(
     FHeap.SymbolAsyncIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0, @AsyncFromSyncSelf, nil),
     True, False, True);
-  FAsyncFromSyncIteratorPrototype.DefineDataProperty(
+  FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Async-from-Sync Iterator'),
     False, False, True);
 end;
@@ -10097,7 +10192,7 @@ begin
     ThrowError('TypeError: iterator.next is not a function', 0, 0);
   EnsureAsyncFromSyncPrototype;
   Wrapper := TJSAsyncFromSyncIterator.Create(FHeap,
-    FAsyncFromSyncIteratorPrototype, Iter, NextMethod);
+    FHeap.CurrentRealm.AsyncFromSyncIteratorPrototype, Iter, NextMethod);
   FHeap.Register(Wrapper);
   Result := Wrapper;
 end;
@@ -10222,10 +10317,10 @@ var
   Done: Boolean;
   HasMethod: Boolean;
 begin
-  AResultPromise := FAsyncHost.AsyncNewPromise;
+  AResultPromise := AsyncHost.AsyncNewPromise;
   if not (AIterator is TJSAsyncFromSyncIterator) then
   begin
-    FAsyncHost.AsyncSettle(AResultPromise,
+    AsyncHost.AsyncSettle(AResultPromise,
       ErrorValueForMessage('TypeError: incompatible async iterator'), True);
     Exit(AResultPromise);
   end;
@@ -10248,9 +10343,9 @@ begin
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        FAsyncHost.AsyncSettle(AResultPromise, E.Value, True)
+        AsyncHost.AsyncSettle(AResultPromise, E.Value, True)
       else
-        FAsyncHost.AsyncSettle(AResultPromise,
+        AsyncHost.AsyncSettle(AResultPromise,
           ErrorValueForMessage(E.Message), True);
       Exit(AResultPromise);
     end;
@@ -10262,7 +10357,7 @@ begin
       R := MakeGeneratorResult(AArg, True);
       if not AHasArg then
         R := MakeGeneratorResult(FHeap.Undefined, True);
-      FAsyncHost.AsyncSettle(AResultPromise, R, False);
+      AsyncHost.AsyncSettle(AResultPromise, R, False);
     end
     else if AMethod = 'throw' then
     begin
@@ -10274,16 +10369,16 @@ begin
       if ErrVal = nil then
         ErrVal := ErrorValueForMessage(
           'TypeError: iterator does not have a throw method');
-      FAsyncHost.AsyncSettle(AResultPromise, ErrVal, True);
+      AsyncHost.AsyncSettle(AResultPromise, ErrVal, True);
     end
     else
-      FAsyncHost.AsyncSettle(AResultPromise,
+      AsyncHost.AsyncSettle(AResultPromise,
         ErrorValueForMessage('TypeError: iterator method is not a function'), True);
     Exit(AResultPromise);
   end;
   if not (M is TJSFunction) then
   begin
-    FAsyncHost.AsyncSettle(AResultPromise,
+    AsyncHost.AsyncSettle(AResultPromise,
       ErrorValueForMessage('TypeError: iterator method is not a function'), True);
     Exit(AResultPromise);
   end;
@@ -10297,9 +10392,9 @@ begin
       on E: EJSThrow do
       begin
         if E.Value <> nil then
-          FAsyncHost.AsyncSettle(AResultPromise, E.Value, True)
+          AsyncHost.AsyncSettle(AResultPromise, E.Value, True)
         else
-          FAsyncHost.AsyncSettle(AResultPromise,
+          AsyncHost.AsyncSettle(AResultPromise,
             ErrorValueForMessage(E.Message), True);
         Exit(AResultPromise);
       end;
@@ -10309,7 +10404,7 @@ begin
   end;
   if not R.IsObject then
   begin
-    FAsyncHost.AsyncSettle(AResultPromise,
+    AsyncHost.AsyncSettle(AResultPromise,
       ErrorValueForMessage('TypeError: iterator result is not object'), True);
     Exit(AResultPromise);
   end;
@@ -10320,9 +10415,9 @@ begin
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        FAsyncHost.AsyncSettle(AResultPromise, E.Value, True)
+        AsyncHost.AsyncSettle(AResultPromise, E.Value, True)
       else
-        FAsyncHost.AsyncSettle(AResultPromise,
+        AsyncHost.AsyncSettle(AResultPromise,
           ErrorValueForMessage(E.Message), True);
       Exit(AResultPromise);
     end;
@@ -10335,7 +10430,7 @@ begin
   OnReject := FHeap.NewNativeFunction('', 1, @AsyncFromSyncReject, Pointer(State));
   OnReject.DefineDataProperty('@@async', State, False, False, False);
   try
-    ErrVal := FAsyncHost.AsyncResolveValue(Value);
+    ErrVal := AsyncHost.AsyncResolveValue(Value);
   except
     on E: EJSThrow do
     begin
@@ -10345,12 +10440,12 @@ begin
         ErrVal := ErrorValueForMessage(E.Message);
       if (not Done) and State.CloseOnRejection then
         ErrVal := AsyncFromSyncCloseThrow(Source, ErrVal);
-      FAsyncHost.AsyncSettle(AResultPromise, ErrVal, True);
+      AsyncHost.AsyncSettle(AResultPromise, ErrVal, True);
       Exit(AResultPromise);
     end;
   end;
   State.AwaitPromise := ErrVal;
-  FAsyncHost.AsyncThen(ErrVal, OnValue, OnReject);
+  AsyncHost.AsyncThen(ErrVal, OnValue, OnReject);
   Result := AResultPromise;
 end;
 
@@ -10415,7 +10510,7 @@ begin
   Obj.DefineDataProperty('done', FHeap.NewBoolean(State.Done), True, True, True);
   R := Obj;
   State.AwaitPromise := nil;
-  FAsyncHost.AsyncSettle(State.ResultPromise, R, False);
+  AsyncHost.AsyncSettle(State.ResultPromise, R, False);
   Result := FHeap.Undefined;
 end;
 
@@ -10432,7 +10527,7 @@ begin
   if (not State.Done) and State.CloseOnRejection then
     Value := AsyncFromSyncCloseThrow(State.SyncIterator, Value);
   State.AwaitPromise := nil;
-  FAsyncHost.AsyncSettle(State.ResultPromise, Value, True);
+  AsyncHost.AsyncSettle(State.ResultPromise, Value, True);
   Result := FHeap.Undefined;
 end;
 
@@ -10448,7 +10543,10 @@ begin
   Name := '$genfn' + UnicodeString(IntToStr(FHelperCounter));
   Source := 'var ' + Name + ' = function*(' + AParams + #10 + ') {' +
     #10 + ABody + #10 + '};';
-  EvalInEnv(Source, FGlobalEnv, '<GeneratorFunction>');
+  if FHeap.CurrentRealm <> nil then
+    EvalInEnv(Source, FHeap.CurrentRealm.GlobalEnv, '<GeneratorFunction>')
+  else
+    EvalInEnv(Source, FGlobalEnv, '<GeneratorFunction>');
   Result := FHeap.Global.Get(Name);
   if Result is TJSFunction then
   begin
@@ -10594,7 +10692,7 @@ begin
     raise;
   end;
   EnsureGeneratorPrototype;
-  Prototype := FGeneratorPrototype;
+  Prototype := FHeap.CurrentRealm.GeneratorPrototype;
   ProtoVal := AFunction.Get('prototype');
   if ProtoVal is TJSObject then
     Prototype := TJSObject(ProtoVal);
@@ -10630,7 +10728,7 @@ var
   Prototype: TJSObject;
   ProtoVal: TJSValue;
 begin
-  Prototype := FAsyncGeneratorPrototype;
+  Prototype := FHeap.CurrentRealm.AsyncGeneratorPrototype;
   Proto := TJSFunctionProto(AFunction.Proto);
   CalleeEnv := nil;
   if Proto.UseLocalSlots then
@@ -10727,7 +10825,7 @@ var
   P: TJSValue;
   R: TJSAsyncGeneratorRequest;
 begin
-  P := FAsyncHost.AsyncNewPromise;
+  P := AsyncHost.AsyncNewPromise;
   // Caller-visible Promise roots the generator while a request is pending.
   // EN: The caller-visible Promise roots the generator while a request is pending.
   TJSObject(P).DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
@@ -10741,7 +10839,7 @@ end;
 procedure TJSVM.CompleteAsyncGeneratorRequest(ARequest: TJSAsyncGeneratorRequest);
 begin
   if ARequest.Kind = grkThrow then
-    FAsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True)
+    AsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True)
   else if ARequest.Kind = grkReturn then
     SettleAsyncGeneratorResult(ARequest.Promise, ARequest.Value)
   else
@@ -10797,7 +10895,7 @@ begin
     if ARequest.Kind = grkReturn then
       SettleAsyncGeneratorResult(ARequest.Promise, ARequest.Value)
     else
-      FAsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True);
+      AsyncHost.AsyncSettle(ARequest.Promise, ARequest.Value, True);
     ARequest.Free;
     Exit;
   end;
@@ -10846,9 +10944,9 @@ begin
       if P <> nil then
       begin
         if E.Value <> nil then
-          FAsyncHost.AsyncSettle(P, E.Value, True)
+          AsyncHost.AsyncSettle(P, E.Value, True)
         else
-          FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
+          AsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
       end;
       FExceptionActive := False;
       ProcessAsyncGeneratorQueue(AGenerator);
@@ -10876,7 +10974,7 @@ begin
           P := AGenerator.PendingPromise;
           AGenerator.PendingPromise := nil;
           if P <> nil then
-            FAsyncHost.AsyncSettle(P,
+            AsyncHost.AsyncSettle(P,
               MakeGeneratorResult(Frame.SuspendValue, False), False);
           ProcessAsyncGeneratorQueue(AGenerator);
         end;
@@ -10894,7 +10992,7 @@ begin
     if P <> nil then
     begin
       if Ready then
-        FAsyncHost.AsyncSettle(P, MakeGeneratorResult(V, True), False)
+        AsyncHost.AsyncSettle(P, MakeGeneratorResult(V, True), False)
       else
         SettleAsyncGeneratorResult(P, V);
     end;
@@ -10913,7 +11011,7 @@ var
   OnValue, OnReject: TJSFunction;
 begin
   try
-    ValuePromise := FAsyncHost.AsyncResolveValue(AValue);
+    ValuePromise := AsyncHost.AsyncResolveValue(AValue);
     State := TJSAsyncFromSyncState.Create(FHeap, FHeap.ObjectPrototype,
       APromise, nil, True, False);
     FHeap.Register(State);
@@ -10924,14 +11022,14 @@ begin
     OnReject := FHeap.NewNativeFunction('', 1, @AsyncFromSyncReject,
       Pointer(State));
     OnReject.DefineDataProperty('@@async', State, False, False, False);
-    FAsyncHost.AsyncThen(ValuePromise, OnValue, OnReject);
+    AsyncHost.AsyncThen(ValuePromise, OnValue, OnReject);
   except
     on E: EJSThrow do
     begin
       if E.Value <> nil then
-        FAsyncHost.AsyncSettle(APromise, E.Value, True)
+        AsyncHost.AsyncSettle(APromise, E.Value, True)
       else
-        FAsyncHost.AsyncSettle(APromise,
+        AsyncHost.AsyncSettle(APromise,
           ErrorValueForMessage(E.Message), True);
     end;
   end;
@@ -10944,7 +11042,7 @@ var
   P: TJSValue;
 begin
   try
-    AwaitPromise := FAsyncHost.AsyncResolveValue(
+    AwaitPromise := AsyncHost.AsyncResolveValue(
       AGenerator.Frame.SuspendValue);
     AGenerator.AwaitPromise := AwaitPromise;
     OnValue := FHeap.NewNativeFunction('', 1, @AsyncGeneratorFulfilled,
@@ -10953,7 +11051,7 @@ begin
     OnReject := FHeap.NewNativeFunction('', 1, @AsyncGeneratorRejected,
       Pointer(AGenerator));
     OnReject.DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
-    FAsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
+    AsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
   except
     on E: EJSThrow do
     begin
@@ -10965,9 +11063,9 @@ begin
       if P <> nil then
       begin
         if E.Value <> nil then
-          FAsyncHost.AsyncSettle(P, E.Value, True)
+          AsyncHost.AsyncSettle(P, E.Value, True)
         else
-          FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
+          AsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
       end;
       ProcessAsyncGeneratorQueue(AGenerator);
     end;
@@ -10981,7 +11079,7 @@ var
   P: TJSValue;
 begin
   try
-    AwaitPromise := FAsyncHost.AsyncResolveValue(
+    AwaitPromise := AsyncHost.AsyncResolveValue(
       AGenerator.Frame.SuspendValue);
     AGenerator.AwaitPromise := AwaitPromise;
     AGenerator.AwaitingYield := True;
@@ -10991,7 +11089,7 @@ begin
     OnReject := FHeap.NewNativeFunction('', 1, @AsyncGeneratorRejected,
       Pointer(AGenerator));
     OnReject.DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
-    FAsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
+    AsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
   except
     on E: EJSThrow do
     begin
@@ -11005,9 +11103,9 @@ begin
       if P <> nil then
       begin
         if E.Value <> nil then
-          FAsyncHost.AsyncSettle(P, E.Value, True)
+          AsyncHost.AsyncSettle(P, E.Value, True)
         else
-          FAsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
+          AsyncHost.AsyncSettle(P, ErrorValueForMessage(E.Message), True);
       end;
       ProcessAsyncGeneratorQueue(AGenerator);
     end;
@@ -11030,7 +11128,7 @@ var
 begin
   AGenerator.AwaitReturning := True;
   try
-    AwaitPromise := FAsyncHost.AsyncResolveValue(AValue);
+    AwaitPromise := AsyncHost.AsyncResolveValue(AValue);
     AGenerator.AwaitPromise := AwaitPromise;
     OnValue := FHeap.NewNativeFunction('', 1,
       @AsyncGeneratorReturnFulfilled, Pointer(AGenerator));
@@ -11038,7 +11136,7 @@ begin
     OnReject := FHeap.NewNativeFunction('', 1,
       @AsyncGeneratorReturnRejected, Pointer(AGenerator));
     OnReject.DefineDataProperty('@@asyncgen', AGenerator, False, False, False);
-    FAsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
+    AsyncHost.AsyncThen(AwaitPromise, OnValue, OnReject);
   except
     on E: EJSThrow do
     begin
@@ -11141,7 +11239,7 @@ begin
     Gen.PendingPromise := nil;
     Gen.State := gsSuspendedYield;
     if P <> nil then
-      FAsyncHost.AsyncSettle(P, MakeGeneratorResult(Value, False), False);
+      AsyncHost.AsyncSettle(P, MakeGeneratorResult(Value, False), False);
     ProcessAsyncGeneratorQueue(Gen);
   end
   else
@@ -11191,9 +11289,9 @@ begin
     raise EJSThrow.Create('TypeError: asyncDispose receiver is not an object',
       nil, 0, 0);
   O := TJSObject(AThis);
-  if FAsyncHost = nil then
+  if AsyncHost = nil then
     raise EJSInternalError.Create('async host is not initialized');
-  P := FAsyncHost.AsyncNewPromise;
+  P := AsyncHost.AsyncNewPromise;
   State := TJSAsyncDisposeState.Create(FHeap, FHeap.ObjectPrototype, P, nil,
     False);
   FHeap.Register(State);
@@ -11202,20 +11300,20 @@ begin
     Ret := O.Get('return');
     if Ret.IsUndefined or Ret.IsNull then
     begin
-      FAsyncHost.AsyncSettle(P, FHeap.Undefined, False);
+      AsyncHost.AsyncSettle(P, FHeap.Undefined, False);
       Exit(P);
     end;
     if not (Ret is TJSFunction) then
       raise EJSThrow.Create('TypeError: iterator.return is not a function',
         nil, 0, 0);
     R := TJSFunction(Ret).Call(O, nil);
-    Src := FAsyncHost.AsyncResolveValue(R);
-    FAsyncHost.AsyncThen(Src,
+    Src := AsyncHost.AsyncResolveValue(R);
+    AsyncHost.AsyncThen(Src,
       FHeap.NewNativeFunction('', 1, @AsyncDisposeFulfilled, StateObj),
       FHeap.NewNativeFunction('', 1, @AsyncDisposeRejected, StateObj));
   except
     on E: EJSThrow do
-      FAsyncHost.AsyncSettle(P, E.Value, True);
+      AsyncHost.AsyncSettle(P, E.Value, True);
   end;
   Result := P;
 end;
@@ -11227,8 +11325,8 @@ var
 begin
   if not (AThis is TJSAsyncGenerator) then
   begin
-    P := FAsyncHost.AsyncNewPromise;
-    FAsyncHost.AsyncSettle(P,
+    P := AsyncHost.AsyncNewPromise;
+    AsyncHost.AsyncSettle(P,
       ErrorValueForMessage('TypeError: incompatible async generator receiver'),
       True);
     Exit(P);
@@ -11246,8 +11344,8 @@ var
 begin
   if not (AThis is TJSAsyncGenerator) then
   begin
-    P := FAsyncHost.AsyncNewPromise;
-    FAsyncHost.AsyncSettle(P,
+    P := AsyncHost.AsyncNewPromise;
+    AsyncHost.AsyncSettle(P,
       ErrorValueForMessage('TypeError: incompatible async generator receiver'),
       True);
     Exit(P);
@@ -11265,8 +11363,8 @@ var
 begin
   if not (AThis is TJSAsyncGenerator) then
   begin
-    P := FAsyncHost.AsyncNewPromise;
-    FAsyncHost.AsyncSettle(P,
+    P := AsyncHost.AsyncNewPromise;
+    AsyncHost.AsyncSettle(P,
       ErrorValueForMessage('TypeError: incompatible async generator receiver'),
       True);
     Exit(P);
@@ -11296,9 +11394,9 @@ procedure TJSVM.SettleAsyncContext(AContext: TJSAsyncContext;
   const AValue: TJSValue; ARejected: Boolean);
 begin
   if (not ARejected) and AContext.HasCompletionValue then
-    FAsyncHost.AsyncSettle(AContext.Promise, AContext.CompletionValue, False)
+    AsyncHost.AsyncSettle(AContext.Promise, AContext.CompletionValue, False)
   else
-    FAsyncHost.AsyncSettle(AContext.Promise, AValue, ARejected);
+    AsyncHost.AsyncSettle(AContext.Promise, AValue, ARejected);
   if Assigned(AContext.OnSettled) then
     AContext.OnSettled(AContext, AValue, ARejected);
 end;
@@ -11318,11 +11416,11 @@ var
   Context: TJSAsyncContext;
   V: TJSValue;
 begin
-  if FAsyncHost = nil then
+  if AsyncHost = nil then
     ThrowError('internal: async host is not configured', 0, 0);
   V := ACompletionPromise;
   if V = nil then
-    V := FAsyncHost.AsyncNewPromise;
+    V := AsyncHost.AsyncNewPromise;
   Frame := TJSFrame.Create(AProto, nil, AEnv, FHeap.Undefined, nil,
     FStack.Length, nil);
   Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
@@ -11388,10 +11486,10 @@ var
   Context: TJSAsyncContext;
   V: TJSValue;
 begin
-  if FAsyncHost = nil then
+  if AsyncHost = nil then
     ThrowError('internal: async host is not configured', 0, 0);
   Proto := TJSFunctionProto(AFunction.Proto);
-  V := FAsyncHost.AsyncNewPromise;
+  V := AsyncHost.AsyncNewPromise;
   CalleeEnv := nil;
   if Proto.UseLocalSlots then
     Env := AFunction.Env
@@ -11510,7 +11608,7 @@ var
   OnFulfilled, OnRejected: TJSFunction;
 begin
   try
-    AwaitPromise := FAsyncHost.AsyncResolveValue(AContext.Frame.SuspendValue);
+    AwaitPromise := AsyncHost.AsyncResolveValue(AContext.Frame.SuspendValue);
     AContext.AwaitPromise := AwaitPromise;
     OnFulfilled := FHeap.NewNativeFunction('', 1, @AsyncFulfilled,
       Pointer(AContext));
@@ -11518,7 +11616,7 @@ begin
     OnRejected := FHeap.NewNativeFunction('', 1, @AsyncRejected,
       Pointer(AContext));
     OnRejected.DefineDataProperty('@@async', AContext, False, False, False);
-    FAsyncHost.AsyncThen(AwaitPromise, OnFulfilled, OnRejected);
+    AsyncHost.AsyncThen(AwaitPromise, OnFulfilled, OnRejected);
   except
     on E: EJSThrow do
     begin
@@ -11857,8 +11955,10 @@ begin
       FFrames.AddFrame(Frame);
       Result := RunFrameCore(Frame, False);
       if Frame.DerivedReturnInvalid then
-        raise EJSThrow.Create(
-          'TypeError: derived constructor returned non-object', nil, 0, 0);
+      begin
+        FDerivedReturnInvalidFlag := True;
+        Result := FHeap.Undefined;
+      end;
     except
       ReleaseFrame(Frame);
       raise;

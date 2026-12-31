@@ -5,6 +5,7 @@
 /bugs/
 /tmp/
 /.tmp/
+/plan/
 /tests/lib/
 /tests/.test262_tmp/
 /tests/.actual.out

@@ -5,7 +5,7 @@ OUT="$ROOT/exttest/build/.actual.out"
 BUILD="$ROOT/exttest/build"
 FAILED=0
 mkdir -p "$BUILD"
-cleanup() { rm -f "$OUT" "$BUILD/.mem.out" "$BUILD/.emem.out"; }
+cleanup() { rm -f "$OUT" "$BUILD/.mem.out" "$BUILD/.emem.out" "$BUILD/.rmem.out"; }
 trap cleanup EXIT
 
 for JS in "$ROOT"/exttest/cases/*.js; do
@@ -55,7 +55,8 @@ done
 build_test() {
   name=$1
   shift
-  if ! fpc -MObjFPC "$@" -Fu"$ROOT/src" -FU"$BUILD" -FE"$BUILD" \
+  mkdir -p "$BUILD/units/$name"
+  if ! fpc -MObjFPC "$@" -Fu"$ROOT/src" -FU"$BUILD/units/$name" -FE"$BUILD" \
       -o"$BUILD/$name" "$ROOT/exttest/$name.lpr" >/dev/null 2>&1; then
     echo "FAIL: $name build"
     FAILED=1
@@ -93,6 +94,39 @@ if build_test parser_mem_test -gh; then
   else
     echo "FAIL: parser_mem_test"
     head -20 "$BUILD/.mem.out" || true
+    FAILED=1
+  fi
+fi
+
+if build_test realm_ext_test; then
+  if "$BUILD/realm_ext_test" >"$OUT" 2>&1; then
+    if grep -q '^realm_ext_ok$' "$OUT"; then
+      echo "ok: realm_ext_test"
+    else
+      echo "FAIL: realm_ext_test output"
+      cat "$OUT"
+      FAILED=1
+    fi
+  else
+    echo "FAIL: realm_ext_test"
+    cat "$OUT"
+    FAILED=1
+  fi
+fi
+
+if build_test realm_mem_test -gh; then
+  if "$BUILD/realm_mem_test" >"$BUILD/.rmem.out" 2>&1; then
+    if grep -q '^realm_mem_ok$' "$BUILD/.rmem.out" && \
+       grep -q '0 unfreed memory blocks : 0' "$BUILD/.rmem.out"; then
+      echo "ok: realm_mem_test"
+    else
+      echo "FAIL: realm_mem_test leaks"
+      grep -E 'realm_mem_ok|unfreed memory blocks' "$BUILD/.rmem.out" || true
+      FAILED=1
+    fi
+  else
+    echo "FAIL: realm_mem_test"
+    head -20 "$BUILD/.rmem.out" || true
     FAILED=1
   fi
 fi

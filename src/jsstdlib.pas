@@ -2,6 +2,8 @@ unit jsstdlib;
 {$mode objfpc}{$H+}
 
 { jsstdlib — расширенная стандартная библиотека ES5/ES2015–ES2017.
+  Per-realm: TJSStdlib создаётся на каждый realm через TJSRealmServices; его прототипы/итераторы/конструкторы принадлежат своему realm и отмечаются в TJSRealm.
+  Per-realm: TJSStdlib is created per realm through TJSRealmServices; its prototypes/iterators/constructors belong to their realm and are recorded in TJSRealm.
   Назначение: String, Number, BigInt, Boolean, Math, Function.call/apply/bind,
   Object statics и дескрипторы, generic Array extras для array-like/holes,
   locale-методы, Reflect, ES2015–ES2017 statics (Number/Math/String/Array/
@@ -2570,16 +2572,12 @@ end;
 // EN: the prototype is not read before argument validation.
 function TJSStdlib.LifetimePrototype(ADefault: TJSObject): TJSObject;
 var
-  NT, P: TJSValue;
+  NT: TJSValue;
 begin
   Result := ADefault;
   NT := FHeap.NativeNewTarget;
-  if NT is TJSFunction then
-  begin
-    P := TJSFunction(NT).Get('prototype');
-    if P.IsObject then
-      Result := TJSObject(P);
-  end;
+  if NT <> nil then
+    Result := FHeap.GetPrototypeFromConstructor(NT, ADefault);
 end;
 
 function TJSStdlib.WeakRefConstructor(const AThis: TJSValue;
@@ -2677,6 +2675,7 @@ var
 begin
   DSProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FDisposableStackPrototype := DSProto;
+  FHeap.CurrentRealm.DisposableStackPrototype := DSProto;
   DSProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('DisposableStack'), False, False, True);
   DSProto.DefineAccessorProperty('disposed',
@@ -2698,6 +2697,7 @@ begin
 
   ADSProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FAsyncDisposableStackPrototype := ADSProto;
+  FHeap.CurrentRealm.AsyncDisposableStackPrototype := ADSProto;
   ADSProto.DefineDataProperty(FHeap.SymbolToStringTag.StringValue,
     FHeap.NewString('AsyncDisposableStack'), False, False, True);
   ADSProto.DefineAccessorProperty('disposed',
@@ -2812,6 +2812,7 @@ begin
   // EN: ES2025 Iterator: shared %IteratorPrototype% and helper methods.
   FIteratorPrototype := FHeap.NewObject(ObjProto);
   FHeap.IteratorPrototype := FIteratorPrototype;
+  FHeap.CurrentRealm.IteratorPrototype := FIteratorPrototype;
   Getter := FHeap.NewNativeFunction('get [Symbol.toStringTag]', 0,
     @IteratorPrototypeTagGetter, nil);
   Setter := FHeap.NewNativeFunction('set [Symbol.toStringTag]', 1,
@@ -2847,6 +2848,7 @@ begin
   DefineNative(FIteratorPrototype, 'find', @IteratorConsumeMethod, 1,
     Pointer(PtrInt(4)));
   FIteratorHelperPrototype := FHeap.NewObject(FIteratorPrototype);
+  FHeap.CurrentRealm.IteratorHelperPrototype := FIteratorHelperPrototype;
   FIteratorHelperPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 0, @IteratorHelperNext, nil),
     True, False, True);
@@ -2857,13 +2859,16 @@ begin
     FHeap.NewNativeFunction('[Symbol.iterator]', 0,
       @IteratorSelf, nil), True, False, True);
   FWrapForValidIteratorPrototype := FHeap.NewObject(FIteratorPrototype);
+  FHeap.CurrentRealm.WrapForValidIteratorPrototype := FWrapForValidIteratorPrototype;
   DefineNative(FWrapForValidIteratorPrototype, 'next',
     @WrapForValidIteratorNext, 0, nil);
   DefineNative(FWrapForValidIteratorPrototype, 'return',
     @WrapForValidIteratorReturn, 0, nil);
   FIteratorCtor := FHeap.NewNativeFunction('Iterator', 0,
     @IteratorConstructor, nil);
+  FHeap.CurrentRealm.IteratorCtor := FIteratorCtor;
   FIteratorCtor.IsConstructor := True;
+  FIteratorCtor.DeferPrototypeLookup := True;
   FIteratorCtor.DefineDataProperty('prototype', FIteratorPrototype, False,
     False, False);
   Getter := FHeap.NewNativeFunction('get constructor', 0,
@@ -2880,6 +2885,7 @@ begin
   // EN: ES2025 async iterator helpers. %AsyncIteratorPrototype% is created by
   // the VM as the async-generator parent; helper objects inherit it.
   FAsyncIteratorPrototype := FVM.GetAsyncIteratorPrototype;
+  FHeap.CurrentRealm.AsyncIteratorPrototype := FAsyncIteratorPrototype;
   FAsyncIteratorPrototype.DefineDataProperty(
     FHeap.SymbolAsyncIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.asyncIterator]', 0, @AsyncIteratorSelf,
@@ -2907,6 +2913,7 @@ begin
   DefineNative(FAsyncIteratorPrototype, 'find', @AsyncIteratorConsumeMethod, 1,
     Pointer(PtrInt(Ord(acFind))));
   FAsyncIteratorHelperPrototype := FHeap.NewObject(FAsyncIteratorPrototype);
+  FHeap.CurrentRealm.AsyncIteratorHelperPrototype := FAsyncIteratorHelperPrototype;
   FAsyncIteratorHelperPrototype.DefineDataProperty('next',
     FHeap.NewNativeFunction('next', 0, @AsyncIteratorHelperNext, nil),
     True, False, True);
@@ -2919,7 +2926,9 @@ begin
       nil), True, False, True);
   FAsyncIteratorCtor := FHeap.NewNativeFunction('AsyncIterator', 0,
     @AsyncIteratorConstructor, nil);
+  FHeap.CurrentRealm.AsyncIteratorCtor := FAsyncIteratorCtor;
   FAsyncIteratorCtor.IsConstructor := True;
+  FAsyncIteratorCtor.DeferPrototypeLookup := True;
   FAsyncIteratorCtor.DefineDataProperty('prototype', FAsyncIteratorPrototype,
     False, False, False);
   FAsyncIteratorPrototype.DefineDataProperty('constructor', FAsyncIteratorCtor,
@@ -3043,6 +3052,7 @@ begin
   DefineNative(StrProto, 'at', @StringCallback, 1,
     Pointer(PtrInt(Ord(soAt))));
   StrCtor := NewConstructor('String', @StringConstructor, StrProto, 1);
+  FHeap.CurrentRealm.StringCtor := StrCtor;
   StrCtor.DefineDataProperty('fromCharCode',
     FHeap.NewNativeFunction('fromCharCode', 1, @StringFromCharCode, nil),
     True, False, True);
@@ -3056,6 +3066,7 @@ begin
   DefineGlobal('String', StrCtor);
   SymCtor := FHeap.NewNativeFunction('Symbol', 0, @SymbolFunction, nil);
   FSymbolCtor := SymCtor;
+  FHeap.CurrentRealm.SymbolCtor := SymCtor;
   // Symbol имеет [[Construct]], но вызов new/Super с ним запрещён в самом
   // SymbolFunction; проверяем, что конструкция относится к Symbol/его
   // наследнику, а не к внешнему native-конструктору (например Promise,
@@ -3407,6 +3418,7 @@ begin
 
   EvalFn := FHeap.NewNativeFunction('eval', 1, @EvalFunction, nil);
   EvalFn.IsEval := True;
+  FHeap.CurrentRealm.EvalFunction := EvalFn;
   DefineGlobal('eval', EvalFn);
   FnCtor := FHeap.NewNativeFunction('Function', 1, @FunctionConstructor, nil);
   FnCtor.IsConstructor := True;
@@ -3442,6 +3454,8 @@ begin
   AggProto.DefineDataProperty('message', FHeap.NewString(''), True, False, True);
   AggCtor := FHeap.NewNativeFunction('AggregateError', 2,
     @AggregateErrorConstructor, Pointer(AggProto));
+  FHeap.CurrentRealm.AggregateErrorPrototype := AggProto;
+  FHeap.CurrentRealm.AggregateErrorCtor := AggCtor;
   AggCtor.IsConstructor := True;
   AggCtor.DeferPrototypeLookup := True;
   AggCtor.DefineDataProperty('prototype', AggProto, False, False, False);
@@ -3459,6 +3473,9 @@ begin
     True);
   SuppCtor := FHeap.NewNativeFunction('SuppressedError', 3,
     @SuppressedErrorConstructor, Pointer(SuppProto));
+  FHeap.CurrentRealm.SuppressedErrorPrototype := SuppProto;
+  FHeap.CurrentRealm.SuppressedErrorCtor := SuppCtor;
+  SuppCtor.DeferPrototypeLookup := True;
   SuppCtor.IsConstructor := True;
   SuppCtor.DefineDataProperty('prototype', SuppProto, False, False, False);
   SuppProto.DefineDataProperty('constructor', SuppCtor, True, False, True);
@@ -6834,7 +6851,8 @@ begin
   if (not FHeap.NativeConstructing) or (FHeap.NativeNewTarget = nil) or
     (FHeap.NativeNewTarget = FIteratorCtor) then
     raise EJSThrow.Create('TypeError: Iterator is not a constructor', nil, 0, 0);
-  Result := AThis;
+  Result := FHeap.NewObject(FHeap.GetPrototypeFromConstructor(
+    FHeap.NativeNewTarget, FHeap.CurrentRealm.IteratorPrototype));
 end;
 
 function TJSStdlib.IteratorSelf(const AThis: TJSValue;
@@ -8024,7 +8042,8 @@ begin
     (FHeap.NativeNewTarget = FAsyncIteratorCtor) then
     raise EJSThrow.Create('TypeError: AsyncIterator is not a constructor', nil,
       0, 0);
-  Result := AThis;
+  Result := FHeap.NewObject(FHeap.GetPrototypeFromConstructor(
+    FHeap.NativeNewTarget, FHeap.CurrentRealm.AsyncIteratorPrototype));
 end;
 
 function TJSStdlib.AsyncIteratorFrom(const AThis: TJSValue;
@@ -11090,6 +11109,7 @@ function TJSStdlib.ArraySpeciesCreate(const AObject: TJSObject;
 var
   C, S, V: TJSValue;
   Args: TJSValueList;
+  RealmC: TJSRealm;
 begin
   if not AObject.IsArrayObject then
   begin
@@ -11100,11 +11120,21 @@ begin
   C := AObject.Get('constructor');
   if C.IsObject then
   begin
-    S := TJSObject(C).Get(FHeap.SymbolSpecies.StringValue);
-    if S.IsNull then
-      C := FHeap.Undefined
-    else
-      C := S;
+    if (C is TJSFunction) and TJSFunction(C).IsConstructor then
+    begin
+      RealmC := FHeap.GetFunctionRealm(C);
+      if (RealmC <> nil) and (RealmC <> FHeap.CurrentRealm) and
+        (C = RealmC.ArrayCtor) then
+        C := FHeap.Undefined;
+    end;
+    if not C.IsUndefined then
+    begin
+      S := TJSObject(C).Get(FHeap.SymbolSpecies.StringValue);
+      if S.IsNull then
+        C := FHeap.Undefined
+      else
+        C := S;
+    end;
   end;
   if C.IsUndefined then
   begin

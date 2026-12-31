@@ -2,6 +2,9 @@ unit jsmodules;
 {$mode objfpc}{$H+}
 
 { jsmodules — ES2015 modules (MOD-1/MOD-2/MOD-4).
+  Модули принадлежат realm: TJSModuleManager создаётся per-realm, записи/
+  namespace/TLA Promise используют GlobalEnv своего realm; dynamic import и
+  import.meta выполняются в realm вызывающего кода.
   Назначение: module goal parse/compile, module records, статические
   import/export, live bindings, линковка с циклами, per-engine кэш,
   module namespace, host-loader callbacks, completion Promise (ASY-4),
@@ -382,6 +385,9 @@ type
       AHost: TJSModuleHost);
     destructor Destroy; override;
     function EvaluateModule(const ASource, ASpecifier: UnicodeString): TJSValue;
+    function HandleDynamicImport(const ASpecifierValue: TJSValue;
+      const AReferrer: UnicodeString; const AOptions: TJSValue): TJSValue;
+    function HandleImportMeta(const AModuleSpecifier: UnicodeString): TJSValue;
     procedure MarkRoots(AHeap: TJSHeap);
   end;
 
@@ -1113,12 +1119,19 @@ begin
   FReady := TJSModuleRecordList.Create;
   FNotifying := False;
   FNextDfsIndex := 0;
-  // VM не зависит от jsmodules: менеджер сам реализует dynamic import и
-  // import.meta через эти хуки.
-  // EN: jsvm does not depend on jsmodules: the manager implements dynamic
-  // import and import.meta through these hooks.
-  FVM.OnDynamicImport := @DynamicImport;
-  FVM.OnImportMeta := @GetImportMeta;
+end;
+
+function TJSModuleManager.HandleDynamicImport(
+  const ASpecifierValue: TJSValue; const AReferrer: UnicodeString;
+  const AOptions: TJSValue): TJSValue;
+begin
+  Result := DynamicImport(ASpecifierValue, AReferrer, AOptions);
+end;
+
+function TJSModuleManager.HandleImportMeta(
+  const AModuleSpecifier: UnicodeString): TJSValue;
+begin
+  Result := GetImportMeta(AModuleSpecifier);
 end;
 
 destructor TJSModuleManager.Destroy;

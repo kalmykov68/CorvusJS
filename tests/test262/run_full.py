@@ -17,7 +17,7 @@ reproducible artifacts required by AGENTS.md:
 Harness files live in `tests/test262/harness/`:
   262.js             -- print wrapper, $262.global/evalScript/detachArrayBuffer/gc
   doneprintHandle.js -- $DONE for async tests
-Unavailable host primitives (agent/createRealm/AbstractModuleSource)
+Unavailable host primitives (agent/AbstractModuleSource)
 are not stubbed; tests needing them are excluded as `host-required`.
 
 Module-goal tests (`flags: [module]`) are executed through the CLI
@@ -129,6 +129,7 @@ SUPPORTED_FEATURES = {
     # Small ES2019-ES2026 library features and harness hooks.
     "set-methods", "upsert", "stable-typedarray-sort",
     "tail-call-optimization", "host-gc-required", "IsHTMLDDA",
+    "cross-realm",
 }
 
 # `module` is a Test262 goal flag handled by selected_variants/run_one via
@@ -139,7 +140,6 @@ SUPPORTED_FLAGS = {
 }
 
 HOST_FEATURES = {
-    "cross-realm": "$262.createRealm/cross-realm",
 }
 
 # Fixed status categories expected in the summary (AGENTS.md).
@@ -206,10 +206,6 @@ def classify_exclusion(path: Path, rel: str, source: str, meta: dict):
 
     if re.search(r"\$262\s*\.\s*agent\b", source) or "atomicsHelper.js" in includes:
         return "host-required", "$262.agent", "requires concurrent Test262 agent host API"
-    if re.search(r"\$262\s*\.\s*createRealm\b", source) or \
-            re.search(r"\bcreateRealm\s*\(", source) or "cross-realm" in features:
-        return ("host-required", "$262.createRealm/cross-realm",
-                "requires multiple in-process ECMAScript realms")
     # $262.IsHTMLDDA is implemented (rep50); see SUPPORTED_FEATURES.
     if re.search(r"\$262\s*\.\s*AbstractModuleSource\b", source):
         return ("host-required", "$262.AbstractModuleSource",
@@ -457,6 +453,8 @@ def main() -> int:
     ap.add_argument("--log-out", type=Path,
                     default=ARTIFACTS_DIR / "run-full.log")
     ap.add_argument("--fail-samples", type=int, default=100)
+    ap.add_argument("--resume", action="store_true",
+                    help="skip runs already recorded in --results-out")
     args = ap.parse_args()
 
     test262 = args.test262.resolve()
@@ -621,6 +619,49 @@ def main() -> int:
 
     jobs = [(path, meta, rel, v)
             for path, meta, rel, variants in selected for v in variants]
+    existing_results = []
+    existing_keys = set()
+    if args.resume and args.results_out.is_file():
+        job_meta = {(rel, v): meta for _p, meta, rel, v in jobs}
+        for line in args.results_out.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if d.get("status") == "excluded":
+                continue
+            key = (d.get("path", ""), d.get("run", ""))
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            meta = job_meta.get(key, {})
+            feats = sorted(set(meta_list(meta, "features")))
+            status = d.get("status", "failed")
+            bucket = d.get("error_type", "")
+            if status == "passed":
+                cat = "passed"
+            elif bucket == "timeout":
+                cat = "timeout"
+            elif bucket == "parse/compile":
+                cat = "parse-error"
+            else:
+                cat = "known-failure"
+            existing_results.append({
+                "test": key[0],
+                "variant": key[1],
+                "status": status,
+                "category": cat,
+                "bucket": bucket,
+                "features": feats,
+                "supported_features": sorted(set(feats) & SUPPORTED_FEATURES),
+                "first_line": d.get("error_message", ""),
+            })
+        jobs = [job for job in jobs
+                if (job[2], job[3]) not in existing_keys]
+        log(f"resume: loaded {len(existing_results)} completed runs, "
+            f"remaining jobs={len(jobs)}")
     log(f"total files={len(all_tests)} fixtures={fixtures} "
         f"expected runs={total_expected_runs}")
     log(f"matched files={matched_files} selected files={len(selected)} "
@@ -642,6 +683,8 @@ def main() -> int:
             })
 
     results = []
+    if args.resume and args.results_out.is_file():
+        results = list(existing_results)
     with args.results_out.open("w", encoding="utf-8") as results_fh, \
             args.failures_out.open("w", newline="", encoding="utf-8") as fail_fh:
         fail_writer = csv.DictWriter(
@@ -656,6 +699,25 @@ def main() -> int:
                 "error_type": rec["category"],
                 "error_message": rec["reason"],
             }, ensure_ascii=False) + "\n")
+        for rec in results:
+            results_fh.write(json.dumps({
+                "path": rec["test"],
+                "run": rec["variant"],
+                "status": rec["status"],
+                "error_type": rec["bucket"] if rec["status"] != "passed" else "",
+                "error_message": rec["first_line"] if rec["status"] != "passed" else "",
+            }, ensure_ascii=False) + "\n")
+            if rec["status"] != "passed":
+                fail_writer.writerow({
+                    "path": rec["test"],
+                    "run": rec["variant"],
+                    "error_type": rec["bucket"],
+                    "error_message": rec["first_line"],
+                    "repro_hint": (
+                        f"python3 tests/test262/run_full.py --test262 {test262} "
+                        f"--only {rec['test']} --jobs 1 --timeout {args.timeout}"
+                    ),
+                })
         results_fh.flush()
         fail_fh.flush()
 
@@ -683,10 +745,11 @@ def main() -> int:
             results_fh.flush()
             fail_fh.flush()
 
-        max_pending = max(8, args.jobs * 2)
+        max_pending = max(1, args.jobs)
+        total_target = len(results) + len(jobs)
         pending: dict[concurrent.futures.Future, int] = {}
         next_job = 0
-        last_logged = 0
+        last_logged = len(results)
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=args.jobs) as ex:
             while next_job < len(jobs) or pending:
@@ -702,7 +765,8 @@ def main() -> int:
                     pending.pop(fut)
                     store_result(fut.result())
                 if len(results) - last_logged >= 500 or \
-                        (len(results) == len(jobs) and len(results) > last_logged):
+                        (len(results) == total_target and
+                         len(results) > last_logged):
                     log(f"[{utcnow()}] {len(results)}/{len(jobs)}", flush=True)
                     last_logged = len(results)
 

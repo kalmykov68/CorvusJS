@@ -2,6 +2,8 @@ unit jscollections;
 {$mode objfpc}{$H+}
 
 { jscollections — ES2015 Map/Set/WeakMap/WeakSet.
+  Per-realm: Map/Set/WeakMap/WeakSet прототипы создаются в Setup каждого realm и регистрируются в TJSRealm.
+  Per-realm: Map/Set/WeakMap/WeakSet prototypes are created by each realm Setup and registered in TJSRealm.
   Назначение: нативные коллекции поверх TList; Map/Set поддерживают
   SameValueZero, size, forEach и iterator protocol, WeakMap/WeakSet допускают
   object/symbol-ключи; weak-ключи не трассируются, значения WeakMap
@@ -1693,6 +1695,7 @@ begin
     True, False, True);
   MapProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FMapPrototype := MapProto;
+  FHeap.CurrentRealm.MapPrototype := MapProto;
   DefineNative(MapProto, 'get', @MapCallback, 1, Pointer(PtrInt(0)));
   DefineNative(MapProto, 'set', @MapCallback, 2, Pointer(PtrInt(1)));
   DefineNative(MapProto, 'has', @MapCallback, 1, Pointer(PtrInt(2)));
@@ -1724,6 +1727,7 @@ begin
 
   SetProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FSetPrototype := SetProto;
+  FHeap.CurrentRealm.SetPrototype := SetProto;
   DefineNative(SetProto, 'add', @SetCallback, 1, Pointer(PtrInt(0)));
   DefineNative(SetProto, 'has', @SetCallback, 1, Pointer(PtrInt(1)));
   DefineNative(SetProto, 'delete', @SetCallback, 1, Pointer(PtrInt(2)));
@@ -1758,6 +1762,7 @@ begin
 
   WeakMapProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FWeakMapPrototype := WeakMapProto;
+  FHeap.CurrentRealm.WeakMapPrototype := WeakMapProto;
   DefineNative(WeakMapProto, 'get', @WeakMapCallback, 1, Pointer(PtrInt(0)));
   DefineNative(WeakMapProto, 'set', @WeakMapCallback, 2, Pointer(PtrInt(1)));
   DefineNative(WeakMapProto, 'has', @WeakMapCallback, 1, Pointer(PtrInt(2)));
@@ -1776,6 +1781,7 @@ begin
 
   WeakSetProto := FHeap.NewObject(FHeap.ObjectPrototype);
   FWeakSetPrototype := WeakSetProto;
+  FHeap.CurrentRealm.WeakSetPrototype := WeakSetProto;
   DefineNative(WeakSetProto, 'add', @WeakSetCallback, 1, Pointer(PtrInt(0)));
   DefineNative(WeakSetProto, 'has', @WeakSetCallback, 1, Pointer(PtrInt(1)));
   DefineNative(WeakSetProto, 'delete', @WeakSetCallback, 1, Pointer(PtrInt(2)));

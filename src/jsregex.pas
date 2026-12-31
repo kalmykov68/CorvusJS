@@ -2,6 +2,10 @@ unit jsregex;
 {$mode objfpc}{$H+}
 
 { jsregex — регулярные выражения ECMAScript (R-1a/ALG-3).
+  Per-realm: legacy-статики RegExp хранятся в TJSRealm как accessor-свойства с
+  проверкой точного receiver; RegExp-конструктор учитывает newTarget realm.
+  EN: Per-realm: legacy RegExp statics live in TJSRealm as accessor properties
+  with exact receiver validation; RegExp constructor honors newTarget realm.
   Назначение: разбор шаблона, итеративный backtracking-матчер и объект
   TJSRegExp с exec/test/toString, свойствами source/global/ignoreCase/
   multiline/lastIndex и флагами y/s/d/u/v.
@@ -604,6 +608,11 @@ type
       AUserData: Pointer): TJSValue;
     function LegacyAliasGetter(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
+    function LegacyInputSetter(const AThis: TJSValue; AArgs: TJSValueList;
+      AUserData: Pointer): TJSValue;
+    procedure RequireLegacyReceiver(const AThis: TJSValue);
+    function LegacyValue(const AThis: TJSValue;
+      ACode: Integer): TJSValue;
     function EscapeCallback(const AThis: TJSValue; AArgs: TJSValueList;
       AUserData: Pointer): TJSValue;
     function SymbolSearchCallback(const AThis: TJSValue;
@@ -6435,27 +6444,20 @@ end;
 procedure UpdateRegExpLastMatch(AHeap: TJSHeap; ARegExp: TJSRegExp;
   const S: UnicodeString; AStart, AEnd: Integer);
 var
-  Ctor: TJSValue;
-  Obj: TJSObject;
   I, GS, GE, LastParenIdx: Integer;
-  LastParenValue: TJSValue;
+  R: TJSRealm;
 begin
-  if (AHeap = nil) or (AHeap.Global = nil) then
+  if (AHeap = nil) or (AHeap.CurrentRealm = nil) then
     Exit;
-  Ctor := AHeap.Global.Get('RegExp');
-  if (Ctor = nil) or (not Ctor.IsObject) then
-    Exit;
-  Obj := TJSObject(Ctor);
-  Obj.Put('input', AHeap.NewString(S), False);
-  Obj.Put('lastMatch',
-    AHeap.NewString(Copy(S, AStart + 1, AEnd - AStart)), False);
-  Obj.Put('leftContext', AHeap.NewString(Copy(S, 1, AStart)), False);
-  Obj.Put('rightContext',
-    AHeap.NewString(Copy(S, AEnd + 1, Length(S) - AEnd)), False);
+  R := AHeap.CurrentRealm;
+  R.LegacyInput := AHeap.NewString(S);
+  R.LegacyLastMatch := AHeap.NewString(Copy(S, AStart + 1, AEnd - AStart));
+  R.LegacyLeftContext := AHeap.NewString(Copy(S, 1, AStart));
+  R.LegacyRightContext := AHeap.NewString(Copy(S, AEnd + 1, Length(S) - AEnd));
   for I := 1 to 9 do
-    Obj.Put(UnicodeString('$' + IntToStr(I)), AHeap.Undefined, False);
+    R.LegacyParens[I] := AHeap.Undefined;
   LastParenIdx := 0;
-  LastParenValue := AHeap.Undefined;
+  R.LegacyLastParen := AHeap.Undefined;
   if ARegExp <> nil then
   begin
     for I := 1 to ARegExp.GroupCount do
@@ -6465,8 +6467,7 @@ begin
       if GS >= 0 then
       begin
         if I <= 9 then
-          Obj.Put(UnicodeString('$' + IntToStr(I)),
-            AHeap.NewString(Copy(S, GS + 1, GE - GS)), False);
+          R.LegacyParens[I] := AHeap.NewString(Copy(S, GS + 1, GE - GS));
         LastParenIdx := I;
       end;
     end;
@@ -6474,10 +6475,9 @@ begin
     begin
       GS := ARegExp.GroupStart(LastParenIdx);
       GE := ARegExp.GroupEnd(LastParenIdx);
-      LastParenValue := AHeap.NewString(Copy(S, GS + 1, GE - GS));
+      R.LegacyLastParen := AHeap.NewString(Copy(S, GS + 1, GE - GS));
     end;
   end;
-  Obj.Put('lastParen', LastParenValue, False);
 end;
 
 function RegExpExecArray(AHeap: TJSHeap; ARegExp: TJSRegExp;
@@ -6994,28 +6994,64 @@ end;
 // EN: Legacy alias RegExp.$&/$`/$'/$_/$+ getter: reads the constructor's
 // current data property (lastMatch/leftContext/rightContext/input/lastParen)
 // so the alias stays in sync after exec.
+procedure TRegExpSupport.RequireLegacyReceiver(const AThis: TJSValue);
+begin
+  if (AThis = nil) or (not AThis.IsObject) or
+    (FHeap.CurrentRealm = nil) or
+    (FHeap.CurrentRealm.RegExpCtor = nil) or
+    (TJSObject(AThis) <> TJSObject(FHeap.CurrentRealm.RegExpCtor)) then
+    raise EJSThrow.Create('TypeError: incompatible RegExp legacy receiver', nil,
+      0, 0);
+end;
+
+function TRegExpSupport.LegacyValue(const AThis: TJSValue;
+  ACode: Integer): TJSValue;
+var
+  R: TJSRealm;
+begin
+  RequireLegacyReceiver(AThis);
+  R := FHeap.CurrentRealm;
+  case ACode of
+    1: Result := R.LegacyLastMatch;
+    2: Result := R.LegacyLeftContext;
+    3: Result := R.LegacyRightContext;
+    4: Result := R.LegacyInput;
+    5: Result := R.LegacyLastParen;
+    6: Result := R.LegacyParens[1];
+    7: Result := R.LegacyParens[2];
+    8: Result := R.LegacyParens[3];
+    9: Result := R.LegacyParens[4];
+    10: Result := R.LegacyParens[5];
+    11: Result := R.LegacyParens[6];
+    12: Result := R.LegacyParens[7];
+    13: Result := R.LegacyParens[8];
+    14: Result := R.LegacyParens[9];
+  else
+    Result := FHeap.Undefined;
+  end;
+end;
+
 function TRegExpSupport.LegacyAliasGetter(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
-var
-  Target: UnicodeString;
-  Obj: TJSObject;
 begin
-  case PtrInt(AUserData) of
-    1: Target := 'lastMatch';
-    2: Target := 'leftContext';
-    3: Target := 'rightContext';
-    4: Target := 'input';
-    5: Target := 'lastParen';
+  Result := LegacyValue(AThis, PtrInt(AUserData));
+end;
+
+function TRegExpSupport.LegacyInputSetter(const AThis: TJSValue;
+  AArgs: TJSValueList; AUserData: Pointer): TJSValue;
+var
+  V: TJSValue;
+begin
+  RequireLegacyReceiver(AThis);
+  if (AArgs <> nil) and (AArgs.Count > 0) then
+    V := AArgs.ValueAt(0)
   else
-    Exit(FHeap.Undefined);
-  end;
-  if FRegExpCtor <> nil then
-    Obj := FRegExpCtor
-  else if (AThis <> nil) and AThis.IsObject then
-    Obj := TJSObject(AThis)
-  else
-    Exit(FHeap.Undefined);
-  Result := Obj.Get(Target);
+    V := FHeap.Undefined;
+  if V is TJSObject then V := V.ToPrimitive(jvkString);
+  if V.IsSymbol then
+    raise EJSThrow.Create('TypeError: cannot convert Symbol to string', nil, 0, 0);
+  FHeap.CurrentRealm.LegacyInput := FHeap.NewString(V.ToString);
+  Result := FHeap.Undefined;
 end;
 
 procedure TRegExpSupport.Setup;
@@ -7072,6 +7108,7 @@ begin
   // so the VM must not pre-read newTarget.prototype.
   Fn.DeferPrototypeLookup := True;
   FRegExpCtor := Fn;
+  FHeap.CurrentRealm.RegExpCtor := Fn;
   Fn.DefineAccessorProperty(FHeap.SymbolSpecies.StringValue,
     FHeap.NewNativeFunction('get [Symbol.species]', 0,
       @SpeciesGetter, nil), nil, False, True);
@@ -7080,20 +7117,40 @@ begin
   Fn.DefineDataProperty('escape',
     FHeap.NewNativeFunction('escape', 1, @EscapeCallback, nil),
     True, False, True);
-  // Legacy-статики RegExp: обновляются в RegExpExecArray при успешном
-  // совпадении; алиасы ($&, $`, $', $_, $+) — accessor-ы к базовым свойствам
-  // (используется SpiderMonkey-совместимыми тестами).
-  // EN: Legacy RegExp statics: updated by RegExpExecArray on a successful
-  // match; aliases ($&, $`, $', $_, $+) are accessors to the base properties
-  // (used by SpiderMonkey-compatible tests).
-  Fn.DefineDataProperty('input', FHeap.NewString(''), True, False, True);
-  Fn.DefineDataProperty('lastMatch', FHeap.NewString(''), True, False, True);
-  Fn.DefineDataProperty('leftContext', FHeap.NewString(''), True, False, True);
-  Fn.DefineDataProperty('rightContext', FHeap.NewString(''), True, False, True);
-  Fn.DefineDataProperty('lastParen', FHeap.Undefined, True, False, True);
+  // Legacy-статики RegExp: accessor-свойства на конструкторе; состояние
+  // хранится в realm и обновляется в RegExpExecArray. Getter проверяет
+  // точный receiver (%RegExp% этого realm); input/$_ имеет setter.
+  // EN: Legacy RegExp statics: accessor properties on the constructor; state
+  // lives in the realm and is updated in RegExpExecArray. Getters validate the
+  // exact receiver (%RegExp% of this realm); input/$_ has a setter.
+  FHeap.CurrentRealm.LegacyInput := FHeap.NewString('');
+  FHeap.CurrentRealm.LegacyLastMatch := FHeap.NewString('');
+  FHeap.CurrentRealm.LegacyLeftContext := FHeap.NewString('');
+  FHeap.CurrentRealm.LegacyRightContext := FHeap.NewString('');
+  FHeap.CurrentRealm.LegacyLastParen := FHeap.Undefined;
   for I := 1 to 9 do
-    Fn.DefineDataProperty(UnicodeString('$' + IntToStr(I)),
-      FHeap.Undefined, True, False, True);
+    FHeap.CurrentRealm.LegacyParens[I] := FHeap.Undefined;
+  Fn.DefineAccessorProperty('input',
+    FHeap.NewNativeFunction('get input', 0, @LegacyAliasGetter,
+      Pointer(PtrInt(4))),
+    FHeap.NewNativeFunction('set input', 1, @LegacyInputSetter, nil),
+    False, True);
+  Fn.DefineAccessorProperty('lastMatch',
+    FHeap.NewNativeFunction('get lastMatch', 0, @LegacyAliasGetter,
+      Pointer(PtrInt(1))), nil, False, True);
+  Fn.DefineAccessorProperty('leftContext',
+    FHeap.NewNativeFunction('get leftContext', 0, @LegacyAliasGetter,
+      Pointer(PtrInt(2))), nil, False, True);
+  Fn.DefineAccessorProperty('rightContext',
+    FHeap.NewNativeFunction('get rightContext', 0, @LegacyAliasGetter,
+      Pointer(PtrInt(3))), nil, False, True);
+  Fn.DefineAccessorProperty('lastParen',
+    FHeap.NewNativeFunction('get lastParen', 0, @LegacyAliasGetter,
+      Pointer(PtrInt(5))), nil, False, True);
+  for I := 1 to 9 do
+    Fn.DefineAccessorProperty(UnicodeString('$' + IntToStr(I)),
+      FHeap.NewNativeFunction('$', 0, @LegacyAliasGetter,
+        Pointer(PtrInt(5 + I))), nil, False, True);
   Fn.DefineAccessorProperty('$&',
     FHeap.NewNativeFunction('$', 0, @LegacyAliasGetter, Pointer(PtrInt(1))),
     nil, False, True);
@@ -7105,7 +7162,7 @@ begin
     nil, False, True);
   Fn.DefineAccessorProperty('$_',
     FHeap.NewNativeFunction('$', 0, @LegacyAliasGetter, Pointer(PtrInt(4))),
-    nil, False, True);
+    FHeap.NewNativeFunction('$', 1, @LegacyInputSetter, nil), False, True);
   Fn.DefineAccessorProperty('$+',
     FHeap.NewNativeFunction('$', 0, @LegacyAliasGetter, Pointer(PtrInt(5))),
     nil, False, True);
@@ -7170,12 +7227,9 @@ begin
   end
   else
     PatternSourceVal := PatternVal;
-  if FHeap.NativeConstructing and (FHeap.NativeNewTarget is TJSFunction) then
-  begin
-    ProtoVal := NewTargetFn.Get('prototype');
-    if ProtoVal.IsObject then
-      Proto := TJSObject(ProtoVal);
-  end;
+  if FHeap.NativeConstructing and (FHeap.NativeNewTarget <> nil) then
+    Proto := FHeap.GetPrototypeFromConstructor(FHeap.NativeNewTarget,
+      FHeap.CurrentRealm.RegExpPrototype);
   if PatternSourceVal.IsUndefined then
     Pat := ''
   else
