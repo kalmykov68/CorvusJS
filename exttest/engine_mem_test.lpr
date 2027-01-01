@@ -2,11 +2,13 @@ program engine_mem_test;
 {$mode objfpc}{$H+}
 
 { engine_mem_test — проверка отсутствия утечек на путях парсер→компилятор→
-  lowering using (собирается с -gh и проверяется по heaptrc).
-  EN: Parser/compiler/using-lowering leak regression test. }
+  lowering using, eval-деклараций и structured clone (собирается с -gh и
+  проверяется по heaptrc).
+  EN: Parser/compiler/using-lowering, eval-declaration, and structured-clone
+  leak regression test. }
 
 uses
-  SysUtils, jscore, jsengine;
+  SysUtils, jscore, jsengine, jstypedarray, jsworker;
 
 procedure RunOne(const ASource: string; AExpectError: Boolean);
 var
@@ -41,7 +43,90 @@ begin
   end;
 end;
 
+procedure CheckStructuredClone;
+var
+  E, E2: TJSEngine;
+  G: TJSStructuredClone;
+  V: TJSValue;
+  Raised: Boolean;
 begin
+  E := TJSEngine.Create;
+  E2 := TJSEngine.Create;
+  try
+    E.Evaluate(UTF8Decode(
+      'var rab = new ArrayBuffer(8, {maxByteLength: 16});' +
+      'var dv = new DataView(rab, 0);' +
+      'var rab2 = new ArrayBuffer(8, {maxByteLength: 16});' +
+      'var oobdv = new DataView(rab2, 4, 4);' +
+      'var oobta = new Uint8Array(rab2, 4, 4);' +
+      'rab2.resize(2); 0;'), 'clone-setup');
+    Raised := False;
+    try
+      G := TJSStructuredClone.Create(E.GetGlobal('oobdv'), nil);
+      G.Free;
+    except
+      on Ex: EJSThrow do
+        Raised := Pos('DataView is out of bounds', Ex.Message) > 0;
+    end;
+    if not Raised then
+    begin
+      WriteLn('FAIL: out-of-bounds DataView clone');
+      Halt(1);
+    end;
+    Raised := False;
+    try
+      G := TJSStructuredClone.Create(E.GetGlobal('oobta'), nil);
+      G.Free;
+    except
+      on Ex: EJSThrow do
+        Raised := Pos('typed array is out of bounds', Ex.Message) > 0;
+    end;
+    if not Raised then
+    begin
+      WriteLn('FAIL: out-of-bounds typed array clone');
+      Halt(1);
+    end;
+    if not TJSDataView(E.GetGlobal('dv')).AutoLength then
+    begin
+      WriteLn('FAIL: source DataView is not auto-length');
+      Halt(1);
+    end;
+    G := TJSStructuredClone.Create(E.GetGlobal('dv'), nil);
+    try
+      V := G.Instantiate(E2.Global.Heap);
+      if not (V is TJSDataView) or not TJSDataView(V).AutoLength then
+      begin
+        WriteLn('FAIL: cloned DataView lost auto-length');
+        Halt(1);
+      end;
+      E2.SetGlobal('dv2', V);
+      if E2.Evaluate('dv2.buffer.resize(4); dv2.byteLength;',
+        'clone-resize').ToNumber <> 4 then
+      begin
+        WriteLn('FAIL: cloned DataView does not track resize');
+        Halt(1);
+      end;
+      // Повторная материализация графа должна строить значения в целевом
+      // heap-е, а не переиспользовать кэш прошлого прохода.
+      // EN: Re-materialization must build values in the target heap.
+      V := G.Instantiate(E2.Global.Heap);
+      if not (V is TJSDataView) or not TJSDataView(V).AutoLength then
+      begin
+        WriteLn('FAIL: re-materialized DataView is invalid');
+        Halt(1);
+      end;
+    finally
+      G.Free;
+    end;
+  finally
+    E2.Free;
+    E.Free;
+  end;
+end;
+
+begin
+  RunOne('try { eval("function NaN(){}"); } catch (e) {}', False);
+  RunOne('eval("function NaN(){}");', True);
   RunOne('function f(){ using x = null; }', False);
   RunOne('function g(){ for (const x of []) { using y = null; } }', False);
   RunOne('function h(){ using a = null, b = null; }', False);
@@ -57,5 +142,6 @@ begin
   RunOne('/[^\q{ab}]/v;', True);
   RunOne('new RegExp("[abc","v");', True);
   RunOne('new RegExp("[^\\q{ab}]","v");', True);
+  CheckStructuredClone;
   WriteLn('engine_mem_ok');
 end.

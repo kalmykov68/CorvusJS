@@ -3532,6 +3532,10 @@ begin
   end;
 end;
 
+// Оборачивает ABody в синтетический try/finally dispose; принимает владение
+// ABody и освобождает его в finally даже при ошибке компиляции/создания узлов.
+// EN: Wraps ABody in a synthetic try/finally dispose; takes ownership of ABody
+// and frees it in finally even if compilation/node construction fails.
 procedure TJSCompiler.CompileUsingTry(ABody: TJSNodeList;
   const AHiddenName: UnicodeString; AIsAwait: Boolean);
 var
@@ -3539,27 +3543,38 @@ var
   TryNode: TJSTryStatement;
   DisposeNode: TJSUsingDisposeStatement;
 begin
-  Block := TJSBlockStatement.Create(0, 0);
-  Block.NoLexicalScope := True;
-  Block.Body.Free;
-  Block.Body := ABody;
-  FinBlock := TJSBlockStatement.Create(0, 0);
-  FinBlock.NoLexicalScope := True;
-  FinBlock.Body.Free;
-  FinBlock.Body := TJSNodeList.Create;
-  DisposeNode := TJSUsingDisposeStatement.Create(0, 0, AHiddenName, AIsAwait);
-  FinBlock.Body.AddNode(DisposeNode);
-  TryNode := TJSTryStatement.Create(0, 0, Block);
-  TryNode.FinallyBlock := FinBlock;
+  Block := nil;
+  FinBlock := nil;
+  TryNode := nil;
+  DisposeNode := nil;
   try
+    Block := TJSBlockStatement.Create(0, 0);
+    Block.NoLexicalScope := True;
+    Block.Body.Free;
+    Block.Body := ABody;
+    ABody := nil;
+    FinBlock := TJSBlockStatement.Create(0, 0);
+    FinBlock.NoLexicalScope := True;
+    FinBlock.Body.Free;
+    FinBlock.Body := TJSNodeList.Create;
+    DisposeNode := TJSUsingDisposeStatement.Create(0, 0, AHiddenName,
+      AIsAwait);
+    FinBlock.Body.AddNode(DisposeNode);
+    TryNode := TJSTryStatement.Create(0, 0, Block);
+    TryNode.FinallyBlock := FinBlock;
     Self.CompileTry(TryNode, True);
   finally
-    TryNode.Block := nil;
-    TryNode.FinallyBlock := nil;
-    TryNode.Free;
+    if TryNode <> nil then
+    begin
+      TryNode.Block := nil;
+      TryNode.FinallyBlock := nil;
+      TryNode.Free;
+    end;
     Block.Free;
     FinBlock.Free;
     DisposeNode.Free;
+    if (Block = nil) and (ABody <> nil) then
+      ABody.Free;
   end;
 end;
 
@@ -3592,13 +3607,17 @@ begin
     Emit(opUsingDispose);
 end;
 
+// Lowering using-декларации: остаток блока переносится в синтетический
+// try/finally; Rest освобождается в finally, если владение ещё не передано.
+// EN: Using declaration lowering: the rest of the block moves into a
+// synthetic try/finally; Rest is freed in finally if ownership was not passed.
 procedure TJSCompiler.CompileUsingDecl(ABody: TJSNodeList;
   AIndex, ADeclIndex: Integer);
 var
   U: TJSVariableStatement;
   Decl: TJSVariableDeclarator;
   SynthU: TJSVariableStatement;
-  Rest: TJSNodeList;
+  Rest, TransferRest: TJSNodeList;
   I: Integer;
 begin
   U := TJSVariableStatement(ABody.NodeAt(AIndex));
@@ -3636,9 +3655,12 @@ begin
     end;
     for I := AIndex + 1 to ABody.Count - 1 do
       Rest.AddNode(ABody.NodeAt(I));
-    Self.CompileUsingTry(Rest, Decl.HiddenName, U.IsAwaitUsing);
+    TransferRest := Rest;
+    Rest := nil;
+    Self.CompileUsingTry(TransferRest, Decl.HiddenName, U.IsAwaitUsing);
   finally
     SynthU.Free;
+    Rest.Free;
   end;
 end;
 
@@ -7823,11 +7845,11 @@ begin
   Emit(opDup);
   Emit(opGetProp, AddName('done'));
   EndJump := Self.EmitJump(opJumpIfTrue);
+  TryStart := Here;
+  HandlerScopeDepth := FScopeDepth;
   Emit(opGetProp, AddName('value'));
   if HasLexScope then
     Emit(opRenewLexScope);
-  TryStart := Here;
-  HandlerScopeDepth := FScopeDepth;
   Self.CompileForInLeft(ANode.Left);
   Ctx := TLoopContext(Self.PushLoop(''));
   Ctx.ScopeDepth := FScopeDepth;

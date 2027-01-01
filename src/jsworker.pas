@@ -472,7 +472,10 @@ begin
       E.Buffer.DetachBuffer;
     end;
   except
-    Free;
+    // FPC автоматически вызывает Destroy для объекта, чей конструктор
+    // завершился исключением; повторный Free здесь даёт double-free.
+    // EN: FPC automatically calls Destroy for an object whose constructor
+    // raised; an explicit Free here would double-free.
     raise;
   end;
 end;
@@ -723,6 +726,8 @@ begin
     B := T.Buffer;
     if (B = nil) or B.Detached then
       raise CloneError('typed array has a detached buffer');
+    if T.IsOutOfBounds then
+      raise CloneError('typed array is out of bounds');
     Result := AddNode(jckTypedArray);
     Result.TypedArrayKind := T.Kind;
     Result.ByteOffset := T.ByteOffset;
@@ -739,9 +744,12 @@ begin
     B := D.Buffer;
     if (B = nil) or B.Detached then
       raise CloneError('DataView has a detached buffer');
+    if D.IsOutOfBounds then
+      raise CloneError('DataView is out of bounds');
     Result := AddNode(jckDataView);
     Result.ByteOffset := D.ByteOffset;
     Result.ByteLength := D.ByteLength;
+    Result.AutoLength := D.AutoLength;
     BufferedNode := Serialize(B);
     Result.BufferNode := BufferedNode;
     RememberSource(AObject, Result);
@@ -875,6 +883,13 @@ var
   ErrObj: TJSObject;
   Proto: TJSObject;
 begin
+  // Повторная материализация должна создавать значения в новом heap-е;
+  // кэш Value от предыдущего прохода не должен переиспользоваться.
+  // EN: Re-materialization must create values in the target heap; the Value
+  // cache from a previous pass must not be reused.
+  for I := 0 to FNodes.Count - 1 do
+    FNodes.NodeAt(I).Value := nil;
+
   // Pass 1: ArrayBuffer-ы, чтобы views могли ссылаться на уже созданный объект.
   // EN: Pass 1: ArrayBuffers, so views can reference an existing object.
   for I := 0 to FNodes.Count - 1 do
@@ -976,7 +991,7 @@ begin
           BufferValue := TJSArrayBuffer(BufferNode.Value);
           Proto := GlobalPrototype(AHeap, 'DataView');
           D := TJSDataView.Create(AHeap, Proto, BufferValue, Node.ByteOffset,
-            Node.ByteLength, False);
+            Node.ByteLength, Node.AutoLength);
           AHeap.Register(D);
           Node.Value := D;
         end;

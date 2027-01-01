@@ -447,6 +447,12 @@ begin
   Result.DefineDataProperty('value', AAsyncValue, True, True, True);
 end;
 
+// Atomics.waitAsync: Promise/строки/waiter готовятся до взятия Data.Lock, а
+// проверка значения и постановка waiter в очередь выполняются в одной
+// критической секции — иначе notify между ними терялся бы (lost wakeup).
+// EN: Atomics.waitAsync: Promise/strings/waiter are prepared before taking
+// Data.Lock, and the value check plus waiter enqueue run under one critical
+// section — otherwise a notify between them would be lost.
 function TJSAtomicsSupport.DoWaitAsync(AArray: TJSTypedArray; AIndex: Int64;
   const AExpected: TJSValue; ATimeout: Cardinal): TJSValue;
 var
@@ -455,40 +461,86 @@ var
   Promise, OkValue, TimeoutValue: TJSValue;
   Deadline: QWord;
   ResultObj: TJSObject;
+  NotEqual, TimedOut: Boolean;
+  AsyncWait: TJSAtomicsAsyncWait;
 begin
   Data := AArray.Buffer.SharedData;
-  Data.Lock.Enter;
-  try
-    if not WaitResultOk(AArray, AIndex, AExpected) then
-    begin
-      ResultObj := FHeap.NewObject(FHeap.ObjectPrototype);
-      ResultObj.DefineDataProperty('async', FHeap.FalseValue, True, True, True);
-      ResultObj.DefineDataProperty('value', FHeap.NewString('not-equal'),
-        True, True, True);
-      Exit(ResultObj);
-    end;
-  finally
-    Data.Lock.Leave;
-  end;
-  if ATimeout = 0 then
+  Promise := nil;
+  OkValue := nil;
+  TimeoutValue := nil;
+  W := nil;
+  if ATimeout <> 0 then
   begin
+    Promise := FVM.AsyncHost.AsyncNewPromise;
+    OkValue := FHeap.NewString('ok');
+    TimeoutValue := FHeap.NewString('timed-out');
+    W := TJSAtomicsWaiter.Create(False);
+  end;
+  NotEqual := False;
+  TimedOut := False;
+  try
+    Data.Lock.Enter;
+    try
+      if not WaitResultOk(AArray, AIndex, AExpected) then
+        NotEqual := True
+      else if ATimeout = 0 then
+        TimedOut := True
+      else
+        Data.Waiters.AddWaiter(W);
+    finally
+      Data.Lock.Leave;
+    end;
+  except
+    W.Free;
+    raise;
+  end;
+  if NotEqual then
+  begin
+    W.Free;
+    ResultObj := FHeap.NewObject(FHeap.ObjectPrototype);
+    ResultObj.DefineDataProperty('async', FHeap.FalseValue, True, True, True);
+    ResultObj.DefineDataProperty('value', FHeap.NewString('not-equal'),
+      True, True, True);
+    Exit(ResultObj);
+  end;
+  if TimedOut then
+  begin
+    W.Free;
     ResultObj := FHeap.NewObject(FHeap.ObjectPrototype);
     ResultObj.DefineDataProperty('async', FHeap.FalseValue, True, True, True);
     ResultObj.DefineDataProperty('value', FHeap.NewString('timed-out'),
       True, True, True);
     Exit(ResultObj);
   end;
-  Promise := FVM.AsyncHost.AsyncNewPromise;
-  OkValue := FHeap.NewString('ok');
-  TimeoutValue := FHeap.NewString('timed-out');
   if ATimeout = JSAtomicsInfinite then
     Deadline := 0
   else
     Deadline := GetTickCount64 + ATimeout;
-  W := Data.AddWaiter(False);
-  FAsyncWaits.AddWait(TJSAtomicsAsyncWait.Create(Data, W, Promise, OkValue,
-    TimeoutValue, Deadline));
-  ResultObj := WaitAsyncResult(Promise);
+  try
+    AsyncWait := TJSAtomicsAsyncWait.Create(Data, W, Promise, OkValue,
+      TimeoutValue, Deadline);
+  except
+    Data.RemoveWaiter(W);
+    W.Free;
+    raise;
+  end;
+  try
+    FAsyncWaits.AddWait(AsyncWait);
+  except
+    AsyncWait.Free;
+    Data.RemoveWaiter(W);
+    W.Free;
+    raise;
+  end;
+  try
+    ResultObj := WaitAsyncResult(Promise);
+  except
+    FAsyncWaits.RemoveWait(AsyncWait);
+    Data.RemoveWaiter(W);
+    W.Free;
+    AsyncWait.Free;
+    raise;
+  end;
   Result := ResultObj;
 end;
 

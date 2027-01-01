@@ -2324,7 +2324,6 @@ constructor TJSAsyncGenerator.Create(AHeap: TJSHeap;
   APrototype: TJSObject; AFrame: TJSFrame; AVM: TJSVM);
 begin
   inherited Create(AHeap, APrototype, 'AsyncGenerator');
-  Frame := AFrame;
   State := gsSuspendedStart;
   PendingPromise := nil;
   AwaitPromise := nil;
@@ -2333,15 +2332,19 @@ begin
   Requests := TJSAsyncGeneratorRequestList.Create;
   Processing := False;
   VM := AVM;
+  Frame := AFrame;
 end;
 
 destructor TJSAsyncGenerator.Destroy;
 var
   I: Integer;
 begin
-  for I := 0 to Requests.Count - 1 do
-    Requests.RequestAt(I).Free;
-  Requests.Free;
+  if Requests <> nil then
+  begin
+    for I := 0 to Requests.Count - 1 do
+      Requests.RequestAt(I).Free;
+    Requests.Free;
+  end;
   Frame.Free;
   inherited Destroy;
 end;
@@ -3188,6 +3191,7 @@ begin
       ((not ALexicalFunction.IsArrow) or
        (ALexicalFunction.ArrowNewTarget <> nil))));
   ProgramNode := nil;
+  Proto := nil;
   SkippedNames := nil;
   EvalFnNames := nil;
   try
@@ -3226,6 +3230,7 @@ begin
         raise EJSThrow.Create('SyntaxError: ' + E.Message,
           ErrorValueForMessage('SyntaxError: ' + E.Message), E.Line, E.Column);
     end;
+    try
     StrictEval := ProgramNode.IsStrict;
     // B.3.3.3: block-level function declarations, для которых замена на var
     // даёт early error, не создают var/global binding.
@@ -3402,6 +3407,8 @@ begin
       FAnnexBSkipNames := PrevSkipNames;
       FCurrentEvalFnNames := PrevFnNames;
       FScriptEvalGoal := PrevScriptGoal;
+    end;
+    finally
       Proto.Release;
     end;
   finally
@@ -6361,6 +6368,7 @@ begin
   Fn := TJSFunction.CreateScript(FHeap, FHeap.FunctionPrototype,
     C.FunctionProto, AEnv, C.FunctionProto.IsStrict,
     C.FunctionProto.IsArrow, C.FunctionProto.IsMethod);
+  try
   if C.FunctionProto.BindSelf then
   begin
     E := TJSEnv.CreateDeclarative(FHeap, AEnv);
@@ -6474,6 +6482,10 @@ begin
     end
     else
       Fn.ArrowNewTarget := nil;
+  end;
+  except
+    Fn.Free;
+    raise;
   end;
   FHeap.Register(Fn);
   Self.AttachLegacyFunctionProperties(Fn);
@@ -10958,28 +10970,29 @@ begin
   end;
   Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
     FStack.Length, AArgs);
-  Frame.ThisBox := AFunction.ArrowThisBox;
-  if CalleeEnv <> nil then
-    Frame.VarEnv := CalleeEnv;
-  FFrames.AddFrame(Frame);
   try
+    Frame.ThisBox := AFunction.ArrowThisBox;
+    if CalleeEnv <> nil then
+      Frame.VarEnv := CalleeEnv;
+    FFrames.AddFrame(Frame);
     RunFrameCore(Frame, True);
+    EnsureGeneratorPrototype;
+    Prototype := FHeap.CurrentRealm.GeneratorPrototype;
+    ProtoVal := AFunction.Get('prototype');
+    if ProtoVal is TJSObject then
+      Prototype := TJSObject(ProtoVal);
+    Gen := TJSGenerator.Create(FHeap, Prototype, Frame);
+    Frame.GeneratorObject := Gen;
+    if not Frame.Suspended then
+    begin
+      Gen.State := gsCompleted;
+      Gen.Frame := nil;
+      Frame.Free;
+      Frame := nil;
+    end;
   except
     Frame.Free;
     raise;
-  end;
-  EnsureGeneratorPrototype;
-  Prototype := FHeap.CurrentRealm.GeneratorPrototype;
-  ProtoVal := AFunction.Get('prototype');
-  if ProtoVal is TJSObject then
-    Prototype := TJSObject(ProtoVal);
-  Gen := TJSGenerator.Create(FHeap, Prototype, Frame);
-  Frame.GeneratorObject := Gen;
-  if not Frame.Suspended then
-  begin
-    Gen.State := gsCompleted;
-    Gen.Frame := nil;
-    Frame.Free;
   end;
   FHeap.Register(Gen);
   Result := Gen;
@@ -11070,29 +11083,30 @@ begin
   end;
   Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue,
     AFunction.ArrowNewTarget, FStack.Length, AArgs);
-  Frame.ThisBox := AFunction.ArrowThisBox;
-  if CalleeEnv <> nil then
-    Frame.VarEnv := CalleeEnv;
-  FFrames.AddFrame(Frame);
   try
+    Frame.ThisBox := AFunction.ArrowThisBox;
+    if CalleeEnv <> nil then
+      Frame.VarEnv := CalleeEnv;
+    FFrames.AddFrame(Frame);
     RunFrameCore(Frame, True);
+    EnsureAsyncGeneratorPrototype;
+    ProtoVal := AFunction.Get('prototype');
+    if ProtoVal is TJSObject then
+      Prototype := TJSObject(ProtoVal);
+    Gen := TJSAsyncGenerator.Create(FHeap, Prototype, Frame, Self);
+    Frame.GeneratorObject := Gen;
+    if not Frame.Suspended then
+    begin
+      Gen.State := gsCompleted;
+      Gen.Frame := nil;
+      Frame.Free;
+      Frame := nil;
+    end;
   except
     Frame.Free;
     raise;
   end;
-  EnsureAsyncGeneratorPrototype;
-  ProtoVal := AFunction.Get('prototype');
-  if ProtoVal is TJSObject then
-    Prototype := TJSObject(ProtoVal);
-  Gen := TJSAsyncGenerator.Create(FHeap, Prototype, Frame, Self);
   FHeap.Register(Gen);
-  Frame.GeneratorObject := Gen;
-  if not Frame.Suspended then
-  begin
-    Gen.State := gsCompleted;
-    Gen.Frame := nil;
-    Frame.Free;
-  end;
   Result := Gen;
 end;
 
@@ -11700,12 +11714,17 @@ begin
     V := AsyncHost.AsyncNewPromise;
   Frame := TJSFrame.Create(AProto, nil, AEnv, FHeap.Undefined, nil,
     FStack.Length, nil);
-  Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
-    Self);
-  Context.Owner := AOwner;
-  Context.CompletionValue := ACompletionValue;
-  Context.HasCompletionValue := True;
-  Context.OnSettled := AOnSettled;
+  try
+    Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
+      Self);
+    Context.Owner := AOwner;
+    Context.CompletionValue := ACompletionValue;
+    Context.HasCompletionValue := True;
+    Context.OnSettled := AOnSettled;
+  except
+    Frame.Free;
+    raise;
+  end;
   FHeap.Register(Context);
   Frame.AsyncContext := Context;
   FFrames.AddFrame(Frame);
@@ -11834,11 +11853,16 @@ begin
   else
     Frame := TJSFrame.Create(Proto, AFunction, Env, ThisValue, nil,
       FStack.Length, AArgs);
-  Frame.ThisBox := AFunction.ArrowThisBox;
-  if CalleeEnv <> nil then
-    Frame.VarEnv := CalleeEnv;
-  Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
-    Self);
+  try
+    Frame.ThisBox := AFunction.ArrowThisBox;
+    if CalleeEnv <> nil then
+      Frame.VarEnv := CalleeEnv;
+    Context := TJSAsyncContext.Create(FHeap, FHeap.ObjectPrototype, Frame, V,
+      Self);
+  except
+    Frame.Free;
+    raise;
+  end;
   FHeap.Register(Context);
   Frame.AsyncContext := Context;
   FFrames.AddFrame(Frame);

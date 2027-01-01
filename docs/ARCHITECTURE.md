@@ -3895,6 +3895,41 @@ baseline `full_after_realm` остаётся актуальным измерен
 сохраняет `SyntaxError`). Проверка: `./tests/run_tests.sh` (включая exttest с
 heaptrc) — зелёный; полный Test262 не перезапускался.
 
+#### 24.10.13. Утечки async/generator/eval/using, Atomics.waitAsync и structured clone (2027-01-01)
+
+- **jsvm:** `CreateClosureValue` освобождает `Fn` при исключении до
+  `FHeap.Register(Fn)`; `CreateGenerator`/`CreateAsyncGenerator`/
+  `CreateAsyncCall`/`CreateAsyncModuleEvaluation` освобождают `Frame` при
+  сбое создания контекста/генератора до регистрации (после регистрации
+  владение переходит heap-у/объекту). `EvalInEnvEx` держит `Proto.Release` в
+  `try..finally` с момента компиляции, поэтому early errors
+  `EvalDeclarationInstantiation`/`CanDeclareGlobalFunction` не утекают
+  прототипом. `TJSAsyncGenerator.Create` назначает `Frame` после создания
+  `Requests`, а `Destroy` терпит nil `Requests`.
+- **jscompiler:** `CompileUsingTry` принимает владение `ABody` и освобождает
+  все узлы/блоки в `finally` при ошибке на любой стадии; `CompileUsingDecl`
+  освобождает `Rest`, если ошибка возникла до передачи владения. В
+  `CompileForAwait` `TryStart` перенесён перед чтением `.value` результата
+  `next()`, поэтому исключение из геттера `.value` запускает
+  `AsyncIteratorClose`.
+- **jsatomics:** `DoWaitAsync` готовит Promise/строки/waiter до входа в
+  `Data.Lock`, а проверку `WaitResultOk` и постановку waiter в `Data.Waiters`
+  выполняет в одной критической секции (устранён lost wakeup); при ошибках до
+  регистрации waiter снимается и освобождается, `Timeout=0` возвращает
+  `timed-out` без создания waiter-а.
+- **jsworker:** `TJSStructuredClone.SerializeObject` отвергает
+  out-of-bounds `DataView`/typed array (`DataCloneError`), сохраняет
+  `AutoLength` DataView и передаёт его в `TJSDataView.Create` при
+  `Instantiate`; повторная материализация графа сбрасывает кэш `Node.Value`
+  и строит значения в целевом heap-е. `TJSStructuredClone.Create` больше не
+  вызывает `Free` в `except` (FPC сам разрушает объект с упавшим
+  конструктором — устранён double-free при `DataCloneError`).
+- **Регрессии:** `tests/cases/semantics_fixes_regression.js` (TypeError
+  `CanDeclareGlobalFunction` в `eval`, закрытие async-итератора при ошибке
+  геттера `.value` в `for await`), `exttest/engine_mem_test.lpr` (heaptrc:
+  eval-ошибка и structured clone с out-of-bounds/auto-length/повторной
+  материализацией).
+
 ## 25. Multi-realm TJSRealm (2026-12-31)
 
 Реализована поддержка нескольких ECMAScript realm в одном `TJSEngine`/heap

@@ -9,4 +9,6 @@ nfMinIntSig 005.00
 nfExceptZeroNaN NaN
 nfPercentUnit 50%
 jsonReplacerBigInt {"b":3,"3":4}
+evalGlobalFn TypeError cannot declare global function 'NaN'
 anyAsyncReject RangeError agg boom
+forAwaitValue RangeError value boom true

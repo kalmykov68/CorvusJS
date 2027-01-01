@@ -129,3 +129,47 @@ print('jsonReplacerBigInt', JSON.stringify(
   { a: 1, '1': 2, b: 3, '3': 4 },
   [1n, Object(1n), 'b', 3]
 ));
+
+
+// EvalDeclarationInstantiation: a non-configurable global function binding
+// (NaN) makes eval throw TypeError after compilation; the prototype must be
+// released on that error path.
+try {
+  eval('function NaN() {}');
+  print('evalGlobalFn', 'no-error');
+} catch (e) {
+  print('evalGlobalFn', e.name, e.message);
+}
+
+// for-await-of must close the async iterator when reading the `value`
+// property of the next() result throws.
+let forAwaitClosed = false;
+let valueGetterIter = {
+  [Symbol.asyncIterator]() {
+    return {
+      next() {
+        return Promise.resolve({
+          done: false,
+          get value() {
+            throw new RangeError('value boom');
+          }
+        });
+      },
+      return() {
+        forAwaitClosed = true;
+        return Promise.resolve({ done: true, value: undefined });
+      }
+    };
+  }
+};
+async function runForAwaitValueGetter() {
+  try {
+    for await (const x of valueGetterIter) {
+      print('unexpected-body', x);
+    }
+    print('forAwaitValue', 'no-error');
+  } catch (e) {
+    print('forAwaitValue', e.name, e.message, forAwaitClosed);
+  }
+}
+runForAwaitValueGetter();

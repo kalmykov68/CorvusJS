@@ -182,6 +182,7 @@ type
     property Buffer: TJSArrayBuffer read FBuffer;
     property ByteOffset: Int64 read FByteOffset;
     property ByteLength: Int64 read GetByteLength;
+    property AutoLength: Boolean read FAutoLength;
   end;
 
   TJSTypedArray = class(TJSObject)
