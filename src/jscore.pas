@@ -23,9 +23,12 @@ unit jscore;
   TJSPropertyMap (хэш на TList), поиск идёт по цепочке прототипов; окружения
   TJSThisBox хранит lexical this производного конструктора; TJSEnv разрешают
   имена динамически, а per-heap TJSNameTable выдаёт стабильные
-  NameId для быстрого сравнения bindings. TJSHeap выполняет точный mark & sweep
+  NameId для быстрого сравнения bindings.   TJSHeap выполняет точный mark & sweep
   (значения и окружения), ведёт free-list примитивов, Protect-корни и
-  post-sweep очередь FinalizationRegistry; ArrayIteratorFunction — общий
+  post-sweep очередь FinalizationRegistry; per-heap кэши малых целых
+  [-128..1024] и односимвольных ASCII-строк/пустой строки являются
+  фиксированными GC-корнями (не попадают в Sweep и освобождаются один раз в
+  Destroy). ArrayIteratorFunction — общий
   встроенный @@iterator для Array/arguments (GC-корень). WeakMap/WeakSet используют
   ephemeron-fixpoint в mark-фазе (значение WeakMap помечается только при
   помеченном ключе), WeakRef/FinalizationRegistry очищаются через
@@ -50,7 +53,18 @@ unit jscore;
   semantics для `$262.IsHTMLDDA`). TJSProperty хранит NameId, TJSPropertyMap
   ищет по целочисленному id, а TJSObject.ShapeVersion инвалидирует property
   cache при изменении формы/прототипа. TJSStringList владеет
-  TJSStringEntry: Clear/Destroy освобождают элементы вместе со списком.
+  TJSStringEntry: Clear/Destroy освобождают элементы вместе со списком;
+  для списков >= 32 строк лениво строится хеш-индекс (HasName O(1)).
+  TJSEnv несёт монотонный per-heap EnvId для ABA-защиты слабых кэшей имён.
+  TJSObject.FindOwnPropertyById отдаёт собственное свойство без virtual
+  dispatch для inherited IC; AllowsPrototypePropertyCache отключает
+  переиспользование prototype-записи для exotic namespace/host-объектов.
+  TJSFunction.CallNativeDirect вызывает FNative напрямую под
+  EnterNative/LeaveNative без переключения realm (вызывающий проверил realm);
+  HasDirectNativeCallback отличает настоящие native-функции от подклассов
+  (IntlBoundFunction/HostFunction/ProxyFunction), переопределяющих Call.
+  CollectOwnKeys сортирует числовые индексы один раз O(N log N), а не
+  повторным сканированием property map.
   EN: Multi-realm: TJSRealm owns global/global env and the complete realm
   intrinsic set; TJSHeap keeps PrimaryRealm/CurrentRealm/Realms and XxxPrototype
   properties alias CurrentRealm; functions/global env/frames carry a realm,
@@ -61,7 +75,11 @@ unit jscore;
   EN: lookup walks prototype chain; TJSEnv resolves names dynamically, per-heap TJSNameTable gives stable NameId
   EN: for fast binding comparisons. TJSHeap does precise mark & sweep (values and envs), keeps primitive free-lists
   EN: and Protect roots, stores well-known symbols, the Symbol.for registry, the microtask queue,
-  EN: and the post-sweep FinalizationRegistry queue; unknown identifiers read
+  EN: and the post-sweep FinalizationRegistry queue; per-heap caches of small
+  EN: integers [-128..1024] and single-character ASCII/empty strings are fixed
+  EN: GC roots (never swept; freed once in Destroy); built-in iterators share
+  TJSBuiltinIterator with CanonicalNext/TryStepDirect and TJSRealm stores their
+  canonical next functions (GC roots); unknown identifiers read
   EN: from JS are resolved through the TJSUnknownIdentifierCallback hook
   EN: (TJSHeap.TryResolveUnknownIdentifier): a successful result is materialized
   EN: as an own global property (writable/enumerable/configurable = true), an
@@ -77,7 +95,10 @@ unit jscore;
   EN: are refcounted and retained by functions. [[Prototype]] assignment validates the chain and
   EN: rejects cycles, which would otherwise make missing-property lookup loop forever.
   EN: Hot TList-descendant accessors read List^[i] without CheckIndex/Get.
-  EN: TJSStringList owns its TJSStringEntry items: Clear/Destroy free entries.
+  EN: TJSStringList owns its TJSStringEntry items: Clear/Destroy free entries;
+  lists with >= 32 strings lazily build a hash index (HasName O(1)).
+  CollectOwnKeys sorts numeric indices once O(N log N) instead of rescanning
+  the property map.
   Связи: используется всеми модулями движка; не зависит от CLI и VM.
   EN: Links: used by all engine modules; does not depend on CLI or VM.
   Host-wrapper cache is a per-heap weak list (pruned before sweep);
@@ -324,6 +345,7 @@ type
     function OwnPropertyAt(AIndex: Integer): TJSProperty;
     function FindDataPropertyById(ANameId: Integer;
       const AName: UnicodeString): TJSProperty;
+    function FindOwnPropertyById(ANameId: Integer): TJSProperty;
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; virtual;
     // Прямой доступ к собственной property map без virtual dispatch/proxy
     // traps: нужен для private-элементов на Proxy-объектах.
@@ -358,6 +380,13 @@ type
     // for ordinary objects and detached host wrappers.
     function GetResolvedHostObject: TObject; virtual;
     function SupportsUnknownPropertyResolution: Boolean; virtual;
+    // Разрешено ли переиспользовать inherited IC между разными экземплярами
+    // с тем же prototype (после проверки отсутствия собственного свойства).
+    // Exotic namespace/host-объекты отключают этот путь.
+    // EN: Whether an inherited IC entry may be reused across different
+    // instances sharing the same prototype (after checking that the receiver
+    // has no own property). Exotic namespace/host objects disable this path.
+    function AllowsPrototypePropertyCache: Boolean; virtual;
     // Индексированное свойство host-wrapper-а: создаёт внутренний
     // TJSIndexedPropertyRef (возвращает True) либо сообщает, что имя не
     // является индексированным (False).
@@ -657,6 +686,24 @@ type
       const AThis: TJSValue; AArgs: TJSValueList);
     destructor Destroy; override;
     function Call(const AThis: TJSValue; AArgs: TJSValueList): TJSValue; virtual;
+    // Прямой вызов нативного callback-а без переключения realm: вызывающий код
+    // уже проверил jfkNative и совпадение realm. EnterNative/LeaveNative
+    // удерживают GC от сборки внутри callback-а; EJSThrow без Value получает
+    // Error-объект текущего realm. Для не-native функции — EJSInternalError.
+    // EN: Direct native callback invocation without switching realms: the
+    // caller has already checked jfkNative and realm equality.
+    // EnterNative/LeaveNative defer GC inside the callback; an EJSThrow without
+    // Value gets an Error object of the current realm. Non-native raises
+    // EJSInternalError.
+    function CallNativeDirect(const AThis: TJSValue;
+      AArgs: TJSValueList): TJSValue;
+    // True только для настоящей native-функции с непустым FNative callback;
+    // подклассы (IntlBoundFunction/HostFunction/ProxyFunction) переопределяют
+    // Call и имеют FNative=nil, поэтому идут обычным виртуальным путём.
+    // EN: True only for a real native function with a non-nil FNative callback;
+    // subclasses (IntlBoundFunction/HostFunction/ProxyFunction) override Call
+    // and have FNative=nil, so they take the regular virtual path.
+    function HasDirectNativeCallback: Boolean; inline;
     // Bound-функция делегирует проверку realm своей цели; для остальных видов
     // сохраняется базовая no-op реализация TJSObject.
     // EN: A bound function delegates the realm check to its target; other
@@ -821,7 +868,26 @@ type
 
   TJSArrayIterationKind = (aikValues, aikKeys, aikEntries);
 
-  TJSArrayIterator = class(TJSObject)
+  // Базовый класс встроенных итераторов Array/String/Map/Set: позволяет VM
+  // шагнуть итератор без вызова next(), списка аргументов и временного
+  // объекта {value, done}, когда iterator record хранит канонический
+  // встроенный next. TJSCollectionIterator (jscollections) наследует этот
+  // класс, поэтому jsvm не зависит от jscollections.
+  // EN: Base class of built-in Array/String/Map/Set iterators: lets the VM
+  // step without calling next(), allocating an arguments list, or creating a
+  // temporary {value, done} object when the iterator record holds the canonical
+  // built-in next. TJSCollectionIterator (jscollections) derives from it so
+  // jsvm does not depend on jscollections.
+  TJSBuiltinIterator = class(TJSObject)
+  public
+    CanonicalNext: TJSValue;
+    function IsCanonicalNext(const AMethod: TJSValue): Boolean; inline;
+    function TryStepDirect(AHeap: TJSHeap; out ADone: Boolean;
+      out AValue: TJSValue): Boolean; virtual; abstract;
+    procedure TraceChildren(AHeap: TJSHeap); override;
+  end;
+
+  TJSArrayIterator = class(TJSBuiltinIterator)
   public
     Target: TJSValue;
     Index: Int64;
@@ -830,6 +896,8 @@ type
     StringCodePoints: Boolean;
     constructor Create(AHeap: TJSHeap; const ATarget: TJSValue;
       AKind: TJSArrayIterationKind = aikValues);
+    function TryStepDirect(AHeap: TJSHeap; out ADone: Boolean;
+      out AValue: TJSValue): Boolean; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -838,8 +906,28 @@ type
     Name: UnicodeString;
   end;
 
-  TJSStringList = class(TList)
+  TJSStringBucket = class(TList)
   public
+    function FindEntry(const AName: UnicodeString): TJSStringEntry;
+  end;
+
+  // TJSStringList — упорядоченный список строковых ключей со владением
+  // TJSStringEntry. Для больших списков (Count >= 32) лениво строится
+  // хеш-индекс (buckets по FNV-1a), поэтому HasName/проверка дубликатов в
+  // Proxy ownKeys идут за O(1) вместо линейного O(N).
+  // EN: TJSStringList is an ordered owned string-key list. For large lists
+  // (Count >= 32) a lazy FNV-1a hash index (buckets) makes HasName/duplicate
+  // checks in Proxy ownKeys O(1) instead of O(N).
+  TJSStringList = class(TList)
+  private
+    FBuckets: TList;
+    FHashReady: Boolean;
+    procedure BuildHash;
+    procedure RehashHash;
+    procedure HashAdd(AEntry: TJSStringEntry);
+    function BucketForHash(const AName: UnicodeString): TJSStringBucket;
+  public
+    constructor Create;
     destructor Destroy; override;
     procedure Clear; override;
     function NameAt(AIndex: Integer): UnicodeString;
@@ -930,6 +1018,10 @@ type
     // Увеличивается при add/delete binding-а; инвалидирует кэш Reference.
     // EN: Incremented on binding add/delete; invalidates Reference cache.
     FVersion: Integer;
+    // Монотонный per-heap идентификатор окружения для защиты кэшей от ABA
+    // при переиспользовании адреса освобождённого TJSEnv.
+    // EN: Monotonic per-heap environment id protecting caches from ABA reuse.
+    FEnvId: Int64;
     FRealm: TJSRealm;
   public
     constructor CreateDeclarative(AHeap: TJSHeap; AOuter: TJSEnv);
@@ -986,6 +1078,7 @@ type
     property Kind: TJSEnvKind read FKind;
     property BindingObject: TJSObject read FObject;
     property Version: Integer read FVersion;
+    property EnvId: Int64 read FEnvId;
     property Realm: TJSRealm read FRealm write FRealm;
   end;
 
@@ -1121,6 +1214,10 @@ type
     StringIteratorPrototype: TJSObject;
     MapIteratorPrototype: TJSObject;
     SetIteratorPrototype: TJSObject;
+    ArrayIteratorNextFunction: TJSFunction;
+    StringIteratorNextFunction: TJSFunction;
+    MapIteratorNextFunction: TJSFunction;
+    SetIteratorNextFunction: TJSFunction;
     RegExpStringIteratorPrototype: TJSObject;
     IteratorPrototype: TJSObject;
     IteratorHelperPrototype: TJSObject;
@@ -1222,12 +1319,23 @@ type
     FNull: TJSValue;
     FTrue: TJSValue;
     FFalse: TJSValue;
+    // Per-heap кэш малых целых [-128..1024] и односимвольных ASCII-строк
+    // (включая пустую строку). Объекты принадлежат heap-у, являются
+    // фиксированными GC-корнями (никогда не попадают в Sweep) и
+    // освобождаются один раз через FValues в TJSHeap.Destroy.
+    // EN: Per-heap cache of small integers [-128..1024] and single-character
+    // ASCII strings (plus the empty string). Objects belong to the heap and
+    // are fixed GC roots (never swept); freed once via FValues in Destroy.
+    FSmallInts: array[-128..1024] of TJSValue;
+    FEmptyString: TJSValue;
+    FAsciiChars: array[0..127] of TJSValue;
     FPrimaryRealm: TJSRealm;
     FCurrentRealm: TJSRealm;
     FRealms: TJSRealmList;
     FNextProtectToken: Int64;
     FNextPrivateId: Int64;
     FNextSymbolId: Int64;
+    FNextEnvId: Int64;
     FNextShapeVersion: Cardinal;
     FShapeEpoch: Cardinal;
     FSymbolIterator: TJSValue;
@@ -2986,9 +3094,22 @@ begin
         Exit(P);
       Exit(nil);
     end;
-    C := C.FPrototype;
+    C := FPrototype;
   end;
   Result := nil;
+end;
+
+// Собственное свойство (любого вида) по NameId без virtual dispatch: нужно
+// inline cache для поиска держателя по prototype-цепочке и остановки на
+// accessor-свойстве.
+// EN: Own property (any kind) by NameId without virtual dispatch: needed by
+// the inline cache when walking the prototype chain for a holder and stopping
+// at an accessor property.
+function TJSObject.FindOwnPropertyById(ANameId: Integer): TJSProperty;
+begin
+  if ANameId <= 0 then
+    Exit(nil);
+  Result := FProperties.FindById(ANameId);
 end;
 
 destructor TJSObject.Destroy;
@@ -3192,6 +3313,11 @@ end;
 function TJSObject.SupportsUnknownPropertyResolution: Boolean;
 begin
   Result := False;
+end;
+
+function TJSObject.AllowsPrototypePropertyCache: Boolean;
+begin
+  Result := True;
 end;
 
 function TJSObject.TryGetIndexedPropertyRef(const AName: UnicodeString;
@@ -3444,32 +3570,65 @@ begin
   Result := False;
 end;
 
+// Компаратор и сборка числовых индексов для OrdinaryOwnPropertyKeys:
+// вместо повторного сканирования property map на каждый индекс (O(N^2))
+// собираем индексы в TList и сортируем один раз O(N log N).
+// EN: Comparator and collection of numeric indices for
+// OrdinaryOwnPropertyKeys: collect once and sort O(N log N) instead of
+// rescanning the property map per index (O(N^2)).
+function CompareArrayIndexProperty(Item1, Item2: Pointer): Integer;
+var
+  A, B: Int64;
+begin
+  JSArrayIndex(TJSProperty(Item1).Name, A);
+  JSArrayIndex(TJSProperty(Item2).Name, B);
+  if A < B then
+    Result := -1
+  else if A > B then
+    Result := 1
+  else
+    Result := 0;
+end;
+
+procedure AppendSortedIndexProperties(AProperties: TJSPropertyMap;
+  AList: TJSStringList);
+var
+  I: Integer;
+  P: TJSProperty;
+  Idx: Int64;
+  IndexProps: TList;
+begin
+  IndexProps := nil;
+  for I := 0 to AProperties.Count - 1 do
+  begin
+    P := AProperties.PropAt(I);
+    if JSArrayIndex(P.Name, Idx) then
+    begin
+      if IndexProps = nil then
+        IndexProps := TList.Create;
+      IndexProps.Add(Pointer(P));
+    end;
+  end;
+  if IndexProps <> nil then
+  begin
+    try
+      if IndexProps.Count > 1 then
+        IndexProps.Sort(@CompareArrayIndexProperty);
+      for I := 0 to IndexProps.Count - 1 do
+        AList.AddName(TJSProperty(IndexProps[I]).Name);
+    finally
+      IndexProps.Free;
+    end;
+  end;
+end;
+
 procedure TJSObject.CollectOwnKeys(AList: TJSStringList);
 var
   I: Integer;
-  P, Best: TJSProperty;
-  Idx, LastIdx, BestIdx: Int64;
+  P: TJSProperty;
+  Idx: Int64;
 begin
-  LastIdx := -1;
-  while True do
-  begin
-    Best := nil;
-    BestIdx := -1;
-    for I := 0 to FProperties.Count - 1 do
-    begin
-      P := FProperties.PropAt(I);
-      if JSArrayIndex(P.Name, Idx) and (Idx > LastIdx) and
-        ((BestIdx < 0) or (Idx < BestIdx)) then
-      begin
-        BestIdx := Idx;
-        Best := P;
-      end;
-    end;
-    if Best = nil then
-      Break;
-    AList.AddName(Best.Name);
-    LastIdx := BestIdx;
-  end;
+  AppendSortedIndexProperties(FProperties, AList);
   for I := 0 to FProperties.Count - 1 do
   begin
     P := FProperties.PropAt(I);
@@ -4413,6 +4572,35 @@ end;
 // прервать callback; script-вызов уходит в TJSFunctionHost.
 // EN: Native/bound calls run under native-depth, so GC cannot interrupt callback; script call goes to
 // EN: TJSFunctionHost.
+function TJSFunction.HasDirectNativeCallback: Boolean;
+begin
+  Result := (FFunctionKind = jfkNative) and (FNative <> nil);
+end;
+
+function TJSFunction.CallNativeDirect(const AThis: TJSValue;
+  AArgs: TJSValueList): TJSValue;
+begin
+  if (FFunctionKind <> jfkNative) or (FNative = nil) then
+    raise EJSInternalError.Create('CallNativeDirect requires native function');
+  FHeap.EnterNative;
+  try
+    try
+      Result := FNative(AThis, AArgs, FUserData);
+      if Result = nil then
+        Result := FHeap.Undefined;
+    except
+      on E: EJSThrow do
+      begin
+        if E.Value = nil then
+          E.Value := FHeap.MakeErrorValue(E.Message);
+        raise;
+      end;
+    end;
+  finally
+    FHeap.LeaveNative;
+  end;
+end;
+
 function TJSFunction.Call(const AThis: TJSValue;
   AArgs: TJSValueList): TJSValue;
 var
@@ -4428,23 +4616,7 @@ begin
         if TargetRealm <> nil then
           FHeap.CurrentRealm := TargetRealm;
         try
-          FHeap.EnterNative;
-          try
-            try
-              Result := FNative(AThis, AArgs, FUserData);
-              if Result = nil then
-                Result := FHeap.Undefined;
-            except
-              on E: EJSThrow do
-              begin
-                if E.Value = nil then
-                  E.Value := FHeap.MakeErrorValue(E.Message);
-                raise;
-              end;
-            end;
-          finally
-            FHeap.LeaveNative;
-          end;
+          Result := CallNativeDirect(AThis, AArgs);
         finally
           FHeap.CurrentRealm := OldRealm;
         end;
@@ -4778,15 +4950,129 @@ begin
   Result := True;
 end;
 
+function TJSBuiltinIterator.IsCanonicalNext(const AMethod: TJSValue): Boolean;
+begin
+  Result := (CanonicalNext <> nil) and (AMethod = CanonicalNext);
+end;
+
+procedure TJSBuiltinIterator.TraceChildren(AHeap: TJSHeap);
+begin
+  inherited TraceChildren(AHeap);
+  if CanonicalNext <> nil then
+    AHeap.MarkValue(CanonicalNext);
+end;
+
 constructor TJSArrayIterator.Create(AHeap: TJSHeap; const ATarget: TJSValue;
   AKind: TJSArrayIterationKind);
 begin
   inherited Create(AHeap, AHeap.ObjectPrototype, 'Array Iterator');
+  CanonicalNext := nil;
   Target := ATarget;
   Index := 0;
   Done := False;
   IterKind := AKind;
   StringCodePoints := False;
+end;
+
+// Прямой шаг Array/String iterator без создания result-объекта. Повторяет
+// семантику ArrayIteratorNext: индекс читается до Get(length), дыры дают
+// undefined, typed array проверяет bounds, строки учитывают code points.
+// EN: Direct Array/String iterator step without allocating a result object.
+// Mirrors ArrayIteratorNext: reads the index before Get(length), holes yield
+// undefined, typed arrays check bounds, strings honor code points.
+function TJSArrayIterator.TryStepDirect(AHeap: TJSHeap;
+  out ADone: Boolean; out AValue: TJSValue): Boolean;
+var
+  V, Key: TJSValue;
+  Len, Cur: Int64;
+  Pair: TJSArray;
+  Step: Integer;
+begin
+  Result := True;
+  V := AHeap.Undefined;
+  if not Done then
+  begin
+    // Индекс читается до Get(length): getter может рекурсивно вызвать next.
+    // EN: The index is read before Get(length): the getter may re-enter next.
+    Cur := Index;
+    Len := 0;
+    if Target.IsString then
+      Len := Length(Target.StringValue)
+    else if Target.IsObject then
+    begin
+      if TJSObject(Target).IteratorOutOfBounds then
+        raise EJSThrow.Create('TypeError: typed array is out of bounds', nil, 0, 0);
+      Len := TJSObject(Target).IteratorLength;
+    end;
+    if Cur >= Len then
+      Done := True
+    else
+    begin
+      Step := 1;
+      if IterKind = aikKeys then
+        V := AHeap.NewNumber(Cur)
+      else if IterKind = aikEntries then
+      begin
+        Key := AHeap.NewNumber(Cur);
+        if Target.IsString then
+          V := AHeap.NewString(Copy(Target.StringValue, Cur + 1, 1))
+        else if TJSObject(Target).IsIntegerIndexedObject then
+        begin
+          // Typed array сохраняет HasProperty-проверку (bounds/integer-indexed).
+          // EN: Typed arrays keep the HasProperty check (bounds/integer-indexed).
+          if TJSObject(Target).HasProperty(IntToStr(Cur)) then
+            V := TJSObject(Target).Get(IntToStr(Cur));
+        end
+        else
+          // 23.1.5.2.1: entries делает Get(O, ToString(index)) без HasProperty;
+          // дыры дают undefined, но observable get вызывается.
+          // EN: 23.1.5.2.1: entries does Get(O, ToString(index)) without
+          // HasProperty; holes yield undefined but the observable get runs.
+          V := TJSObject(Target).Get(IntToStr(Cur));
+        Pair := AHeap.NewArray(AHeap.ArrayPrototype);
+        Pair.Put('0', Key, False);
+        Pair.Put('1', V, False);
+        Pair.SetLengthValue(AHeap.NewNumber(2));
+        V := Pair;
+      end
+      else if Target.IsString and StringCodePoints then
+      begin
+        // String iterator выдаёт code points, а не отдельные UTF-16 units.
+        // EN: String iterator yields code points, not individual UTF-16 units.
+        if (Cur + 1 < Len) and
+          (Ord(Target.StringValue[Cur + 1]) >= $D800) and
+          (Ord(Target.StringValue[Cur + 1]) <= $DBFF) and
+          (Ord(Target.StringValue[Cur + 2]) >= $DC00) and
+          (Ord(Target.StringValue[Cur + 2]) <= $DFFF) then
+        begin
+          V := AHeap.NewString(Copy(Target.StringValue, Cur + 1, 2));
+          Step := 2;
+        end
+        else
+          V := AHeap.NewString(Copy(Target.StringValue, Cur + 1, 1));
+      end
+      else if Target.IsString then
+      begin
+        // Generic Array values/iterator по строке: code units, не code points.
+        // EN: Generic Array values/iterator over a string: code units, not code points.
+        V := AHeap.NewString(Copy(Target.StringValue, Cur + 1, 1));
+      end
+      else if TJSObject(Target).IsIntegerIndexedObject then
+      begin
+        // Typed array сохраняет HasProperty-проверку (bounds/integer-indexed).
+        // EN: Typed arrays keep the HasProperty check (bounds/integer-indexed).
+        if TJSObject(Target).HasProperty(IntToStr(Cur)) then
+          V := TJSObject(Target).Get(IntToStr(Cur));
+      end
+      else
+        // 23.1.5.2.1: values делает Get(O, ToString(index)) без HasProperty.
+        // EN: 23.1.5.2.1: values does Get(O, ToString(index)) without HasProperty.
+        V := TJSObject(Target).Get(IntToStr(Cur));
+      Index := Cur + Step;
+    end;
+  end;
+  ADone := Done;
+  AValue := V;
 end;
 
 procedure TJSArrayIterator.TraceChildren(AHeap: TJSHeap);
@@ -4821,8 +5107,10 @@ begin
   FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty(
     FSymbolToStringTag.StringValue, NewString('Array Iterator'), False, False,
     True);
+  FCurrentRealm.ArrayIteratorNextFunction :=
+    NewNativeFunction('next', 0, @ArrayIteratorNext, nil);
   FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty('next',
-    NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
+    FCurrentRealm.ArrayIteratorNextFunction, True, False, True);
   FCurrentRealm.ArrayIteratorPrototype.DefineDataProperty(
     FSymbolIterator.StringValue,
     NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
@@ -4831,8 +5119,10 @@ begin
   FCurrentRealm.StringIteratorPrototype.DefineDataProperty(
     FSymbolToStringTag.StringValue, NewString('String Iterator'), False, False,
     True);
+  FCurrentRealm.StringIteratorNextFunction :=
+    NewNativeFunction('next', 0, @ArrayIteratorNext, nil);
   FCurrentRealm.StringIteratorPrototype.DefineDataProperty('next',
-    NewNativeFunction('next', 0, @ArrayIteratorNext, nil), True, False, True);
+    FCurrentRealm.StringIteratorNextFunction, True, False, True);
   FCurrentRealm.StringIteratorPrototype.DefineDataProperty(
     FSymbolIterator.StringValue,
     NewNativeFunction('[Symbol.iterator]', 0, @ArrayIteratorSelf, nil),
@@ -4848,9 +5138,15 @@ begin
   Iter := TJSArrayIterator.Create(Self, ATarget, AKind);
   Iter.StringCodePoints := AStringCodePoints;
   if AStringCodePoints then
-    Iter.Prototype := FCurrentRealm.StringIteratorPrototype
+  begin
+    Iter.Prototype := FCurrentRealm.StringIteratorPrototype;
+    Iter.CanonicalNext := FCurrentRealm.StringIteratorNextFunction;
+  end
   else
+  begin
     Iter.Prototype := FCurrentRealm.ArrayIteratorPrototype;
+    Iter.CanonicalNext := FCurrentRealm.ArrayIteratorNextFunction;
+  end;
   Register(Iter);
   Result := Iter;
 end;
@@ -4893,102 +5189,18 @@ function TJSHeap.ArrayIteratorNext(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Iter: TJSArrayIterator;
-  V, Key: TJSValue;
-  N: Double;
-  Len, Cur: Int64;
+  V: TJSValue;
+  Done: Boolean;
   Res: TJSObject;
-  Pair: TJSArray;
-  Step: Integer;
 begin
   if not (AThis is TJSArrayIterator) then
     raise EJSThrow.Create('TypeError: Array Iterator next on incompatible receiver',
       nil, 0, 0);
   Iter := TJSArrayIterator(AThis);
-  V := Undefined;
-  if not Iter.Done then
-  begin
-    // Индекс читается до Get(length): getter может рекурсивно вызвать next.
-    // EN: The index is read before Get(length): the getter may re-enter next.
-    Cur := Iter.Index;
-    Len := 0;
-    if Iter.Target.IsString then
-      Len := Length(Iter.Target.StringValue)
-    else if Iter.Target.IsObject then
-    begin
-      if TJSObject(Iter.Target).IteratorOutOfBounds then
-        raise EJSThrow.Create('TypeError: typed array is out of bounds', nil, 0, 0);
-      Len := TJSObject(Iter.Target).IteratorLength;
-    end;
-    if Cur >= Len then
-      Iter.Done := True
-    else
-    begin
-      Step := 1;
-      if Iter.IterKind = aikKeys then
-        V := NewNumber(Cur)
-      else if Iter.IterKind = aikEntries then
-      begin
-        Key := NewNumber(Cur);
-        if Iter.Target.IsString then
-          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1))
-        else if TJSObject(Iter.Target).IsIntegerIndexedObject then
-        begin
-          // Typed array сохраняет HasProperty-проверку (bounds/integer-indexed).
-          // EN: Typed arrays keep the HasProperty check (bounds/integer-indexed).
-          if TJSObject(Iter.Target).HasProperty(IntToStr(Cur)) then
-            V := TJSObject(Iter.Target).Get(IntToStr(Cur));
-        end
-        else
-          // 23.1.5.2.1: entries делает Get(O, ToString(index)) без HasProperty;
-          // дыры дают undefined, но observable get вызывается.
-          // EN: 23.1.5.2.1: entries does Get(O, ToString(index)) without
-          // HasProperty; holes yield undefined but the observable get runs.
-          V := TJSObject(Iter.Target).Get(IntToStr(Cur));
-        Pair := NewArray(ArrayPrototype);
-        Pair.Put('0', Key, False);
-        Pair.Put('1', V, False);
-        Pair.SetLengthValue(NewNumber(2));
-        V := Pair;
-      end
-      else if Iter.Target.IsString and Iter.StringCodePoints then
-      begin
-        // String iterator выдаёт code points, а не отдельные UTF-16 units.
-        // EN: String iterator yields code points, not individual UTF-16 units.
-        if (Cur + 1 < Len) and
-          (Ord(Iter.Target.StringValue[Cur + 1]) >= $D800) and
-          (Ord(Iter.Target.StringValue[Cur + 1]) <= $DBFF) and
-          (Ord(Iter.Target.StringValue[Cur + 2]) >= $DC00) and
-          (Ord(Iter.Target.StringValue[Cur + 2]) <= $DFFF) then
-        begin
-          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 2));
-          Step := 2;
-        end
-        else
-          V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1));
-      end
-      else if Iter.Target.IsString then
-      begin
-        // Generic Array values/iterator по строке: code units, не code points.
-        // EN: Generic Array values/iterator over a string: code units, not code points.
-        V := NewString(Copy(Iter.Target.StringValue, Cur + 1, 1));
-      end
-      else if TJSObject(Iter.Target).IsIntegerIndexedObject then
-      begin
-        // Typed array сохраняет HasProperty-проверку (bounds/integer-indexed).
-        // EN: Typed arrays keep the HasProperty check (bounds/integer-indexed).
-        if TJSObject(Iter.Target).HasProperty(IntToStr(Cur)) then
-          V := TJSObject(Iter.Target).Get(IntToStr(Cur));
-      end
-      else
-        // 23.1.5.2.1: values делает Get(O, ToString(index)) без HasProperty.
-        // EN: 23.1.5.2.1: values does Get(O, ToString(index)) without HasProperty.
-        V := TJSObject(Iter.Target).Get(IntToStr(Cur));
-      Iter.Index := Cur + Step;
-    end;
-  end;
+  Iter.TryStepDirect(Self, Done, V);
   Res := NewObject(ObjectPrototype);
   Res.DefineDataProperty('value', V, True, True, True);
-  Res.DefineDataProperty('done', NewBoolean(Iter.Done), True, True, True);
+  Res.DefineDataProperty('done', NewBoolean(Done), True, True, True);
   Result := Res;
 end;
 
@@ -5296,8 +5508,8 @@ end;
 procedure TJSArray.CollectOwnKeys(AList: TJSStringList);
 var
   I: Integer;
-  P, Best: TJSProperty;
-  Idx, LastIdx, BestIdx: Int64;
+  P: TJSProperty;
+  Idx: Int64;
 begin
   // Не-Array наследники (TJSArguments) используют OrdinaryOwnPropertyKeys:
   // иначе 'length' попадёт в список дважды.
@@ -5309,26 +5521,7 @@ begin
     Exit;
   end;
   MaterializeElements;
-  LastIdx := -1;
-  while True do
-  begin
-    Best := nil;
-    BestIdx := -1;
-    for I := 0 to FProperties.Count - 1 do
-    begin
-      P := FProperties.PropAt(I);
-      if JSArrayIndex(P.Name, Idx) and (Idx > LastIdx) and
-        ((BestIdx < 0) or (Idx < BestIdx)) then
-      begin
-        BestIdx := Idx;
-        Best := P;
-      end;
-    end;
-    if Best = nil then
-      Break;
-    AList.AddName(Best.Name);
-    LastIdx := BestIdx;
-  end;
+  AppendSortedIndexProperties(FProperties, AList);
   AList.AddName('length');
   for I := 0 to FProperties.Count - 1 do
   begin
@@ -5830,22 +6023,109 @@ begin
     AHeap.MarkValue(FMatchGroups);
 end;
 
+const
+  JSStringListHashThreshold = 32;
+
+function TJSStringBucket.FindEntry(const AName: UnicodeString): TJSStringEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+  begin
+    Result := TJSStringEntry(Items[I]);
+    if Result.Name = AName then
+      Exit;
+  end;
+  Result := nil;
+end;
+
+constructor TJSStringList.Create;
+begin
+  inherited Create;
+  FBuckets := nil;
+  FHashReady := False;
+end;
+
 destructor TJSStringList.Destroy;
 begin
   Clear;
   inherited Destroy;
 end;
 
-// Очистка списка освобождает принадлежащие ему TJSStringEntry.
-// EN: Clearing the list releases its owned TJSStringEntry objects.
+// Очистка списка освобождает принадлежащие ему TJSStringEntry и
+// инвалидирует ленивый хеш-индекс.
+// EN: Clearing releases owned TJSStringEntry items and invalidates the lazy
+// hash index.
 procedure TJSStringList.Clear;
 var
   I: Integer;
 begin
+  if FBuckets <> nil then
+  begin
+    for I := 0 to FBuckets.Count - 1 do
+      TJSStringBucket(FBuckets[I]).Free;
+    FBuckets.Free;
+    FBuckets := nil;
+  end;
+  FHashReady := False;
   for I := 0 to Count - 1 do
     if Items[I] <> nil then
       TJSStringEntry(Items[I]).Free;
   inherited Clear;
+end;
+
+procedure TJSStringList.HashAdd(AEntry: TJSStringEntry);
+var
+  Idx: Integer;
+begin
+  Idx := Integer(JSHashString(AEntry.Name) mod Cardinal(FBuckets.Count));
+  TJSStringBucket(FBuckets[Idx]).Add(Pointer(AEntry));
+end;
+
+procedure TJSStringList.BuildHash;
+var
+  I, BucketCount: Integer;
+begin
+  BucketCount := 64;
+  while BucketCount < Count * 2 do
+    BucketCount := BucketCount * 2;
+  FBuckets := TList.Create;
+  for I := 0 to BucketCount - 1 do
+    FBuckets.Add(TJSStringBucket.Create);
+  for I := 0 to Count - 1 do
+    HashAdd(TJSStringEntry(Items[I]));
+  FHashReady := True;
+end;
+
+procedure TJSStringList.RehashHash;
+var
+  NewBuckets: TList;
+  I, J, BucketCount: Integer;
+  E: TJSStringEntry;
+begin
+  BucketCount := FBuckets.Count * 2;
+  NewBuckets := TList.Create;
+  for I := 0 to BucketCount - 1 do
+    NewBuckets.Add(TJSStringBucket.Create);
+  for I := 0 to Count - 1 do
+  begin
+    E := TJSStringEntry(Items[I]);
+    J := Integer(JSHashString(E.Name) mod Cardinal(BucketCount));
+    TJSStringBucket(NewBuckets[J]).Add(Pointer(E));
+  end;
+  for I := 0 to FBuckets.Count - 1 do
+    TJSStringBucket(FBuckets[I]).Free;
+  FBuckets.Free;
+  FBuckets := NewBuckets;
+end;
+
+function TJSStringList.BucketForHash(
+  const AName: UnicodeString): TJSStringBucket;
+var
+  Idx: Integer;
+begin
+  Idx := Integer(JSHashString(AName) mod Cardinal(FBuckets.Count));
+  Result := TJSStringBucket(FBuckets[Idx]);
 end;
 
 function TJSStringList.NameAt(AIndex: Integer): UnicodeString;
@@ -5860,12 +6140,22 @@ begin
   E := TJSStringEntry.Create;
   E.Name := AName;
   Result := inherited Add(Pointer(E));
+  if FHashReady then
+  begin
+    HashAdd(E);
+    if Count > FBuckets.Count * 2 then
+      RehashHash;
+  end
+  else if Count >= JSStringListHashThreshold then
+    BuildHash;
 end;
 
 function TJSStringList.HasName(const AName: UnicodeString): Boolean;
 var
   I: Integer;
 begin
+  if FHashReady then
+    Exit(BucketForHash(AName).FindEntry(AName) <> nil);
   for I := 0 to Count - 1 do
     if NameAt(I) = AName then
       Exit(True);
@@ -6061,6 +6351,13 @@ begin
   FObject := nil;
   FMark := False;
   FVersion := 0;
+  if AHeap <> nil then
+  begin
+    Inc(AHeap.FNextEnvId);
+    FEnvId := AHeap.FNextEnvId;
+  end
+  else
+    FEnvId := 0;
 end;
 
 constructor TJSEnv.CreateObjectEnv(AHeap: TJSHeap; AObject: TJSObject;
@@ -6074,6 +6371,13 @@ begin
   FObject := AObject;
   FMark := False;
   FVersion := 0;
+  if AHeap <> nil then
+  begin
+    Inc(AHeap.FNextEnvId);
+    FEnvId := AHeap.FNextEnvId;
+  end
+  else
+    FEnvId := 0;
 end;
 
 constructor TJSEnv.CreateGlobal(AHeap: TJSHeap; AGlobal: TJSObject);
@@ -6086,6 +6390,13 @@ begin
   FObject := AGlobal;
   FMark := False;
   FVersion := 0;
+  if AHeap <> nil then
+  begin
+    Inc(AHeap.FNextEnvId);
+    FEnvId := AHeap.FNextEnvId;
+  end
+  else
+    FEnvId := 0;
 end;
 
 destructor TJSEnv.Destroy;
@@ -7340,6 +7651,8 @@ begin
 end;
 
 constructor TJSHeap.Create;
+var
+  I: Integer;
 begin
   inherited Create;
   FValues := TJSValueList.Create;
@@ -7369,6 +7682,7 @@ begin
   FNextProtectToken := 0;
   FNextPrivateId := 0;
   FNextSymbolId := 0;
+  FNextEnvId := 0;
   FNextShapeVersion := 0;
   FShapeEpoch := 0;
   FSymbolIterator := nil;
@@ -7413,6 +7727,27 @@ begin
   FRegExpStackLimit := 1000000;
   FRegExpStepLimit := 100000000;
   FRegExpCache := nil;
+  // Кэши создаются до символов и регистрируются как обычные значения heap-а:
+  // MarkFixedRoots удерживает их, поэтому Sweep их не освобождает, а Destroy
+  // освобождает ровно один раз в общем цикле по FValues.
+  // EN: Caches are created before symbols and registered as regular heap
+  // values: MarkFixedRoots retains them, so Sweep never frees them, and
+  // Destroy frees them exactly once in the FValues loop.
+  FEmptyString := TJSValue.Create(jvkString);
+  FEmptyString.FStringValue := '';
+  Register(FEmptyString);
+  for I := 0 to 127 do
+  begin
+    FAsciiChars[I] := TJSValue.Create(jvkString);
+    FAsciiChars[I].FStringValue := WideChar(I);
+    Register(FAsciiChars[I]);
+  end;
+  for I := -128 to 1024 do
+  begin
+    FSmallInts[I] := TJSValue.Create(jvkNumber);
+    FSmallInts[I].FNumberValue := Double(I);
+    Register(FSmallInts[I]);
+  end;
   FSymbolIterator := NewSymbol('Symbol.iterator');
   FSymbolAsyncIterator := NewSymbol('Symbol.asyncIterator');
   FSymbolToPrimitive := NewSymbol('Symbol.toPrimitive');
@@ -7724,11 +8059,34 @@ begin
 end;
 
 // Примитивы переиспользуются из free-list: это снижает churn аллокатора,
-// но kind и строковое поле обязательно сбрасываются.
-// EN: Primitives are reused from free-list: this reduces allocator churn, but kind and string field
-// EN: must be reset.
+// но kind и строковое поле обязательно сбрасываются. Малые целые
+// [-128..1024] возвращаются из per-heap кэша без аллокации; -0.0
+// исключается по знаковому биту, чтобы сохранить ECMAScript-семантику
+// Object.is(-0, +0) и 1 / (-0).
+// EN: Primitives are reused from free-list: this reduces allocator churn, but
+// kind and string field must be reset. Small integers [-128..1024] are
+// returned from the per-heap cache without allocation; -0.0 is excluded by
+// sign bit to preserve ECMAScript Object.is(-0, +0) and 1 / (-0).
 function TJSHeap.NewNumber(const AValue: Double): TJSValue;
+var
+  IntVal: Integer;
+  Bits: Int64;
 begin
+  // NaN/Inf исключаются по экспоненте до сравнений: FPU-сравнение с NaN
+  // может поднять EInvalidOp на части платформ.
+  // EN: Exclude NaN/Inf by exponent before comparisons: an FPU compare with
+  // NaN may raise EInvalidOp on some platforms.
+  Bits := PInt64(@AValue)^;
+  if (Bits and $7FF0000000000000) <> $7FF0000000000000 then
+    if (AValue >= -128.0) and (AValue <= 1024.0) then
+    begin
+      IntVal := Trunc(AValue);
+      if Double(IntVal) = AValue then
+      begin
+        if not ((IntVal = 0) and (Bits < 0)) then
+          Exit(FSmallInts[IntVal]);
+      end;
+    end;
   Result := FFreeValues.PopValue;
   if Result = nil then
     Result := TJSValue.Create(jvkNumber)
@@ -7761,8 +8119,19 @@ begin
   Register(Result);
 end;
 
+// Пустая строка и односимвольные ASCII-строки возвращаются из per-heap кэша
+// без аллокации и без увеличения счётчика GC.
+// EN: Empty and single-character ASCII strings are returned from the per-heap
+// cache without allocation or GC allocation-counter growth.
 function TJSHeap.NewString(const AValue: UnicodeString): TJSValue;
+var
+  Len: Integer;
 begin
+  Len := Length(AValue);
+  if Len = 0 then
+    Exit(FEmptyString);
+  if (Len = 1) and (Ord(AValue[1]) < 128) then
+    Exit(FAsciiChars[Ord(AValue[1])]);
   Result := FFreeValues.PopValue;
   if Result = nil then
     Result := TJSValue.Create(jvkString)
@@ -8139,6 +8508,10 @@ begin
   MarkValue(ARealm.StringIteratorPrototype);
   MarkValue(ARealm.MapIteratorPrototype);
   MarkValue(ARealm.SetIteratorPrototype);
+  MarkValue(ARealm.ArrayIteratorNextFunction);
+  MarkValue(ARealm.StringIteratorNextFunction);
+  MarkValue(ARealm.MapIteratorNextFunction);
+  MarkValue(ARealm.SetIteratorNextFunction);
   MarkValue(ARealm.RegExpStringIteratorPrototype);
   MarkValue(ARealm.IteratorPrototype);
   MarkValue(ARealm.IteratorHelperPrototype);
@@ -8225,6 +8598,11 @@ begin
   MarkValue(FNull);
   MarkValue(FTrue);
   MarkValue(FFalse);
+  MarkValue(FEmptyString);
+  for I := 0 to 127 do
+    MarkValue(FAsciiChars[I]);
+  for I := -128 to 1024 do
+    MarkValue(FSmallInts[I]);
   if FRealms <> nil then
     for I := 0 to FRealms.Count - 1 do
       MarkRealmRoots(FRealms.RealmAt(I));

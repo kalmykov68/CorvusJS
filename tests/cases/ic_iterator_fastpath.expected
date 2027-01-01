@@ -1,0 +1,61 @@
+ic1 10
+ic2 20
+ic3 30
+ic4 20
+ic5 77
+icClass1 1
+icClass2 2
+icClass3 3
+icClass4 4
+icClass5 5
+icClass6 4
+icDeep1 p2
+icDeep2 p1
+icDeep3 p2
+icDeep4 p2b
+icArray1 1-2-3
+icArray2 patched
+icArray3 1-2-3
+icArray4 own
+icArray5 1-2-3
+icFresh1 1
+icFresh2 2
+icFreshOwn 9 2
+icArrayLen1 2 1
+icArrayLen2 3 9
+arrGrow 1,2,3
+arrShrink 1,2
+arrKeys 0,1
+arrEntries 0:10,1:20
+arrHoles 1,undefined,3
+arrSpread 10,20
+mapKeys a,b
+mapValues 1,2
+mapEntries a=1,b=2
+mapMutate a:1,c:3,d:4
+setGrow 1,2,3
+setClear 1
+setValues 7,8
+arrNextBefore 3 1,2
+arrNextDuring 0 1,2
+arrOwnNext 3 1,2
+mapNextBefore 3 1,2
+mapNextDuring 0 a,b
+setNextBefore 3 7,8
+closeBreak true 1,2
+closeReturn 4 true
+nativeErr0 true TypeError
+nativeErr1 true RangeError
+nativeErr2 true TypeError
+nativeErr3 true TypeError
+nativeErr4 true TypeError
+nativeCtorErr0 true TypeError
+nativeCtorErr1 true TypeError
+nativeCtorErr2 true SyntaxError
+nativeCtorErr3 true TypeError
+nativeCtorErr4 true TypeError
+nativeCtorOk 0 123 1 2
+nativeReentrant1 1,2,3
+nativeReentrant2 5,5
+nativeReentrant3 1,2
+nativeGcSink 10000

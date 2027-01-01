@@ -22,6 +22,27 @@ unit jsvm;
   current realm's %eval%.
   EN: Executes TJSFunctionProto bytecode in an isolated environment; arithmetic,
   EN: comparison, and increment support BigInt through jsbigint.
+  Name resolution uses a weak per-chunk cache (opLoadName/StoreName/update) with
+  Start/Target EnvId+Version and global ShapeVersion validation; hybrid frames
+  use SetupFunctionEnv plus slot TDZ/const checks (opInitializeSlot/opResetSlot).
+  Property IC (GetCachedProperty) covers own/inherited data properties of
+  ordinary objects and non-index TJSArray within two prototype levels, validates
+  receiver/proto/holder ShapeVersion+Epoch and can reuse an inherited entry for
+  fresh instances sharing the same prototype after an own-property check.
+  opDupGetProp fuses dup+get_prop for method calls (leaves receiver as this);
+  opIncSlotPop/opDecSlotPop fuse discarded ++/-- on slots (number/BigInt/ToNumeric)
+  without pushing; opLoadSlot2 peephole fuses a following numeric comparison
+  and opJumpIfFalse directly over Double slots (TryFusedSlotCompareJump), falling
+  back to normal opLoadSlot2 for non-numbers/NaN/debugger.
+  IteratorStep directly steps canonical Array/String/Map/Set iterators via
+  TJSBuiltinIterator.TryStepDirect (no next() call, args list or {value, done});
+  overridden/shadowed next falls back to the ordinary call path.
+  opCall/opConstruct have native fast paths (argc 0..4, same realm, debugger
+  off): FNativeArgs0..4 with per-arity busy bits avoid FArgsPool/realm switching
+  and are cleared in finally; opConstruct uses it for DeferPrototypeLookup
+  constructors (Date/Array/Map/Set/Error/etc.) with NativeConstructing/
+  NativeNewTarget save/restore. Subclasses overriding Call are excluded via
+  HasDirectNativeCallback and keep the slow virtual path.
   Strict-sensitive operations have *Strict opcode variants (class heritage and
   computed keys in a sloppy host prototype); opPutVarEnvName writes Annex B
   bindings directly into Frame.VarEnv; opInstanceOf follows GetMethod
@@ -534,6 +555,24 @@ type
     FTailFrame: TJSFrame;
     FEmptyArgs: TJSValueList;
     FArgsPool: TList;
+    // Переиспользуемые списки фиксированных арностей 0..4 для прямых
+    // native-вызовов/конструкторов в opCall/opConstruct: не трогают
+    // FArgsPool, слоты перезаписываются и обнуляются в finally.
+    // EN: Reusable fixed-arity 0..4 lists for direct native calls/constructors
+    // in opCall/opConstruct: bypass FArgsPool; slots are overwritten and
+    // cleared in finally.
+    FNativeArgs0: TJSValueList;
+    FNativeArgs1: TJSValueList;
+    FNativeArgs2: TJSValueList;
+    FNativeArgs3: TJSValueList;
+    FNativeArgs4: TJSValueList;
+    // Биты занятости FNativeArgs0..4: вложенный native callback может
+    // выполнить VM-код с другой арностью (свой список), а повторное
+    // использование занятого списка уходит в slow-path через FArgsPool.
+    // EN: Busy bits for FNativeArgs0..4: a nested native callback may run VM
+    // code with another arity (its own list), while reuse of an occupied list
+    // falls back to the slow path via FArgsPool.
+    FNativeArgsBusy: Byte;
     FFreeFrames: TList;
     FExceptionActive: Boolean;
     FDebugger: TJSDebugger;
@@ -558,6 +597,7 @@ type
     FProfileLastProto: TJSFunctionProto;
     FProfileExpectedPC: Integer;
     FProfileDepth: Integer;
+    FOpProfileDumpEnabled: Boolean;
     {$ENDIF}
     // Runtime-профилировщик (всегда доступен host-API, выключен по умолчанию).
     // EN: Runtime profiler (always compiled host API, disabled by default).
@@ -578,11 +618,20 @@ type
     function Peek(AIndex: Integer): TJSValue; inline;
     function AcquireArgsList: TJSValueList; inline;
     procedure ReleaseArgsList(AList: TJSValueList); inline;
+    function GetNativeArgsList(AArgc: Integer): TJSValueList; inline;
     function AcquireFrame(AProto: TJSFunctionProto; AFunction: TJSFunction;
       AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
       AArgs: TJSValueList): TJSFrame;
     procedure ReleaseFrame(AFrame: TJSFrame); inline;
     procedure ThrowError(const AMessage: AnsiString; ALine, AColumn: Integer);
+    function SetupFunctionEnv(AFunction: TJSFunction;
+      AArgs: TJSValueList; out ACalleeEnv: TJSEnv): TJSEnv;
+    function SlotReadValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+      AIndex, ALine, AColumn: Integer): TJSValue;
+    procedure SlotWriteValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+      AIndex, ALine, AColumn: Integer; AValue: TJSValue);
+    procedure SlotInitializeValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+      AIndex: Integer; AValue: TJSValue);
     function ErrorValueForMessage(const AMessage: AnsiString): TJSValue;
     function ErrorValueForRealm(ADestRealm: TJSRealm;
       const AMessage: AnsiString): TJSValue;
@@ -908,6 +957,10 @@ type
     procedure ResetProfile;
     function GetProfileTotal: Int64;
     function GetProfileOpcodeCount(AIndex: Integer): Int64;
+    {$IFDEF JS_OP_PROFILE}
+    function GetProfilePairCount(AFirst, ASecond: Integer): Int64;
+    procedure SetOpProfileDumpEnabled(AValue: Boolean);
+    {$ENDIF}
     property ProfilingEnabled: Boolean read FProfileEnabled
       write SetProfilingEnabled;
     property ProfileSampleInterval: Integer read FProfileSampleInterval
@@ -1718,7 +1771,7 @@ constructor TJSFrame.Create(AProto: TJSFunctionProto; AFunction: TJSFunction;
   AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
   AArgs: TJSValueList);
 var
-  I: Integer;
+  I, SlotIdx: Integer;
 begin
   inherited Create;
   Proto := AProto;
@@ -1746,8 +1799,11 @@ begin
     Slots := TJSValueList.Create;
     Slots.Count := Proto.SlotNames.Count;
     for I := 0 to Proto.ParamNames.Count - 1 do
-      if (AArgs <> nil) and (I < AArgs.Count) then
-        Slots.SetValueAt(I, AArgs.ValueAt(I));
+    begin
+      SlotIdx := Proto.ParamSlotIndex(I);
+      if (SlotIdx >= 0) and (AArgs <> nil) and (I < AArgs.Count) then
+        Slots.SetValueAt(SlotIdx, AArgs.ValueAt(I));
+    end;
   end
   else
     Slots := nil;
@@ -1802,7 +1858,7 @@ procedure TJSFrame.Reset(AProto: TJSFunctionProto; AFunction: TJSFunction;
   AEnv: TJSEnv; const AThis, ANewTarget: TJSValue; ABase: Integer;
   AArgs: TJSValueList);
 var
-  I: Integer;
+  I, SlotIdx: Integer;
 begin
   if Proto <> AProto then
   begin
@@ -1833,9 +1889,14 @@ begin
     if Slots = nil then
       Slots := TJSValueList.Create;
     Slots.Count := Proto.SlotNames.Count;
+    for I := 0 to Slots.Count - 1 do
+      Slots.SetValueAt(I, nil);
     for I := 0 to Proto.ParamNames.Count - 1 do
-      if (AArgs <> nil) and (I < AArgs.Count) then
-        Slots.SetValueAt(I, AArgs.ValueAt(I));
+    begin
+      SlotIdx := Proto.ParamSlotIndex(I);
+      if (SlotIdx >= 0) and (AArgs <> nil) and (I < AArgs.Count) then
+        Slots.SetValueAt(SlotIdx, AArgs.ValueAt(I));
+    end;
   end
   else if Slots <> nil then
     Slots.Clear;
@@ -2455,6 +2516,22 @@ begin
   FTailFrame := nil;
   FEmptyArgs := TJSValueList.Create;
   FArgsPool := TList.Create;
+  FNativeArgs0 := TJSValueList.Create;
+  FNativeArgs1 := TJSValueList.Create;
+  FNativeArgs1.AddValue(nil);
+  FNativeArgs2 := TJSValueList.Create;
+  FNativeArgs2.AddValue(nil);
+  FNativeArgs2.AddValue(nil);
+  FNativeArgs3 := TJSValueList.Create;
+  FNativeArgs3.AddValue(nil);
+  FNativeArgs3.AddValue(nil);
+  FNativeArgs3.AddValue(nil);
+  FNativeArgs4 := TJSValueList.Create;
+  FNativeArgs4.AddValue(nil);
+  FNativeArgs4.AddValue(nil);
+  FNativeArgs4.AddValue(nil);
+  FNativeArgs4.AddValue(nil);
+  FNativeArgsBusy := 0;
   FFreeFrames := TList.Create;
   FHelperCounter := 0;
   FExceptionActive := False;
@@ -2484,6 +2561,7 @@ begin
   FProfileLastProto := nil;
   FProfileExpectedPC := -1;
   FProfileDepth := -1;
+  FOpProfileDumpEnabled := True;
   {$ENDIF}
 end;
 
@@ -2493,7 +2571,8 @@ var
   I: Integer;
 begin
   {$IFDEF JS_OP_PROFILE}
-  DumpOpProfile;
+  if FOpProfileDumpEnabled then
+    DumpOpProfile;
   {$ENDIF}
   while FFrames.Count > 0 do
   begin
@@ -2511,6 +2590,11 @@ begin
       TJSValueList(FArgsPool[I]).Free;
     FArgsPool.Free;
   end;
+  FNativeArgs0.Free;
+  FNativeArgs1.Free;
+  FNativeArgs2.Free;
+  FNativeArgs3.Free;
+  FNativeArgs4.Free;
   if FFreeFrames <> nil then
   begin
     for I := 0 to FFreeFrames.Count - 1 do
@@ -2552,6 +2636,15 @@ begin
   FProfileTotalCount := 0;
   FProfileSampleCounter := 0;
   FProfileSamples := 0;
+  {$IFDEF JS_OP_PROFILE}
+  FillChar(FOpProfile, SizeOf(FOpProfile), 0);
+  FillChar(FPairProfile, SizeOf(FPairProfile), 0);
+  FProfileTotal := 0;
+  FProfileLastOp := -1;
+  FProfileLastProto := nil;
+  FProfileExpectedPC := -1;
+  FProfileDepth := -1;
+  {$ENDIF}
 end;
 
 function TJSVM.GetProfileTotal: Int64;
@@ -2566,6 +2659,21 @@ begin
   else
     Result := FProfileOpCount[AIndex];
 end;
+
+{$IFDEF JS_OP_PROFILE}
+function TJSVM.GetProfilePairCount(AFirst, ASecond: Integer): Int64;
+begin
+  if (AFirst < 0) or (AFirst > 255) or (ASecond < 0) or (ASecond > 255) then
+    Result := 0
+  else
+    Result := FPairProfile[AFirst, ASecond];
+end;
+
+procedure TJSVM.SetOpProfileDumpEnabled(AValue: Boolean);
+begin
+  FOpProfileDumpEnabled := AValue;
+end;
+{$ENDIF}
 
 // Top-level запуск начинает новый бюджет; вложенные вызовы/eval делят его.
 // EN: Top-level run starts a new budget; nested calls/eval share it.
@@ -2653,7 +2761,8 @@ end;
 // EN: prototype).
 procedure TJSVM.MarkRoots;
 var
-  I: Integer;
+  I, J: Integer;
+  NativeArgs: array[0..4] of TJSValueList;
 begin
   if FGlobalEnv <> nil then
     FHeap.MarkEnv(FGlobalEnv);
@@ -2665,6 +2774,15 @@ begin
     FHeap.MarkValue(FStack.ValueAt(I));
   for I := 0 to FFrames.Count - 1 do
     FFrames.FrameAt(I).Trace(FHeap);
+  NativeArgs[0] := FNativeArgs0;
+  NativeArgs[1] := FNativeArgs1;
+  NativeArgs[2] := FNativeArgs2;
+  NativeArgs[3] := FNativeArgs3;
+  NativeArgs[4] := FNativeArgs4;
+  for I := 0 to 4 do
+    if NativeArgs[I] <> nil then
+      for J := 0 to NativeArgs[I].Count - 1 do
+        FHeap.MarkValue(NativeArgs[I].ValueAt(J));
 end;
 
 // Собирает BoundNames binding pattern-а (для VarDeclaredNames eval-кода).
@@ -3991,6 +4109,23 @@ begin
     AList.Free;
 end;
 
+// Возвращает переиспользуемый список аргументов фиксированной арности 0..4.
+// Вызывающий заполняет слоты и обнуляет их в finally; Count не меняется.
+// EN: Returns the reusable fixed-arity 0..4 argument list. The caller fills
+// slots and clears them in finally; Count stays fixed.
+function TJSVM.GetNativeArgsList(AArgc: Integer): TJSValueList; inline;
+begin
+  case AArgc of
+    0: Result := FNativeArgs0;
+    1: Result := FNativeArgs1;
+    2: Result := FNativeArgs2;
+    3: Result := FNativeArgs3;
+    4: Result := FNativeArgs4;
+  else
+    Result := nil;
+  end;
+end;
+
 // Per-VM пул TJSFrame для обычных вызовов: переиспользует кадр через Reset.
 // EN: Per-VM TJSFrame pool for ordinary calls; reuses a frame via Reset.
 function TJSVM.AcquireFrame(AProto: TJSFunctionProto; AFunction: TJSFunction;
@@ -4019,6 +4154,118 @@ begin
   end
   else
     AFrame.Free;
+end;
+
+// Создаёт локальное окружение вызова (для non-slot и hybrid-функций):
+// параметры, попадающие в слоты, пропускаются, остальные получают bindings;
+// arguments создаётся при необходимости. Для pure-slot функции возвращает
+// внешнее окружение замыкания без аллокации.
+// EN: Creates the call-local environment for non-slot and hybrid functions:
+// parameters stored in slots are skipped, others get bindings; arguments is
+// created when needed. Pure-slot functions return the closure env unchanged.
+function TJSVM.SetupFunctionEnv(AFunction: TJSFunction;
+  AArgs: TJSValueList; out ACalleeEnv: TJSEnv): TJSEnv;
+var
+  Proto: TJSFunctionProto;
+  Env: TJSEnv;
+  B: TJSBinding;
+  I, SlotIdx: Integer;
+  ArgsObj: TJSArray;
+  HasArgumentsParam: Boolean;
+  Args: TJSValueList;
+begin
+  ACalleeEnv := nil;
+  Proto := TJSFunctionProto(AFunction.Proto);
+  if Proto.UseLocalSlots and (not Proto.HasLocalEnv) then
+    Exit(AFunction.Env);
+  Args := AArgs;
+  if Args = nil then
+    Args := FEmptyArgs;
+  if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
+  begin
+    ACalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+    FHeap.RegisterEnv(ACalleeEnv);
+    Env := TJSEnv.CreateDeclarative(FHeap, ACalleeEnv);
+  end
+  else
+    Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
+  FHeap.RegisterEnv(Env);
+  HasArgumentsParam := False;
+  for I := 0 to Proto.ParamNames.Count - 1 do
+  begin
+    if Proto.ParamNames.NameAt(I) = 'arguments' then
+      HasArgumentsParam := True;
+    if Proto.UseLocalSlots then
+    begin
+      SlotIdx := Proto.ParamSlotIndex(I);
+      if SlotIdx >= 0 then
+        Continue;
+    end;
+    B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
+    if (not Proto.HasComplexParams) and (I < Args.Count) then
+      B.Value := Args.ValueAt(I)
+    else
+      B.Value := FHeap.Undefined;
+    B.Initialized := not Proto.HasComplexParams;
+  end;
+  if (not AFunction.IsArrow) and (not HasArgumentsParam) and
+    (Proto.NeedsArguments or Self.DebugActive) then
+  begin
+    ArgsObj := MakeArguments(Args, AFunction, Env, Proto);
+    B := Env.CreateMutableBinding('arguments', False);
+    B.Value := ArgsObj;
+    B.Initialized := True;
+  end;
+  Result := Env;
+end;
+
+function TJSVM.SlotReadValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+  AIndex, ALine, AColumn: Integer): TJSValue;
+begin
+  if (AFrame.Slots = nil) or (AIndex < 0) or (AIndex >= AFrame.Slots.Count) then
+  begin
+    if (AProto <> nil) and AProto.SlotIsLexical(AIndex) then
+      ThrowError('ReferenceError: cannot access ' +
+        AnsiString(AProto.SlotNames.NameAt(AIndex)) + ' before initialization',
+        ALine, AColumn);
+    Exit(FHeap.Undefined);
+  end;
+  Result := AFrame.Slots.ValueAt(AIndex);
+  if Result = nil then
+  begin
+    if (AProto <> nil) and AProto.SlotIsLexical(AIndex) then
+      ThrowError('ReferenceError: cannot access ' +
+        AnsiString(AProto.SlotNames.NameAt(AIndex)) + ' before initialization',
+        ALine, AColumn);
+    Result := FHeap.Undefined;
+  end;
+end;
+
+procedure TJSVM.SlotWriteValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+  AIndex, ALine, AColumn: Integer; AValue: TJSValue);
+begin
+  if (AProto <> nil) and AProto.SlotIsLexical(AIndex) then
+  begin
+    if (AFrame.Slots = nil) or (AFrame.Slots.ValueAt(AIndex) = nil) then
+      ThrowError('ReferenceError: cannot access ' +
+        AnsiString(AProto.SlotNames.NameAt(AIndex)) + ' before initialization',
+        ALine, AColumn);
+    if AProto.SlotIsConst(AIndex) then
+      ThrowError('TypeError: assignment to constant binding', ALine, AColumn);
+  end;
+  if AFrame.Slots = nil then
+    ThrowError('internal: slot write without frame slots', ALine, AColumn);
+  AFrame.Slots.SetValueAt(AIndex, AValue);
+end;
+
+procedure TJSVM.SlotInitializeValue(AProto: TJSFunctionProto; AFrame: TJSFrame;
+  AIndex: Integer; AValue: TJSValue);
+begin
+  if AFrame.Slots = nil then
+    raise EJSInternalError.Create('slot initialize without frame slots');
+  if AValue = nil then
+    AValue := FHeap.Undefined;
+  AFrame.Slots.SetValueAt(AIndex, AValue);
 end;
 
 function TJSVM.ErrorValueForMessage(const AMessage: AnsiString): TJSValue;
@@ -4493,6 +4740,24 @@ begin
   end;
   if not (M is TJSFunction) then
     ThrowError('TypeError: iterator.next is not a function', 0, 0);
+  // Fast-path встроенных итераторов: если iterator record хранит
+  // канонический (немодифицированный) next Array/String/Map/Set-итератора,
+  // шагаем напрямую без вызова функции, списка аргументов и временного
+  // объекта {value, done}. Переопределённый next или собственный next
+  // не совпадает с CanonicalNext и уходит в обычный путь.
+  // EN: Built-in iterator fast path: when the iterator record holds the
+  // canonical (unmodified) next of an Array/String/Map/Set iterator, step
+  // directly without calling the function, allocating an arguments list, or
+  // creating a temporary {value, done} object. An overridden or own next does
+  // not match CanonicalNext and takes the normal path.
+  if (IterObj is TJSBuiltinIterator) and
+    TJSBuiltinIterator(IterObj).IsCanonicalNext(M) and
+    TJSBuiltinIterator(IterObj).TryStepDirect(FHeap, ADone, Result) then
+  begin
+    if ADone and (Rec <> nil) then
+      Rec.Done := True;
+    Exit;
+  end;
   Args := TJSValueList.Create;
   try
     R := CallFunction(TJSFunction(M), IterObj, Args, False);
@@ -4743,42 +5008,178 @@ var
   O: TJSObject;
   Cache: TJSPropCacheEntry;
   P: TJSProperty;
+  Holder, Node, Proto1, P1, P2: TJSObject;
+  Depth: Integer;
+  Index: Int64;
 begin
   C := AProto.Chunk.Constants.ConstantAt(AConstIndex);
   Name := C.Name;
-  if AObj.IsObject and
-    ((TJSObject(AObj).Flags and (jofIsArray or jofIsProxy or
-      jofIsIntegerIndexed or jofIsArguments)) = 0) then
+  if AObj.IsObject and (C.NameId > 0) then
   begin
     O := TJSObject(AObj);
-    Cache := AProto.Chunk.PropCacheAt(AConstIndex);
-    if (Cache.CachedObj = Pointer(O)) and
-      (Cache.CachedVersion = O.ShapeVersion) and
-      (Cache.CachedEpoch = O.ShapeEpoch) and
-      (Cache.CachedProp <> nil) then
+    // TJSArray кэшируется только для неиндексных/не-length свойств: методы
+    // Array.prototype и унаследованные data-свойства идут через IC. Exotic
+    // proxy/typed-array/arguments и TJSRegExpResult (ленивые метаданные)
+    // остаются на медленном пути.
+    // EN: TJSArray is cached only for non-index/non-length properties:
+    // Array.prototype methods and inherited data properties use the IC.
+    // Exotic proxy/typed-array/arguments and TJSRegExpResult (lazy metadata)
+    // stay on the slow path.
+    if ((O.Flags and (jofIsProxy or jofIsIntegerIndexed or
+      jofIsArguments)) = 0) and
+      (((O.Flags and jofIsArray) = 0) or
+       ((O is TJSArray) and (not (O is TJSRegExpResult)) and
+        (Name <> 'length') and (not JSArrayIndex(Name, Index)))) then
     begin
-      P := TJSProperty(Cache.CachedProp);
-      if P.Kind = jpkData then
-        Exit(P.Value);
-      Exit(O.GetById(C.NameId, Name));
+      Cache := AProto.Chunk.PropCacheAt(AConstIndex);
+      if (Cache.CachedObj = Pointer(O)) and
+        (Cache.CachedVersion = O.ShapeVersion) and
+        (Cache.CachedEpoch = O.ShapeEpoch) and
+        (Cache.CachedProp <> nil) then
+      begin
+        P := TJSProperty(Cache.CachedProp);
+        if P.Kind = jpkData then
+        begin
+          if Cache.HolderObj = Pointer(O) then
+            Exit(P.Value);
+          if (Cache.HolderObj <> nil) and (Cache.ProtoObj <> nil) then
+          begin
+            P1 := O.Prototype;
+            if (P1 <> nil) and (Pointer(P1) = Cache.ProtoObj) and
+              (P1.ShapeVersion = Cache.ProtoVersion) and
+              (P1.ShapeEpoch = Cache.ProtoEpoch) then
+            begin
+              if Cache.HolderObj = Cache.ProtoObj then
+                Exit(P.Value);
+              P2 := P1.Prototype;
+              if (P2 <> nil) and (Pointer(P2) = Cache.HolderObj) and
+                (P2.ShapeVersion = Cache.HolderVersion) and
+                (P2.ShapeEpoch = Cache.HolderEpoch) then
+                Exit(P.Value);
+            end;
+          end;
+        end;
+      end;
+      // Переиспользование inherited-записи для другого экземпляра с тем же
+      // prototype: свежие объекты (new Date, new Order и т.п.) имеют другой
+      // адрес и ShapeVersion, но тот же прототип. Собственное свойство
+      // проверяется до возврата, поэтому shadowing не теряется.
+      // EN: Reuse an inherited entry for another instance sharing the same
+      // prototype: fresh objects (new Date, new Order, etc.) have a different
+      // address and ShapeVersion but the same prototype. Own-property absence
+      // is checked before returning, so shadowing is preserved.
+      if (Cache.CachedProp <> nil) and (Cache.HolderObj <> nil) and
+        (Cache.ProtoObj <> nil) and
+        (Cache.HolderObj <> Cache.CachedObj) and
+        O.AllowsPrototypePropertyCache then
+      begin
+        P := TJSProperty(Cache.CachedProp);
+        if P.Kind = jpkData then
+        begin
+          P1 := O.Prototype;
+          if (P1 <> nil) and (Pointer(P1) = Cache.ProtoObj) and
+            (P1.ShapeVersion = Cache.ProtoVersion) and
+            (P1.ShapeEpoch = Cache.ProtoEpoch) and
+            (O.FindOwnPropertyById(C.NameId) = nil) then
+          begin
+            if Cache.HolderObj = Cache.ProtoObj then
+            begin
+              Cache.CachedObj := Pointer(O);
+              Cache.CachedVersion := O.ShapeVersion;
+              Cache.CachedEpoch := O.ShapeEpoch;
+              Exit(P.Value);
+            end;
+            P2 := P1.Prototype;
+            if (P2 <> nil) and (Pointer(P2) = Cache.HolderObj) and
+              (P2.ShapeVersion = Cache.HolderVersion) and
+              (P2.ShapeEpoch = Cache.HolderEpoch) then
+            begin
+              Cache.CachedObj := Pointer(O);
+              Cache.CachedVersion := O.ShapeVersion;
+              Cache.CachedEpoch := O.ShapeEpoch;
+              Exit(P.Value);
+            end;
+          end;
+        end;
+      end;
+      Result := O.GetById(C.NameId, Name);
+      // Поиск держателя data-свойства по цепочке прототипов (не более двух
+      // уровней). Proxy/exotic-звено или accessor обрывают кэширование.
+      // EN: Find the data-property holder along the prototype chain (at most
+      // two levels). A proxy/exotic link or accessor stops caching.
+      Holder := nil;
+      P := nil;
+      Proto1 := nil;
+      Depth := 0;
+      Node := O;
+      while Node <> nil do
+      begin
+        if Node <> O then
+        begin
+          if (Node.Flags and (jofIsProxy or jofIsIntegerIndexed or
+            jofIsArguments)) <> 0 then
+            Break;
+          if ((Node.Flags and jofIsArray) <> 0) and
+            ((Name = 'length') or JSArrayIndex(Name, Index)) then
+            Break;
+          if Node is TJSRegExpResult then
+            Break;
+        end;
+        P := Node.FindOwnPropertyById(C.NameId);
+        if P <> nil then
+        begin
+          if P.Kind = jpkData then
+            Holder := Node;
+          Break;
+        end;
+        if Depth >= 2 then
+          Break;
+        Node := Node.Prototype;
+        if Node = nil then
+          Break;
+        Inc(Depth);
+        if Depth = 1 then
+          Proto1 := Node;
+      end;
+      if (Holder <> nil) and (P <> nil) and (P.Kind = jpkData) then
+      begin
+        Cache.CachedObj := Pointer(O);
+        Cache.CachedVersion := O.ShapeVersion;
+        Cache.CachedEpoch := O.ShapeEpoch;
+        Cache.CachedProp := Pointer(P);
+        Cache.PropIndex := O.GetOwnPropertyIndexById(C.NameId, Name);
+        Cache.HolderObj := Pointer(Holder);
+        Cache.HolderVersion := Holder.ShapeVersion;
+        Cache.HolderEpoch := Holder.ShapeEpoch;
+        if Holder = O then
+        begin
+          Cache.ProtoObj := nil;
+          Cache.ProtoVersion := 0;
+          Cache.ProtoEpoch := 0;
+        end
+        else
+        begin
+          Cache.ProtoObj := Pointer(Proto1);
+          Cache.ProtoVersion := Proto1.ShapeVersion;
+          Cache.ProtoEpoch := Proto1.ShapeEpoch;
+        end;
+      end
+      else
+      begin
+        Cache.CachedObj := nil;
+        Cache.CachedVersion := 0;
+        Cache.CachedEpoch := 0;
+        Cache.CachedProp := nil;
+        Cache.PropIndex := -1;
+        Cache.HolderObj := nil;
+        Cache.HolderVersion := 0;
+        Cache.HolderEpoch := 0;
+        Cache.ProtoObj := nil;
+        Cache.ProtoVersion := 0;
+        Cache.ProtoEpoch := 0;
+      end;
+      Exit;
     end;
-    Result := O.GetById(C.NameId, Name);
-    P := O.FindDataPropertyById(C.NameId, Name);
-    if P <> nil then
-    begin
-      Cache.CachedObj := Pointer(O);
-      Cache.CachedVersion := O.ShapeVersion;
-      Cache.CachedEpoch := O.ShapeEpoch;
-      Cache.CachedProp := Pointer(P);
-      Cache.PropIndex := O.GetOwnPropertyIndexById(C.NameId, Name);
-    end
-    else
-    begin
-      Cache.CachedObj := nil;
-      Cache.CachedProp := nil;
-      Cache.PropIndex := -1;
-    end;
-    Exit;
   end;
   Result := GetPropertyValue(AObj, Name);
 end;
@@ -5084,7 +5485,8 @@ begin
   // EN: Slot functions have no own declarative env; do not read arguments
   // from the outer closure.
   if (F.Proto is TJSFunctionProto) and
-    TJSFunctionProto(F.Proto).UseLocalSlots then
+    TJSFunctionProto(F.Proto).UseLocalSlots and
+    (not TJSFunctionProto(F.Proto).HasLocalEnv) then
     Exit;
   if (F.Env <> nil) and F.Env.HasOwnBinding('arguments') then
   begin
@@ -5296,40 +5698,7 @@ begin
   Proto := TJSFunctionProto(AFunction.Proto);
   ThisBox := nil;
   CalleeEnv := nil;
-  if Proto.UseLocalSlots then
-    Env := AFunction.Env
-  else
-  begin
-    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
-    begin
-      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-      FHeap.RegisterEnv(CalleeEnv);
-      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
-    end
-    else
-      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-    FHeap.RegisterEnv(Env);
-    HasArgumentsParam := False;
-    for I := 0 to Proto.ParamNames.Count - 1 do
-    begin
-      if Proto.ParamNames.NameAt(I) = 'arguments' then
-        HasArgumentsParam := True;
-      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
-      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
-        B.Value := AArgs.ValueAt(I)
-      else
-        B.Value := FHeap.Undefined;
-      B.Initialized := not Proto.HasComplexParams;
-    end;
-    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
-      (Proto.NeedsArguments or Self.DebugActive) then
-    begin
-      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
-      B := Env.CreateMutableBinding('arguments', False);
-      B.Value := ArgsObj;
-      B.Initialized := True;
-    end;
-  end;
+  Env := SetupFunctionEnv(AFunction, AArgs, CalleeEnv);
   if AFunction.IsArrow then
   begin
     ThisBox := AFunction.ArrowThisBox;
@@ -5515,51 +5884,7 @@ begin
     Exit(CreateGenerator(AFunction, AThis, AArgs));
   if Proto.IsAsync then
     Exit(CreateAsyncCall(AFunction, AThis, AArgs));
-  CalleeEnv := nil;
-  if Proto.UseLocalSlots then
-    // Locals/params уже лежат в TJSFrame.Slots; локальный env не нужен.
-// EN: Locals/params already live in TJSFrame.Slots; local env is not needed.
-    Env := AFunction.Env
-  else
-  begin
-    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
-    begin
-      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-      FHeap.RegisterEnv(CalleeEnv);
-      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
-    end
-    else
-      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-    FHeap.RegisterEnv(Env);
-    HasArgumentsParam := False;
-    for I := 0 to Proto.ParamNames.Count - 1 do
-    begin
-      if Proto.ParamNames.NameAt(I) = 'arguments' then
-        HasArgumentsParam := True;
-      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
-      // Complex parameter lists инициализируются прологом compiler-а: это даёт
-      // TDZ для ещё не вычисленных defaults и не требует mapped arguments.
-      // EN: Complex parameter lists are initialized by compiler prologue: this provides TDZ for
-      // EN: not-yet-evaluated defaults and does not require mapped arguments.
-      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
-        B.Value := AArgs.ValueAt(I)
-      else
-        B.Value := FHeap.Undefined;
-      B.Initialized := not Proto.HasComplexParams;
-    end;
-    // Отладчику arguments нужен даже в функции без статических обращений:
-    // DebugLocalValue/DebugEvaluate должны видеть его в кадре.
-    // EN: Debugger needs arguments even in function without static references:
-    // EN: DebugLocalValue/DebugEvaluate must see it in frame.
-    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
-      (Proto.NeedsArguments or Self.DebugActive) then
-    begin
-      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
-      B := Env.CreateMutableBinding('arguments', False);
-      B.Value := ArgsObj;
-      B.Initialized := True;
-    end;
-  end;
+  Env := SetupFunctionEnv(AFunction, AArgs, CalleeEnv);
   ThisBox := nil;
   if AFunction.IsArrow then
   begin
@@ -6502,6 +6827,148 @@ begin
   Result := CreateClosureValue(AProto, AConstIndex, AEnv, nil, FHeap.Undefined);
 end;
 
+// Слабый per-chunk кэш разрешения имени для нединамических функций.
+// Проверка начинается со StartEnv (который всегда жив в текущем кадре) и его
+// EnvId/Version, поэтому освобождённые TargetEnv/Binding/GlobalProp не
+// разыменовываются при промахе; для глобального свойства дополнительно
+// сверяется ShapeVersion глобального объекта.
+// EN: Weak per-chunk name-resolution cache for non-dynamic functions. The
+// check starts with the live StartEnv and its EnvId/Version, so stale
+// TargetEnv/Binding/GlobalProp pointers are never dereferenced on a miss; a
+// global property additionally checks the global object's ShapeVersion.
+function NameCacheTryGet(const AC: TJSConstant; AEnv: TJSEnv;
+  out AValue: TJSValue): Boolean;
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Obj: TJSObject;
+  P: TJSProperty;
+begin
+  Result := False;
+  AValue := nil;
+  if (AC = nil) or (AEnv = nil) then
+    Exit;
+  if (AC.NameCache.StartEnv <> Pointer(AEnv)) or
+    (AC.NameCache.StartEnvId <> AEnv.EnvId) or
+    (AC.NameCache.StartEnvVersion <> AEnv.Version) then
+    Exit;
+  if AC.NameCache.TargetEnv = nil then
+    Exit;
+  E := TJSEnv(AC.NameCache.TargetEnv);
+  if (E.EnvId <> AC.NameCache.TargetEnvId) or
+    (E.Version <> AC.NameCache.TargetVersion) then
+    Exit;
+  if AC.NameCache.IsGlobalObjProp then
+  begin
+    Obj := TJSObject(AC.NameCache.GlobalObj);
+    if (Obj = nil) or (Obj <> E.BindingObject) or
+      (Obj.ShapeVersion <> AC.NameCache.GlobalObjVersion) then
+      Exit;
+    P := TJSProperty(AC.NameCache.GlobalProp);
+    if (P = nil) or (P.Kind <> jpkData) then
+      Exit;
+    AValue := P.Value;
+    if AValue = nil then
+      AValue := E.Heap.Undefined;
+    Exit(True);
+  end;
+  B := TJSBinding(AC.NameCache.Binding);
+  if (B = nil) or (B.AliasBinding <> nil) or (not B.Initialized) then
+    Exit;
+  AValue := B.Value;
+  if AValue = nil then
+    AValue := E.Heap.Undefined;
+  Result := True;
+end;
+
+function NameCacheTrySet(const AC: TJSConstant; AEnv: TJSEnv;
+  const AValue: TJSValue): Boolean;
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Obj: TJSObject;
+  P: TJSProperty;
+begin
+  Result := False;
+  if (AC = nil) or (AEnv = nil) then
+    Exit;
+  if (AC.NameCache.StartEnv <> Pointer(AEnv)) or
+    (AC.NameCache.StartEnvId <> AEnv.EnvId) or
+    (AC.NameCache.StartEnvVersion <> AEnv.Version) then
+    Exit;
+  if AC.NameCache.TargetEnv = nil then
+    Exit;
+  E := TJSEnv(AC.NameCache.TargetEnv);
+  if (E.EnvId <> AC.NameCache.TargetEnvId) or
+    (E.Version <> AC.NameCache.TargetVersion) then
+    Exit;
+  if AC.NameCache.IsGlobalObjProp then
+  begin
+    Obj := TJSObject(AC.NameCache.GlobalObj);
+    if (Obj = nil) or (Obj <> E.BindingObject) or
+      (Obj.ShapeVersion <> AC.NameCache.GlobalObjVersion) then
+      Exit;
+    P := TJSProperty(AC.NameCache.GlobalProp);
+    if (P = nil) or (P.Kind <> jpkData) or (not P.Writable) then
+      Exit;
+    P.Value := AValue;
+    Exit(True);
+  end;
+  B := TJSBinding(AC.NameCache.Binding);
+  if (B = nil) or (B.AliasBinding <> nil) or (not B.Initialized) or
+    (not B.Mutable) then
+    Exit;
+  B.Value := AValue;
+  Result := True;
+end;
+
+procedure NameCacheRemember(const AC: TJSConstant; AEnv: TJSEnv);
+var
+  E: TJSEnv;
+  B: TJSBinding;
+  Obj: TJSObject;
+  P: TJSProperty;
+begin
+  if (AC = nil) or (AEnv = nil) then
+    Exit;
+  E := AEnv.ResolveBindingEx(AC.NameId, B);
+  if E = nil then
+  begin
+    AC.NameCache.StartEnv := nil;
+    Exit;
+  end;
+  AC.NameCache.StartEnv := Pointer(AEnv);
+  AC.NameCache.StartEnvId := AEnv.EnvId;
+  AC.NameCache.StartEnvVersion := AEnv.Version;
+  AC.NameCache.TargetEnv := Pointer(E);
+  AC.NameCache.TargetEnvId := E.EnvId;
+  AC.NameCache.TargetVersion := E.Version;
+  if B <> nil then
+  begin
+    AC.NameCache.Binding := Pointer(B);
+    AC.NameCache.IsGlobalObjProp := False;
+    AC.NameCache.GlobalObj := nil;
+    AC.NameCache.GlobalObjVersion := 0;
+    AC.NameCache.GlobalProp := nil;
+    Exit;
+  end;
+  if (E.Kind = jekGlobal) and (E.BindingObject <> nil) then
+  begin
+    Obj := E.BindingObject;
+    P := Obj.GetOwnProperty(AC.Name);
+    if (P <> nil) and (P.Kind = jpkData) then
+    begin
+      AC.NameCache.Binding := nil;
+      AC.NameCache.IsGlobalObjProp := True;
+      AC.NameCache.GlobalObj := Pointer(Obj);
+      AC.NameCache.GlobalObjVersion := Obj.ShapeVersion;
+      AC.NameCache.GlobalProp := Pointer(P);
+      Exit;
+    end;
+  end;
+  AC.NameCache.StartEnv := nil;
+end;
+
 function TJSVM.RunFrameCore(AFrame: TJSFrame;
   AStopAtGeneratorStart: Boolean): TJSValue;
 var
@@ -6541,6 +7008,10 @@ var
   C: TJSConstant;
   Args: TJSValueList;
   SetArgs: TJSValueList;
+  NativeArgs: TJSValueList;
+  NativeOldConstructing: Boolean;
+  NativeOldNewTarget: TJSValue;
+  NativeCallDone: Boolean;
   Fn: TJSFunction;
   B, B2: TJSBinding;
   E: TJSEnv;
@@ -6657,6 +7128,80 @@ var
       ANewPC := NextPC + JSOpSize;
     Result := True;
   end;
+
+  // Peephole-слияние opLoadSlot2 + числовое сравнение + opJumpIfFalse:
+  // читает слоты напрямую, вычисляет условие над Double и не трогает FStack.
+  // При не-числах/NaN/отладчике возвращает False — вызывающий выполняет
+  // обычный opLoadSlot2 и последующие опкоды.
+  // EN: Peephole fusion of opLoadSlot2 + numeric comparison + opJumpIfFalse:
+  // reads slots directly, computes the condition over Double without touching
+  // FStack. Returns False for non-numbers/NaN/debugger so the caller runs the
+  // regular opLoadSlot2 and following opcodes.
+  function TryFusedSlotCompareJump(AOperand: Integer;
+    out ANewPC: Integer): Boolean;
+  var
+    V1, V2: TJSValue;
+    NextOp: TJSOPCode;
+    N1, N2: Double;
+    Condition: Boolean;
+    JumpTarget: Integer;
+  begin
+    Result := False;
+    ANewPC := 0;
+    if (FDebugger <> nil) and FDebugger.Enabled then
+      Exit;
+    if (CodeMem = nil) or (NextPC + 2 * JSOpSize > CodeSize) then
+      Exit;
+    NextOp := TJSOPCode(CodeMem[NextPC]);
+    if not (NextOp in [opLt, opLe, opGt, opGe, opStrictEq, opStrictNe]) then
+      Exit;
+    if TJSOPCode(CodeMem[NextPC + JSOpSize]) <> opJumpIfFalse then
+      Exit;
+    if AProto.HasLexicalSlots then
+    begin
+      V1 := SlotReadValue(AProto, Frame, AOperand and $FFFF, Line, Col);
+      V2 := SlotReadValue(AProto, Frame,
+        (Cardinal(AOperand) shr 16) and $FFFF, Line, Col);
+    end
+    else
+    begin
+      V1 := Frame.Slots.ValueAt(AOperand and $FFFF);
+      if V1 = nil then
+        V1 := FHeap.Undefined;
+      V2 := Frame.Slots.ValueAt((Cardinal(AOperand) shr 16) and $FFFF);
+      if V2 = nil then
+        V2 := FHeap.Undefined;
+    end;
+    if (V1.Kind <> jvkNumber) or (V2.Kind <> jvkNumber) then
+      Exit;
+    N1 := V1.NumberValue;
+    N2 := V2.NumberValue;
+    if IsNaN(N1) or IsNaN(N2) then
+      Exit;
+    Condition := False;
+    case NextOp of
+      opStrictEq: Condition := N1 = N2;
+      opStrictNe: Condition := N1 <> N2;
+      opLt: Condition := N1 < N2;
+      opGt: Condition := N1 > N2;
+      opLe: Condition := N1 <= N2;
+      opGe: Condition := N1 >= N2;
+    else
+      Exit;
+    end;
+    if not Condition then
+    begin
+      JumpTarget := PLongInt(PtrUInt(CodeMem) +
+        PtrUInt(NextPC + JSOpSize + 1))^;
+      if JumpTarget <= PC then
+        MaybeCollect;
+      ANewPC := JumpTarget;
+    end
+    else
+      ANewPC := NextPC + 2 * JSOpSize;
+    Result := True;
+  end;
+
   // Загружает локальные переменные цикла из кадра (для trampoline-переходов).
   // EN: Loads the loop locals from a frame (for trampoline transitions).
   procedure LoadFrameState(AF: TJSFrame);
@@ -7074,7 +7619,16 @@ begin
           begin
             C := AProto.Chunk.Constants.ConstantAt(A);
             StrictOp := (Op = opLoadNameStrict) or AProto.IsStrict;
-            Push(Env.GetBindingValueId(C.NameId, StrictOp));
+            if (not AProto.HasDynamicScope) and
+              NameCacheTryGet(C, Env, V) then
+              Push(V)
+            else
+            begin
+              V := Env.GetBindingValueId(C.NameId, StrictOp);
+              if not AProto.HasDynamicScope then
+                NameCacheRemember(C, Env);
+              Push(V);
+            end;
           end;
         opStoreName, opStoreNameStrict:
           begin
@@ -7128,59 +7682,112 @@ begin
               end
               else
               begin
-                Env.SetMutableBindingId(C.NameId, V, StrictOp);
+                Ok := (not AProto.HasDynamicScope) and
+                  NameCacheTrySet(C, Env, V);
+                if not Ok then
+                begin
+                  Env.SetMutableBindingId(C.NameId, V, StrictOp);
+                  if not AProto.HasDynamicScope then
+                    NameCacheRemember(C, Env);
+                end;
                 Push(V);
               end;
             end;
           end;
         opLoadSlot:
           begin
-            V := Frame.Slots.ValueAt(A);
-            if V = nil then
-              Push(FHeap.Undefined)
+            if AProto.HasLexicalSlots then
+              Push(SlotReadValue(AProto, Frame, A, Line, Col))
             else
-              Push(V);
+            begin
+              V := Frame.Slots.ValueAt(A);
+              if V = nil then
+                Push(FHeap.Undefined)
+              else
+                Push(V);
+            end;
           end;
         opStoreSlot:
           begin
             V := Pop;
-            Frame.Slots.SetValueAt(A, V);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V)
+            else
+              Frame.Slots.SetValueAt(A, V);
             Push(V);
           end;
         opLoadSlot2:
           begin
-            V := Frame.Slots.ValueAt(A and $FFFF);
-            if V = nil then
-              V := FHeap.Undefined;
-            V2 := Frame.Slots.ValueAt((Cardinal(A) shr 16) and $FFFF);
-            if V2 = nil then
-              V2 := FHeap.Undefined;
+            if TryFusedSlotCompareJump(A, Target) then
+            begin
+              PC := Target;
+              Continue;
+            end;
+            if AProto.HasLexicalSlots then
+            begin
+              V := SlotReadValue(AProto, Frame, A and $FFFF, Line, Col);
+              V2 := SlotReadValue(AProto, Frame,
+                (Cardinal(A) shr 16) and $FFFF, Line, Col);
+            end
+            else
+            begin
+              V := Frame.Slots.ValueAt(A and $FFFF);
+              if V = nil then
+                V := FHeap.Undefined;
+              V2 := Frame.Slots.ValueAt((Cardinal(A) shr 16) and $FFFF);
+              if V2 = nil then
+                V2 := FHeap.Undefined;
+            end;
             Push(V);
             Push(V2);
           end;
         opStoreSlotPop:
           begin
             V := Pop;
-            Frame.Slots.SetValueAt(A, V);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V)
+            else
+              Frame.Slots.SetValueAt(A, V);
           end;
         opStoreSlotConstPop:
           begin
             C := AProto.Chunk.Constants.ConstantAt((Cardinal(A) shr 16) and $FFFF);
-            Frame.Slots.SetValueAt(A and $FFFF, C.Value);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A and $FFFF, Line, Col, C.Value)
+            else
+              Frame.Slots.SetValueAt(A and $FFFF, C.Value);
           end;
         opStoreSlotCompletion:
           begin
             V := Pop;
-            Frame.Slots.SetValueAt(A, V);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V)
+            else
+              Frame.Slots.SetValueAt(A, V);
             Frame.Completion := V;
             Frame.CompletionCurrent := True;
+          end;
+        opInitializeSlot:
+          begin
+            V := Pop;
+            SlotInitializeValue(AProto, Frame, A, V);
+          end;
+        opResetSlot:
+          begin
+            if (Frame.Slots <> nil) and (A >= 0) and (A < Frame.Slots.Count) then
+              Frame.Slots.SetValueAt(A, nil);
           end;
         opAddSlot:
           begin
             V := Pop;
-            V2 := Frame.Slots.ValueAt(A);
-            if V2 = nil then
-              V2 := FHeap.Undefined;
+            if AProto.HasLexicalSlots then
+              V2 := SlotReadValue(AProto, Frame, A, Line, Col)
+            else
+            begin
+              V2 := Frame.Slots.ValueAt(A);
+              if V2 = nil then
+                V2 := FHeap.Undefined;
+            end;
             if (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
               Push(FHeap.NewNumber(V2.NumberValue + V.NumberValue))
             else
@@ -7188,14 +7795,23 @@ begin
           end;
         opAddSlot2:
           begin
-            V := Frame.Slots.ValueAt(A and $FFFF);
-            if V = nil then
-              V := FHeap.Undefined;
-            V2 := Frame.Slots.ValueAt((Cardinal(A) shr 16) and $FFFF);
-            if V2 = nil then
-              V2 := FHeap.Undefined;
+            if AProto.HasLexicalSlots then
+            begin
+              V := SlotReadValue(AProto, Frame, A and $FFFF, Line, Col);
+              V2 := SlotReadValue(AProto, Frame,
+                (Cardinal(A) shr 16) and $FFFF, Line, Col);
+            end
+            else
+            begin
+              V := Frame.Slots.ValueAt(A and $FFFF);
+              if V = nil then
+                V := FHeap.Undefined;
+              V2 := Frame.Slots.ValueAt((Cardinal(A) shr 16) and $FFFF);
+              if V2 = nil then
+                V2 := FHeap.Undefined;
+            end;
             if (V2.Kind = jvkNumber) and (V.Kind = jvkNumber) then
-              Push(FHeap.NewNumber(V.NumberValue + V2.NumberValue))
+              Push(FHeap.NewNumber(V2.NumberValue + V.NumberValue))
             else
               Push(AddValues(V, V2));
           end;
@@ -8213,6 +8829,11 @@ begin
             Obj := Pop;
             Push(GetCachedProperty(AProto, A, Obj));
           end;
+        opDupGetProp:
+          begin
+            Obj := Peek(0);
+            Push(GetCachedProperty(AProto, A, Obj));
+          end;
         opGetThisProp:
           begin
             if (Frame.ThisBox <> nil) and Frame.ThisBox.Uninitialized then
@@ -8227,10 +8848,14 @@ begin
           begin
             if Frame.Slots = nil then
               Obj := FHeap.Undefined
+            else if AProto.HasLexicalSlots then
+              Obj := SlotReadValue(AProto, Frame, A and $FFFF, Line, Col)
             else
+            begin
               Obj := Frame.Slots.ValueAt(A and $FFFF);
-            if Obj = nil then
-              Obj := FHeap.Undefined;
+              if Obj = nil then
+                Obj := FHeap.Undefined;
+            end;
             Push(GetCachedProperty(AProto,
               (Cardinal(A) shr 16) and $FFFF, Obj));
           end;
@@ -8239,10 +8864,14 @@ begin
             KeyValue := Pop;
             if Frame.Slots = nil then
               Obj := FHeap.Undefined
+            else if AProto.HasLexicalSlots then
+              Obj := SlotReadValue(AProto, Frame, A, Line, Col)
             else
+            begin
               Obj := Frame.Slots.ValueAt(A);
-            if Obj = nil then
-              Obj := FHeap.Undefined;
+              if Obj = nil then
+                Obj := FHeap.Undefined;
+            end;
             if Obj.IsNull or Obj.IsUndefined then
               ThrowError('TypeError: cannot read property of null/undefined',
                 Line, Col);
@@ -8516,6 +9145,12 @@ begin
                     Cache.CachedEpoch := O.ShapeEpoch;
                     Cache.CachedProp := Pointer(P);
                     Cache.PropIndex := PropIndex;
+                    Cache.HolderObj := Pointer(O);
+                    Cache.HolderVersion := O.ShapeVersion;
+                    Cache.HolderEpoch := O.ShapeEpoch;
+                    Cache.ProtoObj := nil;
+                    Cache.ProtoVersion := 0;
+                    Cache.ProtoEpoch := 0;
                   end;
                 end;
               end;
@@ -8746,9 +9381,14 @@ begin
           begin
             C := AProto.Chunk.Constants.ConstantAt(
               (Cardinal(A) shr 16) and $FFFF);
-            V := Frame.Slots.ValueAt(A and $FFFF);
-            if V = nil then
-              V := FHeap.Undefined;
+            if AProto.HasLexicalSlots then
+              V := SlotReadValue(AProto, Frame, A and $FFFF, Line, Col)
+            else
+            begin
+              V := Frame.Slots.ValueAt(A and $FFFF);
+              if V = nil then
+                V := FHeap.Undefined;
+            end;
             V := ToNumeric(V);
             if V.IsBigInt then
               ThrowError('TypeError: cannot mix BigInt and other types',
@@ -8819,47 +9459,107 @@ begin
             StrictOp := (Op in [opPreIncNameStrict, opPreDecNameStrict]) or
               AProto.IsStrict;
             C := AProto.Chunk.Constants.ConstantAt(A);
-            V := ToNumeric(Env.GetBindingValueId(C.NameId, StrictOp));
-            if V.IsBigInt then
+            if (not AProto.HasDynamicScope) and
+              NameCacheTryGet(C, Env, V) then
             begin
-              if Op in [opPreIncName, opPreIncNameStrict] then
-                V := BigIntAddSmall(V, 1, Line, Col)
+              V := ToNumeric(V);
+              if V.IsBigInt then
+              begin
+                if Op in [opPreIncName, opPreIncNameStrict] then
+                  V := BigIntAddSmall(V, 1, Line, Col)
+                else
+                  V := BigIntAddSmall(V, -1, Line, Col);
+              end
+              else if Op in [opPreIncName, opPreIncNameStrict] then
+                V := FHeap.NewNumber(V.NumberValue + 1)
               else
-                V := BigIntAddSmall(V, -1, Line, Col);
+                V := FHeap.NewNumber(V.NumberValue - 1);
+              if not NameCacheTrySet(C, Env, V) then
+              begin
+                Env.SetMutableBindingId(C.NameId, V, StrictOp);
+                NameCacheRemember(C, Env);
+              end;
+              Push(V);
             end
-            else if Op in [opPreIncName, opPreIncNameStrict] then
-              V := FHeap.NewNumber(V.NumberValue + 1)
             else
-              V := FHeap.NewNumber(V.NumberValue - 1);
-            Env.SetMutableBindingId(C.NameId, V, StrictOp);
-            Push(V);
+            begin
+              V := ToNumeric(Env.GetBindingValueId(C.NameId, StrictOp));
+              if V.IsBigInt then
+              begin
+                if Op in [opPreIncName, opPreIncNameStrict] then
+                  V := BigIntAddSmall(V, 1, Line, Col)
+                else
+                  V := BigIntAddSmall(V, -1, Line, Col);
+              end
+              else if Op in [opPreIncName, opPreIncNameStrict] then
+                V := FHeap.NewNumber(V.NumberValue + 1)
+              else
+                V := FHeap.NewNumber(V.NumberValue - 1);
+              Env.SetMutableBindingId(C.NameId, V, StrictOp);
+              if not AProto.HasDynamicScope then
+                NameCacheRemember(C, Env);
+              Push(V);
+            end;
           end;
         opPostIncName, opPostDecName, opPostIncNameStrict, opPostDecNameStrict:
           begin
             StrictOp := (Op in [opPostIncNameStrict, opPostDecNameStrict]) or
               AProto.IsStrict;
             C := AProto.Chunk.Constants.ConstantAt(A);
-            V := ToNumeric(Env.GetBindingValueId(C.NameId, StrictOp));
-            V2 := V;
-            if V2.IsBigInt then
+            if (not AProto.HasDynamicScope) and
+              NameCacheTryGet(C, Env, V) then
             begin
-              if Op in [opPostIncName, opPostIncNameStrict] then
-                V2 := BigIntAddSmall(V2, 1, Line, Col)
+              V := ToNumeric(V);
+              V2 := V;
+              if V2.IsBigInt then
+              begin
+                if Op in [opPostIncName, opPostIncNameStrict] then
+                  V2 := BigIntAddSmall(V2, 1, Line, Col)
+                else
+                  V2 := BigIntAddSmall(V2, -1, Line, Col);
+              end
+              else if Op in [opPostIncName, opPostIncNameStrict] then
+                V2 := FHeap.NewNumber(V2.NumberValue + 1)
               else
-                V2 := BigIntAddSmall(V2, -1, Line, Col);
+                V2 := FHeap.NewNumber(V2.NumberValue - 1);
+              if not NameCacheTrySet(C, Env, V2) then
+              begin
+                Env.SetMutableBindingId(C.NameId, V2, StrictOp);
+                NameCacheRemember(C, Env);
+              end;
+              Push(V);
             end
-            else if Op in [opPostIncName, opPostIncNameStrict] then
-              V2 := FHeap.NewNumber(V2.NumberValue + 1)
             else
-              V2 := FHeap.NewNumber(V2.NumberValue - 1);
-            Env.SetMutableBindingId(C.NameId, V2, StrictOp);
-            Push(V);
+            begin
+              V := ToNumeric(Env.GetBindingValueId(C.NameId, StrictOp));
+              V2 := V;
+              if V2.IsBigInt then
+              begin
+                if Op in [opPostIncName, opPostIncNameStrict] then
+                  V2 := BigIntAddSmall(V2, 1, Line, Col)
+                else
+                  V2 := BigIntAddSmall(V2, -1, Line, Col);
+              end
+              else if Op in [opPostIncName, opPostIncNameStrict] then
+                V2 := FHeap.NewNumber(V2.NumberValue + 1)
+              else
+                V2 := FHeap.NewNumber(V2.NumberValue - 1);
+              Env.SetMutableBindingId(C.NameId, V2, StrictOp);
+              if not AProto.HasDynamicScope then
+                NameCacheRemember(C, Env);
+              Push(V);
+            end;
           end;
         opPreIncSlot, opPreDecSlot:
           begin
-            V := Frame.Slots.ValueAt(A);
-            if V = nil then
-              V := FHeap.Undefined;
+            if AProto.HasLexicalSlots then
+              V := SlotReadValue(AProto, Frame, A, Line, Col)
+            else
+            begin
+              V := Frame.Slots.ValueAt(A);
+              if V = nil then
+                V := FHeap.Undefined;
+            end;
             if V.Kind = jvkNumber then
             begin
               if Op = opPreIncSlot then
@@ -8882,14 +9582,22 @@ begin
               else
                 V := FHeap.NewNumber(V.NumberValue - 1);
             end;
-            Frame.Slots.SetValueAt(A, V);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V)
+            else
+              Frame.Slots.SetValueAt(A, V);
             Push(V);
           end;
         opPostIncSlot, opPostDecSlot:
           begin
-            V := Frame.Slots.ValueAt(A);
-            if V = nil then
-              V := FHeap.Undefined;
+            if AProto.HasLexicalSlots then
+              V := SlotReadValue(AProto, Frame, A, Line, Col)
+            else
+            begin
+              V := Frame.Slots.ValueAt(A);
+              if V = nil then
+                V := FHeap.Undefined;
+            end;
             if V.Kind = jvkNumber then
             begin
               if Op = opPostIncSlot then
@@ -8913,8 +9621,48 @@ begin
               else
                 V2 := FHeap.NewNumber(V2.NumberValue - 1);
             end;
-            Frame.Slots.SetValueAt(A, V2);
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V2)
+            else
+              Frame.Slots.SetValueAt(A, V2);
             Push(V);
+          end;
+        opIncSlotPop, opDecSlotPop:
+          begin
+            if AProto.HasLexicalSlots then
+              V := SlotReadValue(AProto, Frame, A, Line, Col)
+            else
+            begin
+              V := Frame.Slots.ValueAt(A);
+              if V = nil then
+                V := FHeap.Undefined;
+            end;
+            if V.Kind = jvkNumber then
+            begin
+              if Op = opIncSlotPop then
+                V := FHeap.NewNumber(V.NumberValue + 1)
+              else
+                V := FHeap.NewNumber(V.NumberValue - 1);
+            end
+            else
+            begin
+              V := ToNumeric(V);
+              if V.IsBigInt then
+              begin
+                if Op = opIncSlotPop then
+                  V := BigIntAddSmall(V, 1, Line, Col)
+                else
+                  V := BigIntAddSmall(V, -1, Line, Col);
+              end
+              else if Op = opIncSlotPop then
+                V := FHeap.NewNumber(V.NumberValue + 1)
+              else
+                V := FHeap.NewNumber(V.NumberValue - 1);
+            end;
+            if AProto.HasLexicalSlots then
+              SlotWriteValue(AProto, Frame, A, Line, Col, V)
+            else
+              Frame.Slots.SetValueAt(A, V);
           end;
         opTypeOf:
           Push(FHeap.NewString(TypeOfValue(Pop)));
@@ -9164,11 +9912,13 @@ begin
           begin
             MaybeCollect;
             Argc := A;
+            NativeCallDone := False;
             // Fast path без промежуточного TJSValueList: аргументы уже лежат
-            // на стеке [This, Callee, Arg0..]; копируем их прямо в Slots.
+            // на стеке [This, Callee, Arg0..]; копируем их прямо в Slots или
+            // в переиспользуемый список фиксированной арности для native.
             // EN: Fast path without an intermediate TJSValueList: arguments
-            // are already on the stack [This, Callee, Arg0..]; copy directly
-            // into Slots.
+            // are already on the stack [This, Callee, Arg0..]; copy them
+            // directly into Slots or a reusable fixed-arity native list.
             if (FStack.Length >= Argc + 2) and
               ((FDebugger = nil) or (not FDebugger.Enabled)) then
             begin
@@ -9179,14 +9929,58 @@ begin
                 Fn := TJSFunction(V)
               else
                 Fn := nil;
-              if (Fn <> nil) and (Fn.FunctionKind = jfkScript) and
+              // Прямой native-вызов при совпадении realm: не трогаем FArgsPool
+              // и не переключаем CurrentRealm; аргументы 0..4 лежат в
+              // FNativeArgsN и обнуляются в finally. Бит занятости списка
+              // защищает от reentrancy, когда native callback рекурсивно
+              // запускает VM-код с той же арностью.
+              // EN: Direct native call when realms match: bypass FArgsPool and
+              // realm switching; 0..4 args use FNativeArgsN and are cleared in
+              // finally. A busy bit prevents reentrancy when a native callback
+              // recursively runs VM code with the same arity.
+              if (Fn <> nil) and Fn.HasDirectNativeCallback and
+                (Argc >= 0) and (Argc <= 4) and
+                ((FNativeArgsBusy and (1 shl Argc)) = 0) and
+                (not Fn.IsClassConstructor) and
+                ((Fn.Flags and jofIsProxy) = 0) and
+                (Fn.GetFunctionRealm = FHeap.CurrentRealm) then
+              begin
+                NativeArgs := GetNativeArgsList(Argc);
+                FNativeArgsBusy := FNativeArgsBusy or (1 shl Argc);
+                for I := 0 to Argc - 1 do
+                  NativeArgs.SetValueAt(I, FStack.ValueAt(NewBase + 2 + I));
+                FStack.Truncate(NewBase);
+                NativeOldConstructing := FHeap.NativeConstructing;
+                if NativeOldConstructing then
+                begin
+                  NativeOldNewTarget := FHeap.NativeNewTarget;
+                  FHeap.NativeConstructing := False;
+                  FHeap.NativeNewTarget := nil;
+                end;
+                try
+                  V3 := Fn.CallNativeDirect(V2, NativeArgs);
+                finally
+                  for I := 0 to Argc - 1 do
+                    NativeArgs.SetValueAt(I, nil);
+                  FNativeArgsBusy := FNativeArgsBusy and not (1 shl Argc);
+                  if NativeOldConstructing then
+                  begin
+                    FHeap.NativeConstructing := True;
+                    FHeap.NativeNewTarget := NativeOldNewTarget;
+                  end;
+                end;
+                Push(V3);
+                NativeCallDone := True;
+              end
+              else if (Fn <> nil) and (Fn.FunctionKind = jfkScript) and
                 (Fn.GetFunctionRealm = FHeap.CurrentRealm) and
                 (Fn.Proto <> nil) and (not Fn.IsClassConstructor) and
                 (not Fn.IsDerivedConstructor) and
                 (not Fn.IsDefaultDerived) and
                 (not TJSFunctionProto(Fn.Proto).IsGenerator) and
                 (not TJSFunctionProto(Fn.Proto).IsAsync) and
-                TJSFunctionProto(Fn.Proto).UseLocalSlots then
+                TJSFunctionProto(Fn.Proto).UseLocalSlots and
+                (not TJSFunctionProto(Fn.Proto).HasLocalEnv) then
               begin
                 if Fn.IsArrow then
                 begin
@@ -9227,8 +10021,10 @@ begin
                 NewFrame.CallerFunction := Frame.FunctionValue;
                 NewFrame.ThisBox := NewThisBox;
                 for I := 0 to TJSFunctionProto(Fn.Proto).ParamNames.Count - 1 do
-                  if I < Argc then
-                    NewFrame.Slots.SetValueAt(I,
+                  if (I < Argc) and
+                    (TJSFunctionProto(Fn.Proto).ParamSlotIndex(I) >= 0) then
+                    NewFrame.Slots.SetValueAt(
+                      TJSFunctionProto(Fn.Proto).ParamSlotIndex(I),
                       FStack.ValueAt(NewBase + 2 + I));
                 FStack.Truncate(NewBase);
                 FFrames.AddFrame(NewFrame);
@@ -9238,21 +10034,25 @@ begin
                 Continue;
               end;
             end;
-            Args := AcquireArgsList;
-            try
-              for I := 0 to Argc - 1 do
-                Args.AddValue(nil);
-              for I := Argc - 1 downto 0 do
-                Args.SetValueAt(I, Pop);
-              V := Pop;
-              V2 := Pop;
-              if not (V is TJSFunction) then
-                ThrowError('TypeError: value is not a function', Line, Col);
-              Fn := TJSFunction(V);
-              V3 := CallFunction(Fn, V2, Args, False, nil, Frame.FunctionValue);
-              Push(V3);
-            finally
-              ReleaseArgsList(Args);
+            if not NativeCallDone then
+            begin
+              Args := AcquireArgsList;
+              try
+                for I := 0 to Argc - 1 do
+                  Args.AddValue(nil);
+                for I := Argc - 1 downto 0 do
+                  Args.SetValueAt(I, Pop);
+                V := Pop;
+                V2 := Pop;
+                if not (V is TJSFunction) then
+                  ThrowError('TypeError: value is not a function', Line, Col);
+                Fn := TJSFunction(V);
+                V3 := CallFunction(Fn, V2, Args, False, nil,
+                  Frame.FunctionValue);
+                Push(V3);
+              finally
+                ReleaseArgsList(Args);
+              end;
             end;
           end;
         opCallEval, opCallEvalStrict:
@@ -9505,20 +10305,78 @@ begin
           begin
             MaybeCollect;
             Argc := A;
-            Args := AcquireArgsList;
-            try
-              for I := 0 to Argc - 1 do
-                Args.AddValue(nil);
-              for I := Argc - 1 downto 0 do
-                Args.SetValueAt(I, Pop);
-              V := Pop;
-              if not (V is TJSFunction) then
-                ThrowError('TypeError: value is not a constructor', Line, Col);
-              V3 := ConstructFunction(TJSFunction(V), Args, nil,
-                Frame.FunctionValue);
-              Push(V3);
-            finally
-              ReleaseArgsList(Args);
+            NativeCallDone := False;
+            // Fast path для нативных конструкторов с DeferPrototypeLookup:
+            // они сами создают результат и читают NewTarget.prototype, поэтому
+            // не нужны AcquireArgsList, ConstructFunction и предварительный
+            // Get(prototype). new Date(NaN)/new Array()/new Map()/new Set()
+            // идут сюда при совпадении realm и свободном FNativeArgsN.
+            // EN: Fast path for native constructors with DeferPrototypeLookup:
+            // they create the result and read NewTarget.prototype themselves,
+            // so AcquireArgsList, ConstructFunction, and the preliminary
+            // Get(prototype) are unnecessary. new Date(NaN)/new Array()/new
+            // Map()/new Set() take this path when realms match and FNativeArgsN
+            // is not busy.
+            if (Argc >= 0) and (Argc <= 4) and
+              (FStack.Length >= Argc + 1) and
+              ((FDebugger = nil) or (not FDebugger.Enabled)) then
+            begin
+              NewBase := FStack.Length - Argc - 1;
+              V := FStack.ValueAt(NewBase);
+              if V is TJSFunction then
+                Fn := TJSFunction(V)
+              else
+                Fn := nil;
+              if (Fn <> nil) and Fn.HasDirectNativeCallback and
+                Fn.IsConstructor and Fn.DeferPrototypeLookup and
+                ((FNativeArgsBusy and (1 shl Argc)) = 0) and
+                (not Fn.IsClassConstructor) and (not Fn.IsArrow) and
+                (not Fn.IsMethod) and
+                ((Fn.Flags and jofIsProxy) = 0) and
+                (Fn.GetFunctionRealm = FHeap.CurrentRealm) then
+              begin
+                NativeArgs := GetNativeArgsList(Argc);
+                FNativeArgsBusy := FNativeArgsBusy or (1 shl Argc);
+                for I := 0 to Argc - 1 do
+                  NativeArgs.SetValueAt(I, FStack.ValueAt(NewBase + 1 + I));
+                FStack.Truncate(NewBase);
+                NativeOldConstructing := FHeap.NativeConstructing;
+                NativeOldNewTarget := FHeap.NativeNewTarget;
+                FHeap.NativeConstructing := True;
+                FHeap.NativeNewTarget := Fn;
+                try
+                  V3 := Fn.CallNativeDirect(FHeap.Undefined, NativeArgs);
+                finally
+                  for I := 0 to Argc - 1 do
+                    NativeArgs.SetValueAt(I, nil);
+                  FNativeArgsBusy := FNativeArgsBusy and not (1 shl Argc);
+                  FHeap.NativeConstructing := NativeOldConstructing;
+                  FHeap.NativeNewTarget := NativeOldNewTarget;
+                end;
+                if not V3.IsObject then
+                  V3 := FHeap.Undefined;
+                Push(V3);
+                NativeCallDone := True;
+              end;
+            end;
+            if not NativeCallDone then
+            begin
+              Args := AcquireArgsList;
+              try
+                for I := 0 to Argc - 1 do
+                  Args.AddValue(nil);
+                for I := Argc - 1 downto 0 do
+                  Args.SetValueAt(I, Pop);
+                V := Pop;
+                if not (V is TJSFunction) then
+                  ThrowError('TypeError: value is not a constructor',
+                    Line, Col);
+                V3 := ConstructFunction(TJSFunction(V), Args, nil,
+                  Frame.FunctionValue);
+                Push(V3);
+              finally
+                ReleaseArgsList(Args);
+              end;
             end;
           end;
         opSaveTryDepth:
@@ -10908,40 +11766,7 @@ var
 begin
   Proto := TJSFunctionProto(AFunction.Proto);
   CalleeEnv := nil;
-  if Proto.UseLocalSlots then
-    Env := AFunction.Env
-  else
-  begin
-    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
-    begin
-      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-      FHeap.RegisterEnv(CalleeEnv);
-      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
-    end
-    else
-      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-    FHeap.RegisterEnv(Env);
-    HasArgumentsParam := False;
-    for I := 0 to Proto.ParamNames.Count - 1 do
-    begin
-      if Proto.ParamNames.NameAt(I) = 'arguments' then
-        HasArgumentsParam := True;
-      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
-      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
-        B.Value := AArgs.ValueAt(I)
-      else
-        B.Value := FHeap.Undefined;
-      B.Initialized := not Proto.HasComplexParams;
-    end;
-    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
-      (Proto.NeedsArguments or Self.DebugActive) then
-    begin
-      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
-      B := Env.CreateMutableBinding('arguments', False);
-      B.Value := ArgsObj;
-      B.Initialized := True;
-    end;
-  end;
+  Env := SetupFunctionEnv(AFunction, AArgs, CalleeEnv);
   if AFunction.IsArrow then
   begin
     if AFunction.ArrowThisBox <> nil then
@@ -11021,40 +11846,7 @@ begin
   Prototype := FHeap.CurrentRealm.AsyncGeneratorPrototype;
   Proto := TJSFunctionProto(AFunction.Proto);
   CalleeEnv := nil;
-  if Proto.UseLocalSlots then
-    Env := AFunction.Env
-  else
-  begin
-    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
-    begin
-      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-      FHeap.RegisterEnv(CalleeEnv);
-      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
-    end
-    else
-      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-    FHeap.RegisterEnv(Env);
-    HasArgumentsParam := False;
-    for I := 0 to Proto.ParamNames.Count - 1 do
-    begin
-      if Proto.ParamNames.NameAt(I) = 'arguments' then
-        HasArgumentsParam := True;
-      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
-      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
-        B.Value := AArgs.ValueAt(I)
-      else
-        B.Value := FHeap.Undefined;
-      B.Initialized := not Proto.HasComplexParams;
-    end;
-    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
-      (Proto.NeedsArguments or Self.DebugActive) then
-    begin
-      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
-      B := Env.CreateMutableBinding('arguments', False);
-      B.Value := ArgsObj;
-      B.Initialized := True;
-    end;
-  end;
+  Env := SetupFunctionEnv(AFunction, AArgs, CalleeEnv);
   if AFunction.IsArrow then
   begin
     if AFunction.ArrowThisBox <> nil then
@@ -11787,40 +12579,7 @@ begin
   Proto := TJSFunctionProto(AFunction.Proto);
   V := AsyncHost.AsyncNewPromise;
   CalleeEnv := nil;
-  if Proto.UseLocalSlots then
-    Env := AFunction.Env
-  else
-  begin
-    if Proto.HasParameterExpressions and (not AFunction.StrictMode) then
-    begin
-      CalleeEnv := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-      FHeap.RegisterEnv(CalleeEnv);
-      Env := TJSEnv.CreateDeclarative(FHeap, CalleeEnv);
-    end
-    else
-      Env := TJSEnv.CreateDeclarative(FHeap, AFunction.Env);
-    FHeap.RegisterEnv(Env);
-    HasArgumentsParam := False;
-    for I := 0 to Proto.ParamNames.Count - 1 do
-    begin
-      if Proto.ParamNames.NameAt(I) = 'arguments' then
-        HasArgumentsParam := True;
-      B := Env.CreateMutableBindingId(Proto.ParamNameIdAt(I), False);
-      if (not Proto.HasComplexParams) and (I < AArgs.Count) then
-        B.Value := AArgs.ValueAt(I)
-      else
-        B.Value := FHeap.Undefined;
-      B.Initialized := not Proto.HasComplexParams;
-    end;
-    if (not AFunction.IsArrow) and (not HasArgumentsParam) and
-      (Proto.NeedsArguments or Self.DebugActive) then
-    begin
-      ArgsObj := MakeArguments(AArgs, AFunction, Env, Proto);
-      B := Env.CreateMutableBinding('arguments', False);
-      B.Value := ArgsObj;
-      B.Initialized := True;
-    end;
-  end;
+  Env := SetupFunctionEnv(AFunction, AArgs, CalleeEnv);
   if AFunction.IsArrow then
   begin
     if AFunction.ArrowThisBox <> nil then

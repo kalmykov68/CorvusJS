@@ -25,6 +25,9 @@ unit jslexer;
   goal они отвергаются; после `yield` лексер не считает `/` началом regexp
   (парсер пересканирует его в позиции выражения). Частично созданный токен
   освобождается при лексической ошибке сканирования/пересканирования.
+  Сканеры строк, шаблонов, regexp и идентификаторов накапливают содержимое в
+  локальном буфере UnicodeString с удвоением ёмкости и копированием непрерывных
+  сегментов источника, поэтому длинные литералы обрабатываются за O(N).
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
@@ -42,6 +45,9 @@ unit jslexer;
   EN: of input/line or after a MultiLineComment with a LineTerminator, including
   EN: U+2028/U+2029), while Module goal rejects them; `/` after `yield` is not
   EN: scanned as regexp (the parser rescans in expression position).
+  EN: String/template/regexp/identifier scanners accumulate into a local
+  EN: UnicodeString buffer with doubled capacity and contiguous source-segment
+  EN: copies, so long literals are processed in O(N).
   EN: Links: consumed by jsparser; errors are EJSSyntaxError.
 
   EN: jslexer — ECMAScript 5.1 lexer.
@@ -197,6 +203,68 @@ begin
   else
     Result := False;
   end;
+end;
+
+// Буферизованные аккумуляторы UnicodeString для сканеров лексера.
+// Ёмкость растёт удвоением, поэтому накопление длинного токена —
+// амортизированно O(N) и без квадратичных реаллокаций; после завершения
+// строка обрезается до фактической длины. Состояние полностью локально
+// для сканирующего метода, глобального состояния нет.
+// EN: Buffered UnicodeString accumulators for lexer scanners. Capacity grows
+// by doubling, so accumulating a long token is amortized O(N) without
+// quadratic reallocation; the string is trimmed to its actual length at the
+// end. State is local to the scanning method; no global state is involved.
+procedure LexBufEnsure(var ABuf: UnicodeString; var ALen, ACap: Integer;
+  AExtra: Integer);
+var
+  Needed, NewCap: Integer;
+begin
+  Needed := ALen + AExtra;
+  if Needed <= ACap then
+    Exit;
+  if ACap = 0 then
+    NewCap := 32
+  else
+    NewCap := ACap;
+  while NewCap < Needed do
+  begin
+    if NewCap > (MaxInt div 2) then
+    begin
+      NewCap := Needed;
+      Break;
+    end;
+    NewCap := NewCap * 2;
+  end;
+  SetLength(ABuf, NewCap);
+  ACap := NewCap;
+end;
+
+procedure LexBufAppendChar(var ABuf: UnicodeString; var ALen, ACap: Integer;
+  const ACh: WideChar);
+begin
+  if ALen >= ACap then
+    LexBufEnsure(ABuf, ALen, ACap, 1);
+  Inc(ALen);
+  ABuf[ALen] := ACh;
+end;
+
+// Копирует непрерывный сегмент источника в буфер без промежуточной строки.
+// EN: Copies a contiguous source segment into the buffer without a temporary.
+procedure LexBufAppendSegment(var ABuf: UnicodeString; var ALen, ACap: Integer;
+  const ASource: UnicodeString; AStart, ACount: Integer);
+begin
+  if ACount <= 0 then
+    Exit;
+  if ALen + ACount > ACap then
+    LexBufEnsure(ABuf, ALen, ACap, ACount);
+  Move(ASource[AStart], ABuf[ALen + 1], ACount * SizeOf(WideChar));
+  Inc(ALen, ACount);
+end;
+
+procedure LexBufFinish(var ABuf: UnicodeString; ALen: Integer);
+begin
+  if Length(ABuf) <> ALen then
+    SetLength(ABuf, ALen);
 end;
 
 // Проверяет code point как Unicode ID_Start с тем же правилом для новых
@@ -686,6 +754,7 @@ procedure TJSLexer.ScanIdentifier(AToken: TToken);
 var
   C: WideChar;
   Value: UnicodeString;
+  ValueLen, ValueCap: Integer;
   Code, Digit, I, Units: Integer;
   CodePoint: LongWord;
   HasStart, IsPrivateHash, Ok: Boolean;
@@ -726,6 +795,8 @@ var
 
 begin
   Value := '';
+  ValueLen := 0;
+  ValueCap := 0;
   HasStart := False;
   IsPrivateHash := False;
   AToken.HasEscape := False;
@@ -733,7 +804,7 @@ begin
   // EN: PrivateName starts with a lexical '#', not with escaped \u0023.
   if PeekChar(0) = '#' then
   begin
-    Value := '#';
+    LexBufAppendChar(Value, ValueLen, ValueCap, '#');
     IsPrivateHash := True;
     AdvanceChar;
   end;
@@ -782,12 +853,14 @@ begin
       else if not JSIsIDContinueCodePoint(LongWord(Code)) then
         Error('invalid unicode escape in identifier');
       if Code <= $FFFF then
-        Value := Value + WideChar(Code)
+        LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code))
       else
       begin
         Dec(Code, $10000);
-        Value := Value + WideChar($D800 + (Code shr 10));
-        Value := Value + WideChar($DC00 + (Code and $3FF));
+        LexBufAppendChar(Value, ValueLen, ValueCap,
+          WideChar($D800 + (Code shr 10)));
+        LexBufAppendChar(Value, ValueLen, ValueCap,
+          WideChar($DC00 + (Code and $3FF)));
       end;
       AToken.HasEscape := True;
       Continue;
@@ -804,7 +877,7 @@ begin
           (C = '_') or (C = '$');
       if not Ok then
         Break;
-      Value := Value + C;
+      LexBufAppendChar(Value, ValueLen, ValueCap, C);
       HasStart := True;
       AdvanceChar;
       Continue;
@@ -819,19 +892,21 @@ begin
       Break;
     if Units = 2 then
     begin
-      Value := Value + C + PeekChar(1);
+      LexBufAppendChar(Value, ValueLen, ValueCap, C);
+      LexBufAppendChar(Value, ValueLen, ValueCap, PeekChar(1));
       AdvanceChar;
       AdvanceChar;
     end
     else
     begin
-      Value := Value + C;
+      LexBufAppendChar(Value, ValueLen, ValueCap, C);
       AdvanceChar;
     end;
     HasStart := True;
   end;
-  if (not HasStart) or (IsPrivateHash and (Length(Value) < 2)) then
+  if (not HasStart) or (IsPrivateHash and (ValueLen < 2)) then
     Error('invalid identifier');
+  LexBufFinish(Value, ValueLen);
   AToken.Text := Value;
   if IsKeywordText(AToken.Text) then
     AToken.Kind := tkKeyword
@@ -1146,13 +1221,16 @@ end;
 // three octal digits, 4..7 take at most two.
 procedure TJSLexer.ScanString(AToken: TToken);
 var
-  Quote, C: WideChar;
+  Quote, C, Ch: WideChar;
   Value: UnicodeString;
+  ValueLen, ValueCap, P, SegLen: Integer;
   Code, Digit, I, MaxDigits: Integer;
 begin
   Quote := PeekChar(0);
   AdvanceChar;
   Value := '';
+  ValueLen := 0;
+  ValueCap := 0;
   AToken.HasEscape := False;
   AToken.HasOctalEscape := False;
   while True do
@@ -1182,12 +1260,12 @@ begin
         Continue;
       end;
       case C of
-        'b': begin Value := Value + #8; AdvanceChar; end;
-        'f': begin Value := Value + #12; AdvanceChar; end;
-        'n': begin Value := Value + #10; AdvanceChar; end;
-        'r': begin Value := Value + #13; AdvanceChar; end;
-        't': begin Value := Value + #9; AdvanceChar; end;
-        'v': begin Value := Value + #11; AdvanceChar; end;
+        'b': begin LexBufAppendChar(Value, ValueLen, ValueCap, #8); AdvanceChar; end;
+        'f': begin LexBufAppendChar(Value, ValueLen, ValueCap, #12); AdvanceChar; end;
+        'n': begin LexBufAppendChar(Value, ValueLen, ValueCap, #10); AdvanceChar; end;
+        'r': begin LexBufAppendChar(Value, ValueLen, ValueCap, #13); AdvanceChar; end;
+        't': begin LexBufAppendChar(Value, ValueLen, ValueCap, #9); AdvanceChar; end;
+        'v': begin LexBufAppendChar(Value, ValueLen, ValueCap, #11); AdvanceChar; end;
         'x':
           begin
             AdvanceChar;
@@ -1197,7 +1275,8 @@ begin
             if not HexDigit(PeekChar(0), I) then
               Error('invalid hexadecimal escape');
             AdvanceChar;
-            Value := Value + WideChar(Code shl 4 or I);
+            LexBufAppendChar(Value, ValueLen, ValueCap,
+              WideChar(Code shl 4 or I));
           end;
         'u':
           begin
@@ -1206,7 +1285,6 @@ begin
             if PeekChar(0) = '{' then
             begin
               // ES6 code point escape: \u{...}; кодируем в UTF-16 surrogate pair.
-              // EN: ES6 code point escape: \u{...}; encode as UTF-16 surrogate pair.
               // EN: ES6 code point escape: \u{...}; encode as UTF-16 surrogate pair.
               AdvanceChar;
               I := 0;
@@ -1224,12 +1302,14 @@ begin
                 Error('invalid unicode escape');
               AdvanceChar;
               if Code <= $FFFF then
-                Value := Value + WideChar(Code)
+                LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code))
               else
               begin
                 Dec(Code, $10000);
-                Value := Value + WideChar($D800 + (Code shr 10));
-                Value := Value + WideChar($DC00 + (Code and $3FF));
+                LexBufAppendChar(Value, ValueLen, ValueCap,
+                  WideChar($D800 + (Code shr 10)));
+                LexBufAppendChar(Value, ValueLen, ValueCap,
+                  WideChar($DC00 + (Code and $3FF)));
               end;
             end
             else
@@ -1241,7 +1321,7 @@ begin
                 Code := Code * 16 + Digit;
                 AdvanceChar;
               end;
-              Value := Value + WideChar(Code);
+              LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code));
             end;
           end;
         '0'..'7':
@@ -1267,7 +1347,7 @@ begin
               AdvanceChar;
               Inc(I);
             end;
-            Value := Value + WideChar(Code);
+            LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code));
           end;
         '8', '9':
           begin
@@ -1276,28 +1356,35 @@ begin
             // EN: NonOctalDecimalEscapeSequence yields "8"/"9" in sloppy mode
             // and is forbidden in strict mode (same HasOctalEscape flag).
             AToken.HasOctalEscape := True;
-            Value := Value + C;
+            LexBufAppendChar(Value, ValueLen, ValueCap, C);
             AdvanceChar;
           end;
       else
-        Value := Value + C;
+        LexBufAppendChar(Value, ValueLen, ValueCap, C);
         AdvanceChar;
       end;
       Continue;
     end;
-    Value := Value + C;
-    // U+2028/U+2029 внутри строки не меняют FLine (в отличие от реальных
-    // line terminators); FColumn всё равно сдвигается.
-    // EN: U+2028/U+2029 inside a string do not change FLine (unlike real line
-    // terminators); FColumn still advances.
-    if (C = #$2028) or (C = #$2029) then
+    // Быстрый путь: копирует непрерывный сегмент обычных символов одним
+    // Move; U+2028/U+2029 допустимы и, как в исходном цикле, не меняют
+    // FLine (FColumn сдвигается на длину сегмента).
+    // EN: Fast path: copies a contiguous run of ordinary characters with one
+    // Move; U+2028/U+2029 are allowed and, as in the original loop, do not
+    // change FLine (FColumn advances by the segment length).
+    P := FIndex;
+    while P <= FLength do
     begin
-      Inc(FIndex);
-      Inc(FColumn);
-    end
-    else
-      AdvanceChar;
+      Ch := FSource[P];
+      if (Ch = Quote) or (Ch = '\') or (Ch = #10) or (Ch = #13) then
+        Break;
+      Inc(P);
+    end;
+    SegLen := P - FIndex;
+    LexBufAppendSegment(Value, ValueLen, ValueCap, FSource, FIndex, SegLen);
+    Inc(FIndex, SegLen);
+    Inc(FColumn, SegLen);
   end;
+  LexBufFinish(Value, ValueLen);
   AToken.Kind := tkString;
   AToken.StringValue := Value;
   AToken.Text := Value;
@@ -1385,13 +1472,16 @@ end;
 procedure TJSLexer.ScanRegExp(AToken: TToken);
 var
   Pattern, Flags: UnicodeString;
-  C: WideChar;
+  PatternLen, PatternCap, P, SegLen: Integer;
+  C, Ch: WideChar;
   InClass: Boolean;
   I: Integer;
   SeenG, SeenI, SeenM, SeenY, SeenS, SeenD, SeenU, SeenV: Boolean;
 begin
   AdvanceChar;
   Pattern := '';
+  PatternLen := 0;
+  PatternCap := 0;
   InClass := False;
   while True do
   begin
@@ -1402,13 +1492,13 @@ begin
       Error('unterminated regular expression literal');
     if C = '\' then
     begin
-      Pattern := Pattern + C;
+      LexBufAppendChar(Pattern, PatternLen, PatternCap, C);
       AdvanceChar;
       if FIndex > FLength then
         Error('unterminated regular expression literal');
       if JSIsLineTerminator(PeekChar(0)) then
         Error('unterminated regular expression literal');
-      Pattern := Pattern + PeekChar(0);
+      LexBufAppendChar(Pattern, PatternLen, PatternCap, PeekChar(0));
       AdvanceChar;
       Continue;
     end;
@@ -1421,9 +1511,30 @@ begin
       AdvanceChar;
       Break;
     end;
-    Pattern := Pattern + C;
+    // Быстрый путь для непрерывного обычного сегмента паттерна.
+    // EN: Fast path for a contiguous ordinary pattern segment.
+    P := FIndex;
+    while P <= FLength do
+    begin
+      Ch := FSource[P];
+      if (Ch = '\') or (Ch = '[') or (Ch = ']') or (Ch = '/') or
+        (Ch = #10) or (Ch = #13) or (Ch = #$2028) or (Ch = #$2029) then
+        Break;
+      Inc(P);
+    end;
+    SegLen := P - FIndex;
+    if SegLen > 0 then
+    begin
+      LexBufAppendSegment(Pattern, PatternLen, PatternCap, FSource, FIndex,
+        SegLen);
+      Inc(FIndex, SegLen);
+      Inc(FColumn, SegLen);
+      Continue;
+    end;
+    LexBufAppendChar(Pattern, PatternLen, PatternCap, C);
     AdvanceChar;
   end;
+  LexBufFinish(Pattern, PatternLen);
   Flags := '';
   while (FIndex <= FLength) and JSIsIdentifierPart(PeekChar(0)) do
   begin
@@ -1516,8 +1627,9 @@ end;
 // EN: preserve LS/PS; raw also includes normalized LineContinuation sequences.
 procedure TJSLexer.ScanTemplate(AToken: TToken; AContinuation: Boolean);
 var
-  C: WideChar;
+  C, Ch: WideChar;
   Value, Raw: UnicodeString;
+  ValueLen, ValueCap, RawLen, RawCap, P, SegLen: Integer;
   EscStart, Code, Digit, I, Count: Integer;
   Closed, Valid: Boolean;
 begin
@@ -1538,6 +1650,10 @@ begin
   end;
   Value := '';
   Raw := '';
+  ValueLen := 0;
+  ValueCap := 0;
+  RawLen := 0;
+  RawCap := 0;
   Closed := False;
   while FIndex <= FLength do
   begin
@@ -1574,29 +1690,29 @@ begin
       begin
         // LineContinuation: cooked пуст, raw = '\' + TRV(LineTerminatorSequence).
         // EN: LineContinuation: cooked is empty, raw = '\' + TRV(LineTerminatorSequence).
-        Raw := Raw + '\';
+        LexBufAppendChar(Raw, RawLen, RawCap, '\');
         if (C = #13) or (C = #10) then
         begin
           AdvanceChar;
-          Raw := Raw + #10;
+          LexBufAppendChar(Raw, RawLen, RawCap, #10);
         end
         else
         begin
-          Raw := Raw + C;
+          LexBufAppendChar(Raw, RawLen, RawCap, C);
           AdvanceChar;
         end;
         Continue;
       end;
       case C of
-        'n': begin Value := Value + #10; AdvanceChar; end;
-        'r': begin Value := Value + #13; AdvanceChar; end;
-        't': begin Value := Value + #9; AdvanceChar; end;
-        'b': begin Value := Value + #8; AdvanceChar; end;
-        'f': begin Value := Value + #12; AdvanceChar; end;
-        'v': begin Value := Value + #11; AdvanceChar; end;
-        '`': begin Value := Value + '`'; AdvanceChar; end;
-        '$': begin Value := Value + '$'; AdvanceChar; end;
-        '\': begin Value := Value + '\'; AdvanceChar; end;
+        'n': begin LexBufAppendChar(Value, ValueLen, ValueCap, #10); AdvanceChar; end;
+        'r': begin LexBufAppendChar(Value, ValueLen, ValueCap, #13); AdvanceChar; end;
+        't': begin LexBufAppendChar(Value, ValueLen, ValueCap, #9); AdvanceChar; end;
+        'b': begin LexBufAppendChar(Value, ValueLen, ValueCap, #8); AdvanceChar; end;
+        'f': begin LexBufAppendChar(Value, ValueLen, ValueCap, #12); AdvanceChar; end;
+        'v': begin LexBufAppendChar(Value, ValueLen, ValueCap, #11); AdvanceChar; end;
+        '`': begin LexBufAppendChar(Value, ValueLen, ValueCap, '`'); AdvanceChar; end;
+        '$': begin LexBufAppendChar(Value, ValueLen, ValueCap, '$'); AdvanceChar; end;
+        '\': begin LexBufAppendChar(Value, ValueLen, ValueCap, '\'); AdvanceChar; end;
         'x':
           begin
             AdvanceChar;
@@ -1610,7 +1726,8 @@ begin
               else
               begin
                 AdvanceChar;
-                Value := Value + WideChar(Code shl 4 or Digit);
+                LexBufAppendChar(Value, ValueLen, ValueCap,
+                  WideChar(Code shl 4 or Digit));
               end;
             end;
           end;
@@ -1645,12 +1762,14 @@ begin
               begin
                 AdvanceChar;
                 if Code <= $FFFF then
-                  Value := Value + WideChar(Code)
+                  LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code))
                 else
                 begin
                   Dec(Code, $10000);
-                  Value := Value + WideChar($D800 + (Code shr 10));
-                  Value := Value + WideChar($DC00 + (Code and $3FF));
+                  LexBufAppendChar(Value, ValueLen, ValueCap,
+                    WideChar($D800 + (Code shr 10)));
+                  LexBufAppendChar(Value, ValueLen, ValueCap,
+                    WideChar($DC00 + (Code and $3FF)));
                 end;
               end;
             end
@@ -1669,7 +1788,7 @@ begin
                 AdvanceChar;
               end;
               if Valid then
-                Value := Value + WideChar(Code)
+                LexBufAppendChar(Value, ValueLen, ValueCap, WideChar(Code))
               else
                 AToken.HasInvalidTemplateEscape := True;
             end;
@@ -1684,7 +1803,7 @@ begin
             if (PeekChar(0) >= '0') and (PeekChar(0) <= '9') then
               AToken.HasInvalidTemplateEscape := True
             else
-              Value := Value + #0;
+              LexBufAppendChar(Value, ValueLen, ValueCap, #0);
           end;
         '1'..'9':
           begin
@@ -1698,12 +1817,13 @@ begin
             AdvanceChar;
           end;
       else
-        Value := Value + C;
+        LexBufAppendChar(Value, ValueLen, ValueCap, C);
         AdvanceChar;
       end;
       // TRV обычного escape сохраняет исходное написание (включая '\').
       // EN: TRV of a regular escape preserves the source spelling (including '\').
-      Raw := Raw + Copy(FSource, EscStart, FIndex - EscStart);
+      LexBufAppendSegment(Raw, RawLen, RawCap, FSource, EscStart,
+        FIndex - EscStart);
       Continue;
     end;
     if JSIsLineTerminator(C) then
@@ -1713,23 +1833,47 @@ begin
       if (C = #13) or (C = #10) then
       begin
         AdvanceChar;
-        Value := Value + #10;
-        Raw := Raw + #10;
+        LexBufAppendChar(Value, ValueLen, ValueCap, #10);
+        LexBufAppendChar(Raw, RawLen, RawCap, #10);
       end
       else
       begin
-        Value := Value + C;
-        Raw := Raw + C;
+        LexBufAppendChar(Value, ValueLen, ValueCap, C);
+        LexBufAppendChar(Raw, RawLen, RawCap, C);
         AdvanceChar;
       end;
       Continue;
     end;
-    Value := Value + C;
-    Raw := Raw + C;
+    // Быстрый путь: непрерывный сегмент обычных символов (вне escape,
+    // ${, ` и line terminators) копируется в Value и Raw одним Move.
+    // EN: Fast path: a contiguous run of ordinary characters (outside escape,
+    // ${, `, and line terminators) is copied into Value and Raw with Move.
+    P := FIndex;
+    while P <= FLength do
+    begin
+      Ch := FSource[P];
+      if (Ch = '`') or (Ch = '\') or (Ch = '$') or
+        JSIsLineTerminator(Ch) then
+        Break;
+      Inc(P);
+    end;
+    SegLen := P - FIndex;
+    if SegLen > 0 then
+    begin
+      LexBufAppendSegment(Value, ValueLen, ValueCap, FSource, FIndex, SegLen);
+      LexBufAppendSegment(Raw, RawLen, RawCap, FSource, FIndex, SegLen);
+      Inc(FIndex, SegLen);
+      Inc(FColumn, SegLen);
+      Continue;
+    end;
+    LexBufAppendChar(Value, ValueLen, ValueCap, C);
+    LexBufAppendChar(Raw, RawLen, RawCap, C);
     AdvanceChar;
   end;
   if not Closed then
     Error('unterminated template literal');
+  LexBufFinish(Value, ValueLen);
+  LexBufFinish(Raw, RawLen);
   AToken.StringValue := Value;
   AToken.Text := Raw;
 end;

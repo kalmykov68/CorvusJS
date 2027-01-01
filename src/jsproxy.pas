@@ -780,6 +780,12 @@ begin
   TrapKeys := TJSStringList.Create;
   TargetKeys := TJSStringList.Create;
   try
+    // TrapKeys/TargetKeys используют ленивый хеш-индекс TJSStringList
+    // (Count >= 32), поэтому проверка дубликатов и наличие ключей target
+    // выполняются в среднем за O(1), а не за O(N^2) линейным поиском.
+    // EN: TrapKeys/TargetKeys use the lazy TJSStringList hash index
+    // (Count >= 32), so duplicate and target-key membership checks are O(1)
+    // average instead of O(N^2) linear scans.
     for I := 0 to Len - 1 do
     begin
       Key := Arr.Get(UnicodeString(IntToStr(I)));

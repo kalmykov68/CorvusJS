@@ -434,6 +434,12 @@ type
     function ProfilerInstructionCount: Int64;
     function ProfilerOpcodeCount(AOpcode: Integer): Int64;
     function ProfilerOpcodeName(AOpcode: Integer): UnicodeString;
+    // Счётчики fallthrough-пар опкодов доступны только при сборке с
+    // -dJS_OP_PROFILE; без него возвращается 0.
+    // EN: Fallthrough opcode-pair counters are available only with
+    // -dJS_OP_PROFILE; without it this returns 0.
+    function ProfilerPairCount(AFirst, ASecond: Integer): Int64;
+    procedure ProfilerSetOpProfileDumpEnabled(AValue: Boolean);
     function ProfilerSnapshotJSON: UnicodeString;
     property ProfilerEnabled: Boolean read GetProfilerEnabled
       write SetProfilerEnabled;
@@ -2674,6 +2680,25 @@ begin
     Result := ''
   else
     Result := UnicodeString(JSOpName(TJSOPCode(AOpcode)));
+end;
+
+function TJSEngine.ProfilerPairCount(AFirst, ASecond: Integer): Int64;
+begin
+  {$IFDEF JS_OP_PROFILE}
+  Result := FVM.GetProfilePairCount(AFirst, ASecond);
+  {$ELSE}
+  if (AFirst = ASecond) then ;
+  Result := 0;
+  {$ENDIF}
+end;
+
+procedure TJSEngine.ProfilerSetOpProfileDumpEnabled(AValue: Boolean);
+begin
+  {$IFDEF JS_OP_PROFILE}
+  FVM.SetOpProfileDumpEnabled(AValue);
+  {$ELSE}
+  if AValue then ;
+  {$ENDIF}
 end;
 
 function TJSEngine.ProfilerSnapshotJSON: UnicodeString;

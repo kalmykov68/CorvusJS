@@ -142,6 +142,11 @@ begin
   RunOne('/[^\q{ab}]/v;', True);
   RunOne('new RegExp("[abc","v");', True);
   RunOne('new RegExp("[^\\q{ab}]","v");', True);
+  RunOne('for (var i=0;i<100;i++){ var d=new Date(i); d.getTime(); }', False);
+  RunOne('try { Date.prototype.getTime(); } catch(e) {}', False);
+  RunOne('try { new Date(Symbol()); } catch(e) {}', False);
+  RunOne('try { new Date(1,2,3,Symbol()); } catch(e) {}', False);
+  RunOne('var a=[1,2,3]; a.map(function(x){ return Math.abs(-x); });', False);
   CheckStructuredClone;
   WriteLn('engine_mem_ok');
 end.

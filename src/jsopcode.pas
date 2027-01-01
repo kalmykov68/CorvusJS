@@ -17,14 +17,20 @@ unit jsopcode;
   самую внутреннюю метку для каждого PC (важно для breakpoint-ов); line lookup
   кэширует PPointerList и проверяет соседние записи перед бинарным поиском.
   Формат инструкции остаётся 5-байтовым; superinstructions добавляются как
-  отдельные opcodes с одним operand. TJSFunctionProto хранит UseLocalSlots/
-  SlotNames для frame-slot locals и params, ModuleSpecifier — для динамического
+  отдельные opcodes с одним operand.   TJSFunctionProto хранит UseLocalSlots/HasLexicalSlots/HasLocalEnv и
+  SlotNames/SlotFlags (lexical/const) для frame-slot locals и params;
+  ckName-константы несут слабый TJSNameCacheEntry (EnvId/Version/ShapeVersion)
+  для inline cache разрешения имён; ModuleSpecifier — для динамического
   import/import.meta, InClassFieldInitializer — для direct-eval ContainsArguments,
   IsEval — признак прототипа eval-кода для пропуска eval-кадров в legacy caller.
   opIsNullish реализует строгую проверку null/undefined для `??`/`?.`/`??=`
   (не Abstract Equality, чтобы [[IsHTMLDDA]] не считался nullish). Опкоды opDestruct* обслуживают iterator-деструктуризацию
   (GetIterator/Step/Rest/Close/ToPropertyKey) и RequireCoercible. TJSChunk
-  хранит TJSPropCacheEntry для monomorphic inline cache opGetProp/opPutProp.
+  хранит TJSPropCacheEntry для monomorphic/inherited inline cache
+  opGetProp/opPutProp: receiver + держатель свойства в prototype-цепочке
+  (до двух уровней), промежуточный прототип и их ShapeVersion/ShapeEpoch.
+  Superinstructions: opDupGetProp (dup+get_prop для вызовов методов),
+  opIncSlotPop/opDecSlotPop (++/-- слота с отброшенным результатом).
   opGetIndexedBaseProp/opGetIndexedBasePropDyn возвращают токен
   индексированного host-свойства для последующего вычисляемого доступа.
   Связи: генерируется jscompiler, читается jsvm, jsdebug и jsdisasm.
@@ -72,7 +78,7 @@ type
     opPutRefKeepOldStrict, opPutVarEnvName, opDeclareVar, opDeclareBodyVar,
     opDeclareEvalVar, opDeleteName,
     opPushLexScope, opPushVarEnv, opRenewLexScope, opDeclareLet, opDeclareConst,
-    opInitializeName,
+    opInitializeName, opInitializeSlot, opResetSlot,
     opLoadSuperProp, opLoadSuperPropDyn, opPutSuperProp,
     opPutSuperPropStrict, opPutSuperPropDyn, opPutSuperPropDynStrict,
     opThrowSuperDelete,
@@ -82,7 +88,7 @@ type
     opSetClassHomeObject, opSetHomeObject, opFreezeObject,
     opSetFunctionNameConst, opSetFunctionNameUnder,
     opPushScope, opPopScope,
-    opGetProp, opGetThisProp, opGetSlotProp, opGetSlotPropDyn,
+    opGetProp, opDupGetProp, opGetThisProp, opGetSlotProp, opGetSlotPropDyn,
     opGetIndexedBaseProp, opGetIndexedBasePropDyn,
     opGetPropDyn, opPutProp, opPutPropStrict, opPutPropDyn,
     opPutPropDynStrict, opInitPropDyn, opDefineField, opDefineFieldDyn,
@@ -108,6 +114,7 @@ type
     opPreIncNameStrict, opPreDecNameStrict, opPostIncNameStrict,
     opPostDecNameStrict,
     opPreIncSlot, opPreDecSlot, opPostIncSlot, opPostDecSlot,
+    opIncSlotPop, opDecSlotPop,
     opBitAndConst, opBitOrConst,
     opEq, opNe, opStrictEq, opStrictNe, opLt, opGt, opLe, opGe,
     opIn, opInstanceOf,
@@ -127,11 +134,35 @@ type
 
 const
   JSOpSize = 5;
+  JSSlotFlagLexical = 1;
+  JSSlotFlagConst = 2;
 
 type
   TJSFunctionProto = class;
 
   TJSConstantKind = (ckValue, ckName, ckFunction, ckRegExp);
+
+  // Слабый кэш разрешения имени для ckName-константы (opLoadName/opStoreName
+  // и fused update). Валидация: StartEnv pointer+EnvId+Version, TargetEnv
+  // pointer+EnvId+Version; для глобального свойства — собственный data-
+  // TJSProperty и ShapeVersion глобального объекта. GC указатели не трассирует.
+  // EN: Weak name-resolution cache for a ckName constant. Validation uses
+  // StartEnv pointer+EnvId+Version, TargetEnv pointer+EnvId+Version, and for a
+  // global property an own data TJSProperty plus global object ShapeVersion.
+  // GC does not trace these pointers.
+  TJSNameCacheEntry = record
+    StartEnv: Pointer;
+    StartEnvId: Int64;
+    StartEnvVersion: Integer;
+    TargetEnv: Pointer;
+    TargetEnvId: Int64;
+    TargetVersion: Integer;
+    Binding: Pointer;
+    IsGlobalObjProp: Boolean;
+    GlobalObj: Pointer;
+    GlobalObjVersion: Cardinal;
+    GlobalProp: Pointer;
+  end;
 
   TJSConstant = class
   public
@@ -142,6 +173,7 @@ type
     FunctionProto: TJSFunctionProto;
     RegExpPattern: UnicodeString;
     RegExpFlags: UnicodeString;
+    NameCache: TJSNameCacheEntry;
     destructor Destroy; override;
   end;
 
@@ -188,6 +220,15 @@ type
     procedure AddHandler(AHandler: TJSHandler);
   end;
 
+  // Monomorphic inline cache для opGetProp/opPutProp. Помимо собственного
+  // data-свойства хранит держателя из prototype-цепочки (не более двух
+  // уровней: Instance -> Prototype -> Holder) и версии промежуточного
+  // прототипа/держателя, чтобы переопределение метода на прототипе или
+  // shadowing собственным свойством инвалидировали запись.
+  // EN: Monomorphic inline cache for opGetProp/opPutProp. Besides an own data
+  // property it stores the prototype-chain holder (at most two levels:
+  // Instance -> Prototype -> Holder) and intermediate/holder shape versions so
+  // prototype overrides or own-property shadowing invalidate the entry.
   TJSPropCacheEntry = class
   public
     CachedObj: Pointer;
@@ -195,6 +236,12 @@ type
     CachedEpoch: Cardinal;
     CachedProp: Pointer;
     PropIndex: Integer;
+    HolderObj: Pointer;
+    HolderVersion: Cardinal;
+    HolderEpoch: Cardinal;
+    ProtoObj: Pointer;
+    ProtoVersion: Cardinal;
+    ProtoEpoch: Cardinal;
     constructor Create;
   end;
 
@@ -274,14 +321,20 @@ type
     NeedsArguments: Boolean;
     // Locals/params хранятся в TJSFrame.Slots, Env остаётся только внешним.
     // EN: Locals/params are stored in TJSFrame.Slots, Env remains only external.
-    // EN: Locals/params are stored in TJSFrame.Slots, Env remains only external.
     UseLocalSlots: Boolean;
+    HasLexicalSlots: Boolean;
+    // Гибридный режим: часть locals в слотах, часть (captured/lexical) в
+    // локальном declarative env; VM обязан создать его при вызове.
+    // EN: Hybrid mode: some locals in slots, captured/lexical names in a local
+    // declarative env that VM must create on call.
+    HasLocalEnv: Boolean;
     BindSelf: Boolean;
     Handlers: TJSHandlerList;
     ParamNames: TJSStringList;
     ParamNameIds: TList;
     SlotNames: TJSStringList;
     SlotNameIds: TList;
+    SlotFlags: TList;
     PrivateSources: TJSStringList;
     PrivateTargets: TJSStringList;
     PrivateKinds: TJSStringList;
@@ -306,8 +359,14 @@ type
     destructor Destroy; override;
     procedure AddParamName(const AName: UnicodeString; ANameId: Integer);
     function ParamNameIdAt(AIndex: Integer): Integer;
-    procedure AddSlotName(const AName: UnicodeString; ANameId: Integer);
+    procedure AddSlotName(const AName: UnicodeString; ANameId: Integer;
+      AFlags: Byte = 0);
     function SlotNameIdAt(AIndex: Integer): Integer;
+    function SlotFlagsAt(AIndex: Integer): Byte; inline;
+    function SlotIsLexical(AIndex: Integer): Boolean; inline;
+    function SlotIsConst(AIndex: Integer): Boolean; inline;
+    function SlotIndexForNameId(AId: Integer): Integer;
+    function ParamSlotIndex(AIndex: Integer): Integer;
     procedure Trace(AHeap: TJSHeap); override;
   end;
 
@@ -354,6 +413,8 @@ begin
     opDeclareLet: Result := 'declare_let';
     opDeclareConst: Result := 'declare_const';
     opInitializeName: Result := 'initialize_name';
+    opInitializeSlot: Result := 'initialize_slot';
+    opResetSlot: Result := 'reset_slot';
     opLoadSuperProp: Result := 'load_super_prop';
     opLoadSuperPropDyn: Result := 'load_super_prop_dyn';
     opPutSuperProp: Result := 'put_super_prop';
@@ -384,6 +445,7 @@ begin
     opPushScope: Result := 'push_scope';
     opPopScope: Result := 'pop_scope';
     opGetProp: Result := 'get_prop';
+    opDupGetProp: Result := 'dup_get_prop';
     opGetThisProp: Result := 'get_this_prop';
     opGetSlotProp: Result := 'get_slot_prop';
     opGetSlotPropDyn: Result := 'get_slot_prop_dyn';
@@ -471,6 +533,8 @@ begin
     opPreDecSlot: Result := 'pre_dec_slot';
     opPostIncSlot: Result := 'post_inc_slot';
     opPostDecSlot: Result := 'post_dec_slot';
+    opIncSlotPop: Result := 'inc_slot_pop';
+    opDecSlotPop: Result := 'dec_slot_pop';
     opBitAndConst: Result := 'bit_and_const';
     opBitOrConst: Result := 'bit_or_const';
     opBitAndConstSlot: Result := 'bit_and_const_slot';
@@ -602,6 +666,12 @@ begin
   CachedEpoch := 0;
   CachedProp := nil;
   PropIndex := -1;
+  HolderObj := nil;
+  HolderVersion := 0;
+  HolderEpoch := 0;
+  ProtoObj := nil;
+  ProtoVersion := 0;
+  ProtoEpoch := 0;
 end;
 
 constructor TJSChunk.Create;
@@ -950,12 +1020,15 @@ begin
   HasDynamicScope := False;
   NeedsArguments := False;
   UseLocalSlots := False;
+  HasLexicalSlots := False;
+  HasLocalEnv := False;
   MaxStack := 0;
   Handlers := TJSHandlerList.Create;
   ParamNames := TJSStringList.Create;
   ParamNameIds := TList.Create;
   SlotNames := TJSStringList.Create;
   SlotNameIds := TList.Create;
+  SlotFlags := TList.Create;
   PrivateSources := TJSStringList.Create;
   PrivateTargets := TJSStringList.Create;
   PrivateKinds := TJSStringList.Create;
@@ -987,7 +1060,7 @@ begin
 end;
 
 procedure TJSFunctionProto.AddSlotName(const AName: UnicodeString;
-  ANameId: Integer);
+  ANameId: Integer; AFlags: Byte);
 var
   I: Integer;
 begin
@@ -996,11 +1069,51 @@ begin
     SlotNameIds.Add(Pointer(PtrInt(ANameId)))
   else
     SlotNameIds[I] := Pointer(PtrInt(ANameId));
+  while SlotFlags.Count <= I do
+    SlotFlags.Add(nil);
+  SlotFlags[I] := Pointer(PtrInt(AFlags));
 end;
 
 function TJSFunctionProto.SlotNameIdAt(AIndex: Integer): Integer;
 begin
   Result := Integer(PtrInt(SlotNameIds[AIndex]));
+end;
+
+function TJSFunctionProto.SlotFlagsAt(AIndex: Integer): Byte;
+begin
+  if (AIndex < 0) or (AIndex >= SlotFlags.Count) then
+    Result := 0
+  else
+    Result := Byte(PtrInt(SlotFlags[AIndex]));
+end;
+
+function TJSFunctionProto.SlotIsLexical(AIndex: Integer): Boolean;
+begin
+  Result := (SlotFlagsAt(AIndex) and JSSlotFlagLexical) <> 0;
+end;
+
+function TJSFunctionProto.SlotIsConst(AIndex: Integer): Boolean;
+begin
+  Result := (SlotFlagsAt(AIndex) and JSSlotFlagConst) <> 0;
+end;
+
+function TJSFunctionProto.SlotIndexForNameId(AId: Integer): Integer;
+var
+  I: Integer;
+begin
+  if AId <= 0 then
+    Exit(-1);
+  for I := 0 to SlotNameIds.Count - 1 do
+    if Integer(PtrInt(SlotNameIds[I])) = AId then
+      Exit(I);
+  Result := -1;
+end;
+
+function TJSFunctionProto.ParamSlotIndex(AIndex: Integer): Integer;
+begin
+  if (AIndex < 0) or (AIndex >= ParamNameIds.Count) then
+    Exit(-1);
+  Result := SlotIndexForNameId(ParamNameIdAt(AIndex));
 end;
 
 procedure TJSFunctionProto.Trace(AHeap: TJSHeap);
@@ -1036,6 +1149,7 @@ begin
   if SlotNames <> nil then
     SlotNames.Free;
   SlotNameIds.Free;
+  SlotFlags.Free;
   if PrivateSources <> nil then
     PrivateSources.Free;
   if PrivateTargets <> nil then

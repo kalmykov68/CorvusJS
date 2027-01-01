@@ -10,7 +10,10 @@ unit jscollections;
   помечаются через ephemeron-fixpoint GC только при живом ключе, а мёртвые
   записи чистятся после mark-фазы.
   Устройство: TJSCollectionObject хранит TJSMapEntryList; TJSCollectionIterator
-  ссылается на коллекцию и индекс. Конструкторы вызывают adder с прототипа
+  (наследник TJSBuiltinIterator) ссылается на коллекцию/индекс, хранит
+  канонический next своего realm и реализует TryStepDirect без обёртки
+  {value, done} (для entries создаётся только пара [key, value]). Конструкторы
+  вызывают adder с прототипа
   (`set`/`add`) и закрывают итератор при его ошибке; forEach учитывает
   удаление/добавление записей callback-ом. ES2025 Set-операции с `has()`-путём
   обходят this живо (удаление ещё не посещённых элементов учитывается), а
@@ -23,7 +26,9 @@ unit jscollections;
   EN: size/forEach/iterator protocol; WeakMap/WeakSet accept object/symbol
   keys; object keys are untraced and pruned by GC.
   EN: Design: TJSCollectionObject owns TJSMapEntryList; TJSCollectionIterator
-  EN: holds a collection + index. Constructors call the prototype adder
+  EN: (a TJSBuiltinIterator) holds collection/index, its realm's canonical next
+  EN: and TryStepDirect without a {value, done} wrapper (entries still allocate
+  EN: the [key, value] pair). Constructors call the prototype adder
   EN: (`set`/`add`) and close the iterator on its error; forEach tolerates
   EN: deletion/addition by the callback. No global state.
   EN: Links: created by jsengine after jsstdlib; weak pruning is invoked by
@@ -58,7 +63,7 @@ type
     procedure AddEntry(AEntry: TJSMapEntry);
   end;
 
-  TJSCollectionIterator = class(TJSObject)
+  TJSCollectionIterator = class(TJSBuiltinIterator)
   public
     Collection: TJSValue;
     Index: Integer;
@@ -68,6 +73,8 @@ type
     constructor Create(AHeap: TJSHeap; const ACollection: TJSValue;
       AIterKind: TJSCollectionIterKind; APrototype: TJSObject;
       AIsMapKind: Boolean);
+    function TryStepDirect(AHeap: TJSHeap; out ADone: Boolean;
+      out AValue: TJSValue): Boolean; override;
     procedure TraceChildren(AHeap: TJSHeap); override;
   end;
 
@@ -214,11 +221,70 @@ constructor TJSCollectionIterator.Create(AHeap: TJSHeap;
   APrototype: TJSObject; AIsMapKind: Boolean);
 begin
   inherited Create(AHeap, APrototype, 'Collection Iterator');
+  CanonicalNext := nil;
   Collection := ACollection;
   Index := 0;
   IterKind := AIterKind;
   IsMapKind := AIsMapKind;
   Done := False;
+end;
+
+// Прямой шаг Map/Set iterator без result-объекта {value, done}. Для entries
+// по-прежнему создаётся требуемый спецификацией 2-элементный массив
+// [key, value]. Мутации коллекции учитываются по текущему EntryCount/Index,
+// как в IteratorNext.
+// EN: Direct Map/Set iterator step without the {value, done} result object.
+// Entries still allocate the spec-required two-element [key, value] array.
+// Collection mutations use the current EntryCount/Index, as in IteratorNext.
+function TJSCollectionIterator.TryStepDirect(AHeap: TJSHeap;
+  out ADone: Boolean; out AValue: TJSValue): Boolean;
+var
+  C: TJSCollectionObject;
+  E: TJSMapEntry;
+  V: TJSValue;
+  Pair: TJSArray;
+begin
+  Result := True;
+  V := AHeap.Undefined;
+  C := TJSCollectionObject(Collection);
+  if (not Done) and (Index >= C.EntryCount) then
+    Done := True;
+  if not Done then
+  begin
+    E := C.EntryAt(Index);
+    if C.Kind = ckSet then
+    begin
+      case IterKind of
+        cikKeys, cikValues: V := E.Key;
+        cikEntries:
+          begin
+            Pair := AHeap.NewArray(AHeap.ArrayPrototype);
+            Pair.Put('0', E.Key, False);
+            Pair.Put('1', E.Key, False);
+            Pair.SetLengthValue(AHeap.NewNumber(2));
+            V := Pair;
+          end;
+      end;
+    end
+    else
+    begin
+      case IterKind of
+        cikKeys: V := E.Key;
+        cikValues: V := E.Value;
+        cikEntries:
+          begin
+            Pair := AHeap.NewArray(AHeap.ArrayPrototype);
+            Pair.Put('0', E.Key, False);
+            Pair.Put('1', E.Value, False);
+            Pair.SetLengthValue(AHeap.NewNumber(2));
+            V := Pair;
+          end;
+      end;
+    end;
+    Inc(Index);
+  end;
+  ADone := Done;
+  AValue := V;
 end;
 
 procedure TJSCollectionIterator.TraceChildren(AHeap: TJSHeap);
@@ -561,11 +627,19 @@ var
 begin
   IsMap := TJSCollectionObject(ACollection).Kind = ckMap;
   if IsMap then
-    Proto := FHeap.MapIteratorPrototype
+  begin
+    Proto := FHeap.MapIteratorPrototype;
+    Iter := TJSCollectionIterator.Create(FHeap, ACollection, AIterKind, Proto,
+      True);
+    Iter.CanonicalNext := FHeap.CurrentRealm.MapIteratorNextFunction;
+  end
   else
+  begin
     Proto := FHeap.SetIteratorPrototype;
-  Iter := TJSCollectionIterator.Create(FHeap, ACollection, AIterKind, Proto,
-    IsMap);
+    Iter := TJSCollectionIterator.Create(FHeap, ACollection, AIterKind, Proto,
+      False);
+    Iter.CanonicalNext := FHeap.CurrentRealm.SetIteratorNextFunction;
+  end;
   FHeap.Register(Iter);
   Result := Iter;
 end;
@@ -1591,11 +1665,9 @@ function TJSCollections.IteratorNext(const AThis: TJSValue;
   AArgs: TJSValueList; AUserData: Pointer): TJSValue;
 var
   Iter: TJSCollectionIterator;
-  C: TJSCollectionObject;
-  E: TJSMapEntry;
   V: TJSValue;
+  Done: Boolean;
   Res: TJSObject;
-  Pair: TJSArray;
 begin
   if not (AThis is TJSCollectionIterator) then
     raise EJSThrow.Create('TypeError: collection iterator next on incompatible receiver',
@@ -1604,47 +1676,10 @@ begin
   if Iter.IsMapKind <> (AUserData <> nil) then
     raise EJSThrow.Create('TypeError: collection iterator next on incompatible receiver',
       nil, 0, 0);
-  V := FHeap.Undefined;
-  C := TJSCollectionObject(Iter.Collection);
-  if (not Iter.Done) and (Iter.Index >= C.EntryCount) then
-    Iter.Done := True;
-  if not Iter.Done then
-  begin
-    E := C.EntryAt(Iter.Index);
-    if C.Kind = ckSet then
-    begin
-      case Iter.IterKind of
-        cikKeys, cikValues: V := E.Key;
-        cikEntries:
-          begin
-            Pair := FHeap.NewArray(FHeap.ArrayPrototype);
-            Pair.Put('0', E.Key, False);
-            Pair.Put('1', E.Key, False);
-            Pair.SetLengthValue(FHeap.NewNumber(2));
-            V := Pair;
-          end;
-      end;
-    end
-    else
-    begin
-      case Iter.IterKind of
-        cikKeys: V := E.Key;
-        cikValues: V := E.Value;
-        cikEntries:
-          begin
-            Pair := FHeap.NewArray(FHeap.ArrayPrototype);
-            Pair.Put('0', E.Key, False);
-            Pair.Put('1', E.Value, False);
-            Pair.SetLengthValue(FHeap.NewNumber(2));
-            V := Pair;
-          end;
-      end;
-    end;
-    Inc(Iter.Index);
-  end;
+  Iter.TryStepDirect(FHeap, Done, V);
   Res := FHeap.NewObject(FHeap.ObjectPrototype);
   Res.DefineDataProperty('value', V, True, True, True);
-  Res.DefineDataProperty('done', FHeap.NewBoolean(Iter.Done), True, True, True);
+  Res.DefineDataProperty('done', FHeap.NewBoolean(Done), True, True, True);
   Result := Res;
 end;
 
@@ -1684,6 +1719,7 @@ procedure TJSCollections.Setup;
 var
   MapProto, SetProto, WeakMapProto, WeakSetProto, BaseProto: TJSObject;
   MapCtor, SetCtor, WeakMapCtor, WeakSetCtor, Fn: TJSFunction;
+  NextFn: TJSFunction;
   Getter: TJSFunction;
 begin
   if FHeap.IteratorPrototype <> nil then
@@ -1694,9 +1730,10 @@ begin
   FHeap.MapIteratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Map Iterator'),
     False, False, True);
-  FHeap.MapIteratorPrototype.DefineDataProperty('next',
-    FHeap.NewNativeFunction('next', 0, @IteratorNext, Pointer(1)),
+  NextFn := FHeap.NewNativeFunction('next', 0, @IteratorNext, Pointer(1));
+  FHeap.MapIteratorPrototype.DefineDataProperty('next', NextFn,
     True, False, True);
+  FHeap.CurrentRealm.MapIteratorNextFunction := NextFn;
   FHeap.MapIteratorPrototype.DefineDataProperty(
     FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.iterator]', 0, @IteratorSelf, nil),
@@ -1705,9 +1742,10 @@ begin
   FHeap.SetIteratorPrototype.DefineDataProperty(
     FHeap.SymbolToStringTag.StringValue, FHeap.NewString('Set Iterator'),
     False, False, True);
-  FHeap.SetIteratorPrototype.DefineDataProperty('next',
-    FHeap.NewNativeFunction('next', 0, @IteratorNext, nil),
+  NextFn := FHeap.NewNativeFunction('next', 0, @IteratorNext, nil);
+  FHeap.SetIteratorPrototype.DefineDataProperty('next', NextFn,
     True, False, True);
+  FHeap.CurrentRealm.SetIteratorNextFunction := NextFn;
   FHeap.SetIteratorPrototype.DefineDataProperty(
     FHeap.SymbolIterator.StringValue,
     FHeap.NewNativeFunction('[Symbol.iterator]', 0, @IteratorSelf, nil),

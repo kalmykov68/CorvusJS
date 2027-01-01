@@ -2170,7 +2170,7 @@ exact toFixed, ToUint32 length, sort/split, Date validation) и полный
 - Опкодный профилировщик показывает, какие пары реально горячие; новые
   opcodes добавляются только после замера.
 - Эффект: `loop` +18%, `property` +11%, `array` +12%; от baseline `loop`
-  8.25×, `array` 10.04×. Проверка — `tests/cases/superinstructions.js`,
+  8.25×, `array` 10.04×. Проверка — `tests/cases/superinstructions_fused.js`,
   полный Test262 8087/8087 + 15269/15269.
 - PLAN stage 4 (2026-12-23): property/call superinstructions
   `opGetThisProp`/`opGetSlotProp`/`opGetSlotPropDyn` с IC; лёгкий
@@ -3314,10 +3314,11 @@ separators, optional catch binding, hashbang и optional chaining. Измене�
   состояния нет.
 - `jsengine.pas`: runtime-профилировщик (`StartProfiler`/`StopProfiler`/
   `ResetProfiler`, `ProfilerInstructionCount`, `ProfilerOpcodeCount`/`Name`,
-  `ProfilerSamples`, `ProfilerSampleInterval`, `TJSProfileEvent`,
-  `ProfilerSnapshotJSON`); `HeapSnapshotJSON` (`corvusjs-heap-snapshot-v1`,
-  агрегатные счётчики без указателей, GC не запускает). Compile-time
-  `-dJS_OP_PROFILE` остаётся отдельным механизмом.
+  `ProfilerPairCount`, `ProfilerSetOpProfileDumpEnabled`, `ProfilerSamples`,
+  `ProfilerSampleInterval`, `TJSProfileEvent`, `ProfilerSnapshotJSON`);
+  `HeapSnapshotJSON` (`corvusjs-heap-snapshot-v1`, агрегатные счётчики без
+  указателей, GC не запускает). Compile-time `-dJS_OP_PROFILE` остаётся
+  отдельным механизмом; CLI-профилировщик `bench/profile_runner.lpr`.
 - `jssourcemap.pas`: per-engine реестр Source Map v3 (обычные и indexed
   `sections`, `names`, `sourcesContent`, `sourceRoot`), 1-based координаты,
   mapped-геттеры отладчика/ошибок (`DebugMapped*`, `LastErrorMapped*`),
@@ -3970,6 +3971,297 @@ heaptrc) — зелёный; полный Test262 не перезапускал�
   91→47 мс, локальные regexp-тесты 7.44→~6.8–7.1 с; генераторный тест
   Script_-_Han 14.2→13.3 с (большая часть времени — JS `buildString`, не
   движок). Полный Test262 не перезапускался.
+
+#### 24.10.15. Оптимизация Date-смещения и строковых сканеров лексера (2027-01-01)
+
+- **jsdate:** `LocalOffsetMs` для фиксированной эпохи 1970-01-01 кэшируется
+  один раз на процесс через атомарный state (0/1/2, `InterlockedCompareExchange`/
+  `InterlockedExchange`), поэтому `EncodeDateTime`/`LocalTimeToUniversal`/
+  `DateTimeToUnix` больше не вызываются на каждый `getHours`/`toString`/
+  `ComponentsToMs`. Введён `MsToCivilPartsOffset`, и `JSDateToString`/
+  `doToTimeString` вычисляют смещение один раз на операцию. `DateConstructor`
+  берёт `DefaultProto` напрямую из `FHeap.CurrentRealm.DatePrototype` (поиск в
+  `FGlobal` только при `CurrentRealm = nil`).
+- **jslexer:** `ScanString`, `ScanTemplate`, `ScanRegExp`, `ScanIdentifier`
+  накапливают результат в локальном буфере `UnicodeString` (`LexBufEnsure`/
+  `LexBufAppendChar`/`LexBufAppendSegment`/`LexBufFinish`): ёмкость растёт
+  удвоением, непрерывные сегменты источника копируются одним `Move`, в конце
+  длина обрезается `SetLength`. Семантика escape-последовательностей,
+  line continuation, CR/CRLF/LF-нормализации шаблонов и U+2028/U+2029
+  сохранена; глобального состояния и утечек нет.
+- **Проверки:** `./tests/run_tests.sh` зелёный (включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test` и fuzz_compare);
+  heaptrc-прогон `lexer_dump` на 1M-литералах — 0 unfreed. Микрозамер Date
+  (1M `getFullYear`/`getHours`/`getTimezoneOffset`, 200k `toString`,
+  1M `new Date`): 23.78→21.62 с; 1M строковый литерал 0.085→0.019 с,
+  1M шаблон 0.147→0.028 с; лексирование 1M regexp через `lexer_dump` ~0.04 с
+  (в JScript-замере доминирует компиляция regexp). Targeted Test262
+  `Script_-_Han.js` (2 прогона, `--jobs 1`): 12.5→12.0 с (основное время —
+  JS `buildString`/исполнение regexp, не лексер). Полный Test262 не
+  перезапускался.
+
+#### 24.10.16. Per-heap кэши малых целых и односимвольных ASCII-строк (2027-01-01)
+
+- **jscore/TJSHeap:** добавлены `FSmallInts: array[-128..1024] of TJSValue`,
+  `FEmptyString` и `FAsciiChars: array[0..127] of TJSValue` (примитивы
+  представлены единым `TJSValue`, как и остальные Number/String). Кэши
+  создаются в `TJSHeap.Create`, регистрируются как обычные значения heap-а,
+  помечаются в `MarkFixedRoots` и потому никогда не попадают в `Sweep`;
+  `Destroy` освобождает их ровно один раз через общий цикл по `FValues`.
+  Глобального состояния нет — кэши изолированы внутри экземпляра heap-а.
+- **NewNumber:** целые в диапазоне `[-128..1024]` возвращаются из
+  `FSmallInts` без аллокации и без `NoteAllocation`; `-0.0` исключается по
+  знаковому биту (`PInt64(@AValue)^ < 0` при `IntVal = 0`), поэтому
+  `Object.is(-0, 0)` остаётся `false`, а `1 / (-0) === -Infinity`; NaN/Inf
+  отсекаются по экспоненте до FPU-сравнений (на части платформ сравнение с
+  NaN поднимает `EInvalidOp`).
+- **NewString:** пустая строка и односимвольные строки с кодом `< 128`
+  возвращаются из `FEmptyString`/`FAsciiChars` без аллокации.
+- **Аудит мутаций:** прямая запись в `FNumberValue`/`FStringValue` есть
+  только в `jscore.pas` и только для вновь созданных или взятых из
+  free-list значений (`NewNumber`/`NewBigInt`/`NewString`/`NewSymbol` и
+  сброс в `Sweep`); публичные свойства `NumberValue`/`StringValue` —
+  read-only, внешние модули закэшированные объекты не мутируют.
+- **Тесты и замеры:** добавлен `tests/cases/small_value_cache.js`
+  (`-0`, диапазон кэша, ASCII-строки, цикл с аллокациями); `protect_test`
+  проверяет lifetime непротектированного значения на числах вне кэша, так
+  как элементы кэша намеренно бессмертны. `./tests/run_tests.sh` зелёный
+  (включая heaptrc `parser_mem_test`/`realm_mem_test`/`engine_mem_test`);
+  heaptrc-прогон `gc_bench` — 0 unfreed. Дата-микробенчмарк (1M
+  `getFullYear`/`getHours`/`getTimezoneOffset`, 200k `toString`, 1M
+  `new Date`): GC-сборки 1570→1350 (−14%), live values 11498→9121, время
+  21.2→21.6 с (в пределах шума CPU, доминирует не аллокация примитивов);
+  отдельный микробенчмарк 2M малых целых + 200k односимвольных строк:
+  4.53→4.15 с (−8%), GC-сборки 711→431 (−39%). Полный Test262 не
+  перезапускался.
+
+#### 24.10.17. CLI-профилировщик и отчёт по узким местам (2027-01-01)
+
+- **bench/profile_runner.lpr:** консольная утилита на базе
+  `TJSEngine.StartProfiler`/`ProfilerSampleInterval`/`OnProfileSample` и
+  счётчиков опкодов; выводит время, опкоды, Mops/s, GC, память, TOP-15
+  опкодов, пар (`-dJS_OP_PROFILE`) и горячих функций/строк. Поддерживает
+  `--harness` (Test262 combined harness), `--test262` (`$262`-хуки и
+  async/deferred pump), `--quiet`, `--sample-interval`, `--top`. Сэмплы
+  агрегируются в локальных `TList`-картах; heaptrc-прогон — 0 unfreed.
+- **API:** добавлены `TJSVM.GetProfilePairCount`/`SetOpProfileDumpEnabled`
+  и обёртки `TJSEngine.ProfilerPairCount`/
+  `ProfilerSetOpProfileDumpEnabled` (без `-dJS_OP_PROFILE` возвращают 0/
+  no-op); `ResetProfile` очищает и compile-time счётчики/пары.
+- **Прогон и отчёт:** профилированы все 5 `bench/*.js` и 13 Test262-тестов
+  (RegExp property-escapes, Date, Array/TypedArray/Map/Set,
+  Promise/async/generators, Proxy/Reflect) при интервале сэмплирования
+  1000. Результаты и анализ 5 главных узких мест (динамические имена/
+  лексические окружения, property IC/вызовы, native Date/Proxy-property
+  map, `set_completion`, GC/аллокации) — `docs/PROFILE_REPORT.md`.
+  Артефакты — `tmp/profile/results/`. Полный Test262 не перезапускался.
+
+#### 24.10.18. Completion tracking только в script/eval и O(1) ownKeys/строковые списки (2027-01-01)
+
+- **jscompiler:** добавлены `FTrackCompletion`/`FStoreSlotPop`.
+  `CompileProgram` включает `FTrackCompletion := not FIsModule` (script и
+  eval — True, module — False); `CompileFunctionNode`,
+  `CompileClassFieldInitializer`, `CompileStaticBlock`,
+  `CompileStaticFieldInitializer` выключают его. При False
+  `EmitCompletionUndefined`/`SaveCompletion`/`RestoreCompletion` ничего не
+  эмитят, `nkExpressionStatement` использует `opPop` (или fused
+  `opStoreSlotPop` для присваивания в локальный слот), а
+  `opSetCompletion`/`opLoadCompletion`/`opStoreSlotCompletion` внутри тел
+  функций не генерируются. Completion script/eval и `finally` сохранены.
+- **jscore:** `TJSStringList` получил ленивый хеш-индекс (FNV-1a buckets при
+  `Count >= 32`, rehash при load factor > 2), поэтому `HasName` и проверка
+  дубликатов в `TJSProxyState.CollectOwnKeys` (jsproxy) стали O(1) вместо
+  O(N^2). `TJSObject`/`TJSArray.CollectOwnKeys` собирают числовые индексы
+  один раз и сортируют `TList.Sort` O(N log N) вместо повторного
+  сканирования property map. `TJSPropertyMap` проверен: для больших
+  объектов поиск/вставка идут через bucket-таблицу по NameId/хешу
+  (load factor <= 2), не линейным списком.
+- **Проверки:** `./tests/run_tests.sh` зелёный (включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test` и eval completion
+  тесты); heaptrc-прогон профилировщика на `ownkeys-linear` — 0 unfreed.
+  `ownkeys-linear`: 5052→515 мс, 0.148→1.457 Mops/s (проверка ownKeys
+  4724→110 мс); app_bench: 9.77M→9.13M опкодов (−6.5%), 36.9→39.5 ticks/s
+  (+7%); bench_sm: 56.59M→54.43M опкодов (−3.8%), number_branch
+  1.612M→1.836M (+13.9%), own_prop +4.6%; bench.js (time-bounded
+  микрозамеры) в пределах шума, property +2.4%/call +2.3%. Полный Test262
+  не   перезапускался.
+
+#### 24.10.19. Inline Cache имён и гибридные Frame Slots (2027-01-01)
+
+- **Name IC (jsopcode/jscore/jsvm):** `TJSConstant.NameCache`
+  (`TJSNameCacheEntry`) хранит слабые `StartEnv`/`TargetEnv`/`Binding`/
+  `GlobalProp` и версии; `TJSEnv.EnvId` — монотонный per-heap счётчик
+  (ABA-защита). Для `not HasDynamicScope` `opLoadName`/`opStoreName`/
+  `opPreIncName`/`opPostIncName` (и dec/strict варианты) проверяют
+  StartEnv pointer+EnvId+Version, TargetEnv EnvId+Version, для глобального
+  собственного data-свойства — `ShapeVersion` и `Kind=jpkData`, после чего
+  читают/пишут `B.Value`/`P.Value` за O(1); промах идёт через обычный
+  `ResolveBindingEx` и заполняет кэш. Dynamic-scope функции кэш не используют.
+- **Гибридные слоты (jscompiler/jsopcode/jsvm):** `FTrackCompletion`-независимо
+  `CompileFunctionNode` собирает захваченные имена (`WalkAstIdentifiers`),
+  lexical-декларации (`CollectLexicalSlotInfo`), исключает захваченные,
+  конфликтующие/дублирующиеся lexical-имена, for-let с замыканиями и
+  функции с with/direct eval (включая вложенные)/arguments/try; остальные
+  параметры/var/let/const (включая for-счётчики) идут в `SlotNames` с
+  флагами `JSSlotFlagLexical/JSSlotFlagConst`. `TJSFunctionProto.HasLocalEnv`
+  заставляет VM создать локальный env для оставшихся имён; `SlotRead/Write`
+  обеспечивают TDZ (`opResetSlot`/`opInitializeSlot`, nil-слот) и TypeError
+  для const; `SlotIndex` учитывает активные binding-scope'ы, чтобы block
+  lexical не утекали наружу. Pure-slot функции сохраняют быстрый путь.
+- **Проверки и замеры:** `./tests/run_tests.sh` зелёный (включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test`); добавлен
+  `tests/cases/hybrid_slots_ic.js` (TDZ/const/for-of/closure/nested eval/
+  global IC invalidation). Профилировщик: `Script_-_Han.js` 4539→~2.6–2.9 с,
+  18.94M→13.37M опкодов (−29%, `load_name` исчез из TOP-10, остались
+  `load_slot`/`load_slot2`/`post_inc_slot`); `orderbook_bench.js`
+  36.45→~22.1 с, 44.87M→32.17M опкодов (−28%, `load_name`/`renew_lex_scope`
+  ушли из TOP-10); `bench/run_compare.py --runs 3 bench/bench.js`:
+  bindings 338.6k ops/sec (исторический ориентир 282k, +20%),
+  loop 1.089M, call 718k, property 563k, array 498k. Полный Test262 не
+  перезапускался.
+
+#### 24.10.20. Inherited Property IC и прямой шаг встроенных итераторов (2027-01-01)
+
+- **Inherited property IC (jsopcode/jscore/jsvm):** `TJSPropCacheEntry`
+  расширен `HolderObj`/`HolderVersion`/`HolderEpoch` и
+  `ProtoObj`/`ProtoVersion`/`ProtoEpoch`. `TJSVM.GetCachedProperty` теперь
+  кэширует обычные объекты и `TJSArray` (кроме `length` и канонических
+  индексов; proxy/typed-array/arguments и `TJSRegExpResult` исключены),
+  ищет data-свойство по prototype-цепочке не глубже двух уровней
+  (`Instance -> Prototype -> Holder`), останавливается на accessor/proxy/
+  exotic-звене и сохраняет держателя и версии промежуточного прототипа/
+  держателя. На попадании проверяются адрес и `ShapeVersion`/`ShapeEpoch`
+  получателя, промежуточного прототипа и держателя, после чего значение
+  возвращается O(1) без поиска по property map. Для свежих экземпляров с тем
+  же prototype (например, `new Date`/`new Order`) inherited-запись
+  переиспользуется после проверки отсутствия собственного свойства;
+  `AllowsPrototypePropertyCache` отключает это для module namespace и
+  host-wrapper-ов. `opPutProp` при заполнении кэша сбрасывает holder-поля на
+  собственное свойство.
+- **Прямой шаг встроенных итераторов (jscore/jscollections/jsvm):**
+  добавлен `TJSBuiltinIterator` (`CanonicalNext`, `IsCanonicalNext`,
+  `TryStepDirect`) — общая база `TJSArrayIterator` (Array/String) и
+  `TJSCollectionIterator` (Map/Set). `TJSRealm` хранит канонические
+  next-функции Array/String/Map/Set-итераторов (GC-корни); каждый итератор
+  запоминает свою `CanonicalNext`. `TJSArrayIterator.TryStepDirect` повторяет
+  семантику `ArrayIteratorNext` (индекс до `Get(length)`, дыры, typed-array
+  bounds, code points), `TJSCollectionIterator.TryStepDirect` — семантику
+  `IteratorNext` (мутации по `EntryCount`/`Index`, для entries создаётся
+  только 2-элементный массив). `TJSVM.IteratorStep` при совпадении
+  `Rec.NextMethod` с `CanonicalNext` шагает напрямую, минуя `CallFunction`,
+  список аргументов и временный `{value, done}`; переопределённый или
+  собственный `next` уходит в обычный путь, `IteratorCloseValue`/`Rec.Done`
+  сохранены.
+- **Проверки:** `./tests/run_tests.sh` зелёный (включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test`); добавлен
+  `tests/cases/ic_iterator_fastpath.js` (инвалидация inherited IC при
+  переопределении/удалении/добавлении свойства, shadowing, смена prototype,
+  два уровня цепочки, Array IC, свежие экземпляры, мутации Array/Map/Set в
+  `for...of`, переопределение `%ArrayIteratorPrototype%.next`/
+  `%MapIteratorPrototype%.next`/`%SetIteratorPrototype%.next` до и во время
+  цикла, собственный `next`, `break`/`return` с `IteratorClose`).
+- **Замеры (локальный baseline до этого этапа и после):**
+  `bench/orderbook_bench.js` 21.31→11.38 с, 2346→4392 ticks/s (≈1.87×),
+  профилировщик: 32 171 492 опкода без изменений, 1.495→2.747 Mops/s,
+  GC 130→96; `bench/bench_sm.js` (прямой прогон) inherited_prop
+  1.124M→1.140M, own_prop 0.628M→0.637M, method_call 0.792M→0.796M,
+  slot_call 0.564M→0.572M, number_branch 2.204M→2.232M ops/s (в пределах
+  шума/без регрессии); `Date/dst-offset-caching-1-of-8.js` 50.7 с
+  (исторический baseline до предыдущих этапов) → 44.25 с, локально
+  44.56→44.25 с (≈0.7%, доминируют нативные Date-вызовы и аллокации,
+  77 665 209 опкодов, GC 1063 без изменений). Полный Test262 не
+  перезапускался.
+
+#### 24.10.21. Native fast-path вызовов и конструкторов (2027-01-01)
+
+- **jscore:** добавлены `TJSFunction.CallNativeDirect` (прямой вызов
+  `FNative` под `EnterNative`/`LeaveNative`, без переключения realm;
+  `EJSThrow` с `Value=nil` получает Error текущего realm) и
+  `HasDirectNativeCallback` (`FunctionKind=jfkNative` и `FNative<>nil`).
+  `TJSFunction.Call` использует `CallNativeDirect` после переключения realm.
+  Подклассы `TJSIntlBoundFunction`/`TJSHostFunction`/`TJSProxyFunction`
+  переопределяют `Call` и имеют `FNative=nil`, поэтому в fast-path не
+  попадают и идут обычным виртуальным путём.
+- **jsvm opCall:** для `Argc=0..4`, без активного отладчика, при совпадении
+  `Fn.GetFunctionRealm = FHeap.CurrentRealm`, без proxy/class-constructor
+  нативная функция вызывается через `CallNativeDirect` с переиспользуемыми
+  `FNativeArgs0..4`; слоты перезаписываются и обнуляются в `finally`, биты
+  `FNativeArgsBusy` защищают от reentrancy при вложенном VM-вызове с той же
+  арностью. `NativeConstructing` сбрасывается только если был `True` (с
+  восстановлением `NativeNewTarget` в finally). `FNativeArgsN` трассируются
+  GC как корни.
+- **jsvm opConstruct:** для `Argc=0..4`, без отладчика, при
+  `Fn.HasDirectNativeCallback and Fn.IsConstructor and Fn.DeferPrototypeLookup`
+  (без proxy/arrow/method/class-constructor и при совпадении realm)
+  конструктор вызывается напрямую с `NativeConstructing=True`,
+  `NativeNewTarget=Fn` (save/restore в finally), без `AcquireArgsList` и
+  `ConstructFunction`; primitive-результат превращается в `undefined`, как в
+  `ConstructFunction`. `Date` и `Array` получили `DeferPrototypeLookup=True`
+  (их конструкторы сами создают объект и читают `NewTarget.prototype`, ранее
+  VM выделяла неиспользуемый receiver и читала prototype дважды); `Map`/`Set`/
+  `Error`/`RegExp` и др. уже имели флаг.
+- **Проверки:** `./tests/run_tests.sh` зелёный, включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test`; `exttest/realm_ext_test`
+  проверяет cross-realm native method/constructor ошибки (slow-path, Error в
+  realm целевой функции) и GC; `exttest/engine_mem_test` — нативные
+  вызовы/исключения/reentrancy под heaptrc; `tests/cases/ic_iterator_fastpath.js`
+  дополнен исключениями native-методов/конструкторов для арностей 0..4,
+  reentrancy (`Array.map` callback → `Math.abs`/`Math.max`/`new Date`) и
+  GC-нагрузкой после ошибок.
+- **Замеры (локальный baseline до этого этапа и final):**
+  `Date/dst-offset-caching-1-of-8.js` 44.33→27.01 с (−39.1%, ≈1.64×),
+  77 665 209 опкодов без изменений, 1.752→2.876 Mops/s, GC 1063→825;
+  микро `new Date(j).getTime()` 4.08→2.38 с (≈42%), `Math.sin`-цикл
+  1178→990 мс (≈16%). `bench/bench_sm.js` median method_call 808k→800k
+  ops/s (в пределах шума: метод `add` — script-функция), `app_bench.js`
+  median 44.3→44.3 ticks/s (макробенчмарк шумный, доминируют не-native
+  участки); `bench/bench.js` median call 848.6k→822.4k, array
+  581.6k→565.2k (time-bounded микрозамеры без native-вызовов, разброс
+  ±5–10%). Полный Test262 не перезапускался.
+
+#### 24.10.22. Superinstructions opDupGetProp/opIncSlotPop/opDecSlotPop и fused slot-compare (2027-01-01)
+
+- **jsopcode/jscompiler/jsvm opDupGetProp:** новый опкод (операнд — индекс
+  ckName-константы) выполняет `Obj := Peek(0)` и
+  `Push(GetCachedProperty(AProto, A, Obj))`, оставляя receiver как `this`.
+  Компилятор эмитит его вместо `opDup; opGetProp` в `CompileCall`,
+  `CompileTailCall`, `CompileTailTaggedTemplate` и `nkTaggedTemplate` при
+  `FStrictExprDepth = 0` для не-private статического имени; private/computed/
+  strict-expression оставлены на прежнем пути. `jsdisasm` печатает имя
+  константы для нового опкода.
+- **jsopcode/jscompiler/jsvm opIncSlotPop/opDecSlotPop:** ++/-- слота без
+  результата на стеке. Семантика идентична `opPreIncSlot`/`opPreDecSlot`
+  (number fast-path, `ToNumeric`, `BigIntAddSmall`, lexical TDZ/const через
+  `SlotReadValue`/`SlotWriteValue`), но без `Push`. Компилятор использует их в
+  `nkExpressionStatement` и `CompileFor(Update)` при `FTrackCompletion=False`
+  для `nkUpdate` над identifier-слотом (`SlotIndex >= 0`), сохраняя
+  `NoteArgumentsUse` для имени `arguments`.
+- **jsvm fused opLoadSlot2:** `TryFusedSlotCompareJump` при выключенном
+  отладчике и следующей паре `opLt/opLe/opGt/opGe/opStrictEq/opStrictNe` +
+  `opJumpIfFalse` читает оба слота напрямую; если оба — не-NaN `jvkNumber`,
+  вычисляет условие над `Double` без Push/Pop и переходит либо на
+  `JumpTarget` (с `MaybeCollect` на обратном переходе), либо на
+  `NextPC + 2 * JSOpSize`. Нечисла/NaN/отладчик/другие опкоды откатываются
+  на обычный `opLoadSlot2`, сохраняя `CompareOrdered`/BigInt/ToPrimitive.
+- **Проверки:** `./tests/run_tests.sh` зелёный, включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test`; добавлен
+  `tests/cases/superinstructions_fused.js` (методы/прототипы/tail/tagged/private/
+  strict-depth, числовой/BigInt/object valueOf/const/throwing ++/-- в
+  expression statement и for-update, сравнения чисел/NaN/строк/BigInt/
+  объектов/TDZ).
+- **Замеры (`run_compare.py --runs 3`, median, baseline — копия без
+  superinstructions):** `bench_sm`: inherited_prop 908k→1.096M (+20.7%),
+  own_prop 533.9k→593.6k (+11.2%), method_call 748.0k→780.9k (+4.4%),
+  slot_call 529.9k→549.8k (+3.8%), number_branch 2.024M→2.248M (+11.1%);
+  `bench.js`: loop 1.180M→1.230M (+4.3%), call 753.7k→806.3k (+7.0%),
+  bindings 342.7k→366.6k (+7.0%), property/array/regexp в пределах шума;
+  `app_bench`: 41.1→40.8 ticks/s (шум); `orderbook_bench.js` прямой median
+  12.24→12.07 с (4086→4143 ticks/s, +1.4%), профилировщик —
+  32 171 492→29 632 615 опкодов (−7.9%), `dup_get_prop` 3.79%, GC 96 без
+  изменений. `profile_runner_opprof`: `bench_sm` 52.16M→41.19M опкодов
+  (−21.0%, `inc_slot_pop` 7.31%, пара `inc_slot_pop+jump` 9.64%), `bench.js`
+  45.33M→39.28M (−13.4%), `app_bench` 8.87M→8.25M (−7.0%). Полный Test262
+  не перезапускался.
 
 ## 25. Multi-realm TJSRealm (2026-12-31)
 

@@ -4,6 +4,10 @@ unit jsdate;
 { jsdate — объект Date и преобразования времени.
   Per-realm: DateSupport создаётся на каждый realm; DatePrototype/конструктор принадлежат своему realm и newTarget realm учитывается.
   Per-realm: DateSupport is created per realm; DatePrototype/constructor belong to their realm and newTarget realm is honored.
+  Смещение локального времени для эпохи 1970-01-01 кэшируется один раз на
+  процесс (атомарная инициализация), а DateConstructor берёт прототип прямо из
+  FHeap.CurrentRealm.DatePrototype и помечен DeferPrototypeLookup (сам создаёт
+  TJSDate и читает NewTarget.prototype, без предварительного receiver-объекта).
   Назначение: TJSDate с time value в миллисекундах от эпохи, конструктор Date,
   UTC/local getters, toString/toUTCString/toISOString/toJSON, Date.now/parse/UTC.
   Устройство: хранит Double time value; календарное разложение UTC и локального
@@ -19,6 +23,11 @@ unit jsdate;
   (ToPrimitive(number) + toISOString).
   Связи: TJSDateSupport регистрирует Date в jsengine; использует jscore.
   EN: Purpose: Date object with epoch-ms time value, constructor/getters/formatting/parse helpers.
+  EN: The local epoch offset is cached once per process (atomic initialization),
+  EN: and DateConstructor reads the prototype directly from
+  EN: FHeap.CurrentRealm.DatePrototype and sets DeferPrototypeLookup (it creates
+  EN: TJSDate itself and reads NewTarget.prototype without a preliminary
+  EN: receiver object).
   EN: Design: stores Double time value; UTC/local civil decomposition uses
   Double civil arithmetic and a host local offset (no TDateTime/FormatDateTime),
   so negative and extended years work; formatting uses civil fields; ISO parsing
@@ -105,16 +114,50 @@ end;
 
 // Смещение UTC относительно локального времени (UTC = local + offset).
 // FPC используется только на безопасной дате 1970-01-01; дальнейшее
-// разложение выполняется гражданской арифметикой.
+// разложение выполняется гражданской арифметикой. Смещение для фиксированной
+// эпохи 1970-01-01 константно в пределах процесса, поэтому вычисляется один
+// раз и публикуется через атомарный state (0 = не готово, 1 = инициализация,
+// 2 = готово); это не состояние движка, а кэш часового пояса хоста.
 // EN: Offset of UTC relative to local time (UTC = local + offset).
-// FPC is used only at the safe date 1970-01-01; decomposition is civil arithmetic.
+// FPC is used only at the safe date 1970-01-01; decomposition is civil
+// arithmetic. The offset for the fixed epoch 1970-01-01 is process-constant,
+// so it is computed once and published through an atomic state (0 = not ready,
+// 1 = initializing, 2 = ready); this is a host timezone cache, not engine state.
+var
+  GLocalOffsetMs: Double;
+  GLocalOffsetState: LongInt;
+
 function LocalOffsetMs: Double;
 var
   LT, UT: TDateTime;
+  State: LongInt;
 begin
-  LT := EncodeDateTime(1970, 1, 1, 0, 0, 0, 0);
-  UT := LocalTimeToUniversal(LT);
-  Result := Double(DateTimeToUnix(UT, True) - DateTimeToUnix(LT, True)) * 1000.0;
+  State := InterlockedCompareExchange(GLocalOffsetState, 2, 2);
+  if State = 2 then
+    Exit(GLocalOffsetMs);
+  State := InterlockedCompareExchange(GLocalOffsetState, 1, 0);
+  if State = 0 then
+  begin
+    try
+      LT := EncodeDateTime(1970, 1, 1, 0, 0, 0, 0);
+      UT := LocalTimeToUniversal(LT);
+      GLocalOffsetMs :=
+        Double(DateTimeToUnix(UT, True) - DateTimeToUnix(LT, True)) * 1000.0;
+      InterlockedExchange(GLocalOffsetState, 2);
+      Result := GLocalOffsetMs;
+    except
+      // Не оставлять state=1, если инициализация неожиданно сорвалась.
+      // EN: Do not leave state=1 if initialization unexpectedly fails.
+      InterlockedExchange(GLocalOffsetState, 0);
+      raise;
+    end;
+  end
+  else
+  begin
+    while InterlockedCompareExchange(GLocalOffsetState, 2, 2) <> 2 do
+      ;
+    Result := GLocalOffsetMs;
+  end;
 end;
 
 function FloorDiv64(A, B: Int64): Int64;
@@ -315,24 +358,18 @@ begin
   ADay := D;
 end;
 
-// Разложение time value на civil-поля без TDateTime; работает для
-// отрицательных и расширенных лет.
-// EN: Decompose time value into civil fields without TDateTime; works for
-// negative and extended years.
-procedure MsToCivilParts(const ATimeMs: Double; ALocal: Boolean;
+// Разложение time value на civil-поля с явно переданным смещением
+// (TotalMs = ATimeMs + AOffsetMs); позволяет вызывающему коду вычислить
+// LocalOffsetMs один раз на операцию.
+// EN: Decompose time value into civil fields with an explicit offset
+// (TotalMs = ATimeMs + AOffsetMs); lets callers compute LocalOffsetMs once.
+procedure MsToCivilPartsOffset(const ATimeMs, AOffsetMs: Double;
   out Y, Mo, D, H, Mi, Se, Ms: Integer);
 var
-  TotalMs, Offset: Double;
+  TotalMs: Double;
   IMs, Days, Rem: Int64;
 begin
-  if ALocal then
-    // LocalOffsetMs = UTC относительно локального времени, поэтому
-    // локальное время = UTC - LocalOffsetMs.
-    // EN: LocalOffsetMs is UTC relative to local time, so local = UTC - offset.
-    Offset := -LocalOffsetMs
-  else
-    Offset := 0;
-  TotalMs := ATimeMs + Offset;
+  TotalMs := ATimeMs + AOffsetMs;
   IMs := Trunc(FloorD(TotalMs));
   Days := FloorDiv64(IMs, 86400000);
   Rem := IMs - Days * 86400000;
@@ -343,6 +380,22 @@ begin
   Rem := Rem mod 60000;
   Se := Rem div 1000;
   Ms := Rem mod 1000;
+end;
+
+// Разложение time value на civil-поля без TDateTime; работает для
+// отрицательных и расширенных лет.
+// EN: Decompose time value into civil fields without TDateTime; works for
+// negative and extended years.
+procedure MsToCivilParts(const ATimeMs: Double; ALocal: Boolean;
+  out Y, Mo, D, H, Mi, Se, Ms: Integer);
+begin
+  if ALocal then
+    // LocalOffsetMs = UTC относительно локального времени, поэтому
+    // локальное время = UTC - LocalOffsetMs.
+    // EN: LocalOffsetMs is UTC relative to local time, so local = UTC - offset.
+    MsToCivilPartsOffset(ATimeMs, -LocalOffsetMs, Y, Mo, D, H, Mi, Se, Ms)
+  else
+    MsToCivilPartsOffset(ATimeMs, 0, Y, Mo, D, H, Mi, Se, Ms);
 end;
 
 function IsDigitChar(C: WideChar): Boolean; inline;
@@ -877,13 +930,15 @@ end;
 function JSDateToString(const ATimeMs: Double): UnicodeString;
 var
   Y, Mo, D, H, Mi, Se, Ms, Wd, OffMin: Integer;
+  OffsetMs: Double;
   S: AnsiString;
 begin
   if IsNaN(ATimeMs) or IsInfinite(ATimeMs) then
     Exit('Invalid Date');
-  MsToCivilParts(ATimeMs, True, Y, Mo, D, H, Mi, Se, Ms);
+  OffsetMs := LocalOffsetMs;
+  MsToCivilPartsOffset(ATimeMs, -OffsetMs, Y, Mo, D, H, Mi, Se, Ms);
   Wd := CivilDayOfWeek(Y, Mo, D);
-  OffMin := Round(LocalOffsetMs / 60000.0);
+  OffMin := Round(OffsetMs / 60000.0);
   S := WeekdayName3(Wd) + ' ' + MonthName3(Mo) + ' ' + PadInt(D, 2) + ' ' +
     FormatDateYear(Y, False) + ' ' + PadInt(H, 2) + ':' + PadInt(Mi, 2) +
     ':' + PadInt(Se, 2) + FormatGMTOffset(OffMin);
@@ -1093,6 +1148,11 @@ begin
     False, False, True);
   Fn := FHeap.NewNativeFunction('Date', 7, @DateConstructor, nil);
   Fn.IsConstructor := True;
+  // DateConstructor сам создаёт TJSDate и читает NewTarget.prototype, поэтому
+  // VM не должен предварительно выделять неиспользуемый объект.
+  // EN: DateConstructor creates TJSDate itself and reads NewTarget.prototype,
+  // so the VM must not pre-allocate an unused receiver object.
+  Fn.DeferPrototypeLookup := True;
   Fn.DefineDataProperty('prototype', Proto, False, False, False);
   Proto.DefineDataProperty('constructor', Fn, True, False, True);
   Fn.DefineDataProperty('now', FHeap.NewNativeFunction('now', 0, @DateNow, nil),
@@ -1177,7 +1237,11 @@ begin
     Y := NormalizeYear(Y);
     V := TimeClip(ComponentsToMs(Y, Mo, Da, H, Mi, S, Ms, False));
   end;
-  DefaultProto := TJSObject(TJSObject(FGlobal.Get('Date')).Get('prototype'));
+  DefaultProto := nil;
+  if FHeap.CurrentRealm <> nil then
+    DefaultProto := FHeap.CurrentRealm.DatePrototype
+  else
+    DefaultProto := TJSObject(TJSObject(FGlobal.Get('Date')).Get('prototype'));
   Proto := DefaultProto;
   // OrdinaryCreateFromConstructor: class X extends Date и Reflect.construct
   // должны получить прототип из NewTarget.prototype.
@@ -1358,7 +1422,7 @@ function TJSDateSupport.DateMethod(const AThis: TJSValue;
 var
   Op: TDateOp;
   D: TJSDate;
-  T, U: Double;
+  T, U, OffsetMs: Double;
   Off, Yr, MoNum, DayNum, Hr, Mn, Sc, Ml, Wd: Integer;
   S: AnsiString;
   O: TJSObject;
@@ -1488,8 +1552,9 @@ begin
     doToTimeString:
       begin
         if IsNaN(T) then Exit(FHeap.NewString('Invalid Date'));
-        MsToCivilParts(T, True, Yr, MoNum, DayNum, Hr, Mn, Sc, Ml);
-        Off := Round(LocalOffsetMs / 60000.0);
+        OffsetMs := LocalOffsetMs;
+        MsToCivilPartsOffset(T, -OffsetMs, Yr, MoNum, DayNum, Hr, Mn, Sc, Ml);
+        Off := Round(OffsetMs / 60000.0);
         S := PadInt(Hr, 2) + ':' + PadInt(Mn, 2) + ':' + PadInt(Sc, 2) +
           FormatGMTOffset(Off);
         Result := FHeap.NewString(UnicodeString(S));

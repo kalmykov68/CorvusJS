@@ -87,6 +87,7 @@ type
     function MatchesHostObject(AObject: TObject): Boolean; override;
     function GetResolvedHostObject: TObject; override;
     function SupportsUnknownPropertyResolution: Boolean; override;
+    function AllowsPrototypePropertyCache: Boolean; override;
     function Get(const AName: UnicodeString): TJSValue; override;
     function GetById(ANameId: Integer; const AName: UnicodeString): TJSValue; override;
     function GetWithReceiver(const AName: UnicodeString;
@@ -180,6 +181,11 @@ end;
 function TJSHostObject.SupportsUnknownPropertyResolution: Boolean;
 begin
   Result := (not FDetached) and (FHost <> nil);
+end;
+
+function TJSHostObject.AllowsPrototypePropertyCache: Boolean;
+begin
+  Result := False;
 end;
 
 function TJSHostObject.FindIndexedEntry(const AName: UnicodeString): TJSHostEntry;

@@ -14,7 +14,9 @@ unit jsbuiltins;
   (создаются в jsvm).
   Устройство: TJSBuiltins получает heap/global/env и создаёт нативные функции-
   замыкания; порядок важен: Function.prototype создаётся до методов Object,
-  чтобы все функции наследовали call/apply/toString.
+  чтобы все функции наследовали call/apply/toString. ArrayConstructor сам
+  создаёт TJSArray и читает NewTarget.prototype, поэтому ArrayCtor помечен
+  DeferPrototypeLookup (opConstruct fast-path без лишнего receiver-объекта).
   Связи: вызывается jsengine до jsstdlib/jsjson/jsdate/jsregex.
   EN: Purpose: creates base prototypes/constructors and minimal methods.
   EN: Design: TJSBuiltins receives heap/global/env and creates native closures;
@@ -31,7 +33,9 @@ unit jsbuiltins;
   script functions (created in jsvm).
   Design: TJSBuiltins receives heap/global/env and creates native closure
   functions; order matters: Function.prototype is created before Object methods so
-  all functions inherit call/apply/toString.
+  all functions inherit call/apply/toString. ArrayConstructor creates TJSArray
+  itself and reads NewTarget.prototype, so ArrayCtor sets DeferPrototypeLookup
+  (opConstruct fast path without an extra receiver object).
   Links: called by jsengine before jsstdlib/jsjson/jsdate/jsregex. }
 
 interface
@@ -326,6 +330,9 @@ begin
   DefineGlobal('Object', ObjCtor, True);
 
   ArrCtor := NewConstructor('Array', @ArrayConstructor, ArrProto, 1);
+  // ArrayConstructor сам создаёт TJSArray и читает NewTarget.prototype.
+  // EN: ArrayConstructor creates TJSArray itself and reads NewTarget.prototype.
+  ArrCtor.DeferPrototypeLookup := True;
   FHeap.CurrentRealm.ArrayCtor := ArrCtor;
   ArrCtor.DefineDataProperty('isArray',
     FHeap.NewNativeFunction('isArray', 1, @ArrayIsArray, nil), True, False, True);

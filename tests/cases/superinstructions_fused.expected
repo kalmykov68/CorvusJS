@@ -1,0 +1,17 @@
+methodLoop 11
+inheritedMethod 42
+tailMethod 1
+tagMethod v=5! t=7?
+strictDepth 7
+privateMethod 4
+incDecNumber 1
+forUpdates 15 4
+incBig 10:3
+incObject 42:43:42:1
+forUpdateObject 3:3
+incThrow RangeError
+incConst TypeError
+cmpNum 35 26 44
+cmpNaN no-lt,no-le,no-gt,no-ge,no-eq,ne
+cmpOther true false true false true
+tdzCmp ReferenceError

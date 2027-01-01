@@ -61,6 +61,51 @@ begin
   end;
 end;
 
+// Кросс-realm native-вызов не попадает в opCall/opConstruct fast-path
+// (realm функции не совпадает с текущим), идёт через CallFunction и создаёт
+// Error-объект в realm целевой функции (поэтому e instanceof other.TypeError,
+// но не e instanceof TypeError). Затем ручная GC проверяет корни.
+// EN: A cross-realm native call/construct does not take the opCall/opConstruct
+// fast path (function realm differs from current), goes through CallFunction,
+// and creates the Error object in the callee realm (so e instanceof
+// other.TypeError, not e instanceof TypeError). A manual GC then checks roots.
+procedure RunCrossRealmNativeErrors;
+var
+  E: TJSEngine;
+  R: TJSRealm;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    R := E.CreateRealm;
+    E.SetGlobal('other', E.RealmGlobal(R));
+    V := E.Evaluate(UTF8Decode(
+      'var __cr = { ms: false, mf: false, cs: false, cf: false };' +
+      'var fget = other.Date.prototype.getTime;' +
+      'try { fget({}); } catch (e) {' +
+      '  __cr.ms = e instanceof TypeError;' +
+      '  __cr.mf = e instanceof other.TypeError;' +
+      '}' +
+      'var D = other.Date;' +
+      'try { new D(Symbol()); } catch (e) {' +
+      '  __cr.cs = e instanceof TypeError;' +
+      '  __cr.cf = e instanceof other.TypeError;' +
+      '}' +
+      '(!__cr.ms) && __cr.mf && (!__cr.cs) && __cr.cf;'),
+      'cross-native-realm-errors');
+    if (V = nil) or (not V.ToBoolean) then
+      Fail('cross-realm native error realm mismatch');
+    E.CollectGarbage;
+    V := E.Evaluate(UTF8Decode(
+      '((!__cr.ms) && __cr.mf && (!__cr.cs) && __cr.cf);'),
+      'cross-native-realm-after-gc');
+    if (V = nil) or (not V.ToBoolean) then
+      Fail('cross-realm flags corrupted after GC');
+  finally
+    E.Free;
+  end;
+end;
+
 procedure RunModulesAndGc;
 var
   E: TJSEngine;
@@ -89,6 +134,7 @@ end;
 
 begin
   RunRealmSemantics;
+  RunCrossRealmNativeErrors;
   RunModulesAndGc;
   WriteLn('realm_ext_ok');
 end.

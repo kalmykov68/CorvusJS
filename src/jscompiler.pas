@@ -16,7 +16,11 @@ unit jscompiler;
   VM; the module goal skips the top-level lexical scope, records function-init
   metadata, and handles block function hoisting.
   Устройство: эмитит инструкции через TJSChunk, интернирует имена в
-  TJSHeap.Names и кладёт NameId в ckName; собирает hoisting var/function,
+  TJSHeap.Names и кладёт NameId в ckName; вызовы методов obj.m() в
+  CompileCall/CompileTailCall/CompileTailTaggedTemplate/nkTaggedTemplate
+  эмитят opDupGetProp (при FStrictExprDepth=0, не-private); discarded ++/--
+  над slot в nkExpressionStatement и CompileFor.Update при
+  not FTrackCompletion эмитят opIncSlotPop/opDecSlotPop; собирает hoisting var/function,
   патчит прямые и обратные переходы, компилирует циклы, switch, for-in, with,
   try/catch/finally (finally дублируется инлайн на путях return/break/continue);
   явный `return Expression` помечается операндом opReturn (A=1) для await-семантики
@@ -45,9 +49,13 @@ unit jscompiler;
   VariableEnvironment через opPutVarEnvName (минуя with/object env), а sloppy
   CallExpression assignment/update target вызывает цель для эффекта и бросает
   intrinsic ReferenceError. Bitwise-литералы справа от &/| используют
-  opBitAndConst/opBitOrConst. Простые функции без замыканий/динамики
-  компилируют locals и params в frame slots (opLoadSlot/opStoreSlot).
-  Флаг NeedsArguments выставляется при компиляции обращений к arguments;
+  opBitAndConst/opBitOrConst. Frame slots теперь гибридные: в слоты попадают
+  параметры, var и простые let/const (включая for-счётчики), кроме захваченных
+  вложенными функциями/классами, дублирующихся/конфликтующих lexical-имён,
+  for-let с замыканиями и функций с with/direct eval/arguments/try; захваченные
+  и lexical-переменные с TDZ/const-семантикой при необходимости остаются в
+  локальном env (HasLocalEnv), а слоты несут флаги lexical/const. Флаг
+  NeedsArguments выставляется при компиляции обращений к arguments;
   arrow-функции наследуют owner внешней non-arrow функции. ES2019–ES2021:
   optional catch binding без пустого окружения; `??`/`?.`/`??=` проверяют
   nullish через opIsNullish (только null/undefined, без Abstract Equality
@@ -72,6 +80,9 @@ unit jscompiler;
   EN: Identifier assignment/update in functions without with/direct eval uses opLoadName/opStoreName or fused
   EN: update opcodes; dynamic scope is detected by AST pre-scan. Bitwise literals on &/| right side use const opcodes.
   EN: Simple functions without closures/dynamics compile locals/params to frame slots (opLoadSlot/opStoreSlot).
+  EN: Hybrid slots also keep uncaptured params/var/simple let/const (including
+  for counters) in slots; captured/conflicting/dynamic names remain in the
+  local env (HasLocalEnv) and slot lexical/const flags enforce TDZ/TypeError.
   EN: Base member expressions before a computed `[index]` use opGetIndexedBaseProp* for indexed host properties.
   EN: NeedsArguments is set when compiling `arguments` access; arrows inherit outer non-arrow owner.
   EN: ES2019–ES2021: optional catch binding without an empty environment; `??`/`?.`/`??=`
@@ -81,6 +92,10 @@ unit jscompiler;
   Completion values: if/loops/for-in/for-of/switch/try/with применяют UpdateEmpty
   (пустая ветвь/итерация даёт undefined); finally сохраняет/восстанавливает
   completion try/catch; break/continue не затирают накопленное значение V.
+  Отслеживание completion (opSetCompletion/opLoadCompletion/opStoreSlotCompletion)
+  эмитится только в script/eval (CompileProgram/CompileEvalProgram); внутри
+  тел функций, class field/static initializer и static block FTrackCompletion
+  выключен, expression statements используют opPop/opStoreSlotPop.
   Annex B B.3.3: block-level FunctionDeclaration в sloppy-коде получает
   var-binding (var/общее окружение) с ранней проверкой конфликтов, отдельный
   block lexical binding и копирование в VariableEnvironment в точке вычисления;
@@ -176,8 +191,21 @@ type
     FSlotNames: TJSNameList;
     FEnableLocalSlots: Boolean;
     FIsModule: Boolean;
+    FNeedsLocalEnv: Boolean;
+    FLexEnvScopeStack: TList;
+    FSlotScopeStart: Integer;
     FCompletionStoreSlot: Boolean;
     FCompletionEmitted: Boolean;
+    // Отслеживание completion value нужно только для script/eval
+    // (CompileProgram/CompileEvalProgram) и не нужно внутри тел функций,
+    // class field/static initializer и static block. При False
+    // EmitCompletionUndefined/Save/Restore и nkExpressionStatement не эмитят
+    // opSetCompletion/opLoadCompletion/opStoreSlotCompletion.
+    // EN: Completion tracking is needed only for script/eval programs and
+    // not inside function bodies, class field/static initializers or static
+    // blocks. When False these helpers omit completion opcodes.
+    FTrackCompletion: Boolean;
+    FStoreSlotPop: Boolean;
     FSourceName: UnicodeString;
     FModuleReferrer: UnicodeString;
     FInClassInitializer: Boolean;
@@ -323,6 +351,7 @@ type
     procedure CompileAssignment(ANode: TJSAssignmentExpression);
     procedure CompileLogicalAssignment(ANode: TJSAssignmentExpression);
     procedure CompileUpdate(ANode: TJSUpdateExpression);
+    function TryCompileSlotUpdatePop(ANode: TJSNode): Boolean;
     procedure CompileCall(ANode: TJSCallExpression);
     function IsTailCallCandidate(ANode: TJSNode): Boolean;
     procedure CompileTailCall(ANode: TJSCallExpression);
@@ -353,6 +382,8 @@ type
     function ListHasDynamicScope(ANodes: TJSNodeList): Boolean;
     procedure NoteArgumentsUse;
     function SlotIndex(const AName: UnicodeString): Integer;
+    function RawSlotIndex(const AName: UnicodeString): Integer;
+    procedure AddSlotCandidate(const AName: UnicodeString; AFlags: Byte);
     function NodeAllowsLocalSlots(ANode: TJSNode): Boolean;
     function ListAllowsLocalSlots(ANodes: TJSNodeList): Boolean;
     procedure CompileArgArray(AArgs: TJSNodeList);
@@ -521,8 +552,13 @@ begin
   FSlotNames := TJSNameList.Create;
   FEnableLocalSlots := AEnableLocalSlots;
   FIsModule := AIsModule;
+  FNeedsLocalEnv := False;
+  FLexEnvScopeStack := TList.Create;
+  FSlotScopeStart := 0;
   FCompletionStoreSlot := False;
   FCompletionEmitted := False;
+  FTrackCompletion := False;
+  FStoreSlotPop := False;
   FSourceName := ASourceName;
   FModuleReferrer := AModuleReferrer;
   FInClassInitializer := False;
@@ -572,6 +608,7 @@ begin
   for I := 0 to FSlotNames.Count - 1 do
     TJSNameEntry(FSlotNames[I]).Free;
   FSlotNames.Free;
+  FLexEnvScopeStack.Free;
   if FOwnsTemplateSites then
   begin
     for I := 0 to FTemplateSites.Count - 1 do
@@ -672,6 +709,9 @@ end;
 
 procedure TJSCompiler.Emit(AOp: TJSOPCode; AOperand: Integer);
 begin
+  if AOp in [opDeclareVar, opDeclareBodyVar, opDeclareEvalVar, opDeclareLet,
+    opDeclareConst, opPushLexScope, opPushVarEnv] then
+    FNeedsLocalEnv := True;
   if FStrictExprDepth > 0 then
     case AOp of
       opLoadName: AOp := opLoadNameStrict;
@@ -746,9 +786,14 @@ begin
 end;
 
 // Устанавливает completion value в Normal(undefined) (UpdateEmpty с undefined).
+// Внутри тел функций completion value не наблюдаем, поэтому операция
+// полностью пропускается.
 // EN: Sets the completion value to Normal(undefined) (UpdateEmpty with undefined).
+// Inside function bodies completion is unobservable, so it is omitted.
 procedure TJSCompiler.EmitCompletionUndefined;
 begin
+  if not FTrackCompletion then
+    Exit;
   Emit(opLoadUndefined);
   Emit(opSetCompletion);
 end;
@@ -771,6 +816,8 @@ end;
 // Returns the variable name.
 function TJSCompiler.SaveCompletion: UnicodeString;
 begin
+  if not FTrackCompletion then
+    Exit('');
   Inc(FTempCounter);
   Result := UnicodeString('$comp') + UnicodeString(IntToStr(FTempCounter));
   Emit(opDeclareVar, AddName(Result));
@@ -783,6 +830,8 @@ end;
 // EN: Restores a saved completion value.
 procedure TJSCompiler.RestoreCompletion(const AName: UnicodeString);
 begin
+  if (not FTrackCompletion) or (AName = '') then
+    Exit;
   Emit(opLoadName, AddName(AName));
   Emit(opSetCompletion);
 end;
@@ -1088,7 +1137,7 @@ begin
     FArgumentsOwner.NeedsArguments := True;
 end;
 
-function TJSCompiler.SlotIndex(const AName: UnicodeString): Integer;
+function TJSCompiler.RawSlotIndex(const AName: UnicodeString): Integer;
 var
   I: Integer;
 begin
@@ -1096,6 +1145,29 @@ begin
     if FSlotNames.NameAt(I) = AName then
       Exit(I);
   Result := -1;
+end;
+
+function TJSCompiler.SlotIndex(const AName: UnicodeString): Integer;
+var
+  I: Integer;
+  Scope: TJSNameList;
+begin
+  for I := FBindingScopes.Count - 1 downto FSlotScopeStart do
+  begin
+    Scope := TJSNameList(FBindingScopes[I]);
+    if Scope.HasName(AName) then
+      Exit(RawSlotIndex(AName));
+  end;
+  Result := -1;
+end;
+
+procedure TJSCompiler.AddSlotCandidate(const AName: UnicodeString;
+  AFlags: Byte);
+begin
+  if (AName = '') or FSlotNames.HasName(AName) then
+    Exit;
+  FSlotNames.AddUnique(AName);
+  FProto.AddSlotName(AName, FHeap.Names.InternName(AName), AFlags);
 end;
 
 // Ограниченный slot-режим: только функции без замыканий, with/eval,
@@ -1119,7 +1191,9 @@ begin
   if ANode = nil then
     Exit(True);
   case ANode.Kind of
-    nkFunction, nkClass, nkWith, nkTry, nkForIn, nkClassElement:
+    nkFunction, nkClass, nkClassElement:
+      Exit(True);
+    nkWith, nkTry:
       Exit(False);
     nkIdentifier:
       Exit(TJSIdentifier(ANode).Name <> 'arguments');
@@ -1135,7 +1209,7 @@ begin
       end;
     nkVarStatement:
       begin
-        if TJSVariableStatement(ANode).DeclarationKind <> dkVar then
+        if TJSVariableStatement(ANode).IsUsing then
           Exit(False);
         for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
         begin
@@ -1189,6 +1263,10 @@ begin
         Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Test) and
         Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Update) and
         Self.NodeAllowsLocalSlots(TJSForStatement(ANode).Body);
+    nkForIn:
+      Result := Self.NodeAllowsLocalSlots(TJSForInStatement(ANode).Left) and
+        Self.NodeAllowsLocalSlots(TJSForInStatement(ANode).Right) and
+        Self.NodeAllowsLocalSlots(TJSForInStatement(ANode).Body);
     nkReturn:
       Result := Self.NodeAllowsLocalSlots(TJSReturnStatement(ANode).Argument);
     nkThrow:
@@ -2244,6 +2322,7 @@ begin
     ACompiler.FWithScopes.Add(Pointer(DstWith));
   end;
   ACompiler.FGlobalObjectName := FGlobalObjectName;
+  ACompiler.FSlotScopeStart := ACompiler.FBindingScopes.Count;
 end;
 
 // Формирует пару [this, callee] для identifier-call. Без with это
@@ -2968,8 +3047,6 @@ var
   I: Integer;
   Fn: TJSFunctionNode;
 begin
-  if FProto.UseLocalSlots then
-    Exit;
   Names := TJSNameList.Create;
   Funcs := TList.Create;
   try
@@ -2987,12 +3064,16 @@ begin
     for I := 0 to FAnnexBFuncs.Count - 1 do
       Names.AddUnique(TAnnexBEntry(FAnnexBFuncs[I]).Name);
     for I := 0 to Names.Count - 1 do
+    begin
+      if FProto.UseLocalSlots and (RawSlotIndex(Names.NameAt(I)) >= 0) then
+        Continue;
       if FIsEvalCode then
         Emit(opDeclareEvalVar, AddName(Names.NameAt(I)))
       else if FBodyVarEnvActive then
         Emit(opDeclareBodyVar, AddName(Names.NameAt(I)))
       else
         Emit(opDeclareVar, AddName(Names.NameAt(I)));
+    end;
     Self.PushBindingScope(Names);
   finally
     for I := 0 to Names.Count - 1 do
@@ -3098,8 +3179,6 @@ var
   Fn: TJSFunctionNode;
   Proto: TJSFunctionProto;
 begin
-  if FProto.UseLocalSlots then
-    Exit;
   Funcs := TList.Create;
   try
     Self.CollectTopLevelFunctions(ABody, Funcs);
@@ -3146,6 +3225,11 @@ var
   I: Integer;
   UsedScope, HasUsing: Boolean;
 begin
+  // Completion value наблюдаем только в script/eval; в module goal он не
+  // используется.
+  // EN: Completion value is observable only in script/eval; module goal does
+  // not use it.
+  FTrackCompletion := not FIsModule;
   FProto := TJSFunctionProto.Create('', 0, AProgram.IsStrict);
   FProto.IsModule := FIsModule;
   FProto.IsEval := FIsEvalCode;
@@ -3256,6 +3340,351 @@ begin
   Result := CompileProgram(AProgram);
 end;
 
+// Обход AST для сбора имён, упомянутых внутри вложенных функций/классов
+// (ACollectAll=True), либо только поиска таких вложенных границ в теле
+// текущей функции (ACollectAll=False). Служит для консервативного
+// определения захваченных переменных: всё, что упомянуто внутри замыкания,
+// исключается из слотов и остаётся в env.
+// EN: AST walk collecting names mentioned inside nested functions/classes
+// (ACollectAll=True) or only discovering such nested boundaries in the current
+// function body (ACollectAll=False). Used for conservative captured-variable
+// detection: anything mentioned inside a closure stays in the env.
+procedure WalkAstIdentifiers(ANode: TJSNode; ANames: TJSNameList;
+  ACollectAll: Boolean);
+var
+  I: Integer;
+  P: TJSPropertyNode;
+
+  procedure WalkList(AList: TJSNodeList);
+  var
+    J: Integer;
+  begin
+    if AList = nil then
+      Exit;
+    for J := 0 to AList.Count - 1 do
+      if AList.NodeAt(J) <> nil then
+        WalkAstIdentifiers(AList.NodeAt(J), ANames, ACollectAll);
+  end;
+
+begin
+  if ANode = nil then
+    Exit;
+  if (not ACollectAll) and (ANode.Kind in [nkFunction, nkClass]) then
+  begin
+    WalkAstIdentifiers(ANode, ANames, True);
+    Exit;
+  end;
+  case ANode.Kind of
+    nkIdentifier:
+      if ACollectAll then
+        ANames.AddUnique(TJSIdentifier(ANode).Name);
+    nkProgram:
+      WalkList(TJSProgram(ANode).Body);
+    nkBlock:
+      WalkList(TJSBlockStatement(ANode).Body);
+    nkVarStatement:
+      WalkList(TJSVariableStatement(ANode).Declarations);
+    nkVariableDeclarator:
+      begin
+        if TJSVariableDeclarator(ANode).Target <> nil then
+          WalkAstIdentifiers(TJSVariableDeclarator(ANode).Target, ANames,
+            ACollectAll);
+        if TJSVariableDeclarator(ANode).Init <> nil then
+          WalkAstIdentifiers(TJSVariableDeclarator(ANode).Init, ANames,
+            ACollectAll);
+      end;
+    nkExpressionStatement:
+      WalkAstIdentifiers(TJSExpressionStatement(ANode).Expression, ANames,
+        ACollectAll);
+    nkIf:
+      begin
+        WalkAstIdentifiers(TJSIfStatement(ANode).Test, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSIfStatement(ANode).Consequent, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSIfStatement(ANode).Alternate, ANames, ACollectAll);
+      end;
+    nkDoWhile:
+      begin
+        WalkAstIdentifiers(TJSDoWhileStatement(ANode).Body, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSDoWhileStatement(ANode).Test, ANames, ACollectAll);
+      end;
+    nkWhile:
+      begin
+        WalkAstIdentifiers(TJSWhileStatement(ANode).Test, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSWhileStatement(ANode).Body, ANames, ACollectAll);
+      end;
+    nkFor:
+      begin
+        WalkAstIdentifiers(TJSForStatement(ANode).Init, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSForStatement(ANode).Test, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSForStatement(ANode).Update, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSForStatement(ANode).Body, ANames, ACollectAll);
+      end;
+    nkForIn:
+      begin
+        WalkAstIdentifiers(TJSForInStatement(ANode).Left, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSForInStatement(ANode).Right, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSForInStatement(ANode).Body, ANames, ACollectAll);
+      end;
+    nkReturn:
+      WalkAstIdentifiers(TJSReturnStatement(ANode).Argument, ANames, ACollectAll);
+    nkWith:
+      begin
+        if ACollectAll then
+          ANames.AddUnique('#with#');
+        WalkAstIdentifiers(TJSWithStatement(ANode).ObjectExpr, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSWithStatement(ANode).Body, ANames, ACollectAll);
+      end;
+    nkSwitch:
+      begin
+        WalkAstIdentifiers(TJSSwitchStatement(ANode).Discriminant, ANames,
+          ACollectAll);
+        WalkList(TJSSwitchStatement(ANode).Cases);
+      end;
+    nkSwitchCase:
+      begin
+        WalkAstIdentifiers(TJSSwitchCase(ANode).Test, ANames, ACollectAll);
+        WalkList(TJSSwitchCase(ANode).Statements);
+      end;
+    nkThrow:
+      WalkAstIdentifiers(TJSThrowStatement(ANode).Argument, ANames, ACollectAll);
+    nkTry:
+      begin
+        WalkAstIdentifiers(TJSTryStatement(ANode).Block, ANames, ACollectAll);
+        if TJSTryStatement(ANode).CatchTarget <> nil then
+          WalkAstIdentifiers(TJSTryStatement(ANode).CatchTarget, ANames,
+            ACollectAll);
+        WalkAstIdentifiers(TJSTryStatement(ANode).CatchBlock, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSTryStatement(ANode).FinallyBlock, ANames,
+          ACollectAll);
+      end;
+    nkLabeled:
+      WalkAstIdentifiers(TJSLabeledStatement(ANode).Body, ANames, ACollectAll);
+    nkFunction:
+      begin
+        WalkList(TJSFunctionNode(ANode).Params);
+        WalkAstIdentifiers(TJSFunctionNode(ANode).Body, ANames, ACollectAll);
+      end;
+    nkClass:
+      begin
+        WalkAstIdentifiers(TJSClassNode(ANode).SuperClass, ANames, ACollectAll);
+        for I := 0 to TJSClassNode(ANode).Elements.Count - 1 do
+        begin
+          if TJSClassNode(ANode).Elements.NodeAt(I).Kind = nkClassElement then
+          begin
+            if TJSClassElement(TJSClassNode(ANode).Elements.NodeAt(I)).KeyExpr <> nil then
+              WalkAstIdentifiers(TJSClassElement(
+                TJSClassNode(ANode).Elements.NodeAt(I)).KeyExpr, ANames,
+                ACollectAll);
+            if TJSClassElement(TJSClassNode(ANode).Elements.NodeAt(I)).Value <> nil then
+              WalkAstIdentifiers(TJSClassElement(
+                TJSClassNode(ANode).Elements.NodeAt(I)).Value, ANames,
+                ACollectAll);
+            if TJSClassElement(TJSClassNode(ANode).Elements.NodeAt(I)).FieldInit <> nil then
+              WalkAstIdentifiers(TJSClassElement(
+                TJSClassNode(ANode).Elements.NodeAt(I)).FieldInit, ANames,
+                ACollectAll);
+            if TJSClassElement(TJSClassNode(ANode).Elements.NodeAt(I)).BodyBlock <> nil then
+              WalkAstIdentifiers(TJSClassElement(
+                TJSClassNode(ANode).Elements.NodeAt(I)).BodyBlock, ANames,
+                ACollectAll);
+          end;
+        end;
+      end;
+    nkArrayLiteral:
+      WalkList(TJSArrayLiteral(ANode).Elements);
+    nkObjectLiteral:
+      WalkList(TJSObjectLiteral(ANode).Properties);
+    nkProperty:
+      begin
+        P := TJSPropertyNode(ANode);
+        if P.KeyExpr <> nil then
+          WalkAstIdentifiers(P.KeyExpr, ANames, ACollectAll);
+        WalkAstIdentifiers(P.Value, ANames, ACollectAll);
+      end;
+    nkSequence:
+      WalkList(TJSSequenceExpression(ANode).Expressions);
+    nkUnary:
+      WalkAstIdentifiers(TJSUnaryExpression(ANode).Argument, ANames, ACollectAll);
+    nkUpdate:
+      WalkAstIdentifiers(TJSUpdateExpression(ANode).Argument, ANames, ACollectAll);
+    nkYield:
+      WalkAstIdentifiers(TJSYieldExpression(ANode).Argument, ANames, ACollectAll);
+    nkAwait:
+      WalkAstIdentifiers(TJSAwaitExpression(ANode).Argument, ANames, ACollectAll);
+    nkBinary:
+      begin
+        WalkAstIdentifiers(TJSBinaryExpression(ANode).Left, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSBinaryExpression(ANode).Right, ANames, ACollectAll);
+      end;
+    nkLogical:
+      begin
+        WalkAstIdentifiers(TJSLogicalExpression(ANode).Left, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSLogicalExpression(ANode).Right, ANames, ACollectAll);
+      end;
+    nkAssignment:
+      begin
+        WalkAstIdentifiers(TJSAssignmentExpression(ANode).Left, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSAssignmentExpression(ANode).Right, ANames, ACollectAll);
+      end;
+    nkConditional:
+      begin
+        WalkAstIdentifiers(TJSConditionalExpression(ANode).Test, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSConditionalExpression(ANode).Consequent, ANames,
+          ACollectAll);
+        WalkAstIdentifiers(TJSConditionalExpression(ANode).Alternate, ANames,
+          ACollectAll);
+      end;
+    nkCall:
+      begin
+        WalkAstIdentifiers(TJSCallExpression(ANode).Callee, ANames, ACollectAll);
+        WalkList(TJSCallExpression(ANode).Arguments);
+      end;
+    nkNew:
+      begin
+        WalkAstIdentifiers(TJSNewExpression(ANode).Callee, ANames, ACollectAll);
+        WalkList(TJSNewExpression(ANode).Arguments);
+      end;
+    nkMember:
+      begin
+        WalkAstIdentifiers(TJSMemberExpression(ANode).ObjectExpr, ANames,
+          ACollectAll);
+        if TJSMemberExpression(ANode).Computed then
+          WalkAstIdentifiers(TJSMemberExpression(ANode).PropertyExpr, ANames,
+            ACollectAll);
+      end;
+    nkSpread:
+      WalkAstIdentifiers(TJSSpreadExpression(ANode).Argument, ANames, ACollectAll);
+    nkPrivateIn:
+      WalkAstIdentifiers(TJSPrivateInExpression(ANode).ObjectExpr, ANames,
+        ACollectAll);
+    nkTemplate:
+      WalkList(TJSTemplateLiteral(ANode).Expressions);
+    nkTaggedTemplate:
+      begin
+        WalkAstIdentifiers(TJSTaggedTemplateExpression(ANode).Tag, ANames,
+          ACollectAll);
+        WalkAstIdentifiers(TJSTaggedTemplateExpression(ANode).Template, ANames,
+          ACollectAll);
+      end;
+    nkImportExpression:
+      begin
+        WalkAstIdentifiers(TJSImportExpression(ANode).Source, ANames, ACollectAll);
+        WalkAstIdentifiers(TJSImportExpression(ANode).Options, ANames, ACollectAll);
+      end;
+  end;
+end;
+
+// Собирает все let/const/class-declaration имена текущей функции (не заходя
+// в тела вложенных функций/классов) с признаком const и дубликатами.
+// EN: Collects all let/const/class declaration names of the current function
+// (not entering nested function/class bodies) with const flag and duplicates.
+procedure CollectLexicalSlotInfo(ANode: TJSNode; ANames, ADups,
+  AClassNames: TJSNameList);
+var
+  I: Integer;
+
+  procedure AddLex(const AName: UnicodeString; AIsConst: Boolean);
+  begin
+    if AName = '' then
+      Exit;
+    if ANames.HasName(AName) then
+      ADups.AddUnique(AName)
+    else
+      ANames.AddLexical(AName, AIsConst);
+  end;
+
+  procedure WalkList(AList: TJSNodeList);
+  var
+    J: Integer;
+  begin
+    if AList = nil then
+      Exit;
+    for J := 0 to AList.Count - 1 do
+      CollectLexicalSlotInfo(AList.NodeAt(J), ANames, ADups, AClassNames);
+  end;
+
+begin
+  if ANode = nil then
+    Exit;
+  case ANode.Kind of
+    nkVarStatement:
+      if TJSVariableStatement(ANode).DeclarationKind in [dkLet, dkConst] then
+        for I := 0 to TJSVariableStatement(ANode).Declarations.Count - 1 do
+          if TJSVariableStatement(ANode).Declarations.NodeAt(I).Kind =
+            nkVariableDeclarator then
+          begin
+            if TJSVariableDeclarator(TJSVariableStatement(ANode).Declarations.
+              NodeAt(I)).Target = nil then
+              AddLex(TJSVariableDeclarator(TJSVariableStatement(ANode).
+                Declarations.NodeAt(I)).Name,
+                TJSVariableStatement(ANode).DeclarationKind = dkConst)
+            else
+              ; // destructuring отключает slot-режим целиком
+          end;
+    nkClass:
+      if TJSClassNode(ANode).IsDeclaration and
+        (TJSClassNode(ANode).Name <> '') then
+      begin
+        AddLex(TJSClassNode(ANode).Name, False);
+        AClassNames.AddUnique(TJSClassNode(ANode).Name);
+      end;
+    nkBlock:
+      WalkList(TJSBlockStatement(ANode).Body);
+    nkIf:
+      begin
+        CollectLexicalSlotInfo(TJSIfStatement(ANode).Consequent, ANames, ADups,
+          AClassNames);
+        CollectLexicalSlotInfo(TJSIfStatement(ANode).Alternate, ANames, ADups,
+          AClassNames);
+      end;
+    nkDoWhile:
+      CollectLexicalSlotInfo(TJSDoWhileStatement(ANode).Body, ANames, ADups,
+        AClassNames);
+    nkWhile:
+      CollectLexicalSlotInfo(TJSWhileStatement(ANode).Body, ANames, ADups,
+        AClassNames);
+    nkFor:
+      begin
+        CollectLexicalSlotInfo(TJSForStatement(ANode).Init, ANames, ADups,
+          AClassNames);
+        CollectLexicalSlotInfo(TJSForStatement(ANode).Body, ANames, ADups,
+          AClassNames);
+      end;
+    nkForIn:
+      begin
+        CollectLexicalSlotInfo(TJSForInStatement(ANode).Left, ANames, ADups,
+          AClassNames);
+        CollectLexicalSlotInfo(TJSForInStatement(ANode).Body, ANames, ADups,
+          AClassNames);
+      end;
+    nkSwitch:
+      for I := 0 to TJSSwitchStatement(ANode).Cases.Count - 1 do
+        CollectLexicalSlotInfo(TJSSwitchStatement(ANode).Cases.NodeAt(I),
+          ANames, ADups, AClassNames);
+    nkSwitchCase:
+      WalkList(TJSSwitchCase(ANode).Statements);
+    nkTry:
+      begin
+        CollectLexicalSlotInfo(TJSTryStatement(ANode).Block, ANames, ADups,
+          AClassNames);
+        CollectLexicalSlotInfo(TJSTryStatement(ANode).CatchBlock, ANames, ADups,
+          AClassNames);
+        CollectLexicalSlotInfo(TJSTryStatement(ANode).FinallyBlock, ANames,
+          ADups, AClassNames);
+      end;
+    nkLabeled:
+      CollectLexicalSlotInfo(TJSLabeledStatement(ANode).Body, ANames, ADups,
+        AClassNames);
+    nkWith:
+      CollectLexicalSlotInfo(TJSWithStatement(ANode).Body, ANames, ADups,
+        AClassNames);
+    nkExportNamed, nkExportDefault:
+      if TJSExportDeclaration(ANode).Declaration <> nil then
+        CollectLexicalSlotInfo(TJSExportDeclaration(ANode).Declaration, ANames,
+          ADups, AClassNames);
+  end;
+end;
+
 // Компилирует тело функции в отдельный TJSFunctionProto. Вложенные
 // прототипы складываются в chunk родителя через AddFunction (владение).
 // EN: Compiles function body into a separate TJSFunctionProto. Nested prototypes are added to
@@ -3274,6 +3703,20 @@ var
   Names: TJSNameList;
   Funcs: TList;
   ProtoName: UnicodeString;
+  NoSlot, VarNames, LexNames, LexDups, ClassNames, FuncNames, Captured,
+    HoistNames: TJSNameList;
+
+  procedure FreeNameList(AList: TJSNameList);
+  var
+    K: Integer;
+  begin
+    if AList = nil then
+      Exit;
+    for K := 0 to AList.Count - 1 do
+      TJSNameEntry(AList[K]).Free;
+    AList.Free;
+  end;
+
 begin
   C := TJSCompiler.Create(FHeap, FSourceName, FEnableLocalSlots);
   try
@@ -3281,6 +3724,7 @@ begin
     Self.ShareTemplateSites(C);
     Self.CopyContextTo(C);
     C.FIsFunctionBody := True;
+    C.FTrackCompletion := False;
     // Стрелка лексически наследует field-initializer контекст (и запрет
     // arguments в direct eval); обычная функция — граница и сбрасывает его.
     // EN: An arrow lexically inherits the field-initializer context (and the
@@ -3374,34 +3818,96 @@ begin
         Names.Free;
       end;
     end;
-    UseSlots := C.FEnableLocalSlots and ParamsUnique and
-      C.ListAllowsLocalSlots(AFunction.Params) and
+    UseSlots := C.FEnableLocalSlots and ParamsUnique and Simple and
+      (not C.FProto.HasDynamicScope) and
+      (not JSHasArguments(AFunction.Body)) and
       C.NodeAllowsLocalSlots(AFunction.Body);
     if UseSlots then
     begin
-      Names := TJSNameList.Create;
+      NoSlot := TJSNameList.Create;
+      VarNames := TJSNameList.Create;
+      LexNames := TJSNameList.Create;
+      LexDups := TJSNameList.Create;
+      ClassNames := TJSNameList.Create;
+      FuncNames := TJSNameList.Create;
+      Captured := TJSNameList.Create;
+      HoistNames := TJSNameList.Create;
       Funcs := TList.Create;
       try
+        C.CollectVarNames(Body, VarNames);
         for I := 0 to Body.Body.Count - 1 do
-          C.CollectHoists(Body.Body.NodeAt(I), Names, Funcs);
-        for I := 0 to C.FProto.ParamNames.Count - 1 do
+          C.CollectHoists(Body.Body.NodeAt(I), HoistNames, Funcs);
+        for I := 0 to Funcs.Count - 1 do
+          FuncNames.AddUnique(TJSFunctionNode(Funcs[I]).Name);
+        CollectLexicalSlotInfo(AFunction.Body, LexNames, LexDups, ClassNames);
+        for I := 0 to LexDups.Count - 1 do
+          NoSlot.AddUnique(LexDups.NameAt(I));
+        for I := 0 to ClassNames.Count - 1 do
+          NoSlot.AddUnique(ClassNames.NameAt(I));
+        for I := 0 to FuncNames.Count - 1 do
+          NoSlot.AddUnique(FuncNames.NameAt(I));
+        for I := 0 to LexNames.Count - 1 do
+          if VarNames.HasName(LexNames.NameAt(I)) or
+            C.FProto.ParamNames.HasName(LexNames.NameAt(I)) or
+            FuncNames.HasName(LexNames.NameAt(I)) then
+            NoSlot.AddUnique(LexNames.NameAt(I));
+        WalkAstIdentifiers(AFunction.Body, Captured, False);
+        if Captured.HasName('#with#') or Captured.HasName('eval') then
         begin
-          C.FSlotNames.AddUnique(C.FProto.ParamNames.NameAt(I));
-          C.FProto.AddSlotName(C.FProto.ParamNames.NameAt(I),
-            C.FProto.ParamNameIdAt(I));
+          // Вложенная функция/класс с with или direct eval может обратиться к
+          // переменным этой функции динамически по имени — оставляем всё в env.
+          // EN: A nested function/class with with or direct eval may access
+          // this function's variables dynamically by name — keep all in env.
+          C.FProto.UseLocalSlots := False;
+          UseSlots := False;
+        end
+        else
+        begin
+          for I := 0 to Captured.Count - 1 do
+            if VarNames.HasName(Captured.NameAt(I)) or
+              LexNames.HasName(Captured.NameAt(I)) or
+              C.FProto.ParamNames.HasName(Captured.NameAt(I)) or
+              FuncNames.HasName(Captured.NameAt(I)) then
+              NoSlot.AddUnique(Captured.NameAt(I));
+          for I := 0 to C.FProto.ParamNames.Count - 1 do
+            if NoSlot.HasName(C.FProto.ParamNames.NameAt(I)) then
+              C.FNeedsLocalEnv := True
+            else
+              C.AddSlotCandidate(C.FProto.ParamNames.NameAt(I), 0);
+          for I := 0 to VarNames.Count - 1 do
+            if NoSlot.HasName(VarNames.NameAt(I)) then
+              C.FNeedsLocalEnv := True
+            else
+              C.AddSlotCandidate(VarNames.NameAt(I), 0);
+          for I := 0 to LexNames.Count - 1 do
+            if NoSlot.HasName(LexNames.NameAt(I)) then
+              C.FNeedsLocalEnv := True
+            else if LexNames.IsConstAt(I) then
+              C.AddSlotCandidate(LexNames.NameAt(I),
+                JSSlotFlagLexical or JSSlotFlagConst)
+            else
+              C.AddSlotCandidate(LexNames.NameAt(I), JSSlotFlagLexical);
+          if FuncNames.Count > 0 then
+            C.FNeedsLocalEnv := True;
+          C.FProto.UseLocalSlots := C.FSlotNames.Count > 0;
+          if C.FProto.UseLocalSlots then
+            for I := 0 to C.FSlotNames.Count - 1 do
+              if (C.FProto.SlotFlagsAt(I) and JSSlotFlagLexical) <> 0 then
+              begin
+                C.FProto.HasLexicalSlots := True;
+                Break;
+              end;
+          UseSlots := C.FProto.UseLocalSlots;
         end;
-        for I := 0 to Names.Count - 1 do
-          if not C.FSlotNames.HasName(Names.NameAt(I)) then
-          begin
-            C.FSlotNames.AddUnique(Names.NameAt(I));
-            C.FProto.AddSlotName(Names.NameAt(I),
-              FHeap.Names.InternName(Names.NameAt(I)));
-          end;
-        C.FProto.UseLocalSlots := True;
       finally
-        for I := 0 to Names.Count - 1 do
-          TJSNameEntry(Names[I]).Free;
-        Names.Free;
+        FreeNameList(NoSlot);
+        FreeNameList(VarNames);
+        FreeNameList(LexNames);
+        FreeNameList(LexDups);
+        FreeNameList(ClassNames);
+        FreeNameList(FuncNames);
+        FreeNameList(Captured);
+        FreeNameList(HoistNames);
         Funcs.Free;
       end;
     end;
@@ -3442,7 +3948,19 @@ begin
     end;
     C.EmitVarDeclarations(Body.Body);
     if C.FProto.UseLocalSlots then
-      C.PushBindingScope(C.FSlotNames);
+    begin
+      Names := TJSNameList.Create;
+      try
+        for I := 0 to C.FSlotNames.Count - 1 do
+          if (C.FProto.SlotFlagsAt(I) and JSSlotFlagLexical) = 0 then
+            Names.AddUnique(C.FSlotNames.NameAt(I));
+        C.PushBindingScope(Names);
+      finally
+        for I := 0 to Names.Count - 1 do
+          TJSNameEntry(Names[I]).Free;
+        Names.Free;
+      end;
+    end;
     UsedScope := C.BeginLexicalScope(Body.Body);
     C.EmitFunctionHoists(Body.Body);
     // Граница генератора: параметры/hoisting уже выполнены при вызове,
@@ -3460,6 +3978,8 @@ begin
       Dec(C.FScopeDepth);
     end;
     C.Emit(opReturn);
+    if C.FProto.UseLocalSlots then
+      C.FProto.HasLocalEnv := C.FNeedsLocalEnv;
     C.ExportPrivateState;
     Result := C.FProto;
     C.FProto := nil;
@@ -3711,7 +4231,8 @@ end;
 function TJSCompiler.BeginLexicalScope(ABody: TJSNodeList): Boolean;
 var
   Names: TJSNameList;
-  I: Integer;
+  I, Slot: Integer;
+  HasEnv, EnvPushed: Boolean;
 begin
   Names := TJSNameList.Create;
   try
@@ -3719,14 +4240,31 @@ begin
     Result := Names.Count > 0;
     if not Result then
       Exit;
-    Emit(opPushLexScope);
-    Inc(FScopeDepth);
+    HasEnv := False;
+    for I := 0 to Names.Count - 1 do
+      if RawSlotIndex(Names.NameAt(I)) < 0 then
+        HasEnv := True;
+    EnvPushed := HasEnv;
+    if EnvPushed then
+    begin
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+    end;
     Self.PushBindingScope(Names);
     for I := 0 to Names.Count - 1 do
-      if Names.IsConstAt(I) then
+    begin
+      Slot := RawSlotIndex(Names.NameAt(I));
+      if Slot >= 0 then
+        Emit(opResetSlot, Slot)
+      else if Names.IsConstAt(I) then
         Emit(opDeclareConst, AddName(Names.NameAt(I)))
       else
         Emit(opDeclareLet, AddName(Names.NameAt(I)));
+    end;
+    if EnvPushed then
+      FLexEnvScopeStack.Add(Pointer(PtrInt(1)))
+    else
+      FLexEnvScopeStack.Add(nil);
   finally
     for I := 0 to Names.Count - 1 do
       TJSNameEntry(Names[I]).Free;
@@ -3763,12 +4301,23 @@ begin
 end;
 
 procedure TJSCompiler.EndLexicalScope(AUsed: Boolean);
+var
+  EnvPushed: Boolean;
 begin
   if not AUsed then
     Exit;
-  Emit(opPopScope);
+  EnvPushed := False;
+  if FLexEnvScopeStack.Count > 0 then
+  begin
+    EnvPushed := FLexEnvScopeStack[FLexEnvScopeStack.Count - 1] <> nil;
+    FLexEnvScopeStack.Delete(FLexEnvScopeStack.Count - 1);
+  end;
+  if EnvPushed then
+  begin
+    Emit(opPopScope);
+    Dec(FScopeDepth);
+  end;
   Self.PopBindingScope;
-  Dec(FScopeDepth);
 end;
 
 procedure TJSCompiler.EmitPopScopes(ATargetDepth: Integer);
@@ -3790,7 +4339,7 @@ end;
 // EN: evaluation and opInitializeName remain.
 procedure TJSCompiler.CompileLexicalStatement(ANode: TJSVariableStatement);
 var
-  I: Integer;
+  I, Slot: Integer;
   Decl: TJSVariableDeclarator;
 begin
   for I := 0 to ANode.Declarations.Count - 1 do
@@ -3806,11 +4355,15 @@ begin
     end
     else
     begin
+      Slot := SlotIndex(Decl.Name);
       if Decl.Init <> nil then
         Self.CompileExpressionNamed(Decl.Init, Decl.Name)
       else
         Emit(opLoadUndefined);
-      Emit(opInitializeName, AddName(Decl.Name));
+      if Slot >= 0 then
+        Emit(opInitializeSlot, Slot)
+      else
+        Emit(opInitializeName, AddName(Decl.Name));
     end;
   end;
 end;
@@ -3894,6 +4447,7 @@ begin
           // EN: so the closure sees block let/const.
           Emit(opPushLexScope);
           Inc(FScopeDepth);
+          FLexEnvScopeStack.Add(Pointer(PtrInt(1)));
           UsedScope := True;
           Self.PushBindingScopeBody(TJSBlockStatement(ANode).Body, True);
         end
@@ -3984,6 +4538,45 @@ begin
       ;
     nkExpressionStatement:
       begin
+        if not FTrackCompletion then
+        begin
+          // Внутри функции результат выражения-инструкции отбрасывается:
+          // вместо opSetCompletion/opStoreSlotCompletion используем opPop,
+          // а для присваивания в локальный слот — fused opStoreSlotPop.
+          // EN: Inside a function an expression statement result is discarded:
+          // use opPop instead of opSetCompletion/opStoreSlotCompletion, and
+          // fused opStoreSlotPop for local-slot assignments.
+          if (TJSExpressionStatement(ANode).Expression <> nil) and
+            Self.TryCompileSlotUpdatePop(
+              TJSExpressionStatement(ANode).Expression) then
+            Exit;
+          if (TJSExpressionStatement(ANode).Expression <> nil) and
+            (TJSExpressionStatement(ANode).Expression.Kind = nkAssignment) and
+            (TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression).Left.Kind = nkIdentifier) and
+            (SlotIndex(TJSIdentifier(TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression).Left).Name) >= 0) and
+            (TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression).Op <> '&&=') and
+            (TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression).Op <> '||=') and
+            (TJSAssignmentExpression(
+              TJSExpressionStatement(ANode).Expression).Op <> '??=') then
+          begin
+            FStoreSlotPop := True;
+            try
+              Self.CompileExpression(TJSExpressionStatement(ANode).Expression);
+            finally
+              FStoreSlotPop := False;
+            end;
+          end
+          else
+          begin
+            Self.CompileExpression(TJSExpressionStatement(ANode).Expression);
+            Emit(opPop);
+          end;
+          Exit;
+        end;
         FCompletionEmitted := False;
         if (TJSExpressionStatement(ANode).Expression <> nil) and
           (TJSExpressionStatement(ANode).Expression.Kind = nkAssignment) and
@@ -4006,8 +4599,6 @@ begin
         begin
           Self.CompileExpression(TJSExpressionStatement(ANode).Expression);
           // Запоминаем completion value для eval/циклов.
-          // EN: Remember completion value for eval/loops.
-          // EN: Remember completion value for eval/loops.
           // EN: Remember completion value for eval/loops.
           Emit(opSetCompletion);
         end;
@@ -4391,9 +4982,9 @@ end;
 // EN: for: init/test/update/body; continue is patched to update, then backward jump to test.
 procedure TJSCompiler.CompileFor(ANode: TJSForStatement);
 var
-  LoopStart, JF, EndPC, ExitPC, TestStart, I: Integer;
+  LoopStart, JF, EndPC, ExitPC, TestStart, I, Slot: Integer;
   Ctx: TLoopContext;
-  HasLexScope: Boolean;
+  HasLexScope, HasEnvScope, HeadScopePushed: Boolean;
   D: TJSVariableDeclarator;
   VS: TJSVariableStatement;
   Names: TJSNameList;
@@ -4406,16 +4997,42 @@ begin
     Exit;
   end;
   HasLexScope := False;
+  HasEnvScope := False;
+  HeadScopePushed := False;
   if ANode.Init <> nil then
   begin
     if (ANode.Init.Kind = nkVarStatement) and
       (TJSVariableStatement(ANode.Init).DeclarationKind in [dkLet, dkConst]) then
     begin
       HasLexScope := True;
-      Emit(opPushLexScope);
-      Inc(FScopeDepth);
       VS := TJSVariableStatement(ANode.Init);
+      for I := 0 to VS.Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(VS.Declarations.NodeAt(I));
+        if D.Target <> nil then
+          HasEnvScope := True
+        else if RawSlotIndex(D.Name) < 0 then
+          HasEnvScope := True;
+      end;
+      if HasEnvScope then
+      begin
+        Emit(opPushLexScope);
+        Inc(FScopeDepth);
+      end;
       Self.PushBindingScopeDecl(VS);
+      HeadScopePushed := True;
+      // Слоты lexical-head сбрасываются в TDZ до вычисления инициализаторов
+      // (важно при повторном входе в for и при self-reference в init).
+      for I := 0 to VS.Declarations.Count - 1 do
+      begin
+        D := TJSVariableDeclarator(VS.Declarations.NodeAt(I));
+        if D.Target = nil then
+        begin
+          Slot := RawSlotIndex(D.Name);
+          if Slot >= 0 then
+            Emit(opResetSlot, Slot);
+        end;
+      end;
       for I := 0 to VS.Declarations.Count - 1 do
       begin
         D := TJSVariableDeclarator(VS.Declarations.NodeAt(I));
@@ -4435,10 +5052,13 @@ begin
             Names.Free;
           end;
         end
-        else if VS.DeclarationKind = dkConst then
-          Emit(opDeclareConst, AddName(D.Name))
-        else
-          Emit(opDeclareLet, AddName(D.Name));
+        else if RawSlotIndex(D.Name) < 0 then
+        begin
+          if VS.DeclarationKind = dkConst then
+            Emit(opDeclareConst, AddName(D.Name))
+          else
+            Emit(opDeclareLet, AddName(D.Name));
+        end;
       end;
       Self.CompileLexicalStatement(VS);
     end
@@ -4456,7 +5076,7 @@ begin
   // EN: For a let/const head the first per-iteration environment is created
   // right after the initializer, before the first test; the original head
   // environment remains captured by initializer closures.
-  if HasLexScope then
+  if HasEnvScope then
     Emit(opRenewLexScope);
   EmitCompletionUndefined;
   LoopStart := Here;
@@ -4471,29 +5091,33 @@ begin
     TestStart := LoopStart;
   Ctx := TLoopContext(Self.PushLoop(''));
   Ctx.ContinueScopeDepth := FScopeDepth;
-  if HasLexScope then
+  if HasEnvScope then
     Ctx.ScopeDepth := FScopeDepth - 1
   else
     Ctx.ScopeDepth := FScopeDepth;
   Self.CompileStatement(ANode.Body);
   Ctx.ContinueTarget := Here;
-  if HasLexScope then
+  if HasEnvScope then
     Emit(opRenewLexScope);
   if ANode.Update <> nil then
   begin
-    Self.CompileExpression(ANode.Update);
-    Emit(opPop);
+    if not Self.TryCompileSlotUpdatePop(ANode.Update) then
+    begin
+      Self.CompileExpression(ANode.Update);
+      Emit(opPop);
+    end;
   end;
   Emit(opJump, TestStart);
   EndPC := Here;
   if JF >= 0 then
     Patch(JF, EndPC);
-  if HasLexScope then
+  if HasEnvScope then
   begin
-    Self.PopBindingScope;
     Emit(opPopScope);
     Dec(FScopeDepth);
   end;
+  if HeadScopePushed then
+    Self.PopBindingScope;
   ExitPC := Here;
   Self.PatchAll(Ctx.BreakPatches, ExitPC);
   Self.PatchAll(Ctx.ContinuePatches, Ctx.ContinueTarget);
@@ -4655,8 +5279,14 @@ begin
           begin
             Name := TJSIdentifier(TJSMemberExpression(Tag.Tag).PropertyExpr).Name;
             Self.CompileExpression(TJSMemberExpression(Tag.Tag).ObjectExpr);
-            Emit(opDup);
-            Emit(opGetProp, AddName(Name));
+            if (FStrictExprDepth = 0) and
+              not ((Length(Name) > 0) and (Name[1] = '#')) then
+              Emit(opDupGetProp, AddName(Name))
+            else
+            begin
+              Emit(opDup);
+              Emit(opGetProp, AddName(Name));
+            end;
           end;
         end
         else
@@ -5096,7 +5726,7 @@ var
   Op: TJSOPCode;
   Name: UnicodeString;
   Slot: Integer;
-  CompletionStore, StrictAssign: Boolean;
+  CompletionStore, StoreSlotPop, StrictAssign: Boolean;
   J1, J2, J3, JEnd: Integer;
 begin
   StrictAssign := FProto.IsStrict or (FStrictExprDepth > 0);
@@ -5172,7 +5802,9 @@ begin
       if Slot >= 0 then
       begin
         CompletionStore := FCompletionStoreSlot;
+        StoreSlotPop := FStoreSlotPop;
         FCompletionStoreSlot := False;
+        FStoreSlotPop := False;
         try
           if ANode.Left.Parenthesized then
             Self.CompileExpression(ANode.Right)
@@ -5180,8 +5812,11 @@ begin
             Self.CompileExpressionNamed(ANode.Right, Name);
         finally
           FCompletionStoreSlot := CompletionStore;
+          FStoreSlotPop := StoreSlotPop;
         end;
-        if CompletionStore then
+        if StoreSlotPop then
+          Emit(opStoreSlotPop, Slot)
+        else if CompletionStore then
         begin
           Emit(opStoreSlotCompletion, Slot);
           FCompletionEmitted := True;
@@ -5328,14 +5963,19 @@ begin
     begin
       Emit(opLoadSlot, Slot);
       CompletionStore := FCompletionStoreSlot;
+      StoreSlotPop := FStoreSlotPop;
       FCompletionStoreSlot := False;
+      FStoreSlotPop := False;
       try
         Self.CompileExpression(ANode.Right);
       finally
         FCompletionStoreSlot := CompletionStore;
+        FStoreSlotPop := StoreSlotPop;
       end;
       Emit(Op);
-      if CompletionStore then
+      if StoreSlotPop then
+        Emit(opStoreSlotPop, Slot)
+      else if CompletionStore then
       begin
         Emit(opStoreSlotCompletion, Slot);
         FCompletionEmitted := True;
@@ -5609,6 +6249,35 @@ begin
   Emit(opSwap);
   Emit(opPop);
   Patch(JEnd, Here);
+end;
+
+// Оптимизация discarded-результата ++/-- над локальным слотом: при
+// FTrackCompletion=False expression statement и for-update не нуждаются в
+// значении обновления, поэтому эмитится opIncSlotPop/opDecSlotPop без Push.
+// EN: Discarded-result optimization for ++/-- on a local slot: with
+// FTrackCompletion=False an expression statement and for-update do not need the
+// update value, so emit opIncSlotPop/opDecSlotPop without Push.
+function TJSCompiler.TryCompileSlotUpdatePop(ANode: TJSNode): Boolean;
+var
+  Name: UnicodeString;
+  Slot: Integer;
+begin
+  Result := False;
+  if FTrackCompletion or (ANode = nil) or (ANode.Kind <> nkUpdate) then
+    Exit;
+  if TJSUpdateExpression(ANode).Argument.Kind <> nkIdentifier then
+    Exit;
+  Name := TJSIdentifier(TJSUpdateExpression(ANode).Argument).Name;
+  Slot := SlotIndex(Name);
+  if Slot < 0 then
+    Exit;
+  if Name = 'arguments' then
+    Self.NoteArgumentsUse;
+  if TJSUpdateExpression(ANode).Op = '++' then
+    Emit(opIncSlotPop, Slot)
+  else
+    Emit(opDecSlotPop, Slot);
+  Result := True;
 end;
 
 // ++/-- для identifier и member. Для postfix значение сохраняется на стеке,
@@ -5968,11 +6637,17 @@ begin
     begin
       Name := TJSIdentifier(TJSMemberExpression(ANode.Callee).PropertyExpr).Name;
       Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
-      Emit(opDup);
-      if (Length(Name) > 0) and (Name[1] = '#') then
-        Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+      if (FStrictExprDepth = 0) and
+        not ((Length(Name) > 0) and (Name[1] = '#')) then
+        Emit(opDupGetProp, AddName(Name))
       else
-        Emit(opGetProp, AddName(Name));
+      begin
+        Emit(opDup);
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+        else
+          Emit(opGetProp, AddName(Name));
+      end;
     end;
   end
   else
@@ -6191,11 +6866,17 @@ begin
     begin
       Name := TJSIdentifier(TJSMemberExpression(ANode.Callee).PropertyExpr).Name;
       Self.CompileExpression(TJSMemberExpression(ANode.Callee).ObjectExpr);
-      Emit(opDup);
-      if (Length(Name) > 0) and (Name[1] = '#') then
-        Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+      if (FStrictExprDepth = 0) and
+        not ((Length(Name) > 0) and (Name[1] = '#')) then
+        Emit(opDupGetProp, AddName(Name))
       else
-        Emit(opGetProp, AddName(Name));
+      begin
+        Emit(opDup);
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+        else
+          Emit(opGetProp, AddName(Name));
+      end;
     end;
   end
   else
@@ -6239,11 +6920,17 @@ begin
     begin
       Name := TJSIdentifier(TJSMemberExpression(ANode.Tag).PropertyExpr).Name;
       Self.CompileExpression(TJSMemberExpression(ANode.Tag).ObjectExpr);
-      Emit(opDup);
-      if (Length(Name) > 0) and (Name[1] = '#') then
-        Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+      if (FStrictExprDepth = 0) and
+        not ((Length(Name) > 0) and (Name[1] = '#')) then
+        Emit(opDupGetProp, AddName(Name))
       else
-        Emit(opGetProp, AddName(Name));
+      begin
+        Emit(opDup);
+        if (Length(Name) > 0) and (Name[1] = '#') then
+          Self.EmitPrivateGet(Name, ANode.Line, ANode.Column)
+        else
+          Emit(opGetProp, AddName(Name));
+      end;
     end;
   end
   else
@@ -7575,9 +8262,12 @@ begin
       if FuncBindingPushed then
         Self.PopBindingScope;
       if LexFromBegin then
-        Self.PopBindingScope;
-      Emit(opPopScope);
-      Dec(FScopeDepth);
+        Self.EndLexicalScope(True)
+      else
+      begin
+        Emit(opPopScope);
+        Dec(FScopeDepth);
+      end;
     end;
     Self.PatchAll(Ctx.BreakPatches, BodiesEnd);
     Self.PopLoop;
@@ -7595,6 +8285,7 @@ var
   Decl: TJSVariableDeclarator;
   Target: TJSNode;
   Mode: TJSBindingMode;
+  Slot: Integer;
 begin
   if ALeft = nil then
     raise EJSCompileError.Create('invalid for-in target', 0, 0);
@@ -7663,11 +8354,23 @@ begin
   if Target <> nil then
     CompilePattern(Target, Mode)
   else if Mode = bmInitialize then
-    Emit(opInitializeName, AddName(Name))
+  begin
+    Slot := SlotIndex(Name);
+    if Slot >= 0 then
+      Emit(opInitializeSlot, Slot)
+    else
+      Emit(opInitializeName, AddName(Name));
+  end
   else
   begin
-    Emit(opStoreName, AddName(Name));
-    Emit(opPop);
+    Slot := SlotIndex(Name);
+    if Slot >= 0 then
+      Emit(opStoreSlotPop, Slot)
+    else
+    begin
+      Emit(opStoreName, AddName(Name));
+      Emit(opPop);
+    end;
   end;
 end;
 
@@ -7677,9 +8380,9 @@ end;
   // EN: completion is patched to loop end.
 procedure TJSCompiler.CompileForIn(ANode: TJSForInStatement);
 var
-  LoopStart, EndJump, Cleanup, AfterLoop: Integer;
+  LoopStart, EndJump, Cleanup, AfterLoop, Slot: Integer;
   Ctx: TLoopContext;
-  HasLexScope: Boolean;
+  HasLexScope, HasEnvScope: Boolean;
   VS: TJSVariableStatement;
   D: TJSVariableDeclarator;
   Names: TJSNameList;
@@ -7692,13 +8395,21 @@ begin
   end;
   HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
     (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  HasEnvScope := False;
   if HasLexScope then
   begin
-    Emit(opPushLexScope);
-    Inc(FScopeDepth);
     VS := TJSVariableStatement(ANode.Left);
-    Self.PushBindingScopeDecl(VS);
     D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+      HasEnvScope := True
+    else if RawSlotIndex(D.Name) < 0 then
+      HasEnvScope := True;
+    if HasEnvScope then
+    begin
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+    end;
+    Self.PushBindingScopeDecl(VS);
     if D.Target <> nil then
     begin
       Names := TJSNameList.Create;
@@ -7715,17 +8426,26 @@ begin
         Names.Free;
       end;
     end
-    else if VS.DeclarationKind = dkConst then
-      Emit(opDeclareConst, AddName(D.Name))
+    else if RawSlotIndex(D.Name) < 0 then
+    begin
+      if VS.DeclarationKind = dkConst then
+        Emit(opDeclareConst, AddName(D.Name))
+      else
+        Emit(opDeclareLet, AddName(D.Name));
+    end
     else
-      Emit(opDeclareLet, AddName(D.Name));
+    begin
+      Slot := RawSlotIndex(D.Name);
+      if Slot >= 0 then
+        Emit(opResetSlot, Slot);
+    end;
   end;
   Self.CompileExpression(ANode.Right);
   Emit(opForInInit);
   EmitCompletionUndefined;
   LoopStart := Here;
   EndJump := Self.EmitJump(opForInNext);
-  if HasLexScope then
+  if HasEnvScope then
     Emit(opRenewLexScope);
   Self.CompileForInLeft(ANode.Left);
   Ctx := TLoopContext(Self.PushLoop(''));
@@ -7740,8 +8460,11 @@ begin
   if HasLexScope then
   begin
     Self.PopBindingScope;
-    Emit(opPopScope);
-    Dec(FScopeDepth);
+    if HasEnvScope then
+    begin
+      Emit(opPopScope);
+      Dec(FScopeDepth);
+    end;
   end;
   AfterLoop := Here;
   // Нормальный выход for-in тоже проходит через Cleanup: loop lexical scope
@@ -7762,10 +8485,10 @@ end;
 // break/return awaits iterator.return().
 procedure TJSCompiler.CompileForAwait(ANode: TJSForInStatement);
 var
-  LoopStart, EndJump, NormalDone, Cleanup, AfterLoop: Integer;
+  LoopStart, EndJump, NormalDone, Cleanup, AfterLoop, Slot: Integer;
   TryStart, TryEnd, TryId, HandlerLoopDepth, HandlerScopeDepth: Integer;
   Ctx: TLoopContext;
-  HasLexScope, IsUsingHead: Boolean;
+  HasLexScope, HasEnvScope, IsUsingHead: Boolean;
   VS: TJSVariableStatement;
   D: TJSVariableDeclarator;
   Names: TJSNameList;
@@ -7776,13 +8499,21 @@ begin
     TJSVariableStatement(ANode.Left).IsUsing;
   HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
     (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  HasEnvScope := False;
   if HasLexScope then
   begin
-    Emit(opPushLexScope);
-    Inc(FScopeDepth);
     VS := TJSVariableStatement(ANode.Left);
-    Self.PushBindingScopeDecl(VS);
     D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+      HasEnvScope := True
+    else if RawSlotIndex(D.Name) < 0 then
+      HasEnvScope := True;
+    if HasEnvScope then
+    begin
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+    end;
+    Self.PushBindingScopeDecl(VS);
     if D.Target <> nil then
     begin
       Names := TJSNameList.Create;
@@ -7799,10 +8530,19 @@ begin
         Names.Free;
       end;
     end
-    else if VS.DeclarationKind = dkConst then
-      Emit(opDeclareConst, AddName(D.Name))
+    else if RawSlotIndex(D.Name) < 0 then
+    begin
+      if VS.DeclarationKind = dkConst then
+        Emit(opDeclareConst, AddName(D.Name))
+      else
+        Emit(opDeclareLet, AddName(D.Name));
+    end
     else
-      Emit(opDeclareLet, AddName(D.Name));
+    begin
+      Slot := RawSlotIndex(D.Name);
+      if Slot >= 0 then
+        Emit(opResetSlot, Slot);
+    end;
     if VS.IsUsing then
     begin
       if D.HiddenName = '' then
@@ -7848,7 +8588,7 @@ begin
   TryStart := Here;
   HandlerScopeDepth := FScopeDepth;
   Emit(opGetProp, AddName('value'));
-  if HasLexScope then
+  if HasEnvScope then
     Emit(opRenewLexScope);
   Self.CompileForInLeft(ANode.Left);
   Ctx := TLoopContext(Self.PushLoop(''));
@@ -7872,8 +8612,11 @@ begin
   if HasLexScope then
   begin
     Self.PopBindingScope;
-    Emit(opPopScope);
-    Dec(FScopeDepth);
+    if HasEnvScope then
+    begin
+      Emit(opPopScope);
+      Dec(FScopeDepth);
+    end;
   end;
   AfterLoop := Here;
   Patch(EndJump, NormalDone);
@@ -7890,10 +8633,10 @@ end;
 // EN: for-of: iterator is stored on stack; next() is called before each iteration.
 procedure TJSCompiler.CompileForOf(ANode: TJSForInStatement);
 var
-  LoopStart, EndJump, Cleanup, AfterLoop: Integer;
+  LoopStart, EndJump, Cleanup, AfterLoop, Slot: Integer;
   TryStart, TryEnd, TryId, HandlerLoopDepth, HandlerScopeDepth: Integer;
   Ctx: TLoopContext;
-  HasLexScope, IsUsingHead: Boolean;
+  HasLexScope, HasEnvScope, IsUsingHead: Boolean;
   VS: TJSVariableStatement;
   D: TJSVariableDeclarator;
   Names: TJSNameList;
@@ -7903,13 +8646,21 @@ begin
     TJSVariableStatement(ANode.Left).IsUsing;
   HasLexScope := (ANode.Left <> nil) and (ANode.Left.Kind = nkVarStatement) and
     (TJSVariableStatement(ANode.Left).DeclarationKind in [dkLet, dkConst]);
+  HasEnvScope := False;
   if HasLexScope then
   begin
-    Emit(opPushLexScope);
-    Inc(FScopeDepth);
     VS := TJSVariableStatement(ANode.Left);
-    Self.PushBindingScopeDecl(VS);
     D := TJSVariableDeclarator(VS.Declarations.NodeAt(0));
+    if D.Target <> nil then
+      HasEnvScope := True
+    else if RawSlotIndex(D.Name) < 0 then
+      HasEnvScope := True;
+    if HasEnvScope then
+    begin
+      Emit(opPushLexScope);
+      Inc(FScopeDepth);
+    end;
+    Self.PushBindingScopeDecl(VS);
     if D.Target <> nil then
     begin
       Names := TJSNameList.Create;
@@ -7926,10 +8677,19 @@ begin
         Names.Free;
       end;
     end
-    else if VS.DeclarationKind = dkConst then
-      Emit(opDeclareConst, AddName(D.Name))
+    else if RawSlotIndex(D.Name) < 0 then
+    begin
+      if VS.DeclarationKind = dkConst then
+        Emit(opDeclareConst, AddName(D.Name))
+      else
+        Emit(opDeclareLet, AddName(D.Name));
+    end
     else
-      Emit(opDeclareLet, AddName(D.Name));
+    begin
+      Slot := RawSlotIndex(D.Name);
+      if Slot >= 0 then
+        Emit(opResetSlot, Slot);
+    end;
     if VS.IsUsing then
     begin
       if D.HiddenName = '' then
@@ -7951,7 +8711,7 @@ begin
   EmitCompletionUndefined;
   LoopStart := Here;
   EndJump := Self.EmitJump(opForOfNext);
-  if HasLexScope then
+  if HasEnvScope then
     Emit(opRenewLexScope);
   TryStart := Here;
   HandlerScopeDepth := FScopeDepth;
@@ -7973,8 +8733,11 @@ begin
   if HasLexScope then
   begin
     Self.PopBindingScope;
-    Emit(opPopScope);
-    Dec(FScopeDepth);
+    if HasEnvScope then
+    begin
+      Emit(opPopScope);
+      Dec(FScopeDepth);
+    end;
   end;
   AfterLoop := Here;
   Patch(EndJump, Cleanup);
@@ -8006,6 +8769,7 @@ begin
     CopyPrivateState(C);
     Self.ShareTemplateSites(C);
     Self.CopyContextTo(C);
+    C.FTrackCompletion := False;
     C.FOuterDynamic := Self.FOuterDynamic or
       ((Self.FProto <> nil) and Self.FProto.HasDynamicScope);
     C.FProto := TJSFunctionProto.Create('$fields', 0, True);
@@ -8081,6 +8845,7 @@ begin
     CopyPrivateState(C);
     Self.ShareTemplateSites(C);
     Self.CopyContextTo(C);
+    C.FTrackCompletion := False;
     C.FOuterDynamic := Self.FOuterDynamic or
       ((Self.FProto <> nil) and Self.FProto.HasDynamicScope);
     C.FProto := TJSFunctionProto.Create('$static', 0, True);
@@ -8124,6 +8889,7 @@ begin
     CopyPrivateState(C);
     Self.ShareTemplateSites(C);
     Self.CopyContextTo(C);
+    C.FTrackCompletion := False;
     C.FOuterDynamic := Self.FOuterDynamic or
       ((Self.FProto <> nil) and Self.FProto.HasDynamicScope);
     C.FProto := TJSFunctionProto.Create('$staticfield', 0, True);

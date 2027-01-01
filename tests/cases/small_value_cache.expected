@@ -1,0 +1,7 @@
+negzero false true -Infinity Infinity
+negzeroVar true true -Infinity 0
+arith true true true
+loop 25418994 O
+range -129,-128,-1,0,1,1024,1025
+strings 0 true 0 127 128
+after false -Infinity true

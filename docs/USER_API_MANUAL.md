@@ -3795,7 +3795,11 @@ end;
   `ProfilerSnapshotJSON` (`enabled`, `instructions`, `samples`,
   `sampleInterval`, `opcodes`). Глобального состояния нет; callback-значения
   валидны только во время вызова. Compile-time `-dJS_OP_PROFILE` продолжает
-  работать отдельно.
+  работать отдельно: `ProfilerPairCount(a, b)` возвращает счётчик
+  fallthrough-пары опкодов (0 без define), `ProfilerSetOpProfileDumpEnabled`
+  включает/выключает stderr-дамп `TJSVM` при Destroy, `ResetProfiler` также
+  очищает compile-time счётчики/пары. Консольный профилировщик —
+  `bench/profile_runner.lpr`; методика и отчёт — `docs/PROFILE_REPORT.md`.
 - Source maps (Source Map v3): `RegisterSourceMap(GeneratedSource, JSON)`
   регистрирует обычную или indexed-карту (`sections`, `names`,
   `sourcesContent`, `sourceRoot`); `ClearSourceMaps` очищает реестр

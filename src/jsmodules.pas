@@ -273,6 +273,7 @@ type
     procedure Seal;
     function Get(const AName: UnicodeString): TJSValue; override;
     function GetOwnProperty(const AName: UnicodeString): TJSProperty; override;
+    function AllowsPrototypePropertyCache: Boolean; override;
     procedure Put(const AName: UnicodeString; AValue: TJSValue;
       AThrow: Boolean); override;
     function SetWithReceiver(const AName: UnicodeString; AValue: TJSValue;
@@ -904,6 +905,11 @@ begin
   if E <> nil then
     Exit(ReadEntry(E));
   Result := inherited Get(AName);
+end;
+
+function TJSModuleNamespace.AllowsPrototypePropertyCache: Boolean;
+begin
+  Result := False;
 end;
 
 function TJSModuleNamespace.GetOwnProperty(const AName: UnicodeString):

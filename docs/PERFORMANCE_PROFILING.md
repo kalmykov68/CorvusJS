@@ -146,6 +146,25 @@ compare+jump fusion уже сняли часть пар, но GC/allocator, shap
 на 10%; оставшиеся цели — слоты, dynamic property lookup, сравнения/переходы
 и GC/allocator.
 
+## Runtime CLI-профилировщик (`bench/profile_runner.lpr`)
+
+Помимо `JScript-opprof` с stderr-дампом, есть консольный профилировщик на
+публичном runtime-профилировщике `TJSEngine`:
+
+```sh
+fpc -MObjFPC -O1 -dJS_OP_PROFILE -Fusrc -FU/tmp/profile/lib-opprof \
+  -FE/tmp/profile/bin -o/tmp/profile/bin/profile_runner_opprof \
+  bench/profile_runner.lpr
+./tmp/profile/bin/profile_runner_opprof --quiet --sample-interval 1000 \
+  --top 15 --label bench/bench_sm.js bench/bench_sm.js
+```
+
+Он выводит wall ms, опкоды, Mops/s, GC, память, TOP-15 опкодов/пар и
+горячие функции/строки по сэмплам `OnProfileSample`; поддерживает
+`--harness`/`--test262` для combined-harness и deferred/async pump.
+Результаты прогонов по `bench/*.js` и выборке Test262 и анализ узких мест —
+`docs/PROFILE_REPORT.md`.
+
 ## Baseline benchmark
 
 `perf stat` на полном `bench/bench.js`, один запуск:

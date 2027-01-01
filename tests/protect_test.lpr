@@ -13,7 +13,12 @@ begin
   try
     E.DebugValueLifetime := True;
 
-    V := E.NewNumber(42);
+    // Малые целые [-128..1024] теперь бессмертные элементы per-heap кэша,
+    // поэтому для проверки времени жизни непротектированного значения
+    // используем числа вне кэша.
+    // EN: Small integers [-128..1024] are now immortal per-heap cache entries,
+    // so use non-cached numbers to check unprotected value lifetime.
+    V := E.NewNumber(42.5);
     E.CollectGarbage;
     try
       V.ToNumber;
@@ -24,10 +29,10 @@ begin
         WriteLn('unprotected value detected');
     end;
 
-    P := E.NewNumber(7);
+    P := E.NewNumber(7.5);
     Token := E.Protect(P);
     E.CollectGarbage;
-    if P.ToNumber <> 7 then
+    if P.ToNumber <> 7.5 then
     begin
       WriteLn('FAIL: protected value was lost');
       Failed := True;

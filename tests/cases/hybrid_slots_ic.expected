@@ -1,0 +1,17 @@
+counter 11 12 13
+addParam 12
+tdz ReferenceError
+tdz2 ReferenceError
+cassign TypeError
+cupdate TypeError
+loopClosure 0,1,2
+loopSlot 20
+forOfSlot 10
+forOfConstAssign TypeError
+shadow global:block:global
+nestedEval 42
+nestedWith 107
+icGlobal1 1
+icGlobal2 2
+icGlobalDel ReferenceError
+icGlobal3 3
