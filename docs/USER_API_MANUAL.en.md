@@ -143,6 +143,54 @@ end;
 Use one thread per `TJSEngine`. Different instances are fully
 isolated and can run in parallel.
 
+### Minimal safe embedding recipe
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // Set budgets before running untrusted/heavy code.
+    E.StepLimit := 1_000_000;
+    E.TimeLimitMs := 100;
+    E.MemoryLimit := 32 * 1024 * 1024;
+
+    E.RegisterFunction('hostLog', @THost.Log, nil);
+
+    try
+      V := E.Evaluate(UserScript, 'user.js');
+      // V is valid until the next Evaluate/GC. Use Protect to keep it (§3).
+      // ... use V ...
+    except
+      on Ex: EJSThrow do
+        LogJS(E.LastError, E.LastErrorSource, E.LastErrorLine, E.LastErrorColumn);
+      on Ex: EJSBudgetExceeded do
+        begin LogBudget(Ex.Message); E.ResetCancel; end;
+      on Ex: EJSMemoryLimitExceeded do
+        begin
+          E.MemoryLimit := 0; // or raise the limit
+          E.CollectGarbage;
+          LogMemory(Ex.Message);
+        end;
+      on Ex: Exception do
+        LogHost(Ex.Message);
+    end;
+
+    // Timers/Promise microtasks/finalization cleanup are host-driven at idle.
+    E.ProcessDeferred;
+  finally
+    E.Free; // releases heap/realms/prototypes of this instance
+  end;
+end;
+```
+
+Contract: `TJSEngine` is not thread-safe; call its API from the owning thread.
+Do not store `TJSValue` in Pascal fields/containers without `Protect` or JS
+reachability. The core has no background threads: timers and deferred callbacks
+run only via `ProcessDeferred`.
+
 ## 1. Connecting
 
 ```pascal
@@ -536,6 +584,41 @@ end;
 - `UserData` is not traced by GC: if it stores a `TJSValue`, the host must
   protect it via `Protect`.
 
+**When `Protect` is required:**
+
+| Situation | Protect |
+|---|---|
+| `TJSValue` is stored in a Pascal field/record/container across engine calls | Yes |
+| Value must survive `Evaluate`/`ExecuteFile`/`ProcessDeferred`/`CollectGarbage` | Yes |
+| `TJSValue` is stored in host `UserData`/external structure | Yes |
+| Value is created on the owning thread and later posted via `PostCall`/`PostMessage` from another thread | Yes (protect before posting; do not mutate the args list) |
+| Value is used only inside the current native callback/current expression | No |
+| Value is reachable from JS (global, object property, array element, closure) | No, while reachable |
+
+Wrong (use-after-free after GC/next Evaluate):
+
+```pascal
+Saved := E.Evaluate('({x:1})', 'bad.js'); // not protected
+E.CollectGarbage;
+WriteLn(Saved.AsObject.GetProperty('x').ToNumber); // forbidden
+```
+
+Right:
+
+```pascal
+Saved := E.Evaluate('({x:1})', 'ok.js');
+Token := E.Protect(Saved);
+try
+  E.CollectGarbage;
+  WriteLn(Saved.AsObject.GetProperty('x').ToNumber);
+finally
+  E.Unprotect(Token);
+end;
+```
+
+Also: `DebugValueLifetime := True` (before creating checked values) turns
+use-after-free into `EJSValueLifetimeError` (§7.1).
+
 ## 4. Global values and functions
 
 ```pascal
@@ -923,17 +1006,21 @@ MemoryUsed: Int64
 PeakMemory: Int64
 ```
 
-- Auto-GC is enabled by default.
-- `CollectGarbage` is deferred inside a native callback and an active
-  exception.
-- **`Protect` contract:** you must not store a `TJSValue` in a Pascal field, a host local
-  structure, or a list between `Evaluate` calls without `Protect` or without
-  guaranteed reachability from a JS object. Otherwise the value may be
-  collected by GC, and access becomes use-after-free. `UserData` does not protect
-  the value and is not a GC root.
+- Auto-GC is enabled by default (`GCAutoEnabled=True`); it runs by threshold
+  (`GCThreshold`/adaptive growth after sweep).
+- Manual `CollectGarbage` is allowed in idle state. Auto-GC is forbidden/ineffective
+  inside native callbacks, during an active exception, during sweep, and while
+  VM/debugger collection is suppressed or paused (`CanCollect`).
+- GC roots: globals/realms and intrinsics, `Protect` list, VM stack, active
+  frames (`This/Env/VarEnv/args/slots`), microtask queue, deferred queue,
+  pending finalization jobs, well-known symbols/Symbol.for, engine internal roots.
+  `UserData` and external Pascal pointers are **not traced**.
+- **`Protect` contract:** do not store a `TJSValue` in a Pascal field, host local
+  structure, or list across `Evaluate` calls without `Protect` or guaranteed JS
+  reachability. Otherwise it may be collected and access becomes use-after-free.
+- Monitoring: `GC*`, `MemoryUsed/PeakMemory/MemoryLimit`, `HeapSnapshotJSON`.
 - After `DetachObject`, the wrapper is no longer linked to the Pascal object; `UserData`
-  is not freed or cleared by the engine — the owner must itself determine
-  its lifecycle before/after detach.
+  is not freed or cleared by the engine — the owner determines its lifecycle.
 
 Example: configuring and reading GC statistics:
 
@@ -1638,8 +1725,21 @@ property DeferredErrorCount: Int64;
 - The global JS functions `setTimeout(callback, delay, ...args)`,
   `setInterval(...)`, `clearTimeout(token)`, `clearInterval(token)` are installed; the token —
   a number. Like the Pascal API, they fire only via `ProcessDeferred`.
-- `ProcessDeferred` must not be called with active frames/a native call or
-  an exception: there will be `EInvalidOp`.
+- `Promise`/`queueMicrotask` use a separate per-engine microtask queue.
+  The engine drains it automatically at the end of `Evaluate`/`ExecuteFile`
+  and after `ProcessDeferred` callbacks; the host does not need to pump it.
+  Timers still require `ProcessDeferred`.
+- Idle-boundary order: sync JS → Promise/`queueMicrotask` microtasks →
+  unhandled-rejection check → `FinalizationRegistry` cleanup (may enqueue new
+  microtasks, so the loop drains to a stable state). The core has no background
+  threads.
+- `ProcessDeferred` is allowed only in idle state: forbidden while the debugger
+  is paused, VM frames are active, a native call is active, or an exception is
+  active (`EInvalidOp('ProcessDeferred: ...')`).
+- Callback errors: with `AStopOnError=False` the error is stored in `LastError`,
+  `DeferredErrorCount` increases, and the queue continues; with
+  `AStopOnError=True` processing stops on that error. `EJSBudgetExceeded`
+  propagates to the host (not a normal callback error).
 - `PostMessage(callback, data)` is equivalent to a deferred call with a single
   argument `data`; returns a token for `ClearDeferred`.
 - **Cross-thread:** `PostCall`/`PostMessage` can be called from
@@ -2578,6 +2678,22 @@ Native callbacks must raise `EJSThrow` for JS errors
 (`TypeError`, `RangeError`, etc.), not `Exception`/`Halt`. The
 `EJSBudgetExceeded`, `EJSMemoryLimitExceeded`, and `EJSValueLifetimeError` errors are not
 intercepted by JS code.
+
+#### What the host should catch
+
+| Exception/signal | When | Catchable by JS `catch` | Host action |
+|---|---|:---:|---|
+| `EJSThrow` | JS `throw` | Yes | read `Ex.Value`/`ToString`, `LastError*`, mapped fields |
+| `EJSBudgetExceeded` | Step/Time/Cancel limit | No | log, `ResetCancel` after cancel, retry/stop by policy |
+| `EJSMemoryLimitExceeded` | `MemoryLimit` exceeded | No | clear/raise limit, `CollectGarbage`, log `MemoryUsed/PeakMemory` |
+| `EInvalidOp` | invalid API state (pause/busy/reentrancy) | No | fix call protocol |
+| `EArgumentException` | invalid API argument (e.g. unknown Protect token) | No | fix host code |
+| `EJSValueLifetimeError` | quarantined `TJSValue` access with `DebugValueLifetime` | No | add `Protect`/fix ownership |
+| plain Pascal `Exception` | host/environment failure | No | handle as host error; do not expect JS to catch it |
+
+Diagnostics: after an error use `LastError`, `LastErrorSource`,
+`LastErrorLine`, `LastErrorColumn` and mapped fields (`LastErrorMapped*`) when
+source maps are registered. For `EJSThrow` prefer `EJSThrow.Value`/`ExceptionObject`.
 
 ### 8.3.11. File access and security
 
@@ -3834,6 +3950,13 @@ function DebugBreakpointHitCount(AId: Integer): Int64;
 must call `DebugContinue`/`DebugStepInto`/`DebugStepOver`/
 `DebugStepOut`/`DebugRunToLine`, otherwise execution continues as after
 `DebugContinue`. If `OnDebugPause` is not assigned, the pause ends immediately.
+
+**Paused-state restrictions:** `Evaluate`/`ExecuteFile`/`ProcessDeferred` and
+other normal execution entries are forbidden (`EInvalidOp`). Debug operations
+(`Debug*`, frame/variable inspection, debugger `DebugEvaluate` per debugger
+rules) are allowed. Safe pattern: read reason/frames/values → call
+`DebugContinue`/`DebugStep*`/`DebugRunToLine`. Store values obtained during a
+pause only via `Protect`.
 
 Example handler:
 

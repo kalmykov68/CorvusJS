@@ -145,6 +145,54 @@ end;
 Для одного `TJSEngine` используйте один поток. Разные экземпляры полностью
 изолированы и могут работать параллельно.
 
+### Минимальный безопасный рецепт встраивания
+
+```pascal
+var
+  E: TJSEngine;
+  V: TJSValue;
+begin
+  E := TJSEngine.Create;
+  try
+    // Бюджеты задавайте до запуска недоверенного/тяжёлого кода.
+    E.StepLimit := 1_000_000;
+    E.TimeLimitMs := 100;
+    E.MemoryLimit := 32 * 1024 * 1024;
+
+    E.RegisterFunction('hostLog', @THost.Log, nil);
+
+    try
+      V := E.Evaluate(UserScript, 'user.js');
+      // V живёт до следующего Evaluate/GC. Для хранения — Protect (см. §3).
+      // ... использовать V ...
+    except
+      on Ex: EJSThrow do
+        LogJS(E.LastError, E.LastErrorSource, E.LastErrorLine, E.LastErrorColumn);
+      on Ex: EJSBudgetExceeded do
+        begin LogBudget(Ex.Message); E.ResetCancel; end;
+      on Ex: EJSMemoryLimitExceeded do
+        begin
+          E.MemoryLimit := 0; // или увеличить лимит
+          E.CollectGarbage;
+          LogMemory(Ex.Message);
+        end;
+      on Ex: Exception do
+        LogHost(Ex.Message);
+    end;
+
+    // Таймеры/Promise-микрозадачи/cleanup финализаторов крутит хост в idle.
+    E.ProcessDeferred;
+  finally
+    E.Free; // освобождает heap/realm/прототипы этого экземпляра
+  end;
+end;
+```
+
+Контракт: `TJSEngine` не потокобезопасен; все вызовы API — из потока-владельца.
+`TJSValue` нельзя хранить в Pascal-полях/контейнерах без `Protect` или без
+достижимости из JS. Фоновых потоков в ядре нет: таймеры и deferred-callback-и
+выполняются только через `ProcessDeferred`.
+
 ## 1. Подключение
 
 ```pascal
@@ -536,6 +584,41 @@ end;
 - Неизвестный токен в `Unprotect` даёт `EArgumentException`.
 - `UserData` не трассируется GC: если там хранится `TJSValue`, хост обязан
   защитить его через `Protect`.
+
+**Когда `Protect` обязателен:**
+
+| Ситуация | Нужен Protect |
+|---|---|
+| `TJSValue` сохраняется в Pascal-поле/записи/списке между вызовами движка | Да |
+| Значение должно пережить `Evaluate`/`ExecuteFile`/`ProcessDeferred`/`CollectGarbage` | Да |
+| `TJSValue` хранится в host-`UserData`/внешней структуре | Да |
+| Значение создаётся в потоке-владельце и потом передаётся в `PostCall`/`PostMessage` из другого потока | Да (защитить до постановки; список args уже не менять) |
+| Значение используется только внутри текущего native callback-а/текущего выражения | Нет |
+| Значение достижимо из JS (глобал, свойство объекта, элемент массива, closure) | Нет, пока достижимо |
+
+Неправильно (use-after-free после GC/следующего Evaluate):
+
+```pascal
+Saved := E.Evaluate('({x:1})', 'bad.js'); // не защищено
+E.CollectGarbage;
+WriteLn(Saved.AsObject.GetProperty('x').ToNumber); // запрещено
+```
+
+Правильно:
+
+```pascal
+Saved := E.Evaluate('({x:1})', 'ok.js');
+Token := E.Protect(Saved);
+try
+  E.CollectGarbage;
+  WriteLn(Saved.AsObject.GetProperty('x').ToNumber);
+finally
+  E.Unprotect(Token);
+end;
+```
+
+Дополнительно: `DebugValueLifetime := True` (до создания проверяемых значений)
+превращает use-after-free в `EJSValueLifetimeError` (§7.1).
 
 ## 4. Глобальные значения и функции
 
@@ -941,14 +1024,22 @@ MemoryUsed: Int64
 PeakMemory: Int64
 ```
 
-- Авто-GC включён по умолчанию.
-- `CollectGarbage` откладывается внутри нативного callback-а и активного
-  исключения.
+- Авто-GC включён по умолчанию (`GCAutoEnabled=True`); срабатывает по
+  порогу (`GCThreshold`/адаптивный рост после sweep).
+- Ручной `CollectGarbage` можно вызывать только в idle-состоянии. Он
+  запрещён/неэффективен для авто-запуска внутри нативного callback-а,
+  при активном исключении, во время sweep и при подавленном/паузном состоянии
+  VM-отладчика (`CanCollect`).
+- Корни GC: глобалы/realm-ы и их интринсики, `Protect`-список, стек VM,
+  активные фреймы (`This/Env/VarEnv/args/slots`), очередь микрозадач,
+  deferred-очередь, pending finalization jobs, well-known symbols/Symbol.for,
+  внутренние корни движка. `UserData` и внешние Pascal-указатели GC **не
+  трассирует**.
 - **Контракт `Protect`:** нельзя хранить `TJSValue` в Pascal-поле, локальной
   структуре хоста или списке между вызовами `Evaluate` без `Protect` или без
   гарантированной достижимости из JS-объекта. Иначе значение может быть
-  собрано GC, и обращение станет use-after-free. `UserData` не защищает
-  значение и не является GC-корнем.
+  собрано GC, и обращение станет use-after-free.
+- Мониторинг: `GC*`, `MemoryUsed/PeakMemory/MemoryLimit`, `HeapSnapshotJSON`.
 - После `DetachObject` wrapper больше не связан с Pascal-объектом; `UserData`
   не освобождается и не очищается движком — владелец должен сам определить
   его жизненный цикл до/после detach.
@@ -1657,8 +1748,17 @@ property DeferredErrorCount: Int64;
   `Evaluate`/`ExecuteFile` и после callback-ов `ProcessDeferred`; host не
   обязан её прокручивать. Таймеры при этом по-прежнему требуют
   `ProcessDeferred`.
-- `ProcessDeferred` нельзя вызывать при активных фреймах/нативном вызове или
-  исключении: будет `EInvalidOp`.
+- Порядок на idle-границе: sync JS → микрозадачи Promise/`queueMicrotask` →
+  проверка unhandled rejections → cleanup `FinalizationRegistry` (может
+  поставить новые микрозадачи, поэтому цикл дренируется до устойчивого
+  состояния). Фоновых потоков в ядре нет.
+- `ProcessDeferred` разрешён только в idle-состоянии: запрещён при паузе
+  отладчика, активных VM-фреймах, активном нативном вызове или активном
+  исключении (будет `EInvalidOp('ProcessDeferred: ...')`).
+- Ошибка callback-а: при `AStopOnError=False` ошибка сохраняется в
+  `LastError`, счётчик `DeferredErrorCount` растёт, очередь продолжается;
+  при `AStopOnError=True` обработка останавливается на этой ошибке.
+  `EJSBudgetExceeded` пробрасывается хосту (это не «обычная» ошибка callback-а).
 - `PostMessage(callback, data)` эквивалентен отложенному вызову с одним
   аргументом `data`; возвращает token для `ClearDeferred`.
 - **Cross-thread:** `PostCall`/`PostMessage` можно вызывать из
@@ -1838,15 +1938,33 @@ procedure ResetCancel;
 - Проверки выполняются в safe points VM: инструкции, обратные переходы,
   вызовы/конструкторы. При превышении StepLimit/TimeLimit или установленном
   Cancel выбрасывается `EJSBudgetExceeded`; JS `catch` его не перехватывает.
-- `RequestCancel` — асинхронный флаг: UI может выставить его из другого потока,
-  а исполняющий поток получит исключение на ближайшем safe point. После
-  отмены вызовите `ResetCancel` перед следующим запуском.
+- `RequestCancel` — атомарный асинхронный флаг: UI/другой поток может
+  выставить его во время исполнения. Исполняющий поток получит
+  `EJSBudgetExceeded('execution cancelled')` на ближайшем safe point.
+  Флаг липкий: он остаётся установленным, пока хост не вызовет `ResetCancel`.
+  Следующий top-level запуск тоже остановится на safe point, если флаг не
+  сброшен.
+- `ProcessDeferred` начинает budget для каждого callback и проверяет его на
+  safe points; при `EJSBudgetExceeded` исключение пробрасывается хосту,
+  текущая запись уже снята из очереди, остальные записи остаются в очереди.
 - Бюджет — не замена event loop: долгий скрипт всё равно занимает поток, пока
   не сработает лимит. Для UI рекомендуется отдельный поток или малый
   TimeLimitMs; `TJSEngineRunner` (§8.5) инкапсулирует запуск в отдельном
   потоке вместе с `Cancel`/`Pause`.
-- `ProcessDeferred` проверяет бюджет для каждого callback и не оставляет
-  очередь в некорректном состоянии при отмене.
+
+#### Сводка лимитов
+
+| Лимит | По умолчанию | Что считается | Когда проверяется | Ошибка/сигнал | После ошибки |
+|---|---:|---|---|---|---|
+| `StepLimit` / `EvalBudget` | 0 (без лимита) | счётчик инструкций VM за top-level запуск | safe points: инструкции, обратные переходы, вызовы/конструкторы | `EJSBudgetExceeded` (не ловится JS) | выполнение прервано; движок пригоден для следующего запуска |
+| `TimeLimitMs` | 0 (без лимита) | wall-clock миллисекунды от начала top-level запуска | периодически на safe points (не на каждой инструкции) | `EJSBudgetExceeded` | как выше; поток был занят до срабатывания |
+| `RequestCancel` / `ExecutionCancelled` | false | внешний флаг отмены | ближайший safe point | `EJSBudgetExceeded('execution cancelled')` | флаг липкий до `ResetCancel` |
+| `MemoryLimit` | 0 (без лимита) | приблизительный JS-heap: значения, строки, env, bindings, свойства, dense-слоты Array | при учёте/выделении | `EJSMemoryLimitExceeded` (не ловится JS) | снять/увеличить лимит, `CollectGarbage`, затем новый запуск |
+| `RegExpStackLimit` / `RegExpStepLimit` | 1000000 / 100000000 | кадры+точки возврата / шаги матчера за один `ExecAt` | в explicit-stack/backtracking/fallback путях RegExp | `EJSThrow` с `RangeError('regular expression too complex')` (ловится JS) | ошибка только текущего match/exec; движок жив |
+
+Примечания: bytecode, host-аллокации и накладные расходы RTL не входят в
+`MemoryLimit`; tagged Pike VM для backref-free/lookaround-free/non-Unicode
+паттернов работает без step/stack-бюджета RegExp (O(m*n) время, O(m) память).
 
 Пример:
 
@@ -2497,6 +2615,23 @@ E.DebugValueLifetime := True; // только в debug-сборке
 ```
 
 После GC обращение к незащищённому `TJSValue` даст `EJSValueLifetimeError`.
+#### Что ловить хосту
+
+| Исключение/сигнал | Когда возникает | Ловится JS `catch` | Что делать хосту |
+|---|---|:---:|---|
+| `EJSThrow` | JS `throw` | Да | читать `Ex.Value`/`ToString`, `LastError*`, mapped-поля |
+| `EJSBudgetExceeded` | Step/Time/Cancel лимит | Нет | залогировать, `ResetCancel` при cancel, решить: повторить/остановить |
+| `EJSMemoryLimitExceeded` | превышен `MemoryLimit` | Нет | снять/увеличить лимит, `CollectGarbage`, залогировать `MemoryUsed/PeakMemory` |
+| `EInvalidOp` | неверное состояние API (pause/busy/reentrancy) | Нет | исправить протокол вызовов |
+| `EArgumentException` | неверный аргумент API (напр. неизвестный Protect token) | Нет | исправить код хоста |
+| `EJSValueLifetimeError` | доступ к quarantined `TJSValue` при `DebugValueLifetime` | Нет | добавить `Protect`/исправить владение |
+| обычное Pascal `Exception` | ошибка host-кода/окружения | Нет | обработать как host-ошибку; не ожидать перехвата в JS |
+
+Диагностика: после ошибки используйте `LastError`, `LastErrorSource`,
+`LastErrorLine`, `LastErrorColumn` и mapped-поля (`LastErrorMapped*`) при
+подключённых source maps. Для `EJSThrow` предпочтительно брать объект из
+`EJSThrow.Value`/`ExceptionObject`.
+
 Режим держит освобождённые значения в карантине, поэтому память растёт; в
 production его не включайте.
 
@@ -3862,6 +3997,13 @@ function DebugBreakpointHitCount(AId: Integer): Int64;
 должен вызвать `DebugContinue`/`DebugStepInto`/`DebugStepOver`/
 `DebugStepOut`/`DebugRunToLine`, иначе выполнение продолжится как после
 `DebugContinue`. Если `OnDebugPause` не назначен, пауза сразу завершается.
+
+**Ограничения во время паузы:** `Evaluate`/`ExecuteFile`/`ProcessDeferred` и
+другие обычные входы выполнения запрещены (`EInvalidOp`). Разрешены
+debug-операции (`Debug*`, инспекция кадров/переменных, `DebugEvaluate` по
+правилам отладчика). Безопасный сценарий: получить причину/кадры/значения →
+вызвать `DebugContinue`/`DebugStep*`/`DebugRunToLine`. Значения, полученные
+на паузе, хранить только через `Protect`.
 
 Пример обработчика:
 

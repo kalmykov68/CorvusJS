@@ -54,6 +54,11 @@ REPL/debug_cli pipe sessions, differential fuzzing against Node, and launches
 is a milestone-only run: `python3 tests/test262/run_full.py --test262
 /home/andrey/PROJECTS/Test262 --jobs 16 --timeout 300 --include-all`
 (artifacts `tmp/repro/full_after_rep53.*`, report `bugs/rep54.txt`).
+Format milestone reports using `tests/test262/MILESTONE_REPORT_TEMPLATE.md`:
+mode (full/subset), command, Test262 commit, FPC version, OS/CPU, date,
+CorvusJS commit, and artifacts (`*.json`, `*.jsonl`, `*.excluded.csv`,
+`*.failures.csv`, `*.log`). Do not mix full and curated-subset totals;
+timeout/crash/failure are not exclusions.
 Release: `./scripts/package_release.sh`. Microbenchmarks:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.

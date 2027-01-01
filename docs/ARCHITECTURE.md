@@ -53,6 +53,11 @@ pipe-сессии REPL/debug_cli, регрессии внешнего аудит
 Test262 — только milestone: `python3 tests/test262/run_full.py --test262
 /home/andrey/PROJECTS/Test262 --jobs 16 --timeout 300 --include-all`
 (артефакты — `tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`).
+Milestone-отчёт оформлять по `tests/test262/MILESTONE_REPORT_TEMPLATE.md`:
+режим (full/subset), команда, commit Test262, версия FPC, ОС/CPU, дата, commit
+CorvusJS и артефакты (`*.json`, `*.jsonl`, `*.excluded.csv`, `*.failures.csv`,
+`*.log`). Итоги full и curated subset не смешивать; timeout/crash/failure — не
+исключения.
 Релиз: `./scripts/package_release.sh`. Микробенчмарки:
 `python3 bench/run_compare.py --runs 3`; application-level:
 `python3 bench/run_compare.py --benchmark bench/app_bench.js --runs 3`.
