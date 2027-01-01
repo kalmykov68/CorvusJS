@@ -18,7 +18,8 @@ unit jspromise;
   функциями и valueThunk/thrower, а all/allSettled/any пишут индексы через
   CreateDataProperty (без prototype setter-ов) с guard-ом AlreadyCalled.
   `all`/`race` вызывают constructor.resolve и then с прототипа/конструктора,
-  а при ошибке закрывают итератор и отклоняют result promise.
+  а при ошибке закрывают итератор и отклоняют result promise; `any([])`
+  отклоняет result promise и при abrupt-ошибке конструирования AggregateError.
   Дополнительно реализует TJSAsyncHost для async/await (реакции без species).
   Связи: создаётся jsengine после jsstdlib; использует jscore/jsvm; без
   фоновых потоков и глобального состояния.
@@ -1905,7 +1906,23 @@ begin
   Arr.SetLengthValue(FHeap.NewNumber(Index));
   Dec(S.Remaining);
   if S.Remaining = 0 then
-    CallCapability(Cap.Reject, MakeAggregateError(Arr));
+  begin
+    // Abrupt от AggregateError/CallCapability отклоняет result promise, а не
+    // выбрасывается синхронно (PerformPromiseAny: IfAbruptRejectPromise).
+    // EN: Abrupt completion from AggregateError/CallCapability rejects the
+    // result promise instead of throwing synchronously.
+    try
+      CallCapability(Cap.Reject, MakeAggregateError(Arr));
+    except
+      on E: EJSThrow do
+      begin
+        V := E.Value;
+        if V = nil then
+          V := FVM.MakeErrorValue(E.Message);
+        CallCapability(Cap.Reject, V);
+      end;
+    end;
+  end;
   Result := P;
 end;
 

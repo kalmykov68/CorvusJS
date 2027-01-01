@@ -10,7 +10,9 @@ unit jsjson;
   Boolean/Number/String/BigInt, зовёт toJSON (включая BigInt-примитив),
   экранирует строки с lowercase \uXXXX и форматирует отступы. Replacer-массив
   задаёт PropertyList с точным порядком ключей и Get (включая унаследованные);
-  reviver обходит объект в прямом порядке EnumerableOwnPropertyNames.
+  в PropertyList входят только String/Number и их wrapper-объекты (BigInt и
+  BigIntObject игнорируются); reviver обходит объект в прямом порядке
+  EnumerableOwnPropertyNames.
   Публичные helper-методы ParseJSON/StringifyJSON/StringifyJSONValue
   используются TJSEngine; reviver/replacer не поддерживаются в host-API.
   Root/wrapper holder создаётся через CreateDataProperty. Обход
@@ -86,7 +88,6 @@ type
     function ParseArrayValue: TJSValue;
     function ParseRevive(const AKey: UnicodeString; const AValue: TJSValue;
       AHolder: TJSObject): TJSValue;
-    procedure ReviveObject(const AObject: TJSObject);
   public
     constructor Create(const ASource: UnicodeString; AHeap: TJSHeap;
       AVM: TJSVM; const AReviver: TJSValue);
@@ -477,14 +478,15 @@ begin
         V := TJSObject(Replacer).Get(IntToStr(II));
         if V = nil then
           Continue;
-        // Примитивы String/Number/BigInt и их wrapper-объекты дают имя через
+        // Примитивы String/Number и их wrapper-объекты дают имя через
         // ToString (для объектов — наблюдаемо, с вызовом toString/valueOf).
-        // EN: String/Number/BigInt primitives and their wrapper objects yield
-        // a name via ToString (observable for objects, calling toString/valueOf).
-        if V.IsString or V.IsNumber or V.IsBigInt then
+        // BigInt/BigIntObject в PropertyList не входят по спецификации.
+        // EN: String/Number primitives and their wrapper objects yield a name
+        // via ToString (observable for objects). BigInt/BigIntObject are not
+        // included in PropertyList per spec.
+        if V.IsString or V.IsNumber then
           Name := V.ToString
-        else if (V is TJSStringObject) or (V is TJSNumberObject) or
-          (V is TJSBigIntObject) then
+        else if (V is TJSStringObject) or (V is TJSNumberObject) then
           Name := V.ToString
         else
           Continue;
@@ -885,30 +887,6 @@ begin
   end
   else
     Result := AValue;
-end;
-
-// Применяет reviver к корневому объекту через фиктивный holder с ключом ''.
-// EN: Applies reviver to the root object via a dummy holder with key ''.
-procedure TJsonParser.ReviveObject(const AObject: TJSObject);
-var
-  V: TJSValue;
-  Holder: TJSObject;
-  Args: TJSValueList;
-begin
-  if not (FReviver is TJSFunction) then
-    Exit;
-  Holder := FHeap.NewObject(FHeap.ObjectPrototype);
-  Holder.DefineDataProperty('', AObject, True, True, True);
-  V := ParseRevive('', AObject, Holder);
-  Holder.DefineDataProperty('', V, True, True, True);
-  Args := TJSValueList.Create;
-  try
-    Args.AddValue(FHeap.NewString(''));
-    Args.AddValue(V);
-    FVM.CallScript(TJSFunction(FReviver), Holder, Args);
-  finally
-    Args.Free;
-  end;
 end;
 
 // Разбирает ровно одно значение и проверяет отсутствие мусора в конце;

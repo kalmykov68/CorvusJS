@@ -31,6 +31,10 @@ unit jsintl;
   DateTimeFormat (dateStyle/timeStyle/fractionalSecondDigits/weekday/era/
   2-digit year/formatRange). Форматтеры новых классов используют английские
   данные jsintldata; set локалей остаётся 6 встроенных.
+  NumberFormat.formatToParts выполняет ToNumber аргумента один раз;
+  minimumIntegerDigits применяется также в scientific/engineering и
+  significant-digits ветках; unit-суффикс выводится только при style:'unit';
+  signDisplay:'exceptZero' не добавляет '+' к NaN.
   Связи: используется jsengine после jsdate; зависит от jscore/jsvm/jsdate/
   jsintldata.
   Per-realm: прототипы Intl хранятся в TJSRealm, конструкторы учитывают
@@ -46,6 +50,10 @@ unit jsintl;
   DateTimeFormat extensions (dateStyle/timeStyle/fractionalSecondDigits/
   weekday/era/2-digit year/formatRange). New formatters use English
   jsintldata tables; the supported locale set stays at six built-ins.
+  NumberFormat.formatToParts coerces its argument once; minimumIntegerDigits
+  also pads scientific/engineering and significant-digits output; the unit
+  suffix is emitted only for style:'unit'; signDisplay:'exceptZero' does not
+  prepend '+' to NaN.
   EN: Used by jsengine after jsdate; depends on jscore/jsvm/jsdate/
   EN: jsintldata. }
 
@@ -1757,17 +1765,16 @@ begin
     ARounded := AValue;
 end;
 
-function FormatNumberValue(const AFormat: TJSIntlNumberFormat;
-  const AValue: TJSValue): UnicodeString;
+function FormatNumberDouble(const AFormat: TJSIntlNumberFormat;
+  N: Double): UnicodeString;
 var
-  N: Double;
   FS: TFormatSettings;
   Pattern: string;
-  S, Sign, IntPart, Frac: string;
+  S, Sign: string;
   D: TIntlLocaleData;
   Info: TIntlLocaleInfo;
   R, US, Sym, DigitMap, SuffixText: UnicodeString;
-  P, I, DigitCount, AddZero, VisibleFrac, Exp, E3: Integer;
+  P, I, VisibleFrac, Exp, E3: Integer;
   RoundedN: Double;
   TmpStr, MantissaStr: string;
   EmptyRules: TIntlPluralRuleSet;
@@ -1775,17 +1782,49 @@ var
   UseCompact, UseScientific, UseSig, NegativeAccounting: Boolean;
   DivScale, Mantissa: Double;
   UnitName: UnicodeString;
+
+  // Дополняет целую часть нулями до minimumIntegerDigits (до '.' или в
+  // переданной мантиссе без суффикса экспоненты).
+  // EN: Pads the integer part with zeros up to minimumIntegerDigits (before
+  // '.' or in the supplied mantissa without the exponent suffix).
+  procedure PadMinimumIntegerDigits(var AStr: string; AMinDigits: Integer);
+  var
+    DotPos, J, DigitCount, AddZero: Integer;
+    IntPart, Frac: string;
+  begin
+    if AMinDigits <= 0 then
+      Exit;
+    DotPos := Pos('.', AStr);
+    if DotPos = 0 then
+      IntPart := AStr
+    else
+      IntPart := Copy(AStr, 1, DotPos - 1);
+    DigitCount := 0;
+    for J := 1 to Length(IntPart) do
+      if (IntPart[J] >= '0') and (IntPart[J] <= '9') then
+        Inc(DigitCount);
+    AddZero := AMinDigits - DigitCount;
+    if AddZero > 0 then
+    begin
+      if DotPos = 0 then
+        AStr := StringOfChar('0', AddZero) + AStr
+      else
+      begin
+        Frac := Copy(AStr, DotPos, MaxInt);
+        AStr := StringOfChar('0', AddZero) + IntPart + Frac;
+      end;
+    end;
+  end;
+
 begin
   for I := 0 to High(EmptyRules) do
   begin
     EmptyRules[I].Enabled := False;
     EmptyRules[I].Condition := '';
   end;
-  N := AValue.ToNumber;
   if IsNaN(N) then
   begin
-    if (AFormat.SignDisplay = 'always') or
-      (AFormat.SignDisplay = 'exceptZero') then
+    if AFormat.SignDisplay = 'always' then
       Exit('+NaN');
     Exit('NaN');
   end;
@@ -1923,6 +1962,7 @@ begin
       end;
       MantissaStr := FormatFloat(Pattern, Mantissa, FS);
     end;
+    PadMinimumIntegerDigits(MantissaStr, AFormat.MinimumIntegerDigits);
     P := Pos('.', MantissaStr);
     if P = 0 then
       VisibleFrac := 0
@@ -1935,6 +1975,7 @@ begin
   begin
     S := IntlFormatSignificantDigits(N, AFormat.MinimumSignificantDigits,
       AFormat.MaximumSignificantDigits, AFormat.UseGrouping);
+    PadMinimumIntegerDigits(S, AFormat.MinimumIntegerDigits);
     P := Pos('.', S);
     if P = 0 then
       VisibleFrac := 0
@@ -1974,26 +2015,7 @@ begin
       RoundedN := N;
     // minimumIntegerDigits: дополняем целую часть нулями.
     // EN: minimumIntegerDigits: pad the integer part with zeros.
-    P := Pos('.', S);
-    if P = 0 then
-      IntPart := S
-    else
-      IntPart := Copy(S, 1, P - 1);
-    DigitCount := 0;
-    for I := 1 to Length(IntPart) do
-      if (IntPart[I] >= '0') and (IntPart[I] <= '9') then
-        Inc(DigitCount);
-    AddZero := AFormat.MinimumIntegerDigits - DigitCount;
-    if AddZero > 0 then
-    begin
-      if P = 0 then
-        S := StringOfChar('0', AddZero) + S
-      else
-      begin
-        Frac := Copy(S, P, MaxInt);
-        S := StringOfChar('0', AddZero) + IntPart + Frac;
-      end;
-    end;
+    PadMinimumIntegerDigits(S, AFormat.MinimumIntegerDigits);
   end;
   Info := nil;
   if AFormat.Owner <> nil then
@@ -2068,7 +2090,11 @@ begin
         R := Sym + R;
     end;
   end;
-  if (AFormat.Style = insUnit) or (AFormat.UnitCode <> '') then
+  // Юнит добавляется только для style:'unit'; unit-опция при другом style
+  // валидируется, но в результат не попадает.
+  // EN: The unit suffix is added only for style:'unit'; with another style the
+  // unit option is validated but not rendered.
+  if AFormat.Style = insUnit then
   begin
     if AFormat.UnitCode <> '' then
     begin
@@ -2089,6 +2115,12 @@ begin
     Result := UnicodeString(Sign) + R;
 end;
 
+function FormatNumberValue(const AFormat: TJSIntlNumberFormat;
+  const AValue: TJSValue): UnicodeString;
+begin
+  Result := FormatNumberDouble(AFormat, AValue.ToNumber);
+end;
+
 function TJSIntlNumberFormat.FormatValue(const AValue: TJSValue): UnicodeString;
 begin
   Result := FormatNumberValue(Self, AValue);
@@ -2098,7 +2130,7 @@ function TJSIntlNumberFormat.FormatParts(const AValue: TJSValue): TJSArray;
 var
   S: UnicodeString;
   Start, I, VisibleFrac: Integer;
-  RoundedN: Double;
+  N, RoundedN: Double;
   EmptyRules: TIntlPluralRuleSet;
   ResultArr: TJSArray;
   D: TIntlLocaleData;
@@ -2114,7 +2146,12 @@ var
     AppendArrayValue(Heap, ResultArr, O);
   end;
 begin
-  S := FormatValue(AValue);
+  // ToNumber выполняется ровно один раз: valueOf/Symbol.toPrimitive не
+  // должны вызываться повторно при построении частей.
+  // EN: ToNumber runs exactly once: valueOf/Symbol.toPrimitive must not be
+  // invoked again while building the parts.
+  N := AValue.ToNumber;
+  S := FormatNumberDouble(Self, N);
   Info := nil;
   if Owner <> nil then
     Info := Owner.LocaleInfo(Locale);
@@ -2131,7 +2168,7 @@ begin
       EmptyRules[I].Enabled := False;
       EmptyRules[I].Condition := '';
     end;
-    IntlRoundedPluralValue(AValue.ToNumber, MinimumFractionDigits,
+    IntlRoundedPluralValue(N, MinimumFractionDigits,
       MaximumFractionDigits, UseGrouping, RoundedN, VisibleFrac);
     if Info <> nil then
       Sym := IntlCurrencyDisplayNameWithRules(Locale, Currency, RoundedN,
@@ -3965,8 +4002,7 @@ begin
       O.DefineDataProperty('style', Heap.NewString('unit'), True, True, True)
     else
       O.DefineDataProperty('style', Heap.NewString('decimal'), True, True, True);
-    if (TJSIntlNumberFormat(AThis).Style = insUnit) or
-      (TJSIntlNumberFormat(AThis).UnitCode <> '') then
+    if TJSIntlNumberFormat(AThis).Style = insUnit then
     begin
       O.DefineDataProperty('unit', Heap.NewString(
         TJSIntlNumberFormat(AThis).UnitCode), True, True, True);

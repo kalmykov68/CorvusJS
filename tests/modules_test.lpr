@@ -782,6 +782,44 @@ begin
     Check(Raised, 'missing export raises');
     Check(E.LastError <> '', 'missing export sets LastError');
 
+    // Repeated EvaluateModule of an errored module must preserve SyntaxError.
+    Raised := False;
+    try
+      E.EvaluateModule('export let = ;', 'repeat_syntax_error.js');
+    except
+      on Ex: Exception do
+        Raised := True;
+    end;
+    Check(Raised, 'syntax error module raises');
+    Raised := False;
+    try
+      E.EvaluateModule('export let = ;', 'repeat_syntax_error.js');
+    except
+      on Ex: EJSThrow do
+      begin
+        Raised := True;
+        Check((Ex.Value <> nil) and Ex.Value.IsObject and
+          (Ex.Value.AsObject.Get('name').ToString = 'SyntaxError'),
+          'repeated module parse error preserves SyntaxError');
+      end;
+    end;
+    Check(Raised, 'repeated syntax error module raises');
+
+    Raised := False;
+    try
+      E.EvaluateModule('import {missing} from "a.js"; export let x = 1;',
+        'bad_import.js');
+    except
+      on Ex: EJSThrow do
+      begin
+        Raised := True;
+        Check((Ex.Value <> nil) and Ex.Value.IsObject and
+          (Ex.Value.AsObject.Get('name').ToString = 'SyntaxError'),
+          'repeated module link error preserves SyntaxError');
+      end;
+    end;
+    Check(Raised, 'repeated missing export raises');
+
     WriteLn('modules ok');
   finally
     Bridge.Free;

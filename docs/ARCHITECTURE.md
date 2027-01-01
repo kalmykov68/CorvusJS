@@ -3836,6 +3836,65 @@ curated — 7321/7321 файлов (14448/14448 запусков). Артефа�
 `tmp/repro/fix_batch_local_tests3.log`. Полный Test262 не перезапускался;
 baseline `full_after_realm` остаётся актуальным измерением полного набора.
 
+#### 24.10.11. Исправления утечек, блокировок и семантики (2027-01-01)
+
+- **jsregex:** `ParseClassVSet` освобождает `TRegClassSet` при любом
+  `Error` (включая незакрытый класс и negated-строки), а
+  `ParseAlternation`/`ParseSequence`/`ParseTerm`/`ParseUnionSet` освобождают
+  частичное дерево при ошибке; `jslexer.NextToken`/`RescanRegExp` освобождают
+  частично созданный `TToken` при лексической ошибке. В
+  `exttest/parser_mem_test.lpr` и `exttest/engine_mem_test.lpr` добавлены
+  невалидные v-регулярки `/[abc/v`, `/[^\q{ab}]/v` (и `new RegExp` для
+  `[abc`/`[^\q{ab}]` в engine-тесте); оба проходят с 0 утечек.
+- **jsproxy:** кеш дескрипторов `TJSProxyState.FDescriptorCache` ограничен
+  256 записями; при добавлении новой записи сверх лимита кеш очищается
+  (`Clear`), обновление существующей записи на месте сохранено.
+- **jscollections:** `Map.groupBy` при ошибке закрывает итератор в
+  `try..except`, не перекрывая исходное исключение ошибкой `return()`;
+  `Set.prototype.difference` в ветке `this.size <= other.size` обходит `this`
+  живо через `Serial`/`IndexOfSerial`, поэтому удаление `other.has()` ещё не
+  посещённого элемента исключает его из результата.
+- **jspromise:** `Promise.any([])` при abrupt-ошибке
+  `AggregateError`/reject-capability отклоняет возвращаемый promise, а не
+  выбрасывает синхронно (как `AllCallback`/`AllSettledCallback`).
+- **jstypedarray:** добавлены `TJSArrayBuffer.GetByteLengthUnlocked`,
+  `TJSDataView.GetByteLengthUnlocked`/`IsOutOfBoundsUnlocked`;
+  `DataViewCallback` использует их под уже взятым `Buffer.LockShared`, убирая
+  тройной вход в критическую секцию.
+
+Регрессии: `tests/cases/semantics_fixes_regression.js` (живая мутация
+`difference`, переопределённый `AggregateError` в `Promise.any([])`, 1000
+динамических дескрипторов Proxy, сохранение ошибки `Map.groupBy`). Проверка:
+`./tests/run_tests.sh` (включая exttest с heaptrc) — зелёный; полный Test262 не
+перезапускался.
+
+#### 24.10.12. Утечки/исключения итераторов, Intl.NumberFormat и JSON (2027-01-01)
+
+- **jsstdlib:** `AggregateErrorConstructor` закрывает итератор `errors` при
+  аварийной итерации (`IteratorStepValue`/`Put`); `Object.groupBy` не
+  перекрывает исходную ошибку callback-а ошибкой `return()` итератора.
+- **jsintl:** `NumberFormat.formatToParts` выполняет `ToNumber` аргумента
+  однократно (`FormatNumberDouble`), не повторяя `valueOf`/`Symbol.toPrimitive`;
+  `minimumIntegerDigits` применяется также к scientific/engineering (мантисса
+  до `E`) и significant-digits форматам; `unit`-суффикс выводится только при
+  `style:'unit'` (в `format` и `resolvedOptions`), а `signDisplay:'exceptZero'`
+  не добавляет `+` к `NaN`.
+- **jsjson:** элементы массива replacer `BigInt` и `BigIntObject` больше не
+  включаются в PropertyList; удалён неиспользуемый `TJsonParser.ReviveObject`.
+- **jsmodules:** `TJSModuleRecord.ErrorValue` хранит JS-значение ошибки
+  parse/load/link (трассируется в `MarkRoots`); повторный `EvaluateModule`
+  (и dynamic import) errored-записи с `EvalPromise = nil` пробрасывает
+  `EJSThrow` с сохранённым значением (`SyntaxError` для синтаксических/
+  линковочных ошибок) вместо потери типа.
+
+Регрессии: `tests/cases/semantics_fixes_regression.js` (закрытие итератора
+`AggregateError`, однократный `valueOf` в `formatToParts`,
+`minimumIntegerDigits` в scientific/significant, `NaN` при `exceptZero`,
+игнорирование `BigInt`/`Object(1n)` в replacer, `percent+unit`) и
+`tests/modules_test.lpr` (повторный `EvaluateModule` при parse- и link-ошибке
+сохраняет `SyntaxError`). Проверка: `./tests/run_tests.sh` (включая exttest с
+heaptrc) — зелёный; полный Test262 не перезапускался.
+
 ## 25. Multi-realm TJSRealm (2026-12-31)
 
 Реализована поддержка нескольких ECMAScript realm в одном `TJSEngine`/heap

@@ -20,7 +20,9 @@ unit jstypedarray;
   является GC-ребёнком каждого view. Shared store учитывается один раз на heap
   (per-heap account с учётом всех wrapper-ов и снимком при росте из другого
   heap-а); доступ к shared-байтам и grow сериализуются критической секцией
-  store. TJSTypedArray выставляет битовый флаг jofIsIntegerIndexed для горячих
+  store. DataView-операции под уже взятым LockShared используют unlocked-
+  проверки длины/границ без повторного входа в критическую секцию.
+  TJSTypedArray выставляет битовый флаг jofIsIntegerIndexed для горячих
   проверок.
   EN: Design: reads/writes go through PByte with explicit little-endian for
   typed arrays; DataView honors littleEndian. The backing store is counted by
@@ -137,6 +139,11 @@ type
     procedure DetachBuffer;
     function GetBytes: PByte;
     function GetByteLength: Int64;
+    // Длина без повторного захвата LockShared; вызывающая сторона уже
+    // держит LockShared (или буфер не shared).
+    // EN: Length without re-entering LockShared; the caller already holds
+    // LockShared (or the buffer is not shared).
+    function GetByteLengthUnlocked: Int64;
     function GetMaxByteLength: Int64;
     function GetGrowable: Boolean;
     procedure LockShared;
@@ -161,8 +168,13 @@ type
     FByteLength: Int64;
     FAutoLength: Boolean;
     function GetByteLength: Int64;
+    function GetByteLengthUnlocked: Int64;
   public
     function IsOutOfBounds: Boolean;
+    // Варианты под уже взятым Buffer.LockShared (DataViewCallback).
+    // EN: Variants for callers already holding Buffer.LockShared
+    // (DataViewCallback).
+    function IsOutOfBoundsUnlocked: Boolean;
     constructor Create(AHeap: TJSHeap; APrototype: TJSObject;
       ABuffer: TJSArrayBuffer; AByteOffset, AByteLength: Int64;
       AAutoLength: Boolean = False);
@@ -1198,6 +1210,14 @@ begin
     Result := FBytes;
 end;
 
+function TJSArrayBuffer.GetByteLengthUnlocked: Int64;
+begin
+  if FShared <> nil then
+    Result := FShared.ByteLength
+  else
+    Result := FByteLength;
+end;
+
 function TJSArrayBuffer.GetByteLength: Int64;
 begin
   if FShared <> nil then
@@ -1478,26 +1498,33 @@ begin
   FAutoLength := AAutoLength;
 end;
 
-function TJSDataView.GetByteLength: Int64;
+function TJSDataView.GetByteLengthUnlocked: Int64;
 var
   BufLen: Int64;
 begin
   if FBuffer = nil then
     Exit(0);
+  if FBuffer.Detached then
+    Exit(0);
+  BufLen := FBuffer.GetByteLengthUnlocked;
+  if FAutoLength then
+  begin
+    if BufLen <= FByteOffset then
+      Exit(0);
+    Exit(BufLen - FByteOffset);
+  end;
+  if FByteOffset + FByteLength > BufLen then
+    Exit(0);
+  Result := FByteLength;
+end;
+
+function TJSDataView.GetByteLength: Int64;
+begin
+  if FBuffer = nil then
+    Exit(0);
   FBuffer.LockShared;
   try
-    if FBuffer.Detached then
-      Exit(0);
-    BufLen := FBuffer.ByteLength;
-    if FAutoLength then
-    begin
-      if BufLen <= FByteOffset then
-        Exit(0);
-      Exit(BufLen - FByteOffset);
-    end;
-    if FByteOffset + FByteLength > BufLen then
-      Exit(0);
-    Result := FByteLength;
+    Result := GetByteLengthUnlocked;
   finally
     FBuffer.UnlockShared;
   end;
@@ -1509,20 +1536,27 @@ end;
 // EN: IsViewOutOfBounds: detached buffer or view beyond the current
 // EN: byteLength (resizable shrink). An auto-length view with offset ==
 // EN: byteLength stays in-bounds (length 0).
-function TJSDataView.IsOutOfBounds: Boolean;
+function TJSDataView.IsOutOfBoundsUnlocked: Boolean;
 var
   BufLen: Int64;
 begin
   if FBuffer = nil then
     Exit(True);
+  if FBuffer.Detached then
+    Exit(True);
+  BufLen := FBuffer.GetByteLengthUnlocked;
+  if FAutoLength then
+    Exit(FByteOffset > BufLen);
+  Result := FByteOffset + FByteLength > BufLen;
+end;
+
+function TJSDataView.IsOutOfBounds: Boolean;
+begin
+  if FBuffer = nil then
+    Exit(True);
   FBuffer.LockShared;
   try
-    if FBuffer.Detached then
-      Exit(True);
-    BufLen := FBuffer.ByteLength;
-    if FAutoLength then
-      Exit(FByteOffset > BufLen);
-    Result := FByteOffset + FByteLength > BufLen;
+    Result := IsOutOfBoundsUnlocked;
   finally
     FBuffer.UnlockShared;
   end;
@@ -2750,9 +2784,9 @@ begin
     raise EJSThrow.Create('TypeError: DataView buffer is detached', nil, 0, 0);
   D.Buffer.LockShared;
   try
-    if D.IsOutOfBounds then
+    if D.IsOutOfBoundsUnlocked then
       raise EJSThrow.Create('TypeError: DataView buffer is detached', nil, 0, 0);
-    if (Offset < 0) or (Offset > D.GetByteLength - Size) then
+    if (Offset < 0) or (Offset > D.GetByteLengthUnlocked - Size) then
       raise EJSThrow.Create('RangeError: DataView offset is out of bounds', nil,
         0, 0);
     P := D.Buffer.Bytes;

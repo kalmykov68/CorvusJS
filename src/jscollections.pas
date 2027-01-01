@@ -12,8 +12,11 @@ unit jscollections;
   Устройство: TJSCollectionObject хранит TJSMapEntryList; TJSCollectionIterator
   ссылается на коллекцию и индекс. Конструкторы вызывают adder с прототипа
   (`set`/`add`) и закрывают итератор при его ошибке; forEach учитывает
-  удаление/добавление записей callback-ом. Global-состояния нет: все реестры и
-  фабрики принадлежат TJSCollections экземпляра движка.
+  удаление/добавление записей callback-ом. ES2025 Set-операции с `has()`-путём
+  обходят this живо (удаление ещё не посещённых элементов учитывается), а
+  Map.groupBy сохраняет исходную ошибку callback-а, если return() итератора
+  тоже бросает. Global-состояния нет: все реестры и фабрики принадлежат
+  TJSCollections экземпляра движка.
   Связи: создаётся jsengine после jsstdlib; использует jscore/jsvm; weak-pruning
   вызывается из TJSHeap.CollectGarbage через TJSObject.PruneWeakEntries.
   EN: Purpose: native ES2015 collections on TList; Map/Set support SameValueZero,
@@ -892,7 +895,11 @@ begin
   except
     on E: EJSThrow do
     begin
-      FVM.IteratorCloseValue(Iter);
+      try
+        FVM.IteratorCloseValue(Iter);
+      except
+        on E2: EJSThrow do ;
+      end;
       raise;
     end;
   end;
@@ -1249,10 +1256,22 @@ begin
         try
           if C.EntryCount <= OtherSizeVal then
           begin
-            CollectOwnKeys(C, Keys);
-            for I := 0 to Keys.Count - 1 do
-              if not OtherHas(OtherValue, Keys.ValueAt(I)) then
-                AddKey(NewSet, Keys.ValueAt(I));
+            // Live-обход this: other.has() может удалить ещё не посещённые
+            // элементы, и они не должны попасть в результат.
+            // EN: Live iteration over this: other.has() may delete
+            // not-yet-visited elements, which must not enter the result.
+            I := 0;
+            while I < C.EntryCount do
+            begin
+              E := C.EntryAt(I);
+              Serial := E.Serial;
+              KeyVal := E.Key;
+              if not OtherHas(OtherValue, KeyVal) then
+                AddKey(NewSet, KeyVal);
+              Idx := C.IndexOfSerial(Serial);
+              if Idx >= 0 then
+                I := Idx + 1;
+            end;
           end
           else
           begin

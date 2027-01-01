@@ -1,4 +1,4 @@
-**Last updated:** 2026-12-31
+**Last updated:** 2027-01-01
 
 > English version. Russian original: [README.ru.md](README.ru.md).
 
@@ -45,7 +45,13 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   passed / 16 757 failed / 103 970 runs (83.88%)**, timeout 0, crash 0,
   parse-error 553, 295 fixtures, 0 regressions vs rep54 on common runs. Targeted fixes on 2026-12-31 (legacy caller/arguments, UCD
   generator, private extensibility, TypedArray slice) are documented in
-  `docs/ARCHITECTURE.md` §24.10.10; full Test262 was not rerun after them.
+  `docs/ARCHITECTURE.md` §24.10.10; leak, locking and semantics fixes on
+  2027-01-01 (regexp parse/token cleanup, bounded Proxy descriptor cache, live
+  `Set.prototype.difference`, `Promise.any([])` rejection, `Map.groupBy`
+  iterator-close preservation, DataView unlocked checks) are documented in
+  §24.10.11. Intl.NumberFormat, JSON.stringify replacer and module error-value
+  fixes on 2027-01-01 are documented in §24.10.12. Full Test262 was not rerun
+  after them.
 - Not implemented / out of plan: browser `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, full CLDR/Intl (out of plan: six built-in locales +
   programmatic parameters/JSON/default locale), Stage D (`Temporal`,

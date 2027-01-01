@@ -1,4 +1,4 @@
-**Последнее обновление:** 2026-12-31
+**Последнее обновление:** 2027-01-01
 
 > Русская версия. English version: [README.md](README.md).
 
@@ -46,7 +46,13 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   16 757 failed / 103 970 run (83.88%)**, timeout 0, crash 0, parse-error 553,
   295 fixture, регрессий к rep54 на общих запусках 0. Точечные исправления 2026-12-31 (legacy caller/arguments,
   UCD-генератор, private extensibility, TypedArray slice) отражены в
-  `docs/ARCHITECTURE.md` §24.10.10; полный Test262 после них не перезапускался.
+  `docs/ARCHITECTURE.md` §24.10.10; исправления утечек, блокировок и семантики
+  2027-01-01 (очистка regexp-парсера/токенов при ошибках, ограниченный кеш
+  дескрипторов Proxy, живой обход `Set.prototype.difference`, отклонение
+  `Promise.any([])`, сохранение исходной ошибки в `Map.groupBy`, unlocked-
+  проверки DataView) — в §24.10.11. Исправления Intl.NumberFormat,
+  JSON.stringify replacer и значений ошибок модулей 2027-01-01 — в §24.10.12.
+  Полный Test262 после них не перезапускался.
 - Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
   локалей + программные параметры/JSON/default locale), Stage D (`Temporal`,

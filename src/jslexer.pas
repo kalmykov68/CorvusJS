@@ -23,7 +23,8 @@ unit jslexer;
   HTML-комментарии `<!--` (в любой позиции) и `-->` (в начале ввода/строки или
   после MultiLineComment с LineTerminator, включая U+2028/U+2029), в Module
   goal они отвергаются; после `yield` лексер не считает `/` началом regexp
-  (парсер пересканирует его в позиции выражения).
+  (парсер пересканирует его в позиции выражения). Частично созданный токен
+  освобождается при лексической ошибке сканирования/пересканирования.
   Связи: токены потребляет jsparser; ошибки — EJSSyntaxError.
   EN: Purpose: tokenize UTF-16 source (numbers/strings/idents/keywords/punctuators/regex/EOF).
   EN: Design: manual scanner with position tracking, comments/unicode whitespace skipping,
@@ -633,36 +634,46 @@ begin
     Exit;
   end;
   Result := TToken.Create;
-  Result.Line := L;
-  Result.Column := Col;
-  Result.NewlineBefore := FNewlineBefore;
-  Result.StartIndex := FIndex;
-  Result.StartLine := L;
-  Result.StartColumn := Col;
-  C := PeekChar(0);
-  // Astral-идентификатор начинается с корректной суррогатной пары; её
-  // code point проверит ScanIdentifier по таблице ID_Start.
-  // EN: An astral identifier starts with a valid surrogate pair; its code
-  // point is validated by ScanIdentifier against ID_Start.
-  if JSIsIdentifierStart(C) or (C = '#') or
-    ((C = '\') and (PeekChar(1) = 'u')) or
-    ((Ord(C) >= $D800) and (Ord(C) <= $DBFF) and
-     (Ord(PeekChar(1)) >= $DC00) and (Ord(PeekChar(1)) <= $DFFF)) then
-    ScanIdentifier(Result)
-  else if ((C >= '0') and (C <= '9')) or
-    ((C = '.') and (PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
-    ScanNumber(Result)
-  else if (C = '"') or (C = '''') then
-    ScanString(Result)
-  else if C = '`' then
-    ScanTemplate(Result, False)
-  else if (C = '/') and FRegexAllowed then
-    ScanRegExp(Result)
-  else
-    ScanPunctuator(Result);
-  Result.EndIndex := FIndex - 1;
-  FAtLineStart := False;
-  UpdateRegexAllowed(Result);
+  try
+    Result.Line := L;
+    Result.Column := Col;
+    Result.NewlineBefore := FNewlineBefore;
+    Result.StartIndex := FIndex;
+    Result.StartLine := L;
+    Result.StartColumn := Col;
+    C := PeekChar(0);
+    // Astral-идентификатор начинается с корректной суррогатной пары; её
+    // code point проверит ScanIdentifier по таблице ID_Start.
+    // EN: An astral identifier starts with a valid surrogate pair; its
+    // EN: code point is validated by ScanIdentifier against ID_Start.
+    if JSIsIdentifierStart(C) or (C = '#') or
+      ((C = '\') and (PeekChar(1) = 'u')) or
+      ((Ord(C) >= $D800) and (Ord(C) <= $DBFF) and
+       (Ord(PeekChar(1)) >= $DC00) and (Ord(PeekChar(1)) <= $DFFF)) then
+      ScanIdentifier(Result)
+    else if ((C >= '0') and (C <= '9')) or
+      ((C = '.') and (PeekChar(1) >= '0') and (PeekChar(1) <= '9')) then
+      ScanNumber(Result)
+    else if (C = '"') or (C = '''') then
+      ScanString(Result)
+    else if C = '`' then
+      ScanTemplate(Result, False)
+    else if (C = '/') and FRegexAllowed then
+      ScanRegExp(Result)
+    else
+      ScanPunctuator(Result);
+    Result.EndIndex := FIndex - 1;
+    FAtLineStart := False;
+    UpdateRegexAllowed(Result);
+  except
+    // Лексическая ошибка во время сканирования не должна утекать частично
+    // созданный токен.
+    // EN: A lexical error during scanning must not leak the partially
+    // created token.
+    Result.Free;
+    Result := nil;
+    raise;
+  end;
 end;
 
 // Идентификатор или ключевое слово. Неescaped-часть проверяется по
@@ -1746,15 +1757,21 @@ begin
   FLine := AToken.StartLine;
   FColumn := AToken.StartColumn;
   Result := TToken.Create;
-  Result.Line := FLine;
-  Result.Column := FColumn;
-  Result.StartIndex := FIndex;
-  Result.StartLine := FLine;
-  Result.StartColumn := FColumn;
-  ScanRegExp(Result);
-  Result.EndIndex := FIndex - 1;
-  FAtLineStart := False;
-  UpdateRegexAllowed(Result);
+  try
+    Result.Line := FLine;
+    Result.Column := FColumn;
+    Result.StartIndex := FIndex;
+    Result.StartLine := FLine;
+    Result.StartColumn := FColumn;
+    ScanRegExp(Result);
+    Result.EndIndex := FIndex - 1;
+    FAtLineStart := False;
+    UpdateRegexAllowed(Result);
+  except
+    Result.Free;
+    Result := nil;
+    raise;
+  end;
 end;
 
 // Максимальное «жадное» распознавание пунктуаторов ES5 (>>>=, === и т.п.).

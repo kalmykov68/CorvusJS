@@ -30,13 +30,15 @@ type
     VM: TJSVM;
     Target, Handler: TJSValue;
     Revoked: Boolean;
-    // Дескрипторы, возвращаемые [[GetOwnProperty]] прокси, принадлежат
-    // состоянию (кеш по имени), а не вызывающему: обычные объекты отдают
-    // внутренний TJSProperty без владения.
-    // EN: Descriptors returned by proxy [[GetOwnProperty]] are owned by the
-    // state (cached by name), not by callers: ordinary objects return internal
-    // TJSProperty pointers without ownership transfer.
-    FDescriptorCache: TJSPropertyMap;
+  // Дескрипторы, возвращаемые [[GetOwnProperty]] прокси, принадлежат
+  // состоянию (кеш по имени), а не вызывающему: обычные объекты отдают
+  // внутренний TJSProperty без владения. Кеш ограничен по размеру, чтобы
+  // динамические ключи не удерживали значения бесконечно.
+  // EN: Descriptors returned by proxy [[GetOwnProperty]] are owned by the
+  // state (cached by name), not by callers: ordinary objects return internal
+  // TJSProperty pointers without ownership transfer. The cache is bounded so
+  // dynamic keys do not retain values indefinitely.
+  FDescriptorCache: TJSPropertyMap;
     FArrayLengthProp: TJSProperty;
     constructor Create(AHeap: TJSHeap; AVM: TJSVM; const ATarget,
       AHandler: TJSValue);
@@ -200,6 +202,13 @@ function ProxyStateOf(const AValue: TJSValue): TJSProxyState;
 
 implementation
 
+const
+  // Предел числа закешированных дескрипторов Proxy: при переполнении кеш
+  // очищается, чтобы динамические ключи не удерживали значения и аксессоры.
+  // EN: Bound on cached Proxy descriptors: on overflow the cache is cleared so
+  // dynamic keys do not retain values and accessors.
+  ProxyDescriptorCacheLimit = 256;
+
 function SameValueValue(const A, B: TJSValue): Boolean; forward;
 
 constructor TJSProxyState.Create(AHeap: TJSHeap; AVM: TJSVM;
@@ -253,6 +262,8 @@ begin
   Existing := FDescriptorCache.Find(AName);
   if Existing = nil then
   begin
+    if FDescriptorCache.Count >= ProxyDescriptorCacheLimit then
+      FDescriptorCache.Clear;
     FDescriptorCache.Put(AProp);
     Exit(AProp);
   end;

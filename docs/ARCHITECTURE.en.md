@@ -3804,6 +3804,66 @@ curated — 7321/7321 files (14448/14448 runs). Artifacts:
 `tmp/repro/fix_batch_local_tests3.log`. Full Test262 was not rerun; the
 `full_after_realm` baseline remains the latest full-suite measurement.
 
+#### 24.10.11. Leak, locking and semantics fixes (2027-01-01)
+
+- **jsregex:** `ParseClassVSet` frees `TRegClassSet` on every `Error`
+  (including an unterminated class and negated strings), and
+  `ParseAlternation`/`ParseSequence`/`ParseTerm`/`ParseUnionSet` free the
+  partial tree on error; `jslexer.NextToken`/`RescanRegExp` free the partially
+  created `TToken` on a lexical error. `exttest/parser_mem_test.lpr` and
+  `exttest/engine_mem_test.lpr` now include invalid v-regexes `/[abc/v`,
+  `/[^\q{ab}]/v` (plus `new RegExp` for `[abc`/`[^\q{ab}]` in the engine
+  test); both pass with 0 leaks.
+- **jsproxy:** the `TJSProxyState.FDescriptorCache` descriptor cache is capped
+  at 256 entries; adding a new entry past the cap clears the cache (`Clear`),
+  while in-place updates of existing entries are preserved.
+- **jscollections:** `Map.groupBy` closes the iterator inside `try..except` so
+  a failing `return()` does not replace the original exception;
+  `Set.prototype.difference` in the `this.size <= other.size` branch iterates
+  `this` live via `Serial`/`IndexOfSerial`, so an element removed by
+  `other.has()` before it is visited is excluded from the result.
+- **jspromise:** `Promise.any([])` rejects the returned promise on an abrupt
+  `AggregateError`/reject-capability failure instead of throwing synchronously
+  (matching `AllCallback`/`AllSettledCallback`).
+- **jstypedarray:** added `TJSArrayBuffer.GetByteLengthUnlocked` and
+  `TJSDataView.GetByteLengthUnlocked`/`IsOutOfBoundsUnlocked`;
+  `DataViewCallback` uses them under the already-held `Buffer.LockShared`,
+  removing the triple critical-section entry.
+
+Regressions: `tests/cases/semantics_fixes_regression.js` (live `difference`
+mutation, overridden `AggregateError` in `Promise.any([])`, 1000 dynamic Proxy
+descriptor reads, `Map.groupBy` error preservation). Verification:
+`./tests/run_tests.sh` (including exttest with heaptrc) is green; full Test262
+was not rerun.
+
+#### 24.10.12. Leaks/iterator exceptions, Intl.NumberFormat and JSON (2027-01-01)
+
+- **jsstdlib:** `AggregateErrorConstructor` closes the `errors` iterator on an
+  abrupt iteration (`IteratorStepValue`/`Put`); `Object.groupBy` preserves the
+  original callback error when the iterator's `return()` also throws.
+- **jsintl:** `NumberFormat.formatToParts` performs the argument's `ToNumber`
+  once (`FormatNumberDouble`), without calling `valueOf`/`Symbol.toPrimitive`
+  twice; `minimumIntegerDigits` also pads scientific/engineering (mantissa
+  before `E`) and significant-digits output; the unit suffix is emitted only
+  for `style:'unit'` (both in `format` and `resolvedOptions`), and
+  `signDisplay:'exceptZero'` does not prepend `+` to `NaN`.
+- **jsjson:** `BigInt` and `BigIntObject` entries of a replacer array are no
+  longer included in PropertyList; the unused `TJsonParser.ReviveObject` was
+  removed.
+- **jsmodules:** `TJSModuleRecord.ErrorValue` stores the JS error value for
+  parse/load/link failures (traced in `MarkRoots`); a repeated `EvaluateModule`
+  (and dynamic import) of an errored record with `EvalPromise = nil` rethrows
+  `EJSThrow` with the saved value (`SyntaxError` for syntax/link errors)
+  instead of losing the error type.
+
+Regressions: `tests/cases/semantics_fixes_regression.js` (`AggregateError`
+iterator close, single `valueOf` in `formatToParts`, `minimumIntegerDigits` in
+scientific/significant formats, `NaN` under `exceptZero`, ignoring
+`BigInt`/`Object(1n)` in the replacer, `percent+unit`) and
+`tests/modules_test.lpr` (a repeated `EvaluateModule` after parse and link
+errors preserves `SyntaxError`). Verification: `./tests/run_tests.sh`
+(including exttest with heaptrc) is green; full Test262 was not rerun.
+
 ## 25. Multi-realm TJSRealm (2026-12-31)
 
 Multi-realm support in one `TJSEngine`/heap (plan and summary: `plan/TJSRealm.md`):

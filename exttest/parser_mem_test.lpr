@@ -59,5 +59,7 @@ begin
   RunOne('import {a} from "m"; let a;', True, True);
   RunOne('const f = () => await 1;', True, True);
   RunOne('const f = async () => await 1;', False, True);
+  RunOne('/[abc/v;', True, False);
+  RunOne('/[^\q{ab}]/v;', True, False);
   WriteLn('parser_mem_ok');
 end.

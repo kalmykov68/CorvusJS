@@ -1,0 +1,12 @@
+differenceLive 1,3
+anySyncThrow false true
+proxyDesc 1001 1000 v:k0 v:k0
+groupByOrig RangeError cb boom
+aggIterClose RangeError iter boom closed
+nfPartsValueOf 1 true
+nfMinIntSci 005E0
+nfMinIntSig 005.00
+nfExceptZeroNaN NaN
+nfPercentUnit 50%
+jsonReplacerBigInt {"b":3,"3":4}
+anyAsyncReject RangeError agg boom

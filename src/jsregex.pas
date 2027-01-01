@@ -45,7 +45,8 @@ unit jsregex;
   v-классы проверяют ClassSetSyntaxCharacter, reserved double punctuators,
   запрещают `\q` без открывающей фигурной скобки в u/v, выбирают длиннейшую строку по code points и
   применяют complement case-fold замыкания для `\P`+i в v (в u сохранён
-  raw-complement); `GetSubstitutionValue` экспортируется для строкового
+  raw-complement); частичные TRegClassSet/sequence/alternation освобождаются
+  при синтаксической ошибке разбора. `GetSubstitutionValue` экспортируется для строкового
   replace-fallback. Inline-
   модификаторы (?ims-ims:...) проверяются на early errors в ParseAtom,
   изолированы от внешних флагов конструктора (source вместо toString),
@@ -1422,11 +1423,19 @@ end;
 function TRegParser.ParseAlternation: TRegAlternation;
 begin
   Result := TRegAlternation.Create;
-  Result.AddSeq(ParseSequence);
-  while Peek = '|' do
-  begin
-    Advance;
+  try
     Result.AddSeq(ParseSequence);
+    while Peek = '|' do
+    begin
+      Advance;
+      Result.AddSeq(ParseSequence);
+    end;
+  except
+    // Ошибка разбора внутри ветви не должна утекать частичное дерево.
+    // EN: A parse error inside a branch must not leak the partial tree.
+    Result.Free;
+    Result := nil;
+    raise;
   end;
 end;
 
@@ -1435,8 +1444,14 @@ end;
 function TRegParser.ParseSequence: TRegSequence;
 begin
   Result := TRegSequence.Create;
-  while (FIndex <= Length(FPattern)) and (Peek <> '|') and (Peek <> ')') do
-    Result.AddTerm(ParseTerm);
+  try
+    while (FIndex <= Length(FPattern)) and (Peek <> '|') and (Peek <> ')') do
+      Result.AddTerm(ParseTerm);
+  except
+    Result.Free;
+    Result := nil;
+    raise;
+  end;
 end;
 
 // term := atom quantifier?; quantifier применяется к одному атому.
@@ -1447,7 +1462,13 @@ var
 begin
   Node := ParseAtom;
   Result := TRegTerm.Create(Node);
-  ParseQ(Result);
+  try
+    ParseQ(Result);
+  except
+    Result.Free;
+    Result := nil;
+    raise;
+  end;
 end;
 
 // Квантификаторы *, +, ?, {m}, {m,}, {m,n}; '?' после них делает матч ленивым.
@@ -2882,7 +2903,7 @@ end;
 function TRegParser.ParseClassVSet: TRegClassSet;
 var
   Negated: Boolean;
-  B, NewSet: TRegClassSet;
+  B, NewSet, SetObj: TRegClassSet;
   HasOperand, RightHasOperand: Boolean;
 
   procedure ParseQString(ASet: TRegClassSet);
@@ -3080,14 +3101,20 @@ var
   begin
     AHasOperand := False;
     Result := TRegClassSet.Create;
-    while (FIndex <= Length(FPattern)) and (Peek <> ']') and
-      (not ((Peek = '&') and (PeekAt(1) = '&'))) and
-      (not ((Peek = '-') and (PeekAt(1) = '-'))) do
-    begin
-      ParseOperandInto(Result);
-      AHasOperand := True;
+    try
+      while (FIndex <= Length(FPattern)) and (Peek <> ']') and
+        (not ((Peek = '&') and (PeekAt(1) = '&'))) and
+        (not ((Peek = '-') and (PeekAt(1) = '-'))) do
+      begin
+        ParseOperandInto(Result);
+        AHasOperand := True;
+      end;
+      Result.Normalize(FIgnoreCase);
+    except
+      Result.Free;
+      Result := nil;
+      raise;
     end;
-    Result.Normalize(FIgnoreCase);
   end;
 
 begin
@@ -3098,63 +3125,66 @@ begin
     Negated := True;
     Advance;
   end;
-  Result := ParseUnionSet(HasOperand);
-  while (FIndex <= Length(FPattern)) and
-    (((Peek = '&') and (PeekAt(1) = '&')) or
-     ((Peek = '-') and (PeekAt(1) = '-'))) do
-  begin
-    // Операнды вокруг &&/-- не могут быть пустыми; пустые []/[^] без
-    // set-операций остаются валидными.
-    // EN: Operands around &&/-- cannot be empty; empty []/[^] without
-    // set operations remain valid.
-    if not HasOperand then
+  SetObj := nil;
+  try
+    SetObj := ParseUnionSet(HasOperand);
+    while (FIndex <= Length(FPattern)) and
+      (((Peek = '&') and (PeekAt(1) = '&')) or
+       ((Peek = '-') and (PeekAt(1) = '-'))) do
     begin
-      Result.Free;
-      Error('invalid set operation');
-    end;
-    if Peek = '&' then
-    begin
-      Advance;
-      Advance;
-      B := ParseUnionSet(RightHasOperand);
-      if not RightHasOperand then
-      begin
-        B.Free;
-        Result.Free;
+      // Операнды вокруг &&/-- не могут быть пустыми; пустые []/[^] без
+      // set-операций остаются валидными.
+      // EN: Operands around &&/-- cannot be empty; empty []/[^] without
+      // set operations remain valid.
+      if not HasOperand then
         Error('invalid set operation');
-      end;
-      NewSet := IntersectClassSets(Result, B);
-      Result.Free;
-      B.Free;
-      Result := NewSet;
-    end
-    else
-    begin
-      Advance;
-      Advance;
-      B := ParseUnionSet(RightHasOperand);
-      if not RightHasOperand then
+      if Peek = '&' then
       begin
-        B.Free;
-        Result.Free;
-        Error('invalid set operation');
+        Advance;
+        Advance;
+        B := ParseUnionSet(RightHasOperand);
+        try
+          if not RightHasOperand then
+            Error('invalid set operation');
+          NewSet := IntersectClassSets(SetObj, B);
+          SetObj.Free;
+          SetObj := NewSet;
+        finally
+          B.Free;
+        end;
+      end
+      else
+      begin
+        Advance;
+        Advance;
+        B := ParseUnionSet(RightHasOperand);
+        try
+          if not RightHasOperand then
+            Error('invalid set operation');
+          NewSet := SubtractClassSets(SetObj, B);
+          SetObj.Free;
+          SetObj := NewSet;
+        finally
+          B.Free;
+        end;
       end;
-      NewSet := SubtractClassSets(Result, B);
-      Result.Free;
-      B.Free;
-      Result := NewSet;
+      HasOperand := True;
     end;
-    HasOperand := True;
-  end;
-  if Peek <> ']' then
-    Error('unterminated character class');
-  Advance;
-  Result.Normalize(FIgnoreCase);
-  if Negated then
-  begin
-    if Result.MayContainStrings then
-      Error('negated character class cannot contain strings');
-    NegateClassSet(Result);
+    if Peek <> ']' then
+      Error('unterminated character class');
+    Advance;
+    SetObj.Normalize(FIgnoreCase);
+    if Negated then
+    begin
+      if SetObj.MayContainStrings then
+        Error('negated character class cannot contain strings');
+      NegateClassSet(SetObj);
+    end;
+    Result := SetObj;
+    SetObj := nil;
+  except
+    SetObj.Free;
+    raise;
   end;
 end;
 

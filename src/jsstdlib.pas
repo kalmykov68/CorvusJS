@@ -31,7 +31,9 @@ unit jsstdlib;
   getter мог удалить ещё не прочитанное свойство; Object.keys идёт через
   [[OwnPropertyKeys]]/[[GetOwnProperty]] (namespace/proxy), а
   Object.freeze/isFrozen учитывают exotic namespace; Array.from использует
-  ES2015 ToLength/ArrayCreate. String symbol-методы используют GetMethodValue
+  ES2015 ToLength/ArrayCreate. AggregateError закрывает итератор errors при
+  аварийной итерации, а Object.groupBy сохраняет исходную ошибку callback-а,
+  если return() итератора тоже бросает. String symbol-методы используют GetMethodValue
   (null/undefined → отсутствие, non-callable → TypeError) и ищут @@-метод у
   Object до ToString(this); для match/search/matchAll/replace/replaceAll/split
   @-вызов получает исходный thisValue, а без метода создаётся RegExp и
@@ -5653,7 +5655,13 @@ begin
         except
           on E: EJSThrow do
           begin
-            FVM.IteratorCloseValue(Iter);
+            // Исходная ошибка важнее ошибки закрытия итератора.
+            // EN: The original error wins over an iterator-close failure.
+            try
+              FVM.IteratorCloseValue(Iter);
+            except
+              on E2: EJSThrow do ;
+            end;
             raise;
           end;
         end;
@@ -8901,12 +8909,22 @@ begin
     ErrorsArr := FHeap.NewArray(FHeap.ArrayPrototype);
     Iter := FVM.GetIteratorValue(AArgs.ValueAt(0));
     Done := False;
-    while not Done do
-    begin
-      V := FVM.IteratorStepValue(Iter, Done);
-      if Done then
-        Break;
-      ErrorsArr.Put(IntToStr(ErrorsArr.LengthValue), V, False);
+    try
+      while not Done do
+      begin
+        V := FVM.IteratorStepValue(Iter, Done);
+        if Done then
+          Break;
+        ErrorsArr.Put(IntToStr(ErrorsArr.LengthValue), V, False);
+      end;
+    except
+      on E: EJSThrow do
+      begin
+        // Аварийное завершение итерации errors закрывает открытый итератор.
+        // EN: Abrupt iteration of errors closes the open iterator.
+        CloseIteratorOnThrow(Iter);
+        raise;
+      end;
     end;
     Obj.DefineDataProperty('errors', ErrorsArr, True, False, True);
   end

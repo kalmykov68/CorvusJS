@@ -53,5 +53,9 @@ begin
   RunOne('var t=Object.assign({}, {a:1,b:2}); Object.keys(t).join(",");', False);
   RunOne('JSON.stringify({a:[1,2],b:{c:3}});', False);
   RunOne('var p=new Proxy({x:1},{ownKeys:function(){return ["x"];}}); Object.keys(p).join(",");', False);
+  RunOne('/[abc/v;', True);
+  RunOne('/[^\q{ab}]/v;', True);
+  RunOne('new RegExp("[abc","v");', True);
+  RunOne('new RegExp("[^\\q{ab}]","v");', True);
   WriteLn('engine_mem_ok');
 end.

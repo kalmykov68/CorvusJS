@@ -27,6 +27,9 @@ unit jsmodules;
   `export * as`), а DFS/TLA-порядок учитывает CycleRoot/DFS-индекс.
   Namespace реализует exotic [[Get]]/[[Set]]/[[DefineOwnProperty]]/[[Delete]]
   и Symbol.toStringTag; `export {} from` регистрирует ModuleRequest.
+  Ошибки parse/load/link сохраняются в TJSModuleRecord.ErrorValue (с
+  трассировкой GC), поэтому повторный EvaluateModule/import errored-модуля
+  с nil EvalPromise пробрасывает тот же JS-тип ошибки (SyntaxError/TypeError).
   Связи: использует jsparser/jscompiler/jsvm/jscore; вызывается из jsengine.
   EN: jsmodules — ES2015 modules (MOD-1/MOD-2/MOD-4).
   Purpose: module-goal parsing/compilation, module records, static
@@ -202,6 +205,11 @@ type
     Dependencies: TJSModuleRecordList;
     Status: TJSModuleStatus;
     ErrorText: UnicodeString;
+    // Значение ошибки load/parse/link для повторных EvaluateModule/import,
+    // когда EvalPromise ещё не создан; трассируется GC.
+    // EN: Error value for load/parse/link failures on repeated
+    // EvaluateModule/import when EvalPromise is nil; traced by GC.
+    ErrorValue: TJSValue;
     EvalPromise: TJSValue;
     EvalSettled: Boolean;
     EvalRejected: Boolean;
@@ -366,6 +374,7 @@ type
     procedure ProcessReady;
     function ModuleError(const AMessage: UnicodeString;
       const ASpecifier: UnicodeString): EJSThrow;
+    function ExceptionErrorValue(AError: Exception): TJSValue;
     procedure RejectImportPromise(const APromise: TJSValue;
       AError: Exception);
     procedure FinishImportJob(AJob: TJSImportJob);
@@ -400,6 +409,22 @@ function TJSModuleManager.ModuleError(const AMessage: UnicodeString;
   const ASpecifier: UnicodeString): EJSThrow;
 begin
   Result := EJSThrow.Create('SyntaxError: ' + AnsiString(AMessage), nil, 0, 0);
+end;
+
+// Преобразует Pascal-исключение загрузки/линковки модуля в JS-значение
+// ошибки: сохраняет готовый EJSThrow.Value, а синтаксические/компиляторные
+// ошибки оформляет как SyntaxError.
+// EN: Converts a module load/link Pascal exception into a JS error value:
+// preserves an existing EJSThrow.Value and maps syntax/compile errors to
+// SyntaxError.
+function TJSModuleManager.ExceptionErrorValue(AError: Exception): TJSValue;
+begin
+  if (AError is EJSThrow) and (EJSThrow(AError).Value <> nil) then
+    Result := EJSThrow(AError).Value
+  else if (AError is EJSSyntaxError) or (AError is EJSCompileError) then
+    Result := FVM.MakeErrorValue('SyntaxError: ' + AnsiString(AError.Message))
+  else
+    Result := FVM.MakeErrorValue(AnsiString(AError.Message));
 end;
 
 function TJSModuleHost.Resolve(const ASpecifier, AReferrer: UnicodeString):
@@ -685,6 +710,7 @@ begin
   Dependencies := TJSModuleRecordList.Create;
   Status := jmsLoaded;
   ErrorText := '';
+  ErrorValue := nil;
   EvalPromise := nil;
   EvalSettled := False;
   EvalRejected := False;
@@ -1564,6 +1590,7 @@ begin
     begin
       Result.Status := jmsErrored;
       Result.ErrorText := UnicodeString(E.Message);
+      Result.ErrorValue := ExceptionErrorValue(E);
       raise;
     end;
   end;
@@ -2333,13 +2360,14 @@ begin
         begin
           Rec.Status := jmsErrored;
           Rec.ErrorText := UnicodeString(E.Message);
+          Rec.ErrorValue := ExceptionErrorValue(E);
         end;
         raise;
       end;
     end;
   end
   else if (Rec.Status = jmsErrored) and (Rec.EvalPromise = nil) then
-    raise EJSThrow.Create(AnsiString(Rec.ErrorText), nil, 0, 0);
+    raise EJSThrow.Create(AnsiString(Rec.ErrorText), Rec.ErrorValue, 0, 0);
   try
     PrepareAll;
     Stack := TJSModuleRecordList.Create;
@@ -2353,6 +2381,7 @@ begin
     begin
       Rec.Status := jmsErrored;
       Rec.ErrorText := UnicodeString(E.Message);
+      Rec.ErrorValue := ExceptionErrorValue(E);
       raise;
     end;
   end;
@@ -2379,13 +2408,7 @@ procedure TJSModuleManager.RejectImportPromise(const APromise: TJSValue;
 var
   ErrValue: TJSValue;
 begin
-  ErrValue := nil;
-  if (AError is EJSThrow) and (EJSThrow(AError).Value <> nil) then
-    ErrValue := EJSThrow(AError).Value
-  else if (AError is EJSSyntaxError) or (AError is EJSCompileError) then
-    ErrValue := FVM.MakeErrorValue('SyntaxError: ' + AnsiString(AError.Message))
-  else
-    ErrValue := FVM.MakeErrorValue(AnsiString(AError.Message));
+  ErrValue := ExceptionErrorValue(AError);
   FVM.AsyncHost.AsyncSettle(APromise, ErrValue, True);
 end;
 
@@ -2432,7 +2455,7 @@ begin
       LoadDependencies(Rec);
     end
     else if (Rec.Status = jmsErrored) and (Rec.EvalPromise = nil) then
-      raise EJSThrow.Create(AnsiString(Rec.ErrorText), nil, 0, 0);
+      raise EJSThrow.Create(AnsiString(Rec.ErrorText), Rec.ErrorValue, 0, 0);
     PrepareAll;
     Stack := TJSModuleRecordList.Create;
     try
@@ -2473,6 +2496,7 @@ begin
       begin
         Rec.Status := jmsErrored;
         Rec.ErrorText := UnicodeString(E.Message);
+        Rec.ErrorValue := ExceptionErrorValue(E);
       end;
       RejectImportPromise(Job.Promise, E);
       FinishImportJob(Job);
@@ -2669,6 +2693,8 @@ begin
       AHeap.MarkValue(Rec.JsonValue);
     if Rec.EvalPromise <> nil then
       AHeap.MarkValue(Rec.EvalPromise);
+    if Rec.ErrorValue <> nil then
+      AHeap.MarkValue(Rec.ErrorValue);
     if Rec.EvalErrorValue <> nil then
       AHeap.MarkValue(Rec.EvalErrorValue);
     if Rec.Proto <> nil then
