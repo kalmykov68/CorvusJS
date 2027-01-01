@@ -3930,6 +3930,47 @@ heaptrc) — зелёный; полный Test262 не перезапускал�
   eval-ошибка и structured clone с out-of-bounds/auto-length/повторной
   материализацией).
 
+#### 24.10.14. Оптимизация RegExp: нормализованные диапазоны, кэш свойств, predecode (2027-01-01)
+
+- **TRegRangeList (jsregex):** после `NormalizeRanges` список строго
+  отсортирован и объединён (без пересечений/смежных диапазонов), хранит
+  `FNormalized`, `FAsciiMaskLo`/`FAsciiMaskHi` (0..127) и `Contains`:
+  ASCII — O(1) по маске, остальные — O(log N) бинарным поиском; `Add/Insert/
+  Delete/Clear/AddRange` сбрасывают флаг, `NormalizeRanges` не сортирует
+  повторно уже нормализованный список. `Intersect/Subtract/Complement`
+  сохраняют флаг для нормализованных входов; `CharInClass` использует
+  `Contains` вместо линейного перебора.
+- **Case folding:** замыкание `CaseCloseRanges` уже идёт по сгруппированным
+  парам Source→Target таблицы jsunicode (BMP и non-BMP) и проверяет
+  представителей через `Contains`, без посимвольного сканирования
+  0..$10FFFF; семантика `Canonicalize` для ASCII/non-Unicode и simple fold
+  для u/v не менялась.
+- **Кэш свойств:** `TRegRangeCache` — per-heap LRU (64 записи) в
+  `TJSHeap.RegExpCache`; `TJSHeap.Destroy` освобождает его. Ключ — канонический
+  SetId (алиасы `Property=Value` и `gc/sc/scx` сводятся к нему
+  `JSUnicodeResolveProperty`), значение — нормализованный `TRegRangeList`.
+  При попадании диапазоны копируются (`AssignNormalized`) или сливаются за
+  O(N+M) (`MergeNormalized`) без повторного разбора таблиц и `Sort`;
+  `ValidateRegExpLiteral` без heap строит временный список без кэша.
+- **Predecode subject:** для `u`/`v` и длины строки >64 при повторных
+  обращениях/откатах (>=64 чтений и >=8 backtracks) строится плоский
+  `TMemoryStream` буфер LongWord code points по UTF-16 offset; линейные
+  проходы и быстрые отказы не платят за копирование. `SubjectAt` читает
+  code point/units из буфера, `SubjectBefore` сохраняет прежнюю семантику
+  суррогатных пар.
+- **Утечка TJSRegExpResult:** результат `RegExpExecArray` создаётся напрямую
+  и теперь регистрируется в heap (`AHeap.Register(Arr)`), поэтому property map
+  результата освобождается при Destroy/GC (ранее успешный `exec`/`test`
+  давал 44 unfreed-блока на результат в heaptrc).
+- **Проверки:** `./tests/run_tests.sh` зелёный (включая heaptrc
+  `parser_mem_test`/`realm_mem_test`/`engine_mem_test` и fuzz_compare);
+  heaptrc-прогон компиляции/матчинга ~190 классов `\p{...}` в 30 heap-ах —
+  0 unfreed; targeted Test262 `property-escapes/generated` (Han, Letter,
+  Latin) — 2/2 runs каждый. Микрозамеры: 1140 компиляций `\p{...}`/v-классов
+  91→47 мс, локальные regexp-тесты 7.44→~6.8–7.1 с; генераторный тест
+  Script_-_Han 14.2→13.3 с (большая часть времени — JS `buildString`, не
+  движок). Полный Test262 не перезапускался.
+
 ## 25. Multi-realm TJSRealm (2026-12-31)
 
 Реализована поддержка нескольких ECMAScript realm в одном `TJSEngine`/heap

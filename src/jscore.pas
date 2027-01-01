@@ -82,7 +82,9 @@ unit jscore;
   EN: Links: used by all engine modules; does not depend on CLI or VM.
   Host-wrapper cache is a per-heap weak list (pruned before sweep);
   OnResolveUnknownProperty materializes missing ordinary properties;
-  jofHasIndexedProps/jofIsIndexedRef support indexed host-property tokens. }
+  jofHasIndexedProps/jofIsIndexedRef support indexed host-property tokens.
+  RegExpCache is an opaque per-heap cache owned by jsregex and freed in
+  TJSHeap.Destroy (no global state; safe across independent engines). }
 
 interface
 
@@ -1269,6 +1271,7 @@ type
     FPeakMemory: Int64;
     FRegExpStackLimit: Int64;
     FRegExpStepLimit: Int64;
+    FRegExpCache: TObject;
     function GetObjectPrototype: TJSObject;
     procedure SetObjectPrototype(AValue: TJSObject);
     function GetFunctionPrototype: TJSObject;
@@ -1437,6 +1440,11 @@ type
     property MemoryLimit: Int64 read FMemoryLimit write SetMemoryLimit;
     property RegExpStackLimit: Int64 read FRegExpStackLimit write SetRegExpStackLimit;
     property RegExpStepLimit: Int64 read FRegExpStepLimit write SetRegExpStepLimit;
+    // Per-heap кэш скомпилированных таблиц RegExp (владелец — jsregex):
+    // освобождается при Destroy heap, без глобального состояния.
+    // EN: Per-heap cache of compiled RegExp tables (owned by jsregex):
+    // freed in heap Destroy, no global state.
+    property RegExpCache: TObject read FRegExpCache write FRegExpCache;
     property MemoryUsed: Int64 read FUsedMemory;
     property PeakMemory: Int64 read FPeakMemory;
     function CollectGarbage: Int64;
@@ -7404,6 +7412,7 @@ begin
   FPeakMemory := 0;
   FRegExpStackLimit := 1000000;
   FRegExpStepLimit := 100000000;
+  FRegExpCache := nil;
   FSymbolIterator := NewSymbol('Symbol.iterator');
   FSymbolAsyncIterator := NewSymbol('Symbol.asyncIterator');
   FSymbolToPrimitive := NewSymbol('Symbol.toPrimitive');
@@ -7570,6 +7579,8 @@ begin
     FHostWrappers.Delete(FHostWrappers.Count - 1);
   end;
   FHostWrappers.Free;
+  if FRegExpCache <> nil then
+    FRegExpCache.Free;
   FNames.Free;
   inherited Destroy;
 end;

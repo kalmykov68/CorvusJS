@@ -106,6 +106,20 @@ unit jsregex;
   EN: by code points, and use the case-fold-closure complement for `\P`+i in v
   EN: (u keeps raw-complement); GetSubstitutionValue is exported for the string
   EN: replace fallback.
+  Оптимизации: TRegRangeList после Normalize хранит FNormalized/ASCII-маску и
+  проверяет принадлежность за O(1) для ASCII и O(log N) бинарным поиском;
+  нормализованные списки свойств кэшируются per-heap в TJSHeap.RegExpCache
+  (LRU, 64 записи, ключ — канонический SetId, что эквивалентно Property=Value
+  с учётом алиасов) и копируются/сливаются без повторной сортировки;
+  ignoreCase-замыкание идёт по таблице fold-пар, а не перебором 0..$10FFFF;
+  для длинных u/v-subject-ов при откатах строится плоский буфер code points.
+  EN: Optimizations: after Normalize TRegRangeList keeps FNormalized/ASCII mask
+  EN: and checks membership in O(1) for ASCII and O(log N) via binary search;
+  EN: normalized property lists are cached per-heap in TJSHeap.RegExpCache
+  EN: (LRU, 64 entries, keyed by canonical SetId, equivalent to Property=Value
+  EN: modulo aliases) and copied/merged without re-sorting; ignoreCase closure
+  EN: iterates the fold-pair table instead of scanning 0..$10FFFF; long u/v
+  EN: subjects get a flat code-point buffer on backtracking.
   EN: Links: literals created by jsvm; string match/search/replace/split used
   EN: by jsstdlib; limits exposed by TJSEngine/TJSHeap. }
 
@@ -122,10 +136,31 @@ type
     constructor Create(ALo, AHi: LongWord);
   end;
 
+  // Отсортированный/нормализованный список интервалов кодовых точек.
+  // FNormalized выставляется MarkNormalized (после Normalize); Contains при
+  // этом использует бинарный поиск и ASCII-битовую маску для 0..127.
+  // EN: Sorted/normalized code-point range list. FNormalized is set by
+  // EN: MarkNormalized (after Normalize); Contains then uses binary search
+  // EN: and an ASCII bit mask for 0..127.
   TRegRangeList = class(TList)
+  private
+    FNormalized: Boolean;
+    FAsciiMaskLo: QWord;
+    FAsciiMaskHi: QWord;
+    procedure Invalidate;
   public
+    constructor Create;
     function RangeAt(AIndex: Integer): TRegRange;
     procedure AddRange(ALo, AHi: LongWord);
+    function Add(Item: Pointer): Integer; reintroduce;
+    procedure Insert(AIndex: Integer; Item: Pointer); reintroduce;
+    procedure Delete(AIndex: Integer); reintroduce;
+    procedure Clear; override;
+    procedure MarkNormalized;
+    procedure AssignNormalized(ASource: TRegRangeList);
+    procedure MergeNormalized(ASource: TRegRangeList);
+    function Contains(ACode: LongWord): Boolean;
+    property Normalized: Boolean read FNormalized;
   end;
 
   TRegNodeKind = (rnEmpty, rnChar, rnAny, rnClass, rnStart, rnEnd,
@@ -446,7 +481,15 @@ type
     FHasLookaround: Boolean;
     FHasNullableQuant: Boolean;
     FPike: TPikeProgram;
+    FSubjectCodes: TMemoryStream;
+    FSubjectCodesPtr: PLongWord;
+    FSubjectCodesReady: Boolean;
+    FSubjectCodeReads: Integer;
+    FSubjectMaxPos: Integer;
+    FSubjectBacktracks: Integer;
     procedure ResetCaps;
+    procedure ResetSubjectCodes;
+    procedure BuildSubjectCodes(const S: UnicodeString);
     procedure CheckStep;
     procedure CheckFrameCount(ACount: Int64);
     procedure UndoSetCap(AUndo: TRegUndoList; AIndex: Integer;
@@ -679,6 +722,19 @@ begin
   Hi := AHi;
 end;
 
+constructor TRegRangeList.Create;
+begin
+  inherited Create;
+  Invalidate;
+end;
+
+procedure TRegRangeList.Invalidate;
+begin
+  FNormalized := False;
+  FAsciiMaskLo := 0;
+  FAsciiMaskHi := 0;
+end;
+
 function TRegRangeList.RangeAt(AIndex: Integer): TRegRange;
 begin
   Result := TRegRange(Items[AIndex]);
@@ -686,7 +742,242 @@ end;
 
 procedure TRegRangeList.AddRange(ALo, AHi: LongWord);
 begin
+  Invalidate;
   inherited Add(Pointer(TRegRange.Create(ALo, AHi)));
+end;
+
+// Любое изменение состава списка сбрасывает кэш нормализации/ASCII-маску.
+// EN: Any list mutation invalidates normalization state and ASCII masks.
+function TRegRangeList.Add(Item: Pointer): Integer;
+begin
+  Invalidate;
+  Result := inherited Add(Item);
+end;
+
+procedure TRegRangeList.Insert(AIndex: Integer; Item: Pointer);
+begin
+  Invalidate;
+  inherited Insert(AIndex, Item);
+end;
+
+procedure TRegRangeList.Delete(AIndex: Integer);
+begin
+  Invalidate;
+  inherited Delete(AIndex);
+end;
+
+procedure TRegRangeList.Clear;
+begin
+  inherited Clear;
+  Invalidate;
+end;
+
+// Вызывается только для отсортированного списка без пересечений и смежных
+// диапазонов (после Normalize): строит ASCII-маску 0..127 и включает
+// бинарный поиск в Contains.
+// EN: Called only for sorted, non-overlapping, non-adjacent ranges (after
+// EN: Normalize): builds the 0..127 ASCII mask and enables binary search.
+procedure TRegRangeList.MarkNormalized;
+var
+  I, K, Lo, Hi: Integer;
+  R: TRegRange;
+begin
+  FAsciiMaskLo := 0;
+  FAsciiMaskHi := 0;
+  for I := 0 to Count - 1 do
+  begin
+    R := RangeAt(I);
+    if R.Lo > 127 then
+      Break;
+    Lo := Integer(R.Lo);
+    if R.Hi > 127 then
+      Hi := 127
+    else
+      Hi := Integer(R.Hi);
+    for K := Lo to Hi do
+      if K < 64 then
+        FAsciiMaskLo := FAsciiMaskLo or (QWord(1) shl K)
+      else
+        FAsciiMaskHi := FAsciiMaskHi or (QWord(1) shl (K - 64));
+  end;
+  FNormalized := True;
+end;
+
+// Копирует готовый нормализованный список (например, из кэша свойств) без
+// сортировки и сохраняет FNormalized/ASCII-маску, если источник нормализован.
+// EN: Copies a ready normalized list (e.g. property cache) without sorting
+// EN: and preserves FNormalized/ASCII mask when the source is normalized.
+procedure TRegRangeList.AssignNormalized(ASource: TRegRangeList);
+var
+  I: Integer;
+  R: TRegRange;
+begin
+  if Count > 0 then
+  begin
+    for I := 0 to Count - 1 do
+      RangeAt(I).Free;
+  end;
+  inherited Clear;
+  if ASource = nil then
+  begin
+    MarkNormalized;
+    Exit;
+  end;
+  for I := 0 to ASource.Count - 1 do
+  begin
+    R := ASource.RangeAt(I);
+    inherited Add(Pointer(TRegRange.Create(R.Lo, R.Hi)));
+  end;
+  if ASource.FNormalized then
+  begin
+    FAsciiMaskLo := ASource.FAsciiMaskLo;
+    FAsciiMaskHi := ASource.FAsciiMaskHi;
+    FNormalized := True;
+  end
+  else
+    Invalidate;
+end;
+
+// Объединяет текущий список с другим: два нормализованных списка сливаются
+// за O(N+M), иначе диапазоны дописываются с последующей нормализацией.
+// EN: Merges another list into this one: two normalized lists merge in O(N+M),
+// EN: otherwise ranges are appended and normalization stays deferred.
+procedure TRegRangeList.MergeNormalized(ASource: TRegRangeList);
+var
+  I, J: Integer;
+  RA, RB: TRegRange;
+  M: TRegRangeList;
+  Lo, Hi: LongWord;
+begin
+  if (ASource = nil) or (ASource.Count = 0) then
+    Exit;
+  if Count = 0 then
+  begin
+    AssignNormalized(ASource);
+    Exit;
+  end;
+  if not (FNormalized and ASource.FNormalized) then
+  begin
+    for I := 0 to ASource.Count - 1 do
+    begin
+      RA := ASource.RangeAt(I);
+      AddRange(RA.Lo, RA.Hi);
+    end;
+    Exit;
+  end;
+  M := TRegRangeList.Create;
+  try
+    I := 0;
+    J := 0;
+    while (I < Count) and (J < ASource.Count) do
+    begin
+      RA := RangeAt(I);
+      RB := ASource.RangeAt(J);
+      if RA.Hi + 1 < RB.Lo then
+      begin
+        M.AddRange(RA.Lo, RA.Hi);
+        Inc(I);
+      end
+      else if RB.Hi + 1 < RA.Lo then
+      begin
+        M.AddRange(RB.Lo, RB.Hi);
+        Inc(J);
+      end
+      else
+      begin
+        if RA.Lo < RB.Lo then Lo := RA.Lo else Lo := RB.Lo;
+        if RA.Hi > RB.Hi then Hi := RA.Hi else Hi := RB.Hi;
+        Inc(I);
+        Inc(J);
+        // Поглощаем последующие диапазоны, ставшие смежными после слияния.
+        // EN: Absorb following ranges that became adjacent after merging.
+        while True do
+        begin
+          if (I < Count) and (RangeAt(I).Lo <= Hi + 1) then
+          begin
+            if RangeAt(I).Hi > Hi then Hi := RangeAt(I).Hi;
+            Inc(I);
+          end
+          else if (J < ASource.Count) and
+            (ASource.RangeAt(J).Lo <= Hi + 1) then
+          begin
+            if ASource.RangeAt(J).Hi > Hi then
+              Hi := ASource.RangeAt(J).Hi;
+            Inc(J);
+          end
+          else
+            Break;
+        end;
+        M.AddRange(Lo, Hi);
+      end;
+    end;
+    while I < Count do
+    begin
+      RA := RangeAt(I);
+      M.AddRange(RA.Lo, RA.Hi);
+      Inc(I);
+    end;
+    while J < ASource.Count do
+    begin
+      RB := ASource.RangeAt(J);
+      M.AddRange(RB.Lo, RB.Hi);
+      Inc(J);
+    end;
+    M.MarkNormalized;
+    for I := 0 to Count - 1 do
+      RangeAt(I).Free;
+    inherited Clear;
+    for I := 0 to M.Count - 1 do
+      inherited Add(M.Items[I]);
+    FAsciiMaskLo := M.FAsciiMaskLo;
+    FAsciiMaskHi := M.FAsciiMaskHi;
+    FNormalized := True;
+    // Указатели перенесены в текущий список; M не должен освобождать их.
+    // EN: Pointers moved to this list; M must not free them.
+    M.Clear;
+  finally
+    M.Free;
+  end;
+end;
+
+function TRegRangeList.Contains(ACode: LongWord): Boolean;
+var
+  L, R, M: Integer;
+  RR: TRegRange;
+begin
+  if FNormalized then
+  begin
+    if ACode < 128 then
+    begin
+      if ACode < 64 then
+        Exit((FAsciiMaskLo and (QWord(1) shl ACode)) <> 0)
+      else
+        Exit((FAsciiMaskHi and (QWord(1) shl (ACode - 64))) <> 0);
+    end;
+    L := 0;
+    R := Count - 1;
+    while L <= R do
+    begin
+      M := (L + R) div 2;
+      RR := RangeAt(M);
+      if ACode < RR.Lo then
+        R := M - 1
+      else if ACode > RR.Hi then
+        L := M + 1
+      else
+        Exit(True);
+    end;
+    Exit(False);
+  end;
+  // Ненормализованный список: линейный fallback сохраняет корректность.
+  // EN: Unnormalized list: linear fallback preserves correctness.
+  for L := 0 to Count - 1 do
+  begin
+    RR := RangeAt(L);
+    if (ACode >= RR.Lo) and (ACode <= RR.Hi) then
+      Exit(True);
+  end;
+  Result := False;
 end;
 
 constructor TRegIndex.Create(AIndex: Integer);
@@ -840,6 +1131,7 @@ type
     FIgnoreCase: Boolean;
     FIDStart: Integer;
     FIDContinue: Integer;
+    FHeap: TJSHeap;
     function Peek: WideChar;
     function PeekAt(AOffset: Integer): WideChar;
     procedure Advance;
@@ -864,7 +1156,7 @@ type
     procedure ValidateAndResolve(AAlt: TRegAlternation);
   public
     constructor Create(const APattern: UnicodeString; AUnicode, AUnicodeSets,
-      AIgnoreCase: Boolean);
+      AIgnoreCase: Boolean; AHeap: TJSHeap = nil);
     destructor Destroy; override;
     property GroupCount: Integer read FGroupCount;
     property GroupNames: TStringList read FGroupNames;
@@ -949,7 +1241,7 @@ begin
 end;
 
 constructor TRegParser.Create(const APattern: UnicodeString; AUnicode,
-  AUnicodeSets, AIgnoreCase: Boolean);
+  AUnicodeSets, AIgnoreCase: Boolean; AHeap: TJSHeap);
 begin
   inherited Create;
   FPattern := APattern;
@@ -957,6 +1249,7 @@ begin
   FUnicode := AUnicode;
   FUnicodeSets := AUnicodeSets;
   FIgnoreCase := AIgnoreCase;
+  FHeap := AHeap;
   FGroupCount := 0;
   FTotalGroups := CountCapturingGroups(APattern, AUnicodeSets);
   FGroupNames := TStringList.Create;
@@ -2495,9 +2788,22 @@ var
   I: Integer;
   R, Last: TRegRange;
 begin
-  Result := TRegRangeList.Create;
   if AList = nil then
+  begin
+    Result := TRegRangeList.Create;
+    Result.MarkNormalized;
     Exit;
+  end;
+  // Уже нормализованный список (например, из кэша свойств) не сортируем
+  // повторно: возвращаем его же с сохранённым флагом/ASCII-маской.
+  // EN: An already-normalized list (e.g. from the property cache) is not
+  // EN: sorted again: return it as-is with its flag/ASCII mask preserved.
+  if AList.Normalized then
+  begin
+    Result := AList;
+    Exit;
+  end;
+  Result := TRegRangeList.Create;
   AList.Sort(@CompareUnicodeRange);
   for I := 0 to AList.Count - 1 do
   begin
@@ -2516,6 +2822,7 @@ begin
         Result.AddRange(R.Lo, R.Hi);
     end;
   end;
+  Result.MarkNormalized;
   FreeRangeObjects(AList);
 end;
 
@@ -2545,6 +2852,8 @@ begin
     else
       Inc(J);
   end;
+  if A.Normalized and B.Normalized then
+    Result.MarkNormalized;
 end;
 
 function SubtractRanges(A, B: TRegRangeList): TRegRangeList;
@@ -2578,6 +2887,8 @@ begin
     if Cur <= Hi then
       Result.AddRange(Cur, Hi);
   end;
+  if A.Normalized and B.Normalized then
+    Result.MarkNormalized;
 end;
 
 function ComplementRanges(A: TRegRangeList): TRegRangeList;
@@ -2586,61 +2897,236 @@ var
 begin
   Full := TRegRangeList.Create;
   Full.AddRange(0, $10FFFF);
+  Full.MarkNormalized;
   Result := SubtractRanges(Full, A);
   FreeRangeObjects(Full);
 end;
 
-procedure AddUnicodeSetRanges(ARanges: TRegRangeList; ASetId: Integer;
-  ANegated: Boolean);
+const
+  REGEXP_RANGE_CACHE_LIMIT = 64;
+
+type
+  TRegRangeCacheEntry = class
+  public
+    SetId: Integer;
+    Ranges: TRegRangeList;
+    constructor Create(ASetId: Integer; ARanges: TRegRangeList);
+    destructor Destroy; override;
+  end;
+
+  // Ограниченный LRU-кэш нормализованных диапазонов Unicode-свойств.
+  // Живёт в TJSHeap.RegExpCache (per-heap), поэтому нет глобального
+  // состояния и утечек: TJSHeap.Destroy освобождает кэш.
+  // EN: Bounded LRU cache of normalized Unicode property ranges. Lives in
+  // EN: TJSHeap.RegExpCache (per-heap), so there is no global state and no
+  // EN: leaks: TJSHeap.Destroy frees the cache.
+  TRegRangeCache = class(TList)
+  public
+    destructor Destroy; override;
+    function EntryAt(AIndex: Integer): TRegRangeCacheEntry;
+    function FindEntry(ASetId: Integer): Integer;
+    function GetRanges(ASetId: Integer): TRegRangeList;
+  end;
+
+constructor TRegRangeCacheEntry.Create(ASetId: Integer;
+  ARanges: TRegRangeList);
+begin
+  inherited Create;
+  SetId := ASetId;
+  Ranges := ARanges;
+end;
+
+destructor TRegRangeCacheEntry.Destroy;
+begin
+  FreeRangeObjects(Ranges);
+  inherited Destroy;
+end;
+
+destructor TRegRangeCache.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    EntryAt(I).Free;
+  inherited Destroy;
+end;
+
+function TRegRangeCache.EntryAt(AIndex: Integer): TRegRangeCacheEntry;
+begin
+  Result := TRegRangeCacheEntry(Items[AIndex]);
+end;
+
+function TRegRangeCache.FindEntry(ASetId: Integer): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to Count - 1 do
+    if EntryAt(I).SetId = ASetId then
+      Exit(I);
+  Result := -1;
+end;
+
+// Строит нормализованный список из плоской таблицы jsunicode (диапазоны
+// каждого SetId уже отсортированы генератором; слияние на всякий случай
+// выполняется за один проход без Sort).
+// EN: Builds a normalized list from the flat jsunicode table (ranges per
+// EN: SetId are already sorted by the generator; merging is done in one pass
+// EN: without Sort as a safety net).
+function BuildUnicodeSetRanges(ASetId: Integer): TRegRangeList;
 var
   I, Cnt: Integer;
-  Lo, Hi, Prev: LongWord;
+  Lo, Hi: LongWord;
+  Last: TRegRange;
 begin
+  Result := TRegRangeList.Create;
   Cnt := JSUnicodeSetRangeCount(ASetId);
-  if not ANegated then
-  begin
-    for I := 0 to Cnt - 1 do
-      ARanges.AddRange(JSUnicodeSetRangeLo(ASetId, I),
-        JSUnicodeSetRangeHi(ASetId, I));
-    Exit;
-  end;
-  Prev := 0;
   for I := 0 to Cnt - 1 do
   begin
     Lo := JSUnicodeSetRangeLo(ASetId, I);
     Hi := JSUnicodeSetRangeHi(ASetId, I);
-    if Prev < Lo then
-      ARanges.AddRange(Prev, Lo - 1);
-    if Hi >= $10FFFF then
+    if Result.Count > 0 then
     begin
-      Prev := $10FFFF + 1;
-      Break;
+      Last := Result.RangeAt(Result.Count - 1);
+      if Lo <= Last.Hi + 1 then
+      begin
+        if Hi > Last.Hi then
+          Last.Hi := Hi;
+        Continue;
+      end;
     end;
-    Prev := Hi + 1;
+    Result.AddRange(Lo, Hi);
   end;
-  if Prev <= $10FFFF then
-    ARanges.AddRange(Prev, $10FFFF);
+  Result.MarkNormalized;
+end;
+
+function TRegRangeCache.GetRanges(ASetId: Integer): TRegRangeList;
+var
+  I: Integer;
+  E: TRegRangeCacheEntry;
+  R: TRegRangeList;
+begin
+  I := FindEntry(ASetId);
+  if I >= 0 then
+  begin
+    E := EntryAt(I);
+    if I <> Count - 1 then
+    begin
+      Delete(I);
+      Add(E);
+    end;
+    Exit(E.Ranges);
+  end;
+  R := BuildUnicodeSetRanges(ASetId);
+  E := TRegRangeCacheEntry.Create(ASetId, R);
+  while Count >= REGEXP_RANGE_CACHE_LIMIT do
+  begin
+    EntryAt(0).Free;
+    Delete(0);
+  end;
+  Add(E);
+  Result := R;
+end;
+
+function HeapRangeCache(AHeap: TJSHeap): TRegRangeCache;
+begin
+  if AHeap.RegExpCache = nil then
+    AHeap.RegExpCache := TRegRangeCache.Create;
+  Result := TRegRangeCache(AHeap.RegExpCache);
+end;
+
+// Дописывает нормализованный список к целевому: пустой целевой список
+// получает копию без потери FNormalized, два нормализованных сливаются за
+// O(N+M), иначе диапазоны добавляются с отложенной нормализацией.
+// EN: Appends a normalized list to the target: an empty target receives a copy
+// EN: preserving FNormalized, two normalized lists merge in O(N+M), otherwise
+// EN: ranges are appended with deferred normalization.
+procedure AppendNormalizedRanges(ATarget, ASource: TRegRangeList);
+var
+  I: Integer;
+  R: TRegRange;
+begin
+  if (ASource = nil) or (ASource.Count = 0) then
+    Exit;
+  if ATarget.Count = 0 then
+  begin
+    ATarget.AssignNormalized(ASource);
+    Exit;
+  end;
+  if ATarget.Normalized and ASource.Normalized then
+  begin
+    ATarget.MergeNormalized(ASource);
+    Exit;
+  end;
+  for I := 0 to ASource.Count - 1 do
+  begin
+    R := ASource.RangeAt(I);
+    ATarget.AddRange(R.Lo, R.Hi);
+  end;
+end;
+
+procedure AppendComplementRanges(ATarget, ASource: TRegRangeList);
+var
+  Tmp: TRegRangeList;
+  I: Integer;
+  Lo, Hi, Prev: LongWord;
+begin
+  Tmp := TRegRangeList.Create;
+  try
+    Prev := 0;
+    for I := 0 to ASource.Count - 1 do
+    begin
+      Lo := ASource.RangeAt(I).Lo;
+      Hi := ASource.RangeAt(I).Hi;
+      if Prev < Lo then
+        Tmp.AddRange(Prev, Lo - 1);
+      if Hi >= $10FFFF then
+      begin
+        Prev := $10FFFF + 1;
+        Break;
+      end;
+      Prev := Hi + 1;
+    end;
+    if Prev <= $10FFFF then
+      Tmp.AddRange(Prev, $10FFFF);
+    Tmp.MarkNormalized;
+    AppendNormalizedRanges(ATarget, Tmp);
+  finally
+    FreeRangeObjects(Tmp);
+  end;
+end;
+
+procedure AddUnicodeSetRanges(ARanges: TRegRangeList; ASetId: Integer;
+  ANegated: Boolean; AHeap: TJSHeap);
+var
+  Src: TRegRangeList;
+  Owned: Boolean;
+begin
+  if AHeap <> nil then
+  begin
+    Src := HeapRangeCache(AHeap).GetRanges(ASetId);
+    Owned := False;
+  end
+  else
+  begin
+    Src := BuildUnicodeSetRanges(ASetId);
+    Owned := True;
+  end;
+  try
+    if ANegated then
+      AppendComplementRanges(ARanges, Src)
+    else
+      AppendNormalizedRanges(ARanges, Src);
+  finally
+    if Owned then
+      FreeRangeObjects(Src);
+  end;
 end;
 
 function RangeListHas(AList: TRegRangeList; C: LongWord): Boolean;
-var
-  L, R, M: Integer;
-  RR: TRegRange;
 begin
-  L := 0;
-  R := AList.Count - 1;
-  while L <= R do
-  begin
-    M := (L + R) div 2;
-    RR := AList.RangeAt(M);
-    if C < RR.Lo then
-      R := M - 1
-    else if C > RR.Hi then
-      L := M + 1
-    else
-      Exit(True);
-  end;
-  Result := False;
+  if AList = nil then
+    Exit(False);
+  Result := AList.Contains(C);
 end;
 
 // Замыкание множества кодовых точек по простой свёртке регистра: если в
@@ -3020,7 +3506,7 @@ var
       begin
         TmpSet := TRegClassSet.Create;
         try
-          AddUnicodeSetRanges(TmpSet.Ranges, AEsc.SetId, False);
+          AddUnicodeSetRanges(TmpSet.Ranges, AEsc.SetId, False, FHeap);
           TmpSet.Normalize(FIgnoreCase);
           NegateClassSet(TmpSet);
           ASet.MergeFrom(TmpSet);
@@ -3029,7 +3515,7 @@ var
         end;
       end
       else
-        AddUnicodeSetRanges(ASet.Ranges, AEsc.SetId, False);
+        AddUnicodeSetRanges(ASet.Ranges, AEsc.SetId, False, FHeap);
     end
     else
       ASet.AddRange(AEsc.Code, AEsc.Code);
@@ -3256,7 +3742,7 @@ var
         Ranges.AddRange(AEsc.Ranges.RangeAt(K).Lo, AEsc.Ranges.RangeAt(K).Hi);
     end
     else if AEsc.Kind = rnProperty then
-      AddUnicodeSetRanges(Ranges, AEsc.SetId, AEsc.Negated);
+      AddUnicodeSetRanges(Ranges, AEsc.SetId, AEsc.Negated, FHeap);
     AEsc.Free;
   end;
 
@@ -3297,7 +3783,7 @@ begin
           Esc.Free;
           Error('invalid character class range');
         end;
-        AddUnicodeSetRanges(Ranges, Esc.SetId, Esc.Negated);
+        AddUnicodeSetRanges(Ranges, Esc.SetId, Esc.Negated, FHeap);
         Esc.Free;
         Continue;
       end;
@@ -3422,6 +3908,12 @@ begin
   inherited Create(AHeap, APrototype, 'RegExp');
   FAlt := nil;
   FPike := nil;
+  FSubjectCodes := nil;
+  FSubjectCodesPtr := nil;
+  FSubjectCodesReady := False;
+  FSubjectCodeReads := 0;
+  FSubjectMaxPos := 0;
+  FSubjectBacktracks := 0;
   FGroupNames := nil;
   FGroupCount := 0;
   FSource := '';
@@ -3580,7 +4072,7 @@ begin
   NewGroupNames := nil;
   NewGroupCount := 0;
   Parser := TRegParser.Create(APattern, NewUnicode, NewUnicodeSets,
-    NewIgnoreCase);
+    NewIgnoreCase, Heap);
   try
     try
       NewAlt := Parser.ParseAlternation;
@@ -3659,6 +4151,7 @@ begin
     OldGroupNames.Free;
   FLastIndex := 0;
   FSubject := '';
+  ResetSubjectCodes;
   FMatchSteps := 0;
   FLookDepth := 0;
   ResetCaps;
@@ -3666,6 +4159,8 @@ end;
 
 destructor TJSRegExp.Destroy;
 begin
+  if FSubjectCodes <> nil then
+    FSubjectCodes.Free;
   if FPike <> nil then
     FPike.Free;
   if FAlt <> nil then
@@ -3796,6 +4291,63 @@ begin
   Result := False;
 end;
 
+// Сбрасывает преддекодированный буфер UTF-16 code points при смене subject.
+// EN: Resets the predecoded UTF-16 code-point buffer when the subject changes.
+procedure TJSRegExp.ResetSubjectCodes;
+begin
+  FSubjectCodesReady := False;
+  FSubjectCodesPtr := nil;
+  FSubjectCodeReads := 0;
+  FSubjectMaxPos := 0;
+  FSubjectBacktracks := 0;
+  if FSubjectCodes <> nil then
+    FSubjectCodes.Clear;
+end;
+
+// Строит плоский буфер code points (по одному LongWord на UTF-16 offset)
+// для длинных u/v-subject-ов: горячий цикл читает code point и units без
+// повторной проверки суррогатных пар. Для low surrogate сохраняется его
+// собственное значение, чтобы поведение SubjectAt на середине пары не
+// изменилось.
+// EN: Builds a flat code-point buffer (one LongWord per UTF-16 offset) for
+// long u/v subjects: the hot loop reads code point and units without
+// re-checking surrogate pairs. A low surrogate keeps its own value so
+// SubjectAt behavior in the middle of a pair is unchanged.
+procedure TJSRegExp.BuildSubjectCodes(const S: UnicodeString);
+var
+  I, Len: Integer;
+  C: WideChar;
+  P: PLongWord;
+  Code: LongWord;
+begin
+  Len := Length(S);
+  if FSubjectCodes = nil then
+    FSubjectCodes := TMemoryStream.Create;
+  FSubjectCodes.Clear;
+  FSubjectCodes.SetSize(Len * SizeOf(LongWord));
+  P := PLongWord(FSubjectCodes.Memory);
+  FSubjectCodesPtr := P;
+  I := 0;
+  while I < Len do
+  begin
+    C := S[I + 1];
+    if IsHighSurrogate(C) and (I + 1 < Len) and IsLowSurrogate(S[I + 2]) then
+    begin
+      Code := $10000 + ((Ord(C) - $D800) shl 10) +
+        (Ord(S[I + 2]) - $DC00);
+      P[I] := Code;
+      P[I + 1] := Ord(S[I + 2]);
+      Inc(I, 2);
+    end
+    else
+    begin
+      P[I] := Ord(C);
+      Inc(I);
+    end;
+  end;
+  FSubjectCodesReady := True;
+end;
+
 function TJSRegExp.SubjectAt(APos: Integer; out ACode: LongWord;
   out AUnits: Integer): Boolean;
 var
@@ -3805,6 +4357,34 @@ begin
   AUnits := 0;
   if (APos < 0) or (APos >= Length(FSubject)) then
     Exit(False);
+  if FUnicode and (Length(FSubject) > 64) then
+  begin
+    if not FSubjectCodesReady then
+    begin
+      Inc(FSubjectCodeReads);
+      if APos < FSubjectMaxPos then
+        Inc(FSubjectBacktracks)
+      else if APos > FSubjectMaxPos then
+        FSubjectMaxPos := APos;
+      // Ленивая сборка только при повторных обращениях/откатах к длинной
+      // строке: линейный проход не платит за копирование, а backtracking
+      // перестаёт повторно декодировать суррогатные пары.
+      // EN: Lazy build only when a long subject is revisited/backtracked:
+      // EN: a linear pass does not pay for copying, while backtracking stops
+      // EN: re-decoding surrogate pairs.
+      if (FSubjectCodeReads >= 64) and (FSubjectBacktracks >= 8) then
+        BuildSubjectCodes(FSubject);
+    end;
+    if FSubjectCodesReady and (FSubjectCodesPtr <> nil) then
+    begin
+      ACode := FSubjectCodesPtr[APos];
+      if ACode > $FFFF then
+        AUnits := 2
+      else
+        AUnits := 1;
+      Exit(True);
+    end;
+  end;
   C := FSubject[APos + 1];
   if FUnicode and IsHighSurrogate(C) and (APos + 1 < Length(FSubject)) and
     IsLowSurrogate(FSubject[APos + 2]) then
@@ -4033,46 +4613,35 @@ begin
         UC := Ord(LowerTxt[1])
       else
         UC := LC;
-      for I := 0 to ANode.Ranges.Count - 1 do
+      if ANode.Ranges.Contains(C) or ANode.Ranges.Contains(LC) or
+        ((UC <> LC) and ANode.Ranges.Contains(UC) and
+         (CanonicalizeNonUnicode(WideChar(UC)) = Canon)) then
+        InSet := True
+      else
       begin
-        R := ANode.Ranges.RangeAt(I);
-        if ((C >= R.Lo) and (C <= R.Hi)) or
-          ((LC >= R.Lo) and (LC <= R.Hi)) or
-          ((UC <> LC) and (UC >= R.Lo) and (UC <= R.Hi) and
-           (CanonicalizeNonUnicode(WideChar(UC)) = Canon)) then
+        for I := 0 to ANode.Ranges.Count - 1 do
         begin
-          InSet := True;
-          Break;
-        end;
-        if R.Hi - R.Lo <= 255 then
-        begin
-          K := R.Lo;
-          while K <= R.Hi do
+          R := ANode.Ranges.RangeAt(I);
+          if R.Hi - R.Lo <= 255 then
           begin
-            if CanonicalizeNonUnicode(WideChar(K)) = Canon then
+            K := R.Lo;
+            while K <= R.Hi do
             begin
-              InSet := True;
-              Break;
+              if CanonicalizeNonUnicode(WideChar(K)) = Canon then
+              begin
+                InSet := True;
+                Break;
+              end;
+              Inc(K);
             end;
-            Inc(K);
+            if InSet then
+              Break;
           end;
-          if InSet then
-            Break;
         end;
       end;
     end
     else
-    begin
-      for I := 0 to ANode.Ranges.Count - 1 do
-      begin
-        R := ANode.Ranges.RangeAt(I);
-        if (C >= R.Lo) and (C <= R.Hi) then
-        begin
-          InSet := True;
-          Break;
-        end;
-      end;
-    end;
+      InSet := ANode.Ranges.Contains(C);
   end;
   if ANode.WordComplement then
     InSet := InSet or (not IsWordCodePoint(C));
@@ -5347,6 +5916,7 @@ var
 begin
   FMatchSteps := 0;
   FSubject := S;
+  ResetSubjectCodes;
   if AStart < 0 then
     AStart := 0;
   Pool := TPikeThreadPool.Create;
@@ -6327,6 +6897,7 @@ begin
     Exit(ExecPikeAt(S, AStart, AMatchStart, AMatchEnd));
   FMatchSteps := 0;
   FSubject := S;
+  ResetSubjectCodes;
   if AStart < 0 then AStart := 0;
   Undo := TRegUndoList.Create;
   try
@@ -6569,6 +7140,11 @@ begin
   UpdateRegExpLastMatch(AHeap, ARegExp, S, AMatchStart, AMatchEnd);
   Arr := TJSRegExpResult.Create(AHeap, AHeap.ArrayPrototype, AMatchStart, S,
     nil);
+  // Результат создаётся напрямую, минуя NewArray: регистрируем его в heap,
+  // иначе объект и его property map не освобождаются при Destroy/GC.
+  // EN: The result is created directly, bypassing NewArray: register it in
+  // the heap; otherwise the object and its property map leak at Destroy/GC.
+  AHeap.Register(Arr);
   for I := 0 to ARegExp.GroupCount do
   begin
     GS := ARegExp.GroupStart(I);
