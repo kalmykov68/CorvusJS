@@ -16,13 +16,16 @@ tooling и CLI module mode). Подробный состав — §15 и README.
 
 Test262: ES5.1 — 8087/8087 файлов (15269/15269 запусков); курируемый
 ES2015–ES2026 supported-subset — 7321/7321 файлов (14448/14448 запусков на текущем checkout, 2026-12-31).
-Полный Test262 с `$262`-обвязкой (`run_full.py --include-all`, rep54,
-2026-12-28, Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`,
-FPC 3.2.2): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
-timeout 0, crash 0, parse-error 581, исключено 294 fixture (0 non-fixture).
-Это измерение всего набора тестов, а не заявление о 100% ES2026;
-`$262.createRealm` реализован через `TJSRealm` (2026-12-31, §25); rep54 —
-исторический baseline до TJSRealm. Остаток out-of-scope/accepted debt — §22 и §24.10.
+Полный Test262 с `$262`-обвязкой (`run_full.py --include-all`, FPC 3.2.2):
+актуальный прогон после `TJSRealm` и точечных исправлений 2026-12-31/2027-01-01
+(артефакты `tmp/repro/full_after_fixes.*`) — **87 236 passed / 16 734 failed /
+103 970 run (83.90%)**, timeout 0, crash 0, parse-error 553, исключено
+295 fixture; ES5-бакет — **100.0% (15246/15246)**. Предыдущий baseline после
+`TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31) — 87 213 / 16 757 /
+103 970 (83.88%). Это измерение всего набора тестов, а не заявление о 100%
+ES2026; `$262.createRealm` реализован через `TJSRealm` (2026-12-31, §25);
+исторический baseline до TJSRealm — rep54 (86 165 / 17 587 / 103 752 = 83.049%,
+`bugs/rep54.txt`). Остаток out-of-scope/accepted debt — §22 и §24.10.
 
 Публичный API движка — `TJSEngine` (`src/jsengine.pas`), worker host-API —
 `TJSWorker` (`src/jsworker.pas`); host-обёртка потока — `TJSEngineRunner`
@@ -3540,12 +3543,16 @@ README. Текущие проверки:
   (`tests/test262/report-es5.json`).
 - Курируемый ES2015–ES2026 supported-subset: 7321/7321 файлов,
   14448/14448 запусков (`tests/test262/report-es2015.json`).
-- Полный Test262 с `$262`-обвязкой (`--include-all`, rep54, 2026-12-28,
-  Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
-  **86 165 passed / 17 587 failed / 103 752 run (83.049%)**, timeout 0,
-  crash 0, parse-error 581, исключено 294 fixture. Это измерение всего
-  набора тестов, включая out-of-scope, а не заявление о 100% ES2026; подробности и
-  ограничения — §24.10.
+- Полный Test262 с `$262`-обвязкой (`--include-all`, FPC 3.2.2): актуальный
+  прогон после `TJSRealm` и точечных исправлений 2026-12-31/2027-01-01
+  (артефакты `tmp/repro/full_after_fixes.*`) — **87 236 passed / 16 734 failed /
+  103 970 run (83.90%)**, timeout 0, crash 0, parse-error 553, исключено
+  295 fixture; ES5-бакет — **100.0% (15246/15246)**. Предыдущий baseline после
+  `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31) — 87 213 / 16 757 /
+  103 970 (83.88%). Исторический baseline до `TJSRealm` — rep54 (86 165 /
+  17 587 / 103 752 = 83.049%, `bugs/rep54.txt`). Это измерение всего набора
+  тестов, включая out-of-scope, а не заявление о 100% ES2026; подробности и
+  ограничения — §24.10 и §25.
 
 Ограничения и принятый долг:
 
@@ -3707,7 +3714,7 @@ ES-модуль через локальный file-loader (`TCLIModuleLoader`); 
 `host-required`; `nonextensible-applies-to-private` реализован и включён в
 `SUPPORTED_FEATURES`.
 
-**Актуальный baseline (rep54, 2026-12-28).** Полный прогон
+**Исторический baseline до TJSRealm (rep54, 2026-12-28).** Полный прогон
 `--include-all --jobs 16 --timeout 300` (Test262 commit
 `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28
 12:22→12:31 UTC, 585.7 с): **86 165 passed / 17 587 failed / 103 752 run =
@@ -3718,6 +3725,15 @@ ES-модуль через локальный file-loader (`TCLIModuleLoader`); 
 createRealm в полном прогоне (394 с feature `cross-realm`); Temporal —
 13 550 failed runs; `intl402` — 3 421 файл / 6 842 expected run в
 normal-mode исключении.
+
+**Текущее измерение (2027-01-01).** Полный прогон
+`--include-all --jobs 8 --timeout 300` (Test262 dir без git-метаданных,
+FPC 3.2.2) после `TJSRealm` и исправлений 2026-12-31/2027-01-01:
+**87 236 passed / 16 734 failed / 103 970 run (83.90%)**, timeout 0, crash 0,
+parse-error 553, 295 fixture; ES5-бакет — **100.0% (15246/15246)**; артефакты
+`tmp/repro/full_after_fixes.*` (§25). Предыдущий baseline после `TJSRealm`
+(2026-12-31, `tmp/repro/full_after_realm.*`): 87 213 / 16 757 / 103 970
+(83.88%); исправления закрыли 23 запуска baseline без регрессий.
 
 #### 24.10.8. Test262 remediation: итоги и извлечённые уроки (2026-12-24…26)
 
@@ -3834,8 +3850,12 @@ normal-mode исключении.
 зелёный; ES5.1 curated — 8087/8087 файлов (15269/15269 запусков); ES2015–ES2026
 curated — 7321/7321 файлов (14448/14448 запусков). Артефакты:
 `tmp/repro/fix_batch_targeted.log`, `tmp/repro/fix_batch_es5.json`, `tmp/repro/fix_batch_es2015_2.json`,
-`tmp/repro/fix_batch_local_tests3.log`. Полный Test262 не перезапускался;
-baseline `full_after_realm` остаётся актуальным измерением полного набора.
+`tmp/repro/fix_batch_local_tests3.log`. Эти исправления закрыли 14 запусков
+baseline `full_after_realm` (87 213 / 16 757 / 103 970, 83.88%):
+3 ES5 legacy caller/arguments + 11 UCD/private/TypedArray; ES5-бакет —
+**100.0% (15246/15246)**. Полный прогон после всех исправлений
+2026-12-31/2027-01-01 (`tmp/repro/full_after_fixes.*`, 2027-01-01) дал
+**87 236 passed / 16 734 failed / 103 970 run (83.90%)** без регрессий.
 
 #### 24.10.11. Исправления утечек, блокировок и семантики (2027-01-01)
 
@@ -3852,9 +3872,9 @@ baseline `full_after_realm` остаётся актуальным измерен
   (`Clear`), обновление существующей записи на месте сохранено.
 - **jscollections:** `Map.groupBy` при ошибке закрывает итератор в
   `try..except`, не перекрывая исходное исключение ошибкой `return()`;
-  `Set.prototype.difference` в ветке `this.size <= other.size` обходит `this`
-  живо через `Serial`/`IndexOfSerial`, поэтому удаление `other.has()` ещё не
-  посещённого элемента исключает его из результата.
+  `Set.prototype.difference` сначала снимает снимок `[[SetData]]` `this`
+  (`resultSetData` по спецификации), поэтому мутация `this` из `other.has()`
+  или `other.keys()` не меняет уже захваченный набор ключей.
 - **jspromise:** `Promise.any([])` при abrupt-ошибке
   `AggregateError`/reject-capability отклоняет возвращаемый promise, а не
   выбрасывает синхронно (как `AllCallback`/`AllSettledCallback`).
@@ -3863,11 +3883,16 @@ baseline `full_after_realm` остаётся актуальным измерен
   `DataViewCallback` использует их под уже взятым `Buffer.LockShared`, убирая
   тройной вход в критическую секцию.
 
-Регрессии: `tests/cases/semantics_fixes_regression.js` (живая мутация
-`difference`, переопределённый `AggregateError` в `Promise.any([])`, 1000
-динамических дескрипторов Proxy, сохранение ошибки `Map.groupBy`). Проверка:
-`./tests/run_tests.sh` (включая exttest с heaptrc) — зелёный; полный Test262 не
-перезапускался.
+Регрессии: `tests/cases/semantics_fixes_regression.js` (снимок ключей
+`difference` при мутации `this`, переопределённый `AggregateError` в
+`Promise.any([])`, 1000 динамических дескрипторов Proxy, сохранение ошибки
+`Map.groupBy`). Проверка: `./tests/run_tests.sh` (включая exttest с heaptrc) —
+зелёный; полный Test262 перезапущен (2027-01-01, `tmp/repro/full_after_fixes.*`):
+**87 236 passed / 16 734 failed / 103 970 run (83.90%)**, ES5-бакет 100.0%
+(15246/15246), timeout 0, crash 0, parse-error 553, 295 fixture, регрессий нет.
+При этом промежуточный прогон выявил 2 регрессии `staging/sm/Set/difference.js`
+из-за живого обхода `difference`; исправлено возвратом к снимку `[[SetData]]`
+по спецификации (`tmp/repro/fix_setdiff.json` — 2/2 passed).
 
 #### 24.10.12. Утечки/исключения итераторов, Intl.NumberFormat и JSON (2027-01-01)
 
@@ -4315,7 +4340,12 @@ heaptrc) — зелёный; полный Test262 не перезапускал�
   (83.88%)**, timeout 0, crash 0, parse-error 553, 295 fixture; артефакты
   `tmp/repro/full_after_realm.*`. На общих с rep54 103 722 запусках регрессий
   0, исправлено 870; 248 новых запусков — дрейф Test262 (40 failed: новые
-  RegExp buffer-boundaries/Intl/Temporal вне подмножества). rep54 остаётся
-  историческим baseline до TJSRealm.
+  RegExp buffer-boundaries/Intl/Temporal вне подмножества). Точечные
+  исправления 2026-12-31 (§24.10.10) закрывают 14 запусков этого baseline
+  (включая все 3 ES5 legacy caller/arguments): ES5-бакет — **100.0%
+  (15246/15246)**. Полный прогон после всех исправлений 2026-12-31/2027-01-01
+  (`tmp/repro/full_after_fixes.*`, 2027-01-01): **87 236 passed / 16 734 failed /
+  103 970 run (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixture;
+  регрессий нет. rep54 остаётся историческим baseline до TJSRealm.
 - Вне этой задачи: `ShadowRealm`, сборка/освобождение отдельных realm во время
   жизни движка (realm живут до `TJSEngine.Destroy` и являются GC-корнями).

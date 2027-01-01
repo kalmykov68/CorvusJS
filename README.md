@@ -36,22 +36,24 @@ in Lazarus/FPC applications through the public class `TJSEngine`.
   `OnResolveUnknownProperty`, and indexed Pascal properties (`Page[12]`,
   getter/setter, compound operations) use `BindIndexedProperty`.
 - Curated ES2015–ES2026 Test262 slice: **7321/7321 files, 14448/14448 runs** (current Test262 checkout, 2026-12-31).
-  Full Test262 with the explicit `$262` harness (`--include-all`, rep54,
-  2026-12-28): **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**,
-  timeout 0, crash 0, parse-error 581, 294 fixtures excluded. This is a
-  whole-corpus measurement including out-of-scope tests, not a 100% ES2026
-  claim; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31,
-  see `docs/ARCHITECTURE.md` §25); full Test262 after TJSRealm: **87 213
-  passed / 16 757 failed / 103 970 runs (83.88%)**, timeout 0, crash 0,
-  parse-error 553, 295 fixtures, 0 regressions vs rep54 on common runs. Targeted fixes on 2026-12-31 (legacy caller/arguments, UCD
+  Full Test262 with the explicit `$262` harness (`--include-all`, FPC 3.2.2):
+  current run after `TJSRealm` and the 2026-12-31/2027-01-01 fixes (artifacts
+  `tmp/repro/full_after_fixes.*`): **87 236 passed / 16 734 failed / 103 970
+  runs (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixtures excluded,
+  ES5 bucket **100.0% (15246/15246)**, no regressions. Previous baseline after
+  `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 passed /
+  16 757 failed / 103 970 runs (83.88%). This is a whole-corpus measurement
+  including out-of-scope tests, not a 100% ES2026 claim; `$262.createRealm` is
+  implemented through `TJSRealm` (2026-12-31, see `docs/ARCHITECTURE.md` §25);
+  historical baseline before `TJSRealm` — rep54 (86 165 / 17 587 / 103 752 =
+  83.049%). Targeted fixes on 2026-12-31 (legacy caller/arguments, UCD
   generator, private extensibility, TypedArray slice) are documented in
   `docs/ARCHITECTURE.md` §24.10.10; leak, locking and semantics fixes on
-  2027-01-01 (regexp parse/token cleanup, bounded Proxy descriptor cache, live
-  `Set.prototype.difference`, `Promise.any([])` rejection, `Map.groupBy`
-  iterator-close preservation, DataView unlocked checks) are documented in
-  §24.10.11. Intl.NumberFormat, JSON.stringify replacer and module error-value
-  fixes on 2027-01-01 are documented in §24.10.12. Full Test262 was not rerun
-  after them.
+  2027-01-01 (regexp parse/token cleanup, bounded Proxy descriptor cache,
+  `Set.prototype.difference` key snapshot, `Promise.any([])` rejection,
+  `Map.groupBy` iterator-close preservation, DataView unlocked checks) are
+  documented in §24.10.11. Intl.NumberFormat, JSON.stringify replacer and
+  module error-value fixes on 2027-01-01 are documented in §24.10.12.
 - Not implemented / out of plan: browser `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, full CLDR/Intl (out of plan: six built-in locales +
   programmatic parameters/JSON/default locale), Stage D (`Temporal`,
@@ -265,18 +267,23 @@ every change; `--timeout 300` is needed for slow Date/Unicode tests):
 ```sh
 python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
   --jobs 16 --timeout 300 --include-all \
-  --out tmp/repro/full_after_rep53.json \
-  --results-out tmp/repro/full_after_rep53.jsonl \
-  --excluded-out tmp/repro/full_after_rep53.excluded.csv \
-  --failures-out tmp/repro/full_after_rep53.failures.csv \
-  --log-out tmp/repro/full_after_rep53.log
+  --out tmp/repro/full_after_fixes.json \
+  --results-out tmp/repro/full_after_fixes.jsonl \
+  --excluded-out tmp/repro/full_after_fixes.excluded.csv \
+  --failures-out tmp/repro/full_after_fixes.failures.csv \
+  --log-out tmp/repro/full_after_fixes.log
 ```
 
-Current baseline (rep54, 2026-12-28): **86 165 passed / 17 587 failed /
-103 752 runs = 83.049%**, timeout 0, crash 0, parse-error 581, 294 fixtures
-excluded. This is the whole corpus with `--include-all` (including out-of-scope
-tests), not 100% ES2026; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31, §25 ARCHITECTURE). Artifacts —
-`tmp/repro/full_after_rep53.*`, report — `bugs/rep54.txt`.
+Current baseline after `TJSRealm` and the 2026-12-31/2027-01-01 fixes
+(2027-01-01, `--include-all --jobs 8 --timeout 300`): **87 236 passed /
+16 734 failed / 103 970 runs = 83.90%**, timeout 0, crash 0, parse-error 553,
+295 fixtures excluded; ES5 bucket **100.0% (15246/15246)**. This is the whole
+corpus with `--include-all` (including out-of-scope tests), not 100% ES2026;
+`$262.createRealm` is implemented through `TJSRealm` (2026-12-31, §25
+ARCHITECTURE). Artifacts — `tmp/repro/full_after_fixes.*`. Previous baseline
+after `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 / 16 757 /
+103 970 (83.88%). Historical pre-TJSRealm baseline — rep54 (86 165 / 17 587 /
+103 752 = 83.049%, `bugs/rep54.txt`).
 
 Differential fuzzing against Node (skipped if `node` is absent):
 

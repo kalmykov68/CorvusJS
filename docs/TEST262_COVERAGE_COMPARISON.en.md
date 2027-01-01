@@ -29,15 +29,14 @@ This article is neither an advertisement nor a verdict. It is a report on a real
 - One important detail: for single-entry engines, harness and test are executed **separately** (preload/`load`/multiple files) so that a `use strict` directive in the test does not make the entire harness strict. That is not a nitpick: in the old “glue everything into one file” approach, a strict harness broke BESEN and produced thousands of false `TypeError: Put failed`.
 - Timeouts: base limit 10 seconds; on timeout, retry with an increased limit (40 seconds in the current runner, longer for residual cases). This is recorded in `results.jsonl` (`attempts`, `retry_timeout_sec`) and `run.log`.
 - Raw artifacts of the six-engine comparison live in `tmp/test262_compare/full_run_20260505/`: per engine — `results.jsonl`, `failures.csv`, `summary.json`, `run.log`, `engine.json`; summary — `aggregate_summary_final.json/.md`.
-- **CorvusJS update (2026-12-31):** after `TJSRealm`, the full Test262 corpus was rerun on the same 54,111 files / 103,970 runs (`tests/test262/run_full.py --include-all --jobs 8 --timeout 300`, FPC 3.2.2, artifacts `tmp/repro/full_after_realm.{json,jsonl,excluded.csv,failures.csv,log}`). CorvusJS numbers and tables below are updated from that run; the other five engines' numbers come from the original comparison run. Timing tables in the performance section are historical from the original run and were not remeasured after `TJSRealm`.
-- **Targeted UCD/private/TypedArray fixes (2026-12-31):** fixed `scripts/gen_unicode_regex.py` (`Cn` in GC aggregates `C`/`Other`, `ScriptExtensions.txt` overriding `Scripts.txt`) and regenerated `src/jsunicode.pas`; added `IsExtensible` checks and copying of private methods/accessors onto instances; made `TypedArray.prototype.slice` copy bytes for the same element kind. Targeted Test262 files — 16/16 runs; ES5.1 curated — 8087/8087 files (15269/15269 runs, `tmp/repro/fix_batch_targeted.log`, `tmp/repro/fix_batch_es5.json`), ES2015–ES2026 curated — 7321/7321 files (14448/14448 runs, `tmp/repro/fix_batch_es2015_2.json`). Full Test262 was not rerun after these changes; aggregates below remain the `full_after_realm` baseline.
-- **Targeted legacy caller fix (2026-12-31):** the three ES5 baseline failures — `test/built-ins/Function/15.3.5.4_2-76gs.js`, `test/language/arguments-object/10.6-13-a-2.js`, and `test/language/arguments-object/10.6-13-a-3.js` — are fixed; targeted `tests/test262/run_full.py --include-all --only ...` runs with artifacts `tmp/repro/fix_caller_76.json`, `tmp/repro/fix_caller_10_2.json`, `tmp/repro/fix_caller_10_3.json` are 3/3 passed, and the ES5 slice `tests/test262/run_es5.py` is 8087/8087 files (15269/15269 runs, `tmp/repro/fix_caller_es5.json`). The full Test262 corpus was not rerun after this change; aggregates and tables below remain the `full_after_realm` baseline, not a new full run.
+- **CorvusJS update (2027-01-01):** after `TJSRealm` and the targeted 2026-12-31/2027-01-01 fixes, the full Test262 corpus was rerun on the same 54,111 files / 103,970 runs (`tests/test262/run_full.py --include-all --jobs 8 --timeout 300`, FPC 3.2.2, artifacts `tmp/repro/full_after_fixes.{json,jsonl,excluded.csv,failures.csv,log}`): **87 236 passed / 16 734 failed / 103 970 runs (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixtures; ES5 bucket — **100.0% (15246/15246)**. Previous baseline after `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 passed / 16 757 failed (83.88%). CorvusJS numbers and tables below come from the new run; the other five engines' numbers come from the original comparison run. Timing tables in the performance section are historical from the original run and were not remeasured after `TJSRealm`.
+- **Targeted 2026-12-31 fixes (ES5 legacy caller/arguments + UCD/private/TypedArray):** the three ES5 baseline failures — `test/built-ins/Function/15.3.5.4_2-76gs.js`, `test/language/arguments-object/10.6-13-a-2.js`, and `test/language/arguments-object/10.6-13-a-3.js` — are fixed; also fixed `scripts/gen_unicode_regex.py` (`Cn` in GC aggregates `C`/`Other`, `ScriptExtensions.txt` overriding `Scripts.txt`) with `src/jsunicode.pas` regenerated, added `IsExtensible` checks and copying of private methods/accessors onto instances, and made `TypedArray.prototype.slice` copy bytes for the same element kind. Targeted Test262 files — 16/16 runs (`tmp/repro/fix_batch_targeted.log`); ES5.1 curated — 8087/8087 files (15269/15269 runs, `tmp/repro/fix_batch_es5.json`), ES2015–ES2026 curated — 7321/7321 files (14448/14448 runs, `tmp/repro/fix_batch_es2015_2.json`). The 2026-12-31 and 2027-01-01 fixes closed 23 runs of the `full_after_realm` baseline (including 3 ES5 legacy caller/arguments, 6 RegExp property escapes, 3 private extensibility, 2 TypedArray slice and 9 staging/regression runs); the `full_after_fixes` full run confirmed the result with no regressions: **87 236 passed / 16 734 failed out of 103,970 (83.90%)**, ES5 bucket — **100.0% (15246/15246)**. Artifacts — `tmp/repro/full_after_fixes.*`, baseline — `tmp/repro/full_after_realm.*`, Set.difference regression run — `tmp/repro/fix_setdiff.json`.
 
 ## Overall table
 
 | Engine | Passed / total | Pass % | Timeouts | Unsupported |
 |---|---:|---:|---:|---:|
-| CorvusJS | 87213 / 103970 | **83.88%** | 0 | 0 |
+| CorvusJS | 87236 / 103970 | **83.90%** | 0 | 0 |
 | Node.js 20.20.2 (V8 11.3) | 80727 / 103970 | **77.64%** | 0 | 0 |
 | QuickJS 2021-03-27 | 77313 / 103970 | **74.36%** | 0 | 0 |
 | Duktape | 34692 / 103970 | **33.37%** | 6 | 847 |
@@ -50,11 +49,11 @@ Already this table shows the headline: **CorvusJS takes first place by share of 
 
 | Engine | CorvusJS | Node.js 20.20.2 (V8 11.3) | QuickJS 2021-03-27 | Duktape | MuJS | BESEN (ES5.1, локальная сборка) |
 |---|---:|---:|---:|---:|---:|---:|
-| ES5 | 100.0% (15243/15246) | 97.4% (14846/15246) | 100.0% (15246/15246) | 98.5% (15022/15246) | 83.9% (12785/15246) | 90.6% (13817/15246) |
+| ES5 | 100.0% (15246/15246) | 97.4% (14846/15246) | 100.0% (15246/15246) | 98.5% (15022/15246) | 83.9% (12785/15246) | 90.6% (13817/15246) |
 | ES2015 | 99.2% (21193/21365) | 96.6% (20638/21365) | 97.0% (20717/21365) | 22.5% (4807/21365) | 10.7% (2279/21365) | 10.9% (2319/21365) |
 | ES2016 | 99.2% (235/237) | 83.5% (198/237) | 85.2% (202/237) | 35.0% (83/237) | 11.8% (28/237) | 11.8% (28/237) |
 | ES2017 | 93.1% (1263/1357) | 90.3% (1225/1357) | 91.5% (1241/1357) | 21.7% (295/1357) | 21.7% (295/1357) | 21.7% (295/1357) |
-| ES2018 | 99.9% (9578/9590) | 99.3% (9520/9590) | 95.3% (9144/9590) | 13.8% (1323/9590) | 13.1% (1261/9590) | 13.8% (1321/9590) |
+| ES2018 | 99.9% (9584/9590) | 99.3% (9520/9590) | 95.3% (9144/9590) | 13.8% (1323/9590) | 13.1% (1261/9590) | 13.8% (1321/9590) |
 | ES2019 | 100.0% (297/297) | 100.0% (297/297) | 100.0% (297/297) | 6.1% (18/297) | 12.1% (36/297) | 5.4% (16/297) |
 | ES2020 | 98.8% (3662/3706) | 76.1% (2819/3706) | 80.3% (2976/3706) | 10.5% (390/3706) | 9.9% (368/3706) | 9.9% (368/3706) |
 | ES2021 | 100.0% (918/918) | 97.6% (896/918) | 82.8% (760/918) | 25.7% (236/918) | 25.5% (234/918) | 24.2% (222/918) |
@@ -62,16 +61,16 @@ Already this table shows the headline: **CorvusJS takes first place by share of 
 | ES2023 | 100.0% (533/533) | 94.4% (503/533) | 14.8% (79/533) | 8.6% (46/533) | 5.8% (31/533) | 5.3% (28/533) |
 | ES2024 | 88.1% (1529/1735) | 42.9% (744/1735) | 9.2% (159/1735) | 6.5% (112/1735) | 6.0% (104/1735) | 6.0% (104/1735) |
 | ES2025 | 99.8% (2852/2859) | 23.5% (671/2859) | 20.7% (593/2859) | 12.2% (349/2859) | 5.5% (157/2859) | 11.2% (321/2859) |
-| ES2026+ | 15.2% (1832/12052) | 5.6% (676/12052) | 5.6% (670/12052) | 4.9% (591/12052) | 4.9% (591/12052) | 4.9% (591/12052) |
+| ES2026+ | 15.2% (1835/12052) | 5.6% (676/12052) | 5.6% (670/12052) | 4.9% (591/12052) | 4.9% (591/12052) | 4.9% (591/12052) |
 | intl402 | 18.4% (1262/6872) | 30.2% (2072/6872) | 0.7% (46/6872) | 0.5% (34/6872) | 0.2% (14/6872) | 0.3% (24/6872) |
 | annexB | 100.0% (1353/1353) | 87.4% (1183/1353) | 91.0% (1231/1353) | 29.1% (394/1353) | 26.2% (355/1353) | 20.3% (274/1353) |
 | staging | — | — | — | — | — | — |
 | host/annexB | 95.2% (79/83) | 24.1% (20/83) | 24.1% (20/83) | 9.6% (8/83) | 9.6% (8/83) | 9.6% (8/83) |
-| unknown | 97.5% (14760/15143) | 91.6% (13872/15143) | 92.6% (14017/15143) | 61.0% (9232/15143) | 48.8% (7386/15143) | 48.8% (7396/15143) |
+| unknown | 97.5% (14771/15143) | 91.6% (13872/15143) | 92.6% (14017/15143) | 61.0% (9232/15143) | 48.8% (7386/15143) | 48.8% (7396/15143) |
 
 ### ES5.1 — a nearly perfect exam
 
-On classic ES5.1 a quiet drama unfolds. **QuickJS — 100.00%**, **CorvusJS — 99.98%** (15243 of 15246): CorvusJS is just three runs short of perfection. **Duktape — 98.53%**, **Node.js — 97.38%**. Meanwhile **BESEN — 90.63%** and **MuJS — 83.86%**. That does not mean BESEN and MuJS do not know ES5.1: modern Test262 is not an ES5 museum. Many tests even inside the `ES5` bucket use later-edition syntax in the test body itself (arrows, `let`, template literals, newer object methods). BESEN pays for its own incomplete ES5 implementation: thousands of `TypeError: Put failed` remain even after we fixed the strict harness mode — those are the engine's own limits, not the harness's.
+On classic ES5.1 a quiet drama unfolds. **QuickJS — 100.00%**, **CorvusJS — 100.00%** (15246 of 15246): both finish without a single failure. CorvusJS's three previous failures (legacy `caller`/`arguments` in `Function/15.3.5.4_2-76gs.js` and `arguments-object/10.6-13-a-2/a-3`) were fixed on 2026-12-31, and the ES5.1 slice is 8087/8087 files (15269/15269 runs). **Duktape — 98.53%**, **Node.js — 97.38%**. Meanwhile **BESEN — 90.63%** and **MuJS — 83.86%**. That does not mean BESEN and MuJS do not know ES5.1: modern Test262 is not an ES5 museum. Many tests even inside the `ES5` bucket use later-edition syntax in the test body itself (arrows, `let`, template literals, newer object methods). BESEN pays for its own incomplete ES5 implementation: thousands of `TypeError: Put failed` remain even after we fixed the strict harness mode — those are the engine's own limits, not the harness's.
 
 ### ES2015–ES2025: even maturity
 
@@ -79,13 +78,13 @@ Across the long range from ES2015 to ES2025 the picture is expected. CorvusJS ho
 
 ### ES2026+, Temporal, and intl402: where the giant numbers live
 
-The largest source of divergence is **ES2026+**: here CorvusJS stands at 15.2%, Node at 5.6%, QuickJS at 5.6%. One reason: in 2026 Test262 is packed with **Temporal** tests — a huge date/time/calendar/time-zone API absent from Node 20, QuickJS 2021, and CorvusJS alike. In absolute terms, Temporal accounts for 13568 of CorvusJS's 16757 failed runs (81.0%).
+The largest source of divergence is **ES2026+**: here CorvusJS stands at 15.2%, Node at 5.6%, QuickJS at 5.6%. One reason: in 2026 Test262 is packed with **Temporal** tests — a huge date/time/calendar/time-zone API absent from Node 20, QuickJS 2021, and CorvusJS alike. In absolute terms, Temporal accounts for 13568 of CorvusJS's 16734 failed runs (81.0%).
 
 A similar story with **intl402**: 18.4% for CorvusJS, 30.2% for Node, 0.7% for QuickJS. CorvusJS deliberately implements a practical `Intl` subset for six built-in locales (en-US, ru-RU, de-DE, fr-FR, tr-TR, be-BY) plus stub-compatible extensions; full CLDR is out of scope by a 2026-12-22 decision. Node has full ICU, but its older V8 and the comparative harness without `$262.agent`/`createRealm` trim some results; QuickJS from 2021 barely supports Intl. CorvusJS still has 1306 `intl402` failures — CLDR/API coverage and stub limits, not realm.
 
 ## Performance: not only pass/fail
 
-> **Note (2026-12-31):** the timing tables below are historical measurements from the original six-engine comparison run (before `TJSRealm`); performance was not remeasured after `TJSRealm`, while coverage/pass percentages were updated by the separate full run (`tmp/repro/full_after_realm.*`).
+> **Note (2026-12-31):** the timing tables below are historical measurements from the original six-engine comparison run (before `TJSRealm`); performance was not remeasured after `TJSRealm`, while coverage/pass percentages were updated by the full run `tmp/repro/full_after_fixes.*` (2027-01-01).
 
 A separate story is time. Every run in `results.jsonl` stores `duration_ms` (a per-process measurement including process startup and harness load; rows that ended in `timeout` are excluded from speed stats because their duration is just the configured limit, not real work). This is not a pure-core microbenchmark, but it is a fair indicator of how expensive one Test262 run is for each engine.
 
@@ -176,15 +175,15 @@ The key question for any engine is: **what exactly did it fail, and was it claim
 | Intl402 / full CLDR (out of scope since 2026-12-22) | 1306 | 7.8% |
 | Other unimplemented proposals (Promise.allKeyed, new Iterator methods, import defer/source, ShadowRealm, immutable ArrayBuffer, JSON.rawJSON, error-stack-accessor, decorators, Atomics.pause, etc.) | 1495 | 8.9% |
 | Host limitations in Test262 (`$262.agent`, `AbstractModuleSource`, main-thread `Atomics.wait`; `$262.createRealm` is now implemented) | 232 | 1.4% |
-| RegExp Unicode property escapes / `v`-flag / UCD version | 106 | 0.6% |
-| Remaining claimed/core layer (Annex B, global declarations, TypedArray/DataView edges, staging/performance, etc.) | 50 | 0.3% |
-| **Total** | **16757** | **100%** |
+| RegExp Unicode property escapes / `v`-flag / UCD version | 100 | 0.6% |
+| Remaining claimed/core layer (Annex B, global declarations, TypedArray/DataView edges, staging/performance, etc.) | 33 | 0.3% |
+| **Total** | **16734** | **100%** |
 
-In other words, **only about 156 runs out of 103,970 remain in the claimed/in-scope layer** — and that includes the RegExp UCD version gap and a few legacy debts. That is under 0.15% of the corpus. For an engine written in pure Free Pascal, without external libraries, that is a result worth stating explicitly. The full run after `TJSRealm` produced **87,213 passed / 16,757 failed out of 103,970 (83.88%)**, 0 timeout, 0 crash; on 103,722 runs common with the previous baseline there are 0 regressions and 870 fixed (including 509 cross-realm after `TJSRealm` and 292 RegExp UCD/`v`).
+In other words, **only about 133 runs out of 103,970 remain in the claimed/in-scope layer** — and that includes the RegExp UCD version gap and a few legacy debts. That is under 0.15% of the corpus. For an engine written in pure Free Pascal, without external libraries, that is a result worth stating explicitly. The full run after `TJSRealm` and the 2026-12-31/2027-01-01 fixes produced **87,236 passed / 16,734 failed out of 103,970 (83.90%)**, 0 timeout, 0 crash; ES5 bucket — 100.0% (15246/15246); relative to the previous `full_after_realm` baseline (87,213 / 16,757) 23 runs were fixed with no regressions (including 509 cross-realm after `TJSRealm` and 292 RegExp UCD/`v` on 103,722 runs common with rep54, 870 fixed).
 
 One instructive story about our own measurement: in the first version of the comparison runner we used a minimal custom `$262` preamble and forgot to define `$262.IsHTMLDDA`, even though the engine itself (`JScript.lpr` → `__corvus_test262_ishtmldda__`) and its official harness `tests/test262/harness/262.js` implement it. As a result, all `emulates-undefined` tests failed with `TypeError: value is not a function` or “wrong” `===`/`??` — and we could have written that CorvusJS poorly implements `[[IsHTMLDDA]]`. After switching to the project's own harness, all 54 runs passed: `[[IsHTMLDDA]]` is a proper object flag (`jofIsHTMLDDA`), and strict comparisons, `??`, and `Object.is` behave per spec. **Moral: before measuring someone else's engine, make sure your measuring instrument is not lying.**
 
-As for the real debts in the claimed layer, there are few and they are concrete: RegExp Unicode property escapes / `v`-flag / UCD and emoji string properties (106 runs); `GlobalDeclarationInstantiation` subtleties when `var`/`let`/`function` mix in global code and direct `eval`; a few `TypedArray`/`DataView`/`ArrayBuffer` edges, slow DST loops in `staging/sm/Date` and vendor-specific `staging` tests (50 core-layer runs). Legacy `RegExp` statics are now accessor properties with per-realm state and receiver validation; multi-realm `TJSRealm` and `$262.createRealm` are implemented (2026-12-31), and cross-realm checks pass. Details, artifacts and the current plan live in `tmp/repro/full_after_realm.*`, `plan/TJSRealm.md`, and `docs/ARCHITECTURE.md` §25.
+As for the real debts in the claimed layer, there are few and they are concrete: RegExp Unicode property escapes / `v`-flag / UCD and emoji string properties (100 runs); `GlobalDeclarationInstantiation` subtleties when `var`/`let`/`function` mix in global code and direct `eval`; a few `TypedArray`/`DataView`/`ArrayBuffer` edges, slow DST loops in `staging/sm/Date` and vendor-specific `staging` tests (33 core-layer runs). Legacy `RegExp` statics are now accessor properties with per-realm state and receiver validation; multi-realm `TJSRealm` and `$262.createRealm` are implemented (2026-12-31), and cross-realm checks pass. Details, artifacts and the current plan live in `tmp/repro/full_after_fixes.*`, `tmp/repro/full_after_realm.*`, `plan/TJSRealm.md`, and `docs/ARCHITECTURE.md` §25.
 
 ## A study of BESEN: how a REPL ate 103,970 tests
 
@@ -194,7 +193,7 @@ We wrote a separate host runner `tmp/engines/besen/BESENTest262Runner.pas` again
 
 ## What it all means
 
-**1. CorvusJS is far more serious than “a teaching engine in Pascal”.** For an implementation with no external dependencies, its own bytecode, stack VM, and precise GC, to reach 99.98% on ES5.1, 99.2% on ES2015, 100% on ES2021–ES2023 and 99.8% on ES2025 — and 87,213 of 103,970 full-corpus runs (83.88%) — is a level few embeddable engines in 2026 can show. Its weaknesses are concentrated in three understandable places: (1) the huge out-of-plan Temporal (81% of failures) and full-CLDR clusters; (2) `ShadowRealm`, `error-stack-accessor` and other unclaimed proposals remain out of subset; (3) concrete debts in claimed features (RegExp UCD/`v`/emoji string properties, global declarations, a few edges of newer APIs). Multi-realm (`TJSRealm`/`$262.createRealm`) was implemented on 2026-12-31 and is no longer a weakness; on 103,722 runs common with the previous baseline there are 0 regressions and 870 fixed.
+**1. CorvusJS is far more serious than “a teaching engine in Pascal”.** For an implementation with no external dependencies, its own bytecode, stack VM, and precise GC, to reach 100% on ES5.1, 99.2% on ES2015, 100% on ES2021–ES2023 and 99.8% on ES2025 — and 87,236 of 103,970 full-corpus runs (83.90%) — is a level few embeddable engines in 2026 can show. Its weaknesses are concentrated in three understandable places: (1) the huge out-of-plan Temporal (81% of failures) and full-CLDR clusters; (2) `ShadowRealm`, `error-stack-accessor` and other unclaimed proposals remain out of subset; (3) concrete debts in claimed features (RegExp UCD/`v`/emoji string properties, global declarations, a few edges of newer APIs). Multi-realm (`TJSRealm`/`$262.createRealm`) was implemented on 2026-12-31 and is no longer a weakness; on 103,722 runs common with the previous baseline there are 0 regressions and 870 fixed.
 
 **2. Node.js 20 is not the universal winner on current Test262.** Its 77.64% is a 2023 snapshot: full ICU does not compensate for missing ES2025/ES2026 features and older APIs, and the comparative harness without `$262.agent`/`createRealm` trims host-dependent tests further. Even on ES5.1, V8 is not perfect (97.38%): some legacy tests probe corners that V8 considers history. CorvusJS now has a real `$262.createRealm` through `TJSRealm`, so the cross-realm cluster is no longer a source of failures there.
 
@@ -208,10 +207,10 @@ We wrote a separate host runner `tmp/engines/besen/BESENTest262Runner.pas` again
 
 - All six-engine comparison runs: `tmp/test262_compare/full_run_20260505/<engine>/<engine>/` (`results.jsonl`, `failures.csv`, `summary.json`, `run.log`, `engine.json`).
 - Comparison summary: `tmp/test262_compare/full_run_20260505/aggregate_summary_final.json` and `aggregate_summary_final.md`.
-- Current full CorvusJS run after `TJSRealm`: `tmp/repro/full_after_realm.{json,jsonl,excluded.csv,failures.csv,log}` (87,213 passed / 16,757 failed / 103,970 runs, timeout 0, crash 0, parse-error 553, 295 fixtures).
+- Current full CorvusJS run after `TJSRealm` and the targeted fixes: `tmp/repro/full_after_fixes.{json,jsonl,excluded.csv,failures.csv,log}` (87,236 passed / 16,734 failed / 103,970 runs, timeout 0, crash 0, parse-error 553, 295 fixtures; ES5 — 15246/15246). Previous baseline: `tmp/repro/full_after_realm.*` (87,213 / 16,757, 83.88%).
 - `TJSRealm` plan and summary: `plan/TJSRealm.md`, `docs/ARCHITECTURE.md` §25.
 - Russian opinion piece: `docs/CORVUSJS_ASSESSMENT.md`.
-- Reproduce full Test262: `python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --jobs 8 --timeout 300 --include-all --out tmp/repro/full_after_realm.json --results-out tmp/repro/full_after_realm.jsonl --excluded-out tmp/repro/full_after_realm.excluded.csv --failures-out tmp/repro/full_after_realm.failures.csv --log-out tmp/repro/full_after_realm.log`.
+- Reproduce full Test262: `python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --jobs 8 --timeout 300 --include-all --out tmp/repro/full_after_fixes.json --results-out tmp/repro/full_after_fixes.jsonl --excluded-out tmp/repro/full_after_fixes.excluded.csv --failures-out tmp/repro/full_after_fixes.failures.csv --log-out tmp/repro/full_after_fixes.log`.
 - Reproduce six-engine comparison: `python3 scripts/run_test262_compare.py --engines corvus,node-v20,qjs,duktape,mujs,besen --timeout 10 --retry-mult 4 --workers 8 --out-dir <dir>`.
 
 *The author is an engineer, not a fan; every number came from real execution and is preserved in the artifacts.*

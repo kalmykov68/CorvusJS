@@ -1,0 +1,2 @@
+{"path": "test/staging/sm/Set/difference.js", "run": "sloppy", "status": "passed", "error_type": "", "error_message": ""}
+{"path": "test/staging/sm/Set/difference.js", "run": "strict", "status": "passed", "error_type": "", "error_message": ""}

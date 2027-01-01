@@ -12,14 +12,16 @@ application-level scenario and the ratio to BESEN/MuJS/Duktape, not the
 precision of micro-benchmarks.
 
 Functional check: ES5.1 full slice — 8087/8087 (15269/15269), supported subset
-ES2015–ES2026 — 7321/7321 (14448/14448). The last full Test262 run with the
-`$262` harness and Multi-Realm (`TJSRealm`) on 2026-12-31:
-**87 213 passed / 16 757 failed / 103 970 run = 83.88%**, timeout 0, crash 0,
-parse-error 553, fixture 295. This is a measurement of the whole suite, not a
-claim of 100% ES2026 coverage: Temporal (13 550 failed runs), full CLDR/Intl,
-emoji string properties and accepted debt remain outside the in-scope debt.
-After the targeted fixes on 2027-01-01 the full Test262 was not rerun; the
-measurement numbers below are a fresh slice from 2027-01-01.
+ES2015–ES2026 — 7321/7321 (14448/14448). Current full Test262 run with the
+`$262` harness and Multi-Realm (`TJSRealm`) after the 2026-12-31/2027-01-01
+fixes (artifacts `tmp/repro/full_after_fixes.*`): **87 236 passed / 16 734
+failed / 103 970 run = 83.90%**, timeout 0, crash 0, parse-error 553,
+fixture 295; ES5 bucket — **100.0% (15246/15246)**. Previous baseline after
+`TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 passed /
+16 757 failed / 103 970 run = 83.88%. This is a measurement of the whole
+suite, not a claim of 100% ES2026 coverage: Temporal (13 568 failed runs), full
+CLDR/Intl, emoji string properties and accepted debt remain outside the
+in-scope debt; the measurement numbers below are a fresh slice from 2027-01-01.
 
 ## Environment
 

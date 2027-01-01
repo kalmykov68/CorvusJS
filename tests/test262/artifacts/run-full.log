@@ -1,0 +1,35 @@
+START 2027-01-01T17:51:06Z
+command: /usr/bin/python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 --include-all --only test/staging/sm/Set/difference.js --jobs 1 --timeout 300 --out tmp/repro/fix_setdiff.json
+test262: /home/andrey/PROJECTS/Test262
+test262_commit:  (, dirty=False)
+test262_commit_date: 
+fpc: 3.2.2
+os: Linux-6.8.0-163-generic-x86_64-with-glibc2.39 (Linux 6.8.0-163-generic x86_64 GNU/Linux)
+python: 3.12.3 metadata_parser=PyYAML 6.0.1
+jobs: 1 timeout: 300.0s
+filters: {"only": "test/staging/sm/Set/difference.js", "features": [], "flags": [], "limit": null, "include_all": true}
+total files=54406 fixtures=295 expected runs=2
+matched files=1 selected files=1 runs=2 excluded files=0 excluded expected runs=0
+exclusion categories={}
+scan finished, launching jobs=1 timeout=300.0s
+[2027-01-01T17:51:10Z] 2/2
+
+[2027-01-01T17:51:10Z] SUMMARY
+files passed all runs: 1/1
+files with failures:   0
+runs passed:           2/2
+runs failed:           0
+excluded files:        0/54406
+exclusion categories:  {}
+exclusion breakdown:   {'host-required': 0, 'harness-limitation': 0, 'feature-not-implemented': 0, 'known-failure': 0, 'fixture': 0, 'parse-error': 0, 'timeout': 0, 'crash': 0}
+run categories:        {'passed': 2}
+run breakdown:         {'host-required': 0, 'harness-limitation': 0, 'feature-not-implemented': 0, 'known-failure': 0, 'fixture': 0, 'parse-error': 0, 'timeout': 0, 'crash': 0, 'passed': 2}
+failure buckets:
+top known-failure features:
+report: tmp/repro/fix_setdiff.json
+results: /home/andrey/PROJECTS/CorvusJS/tests/test262/artifacts/results-full.jsonl
+excluded: /home/andrey/PROJECTS/CorvusJS/tests/test262/artifacts/excluded-full.csv
+failures: /home/andrey/PROJECTS/CorvusJS/tests/test262/artifacts/failures-full.csv
+log: /home/andrey/PROJECTS/CorvusJS/tests/test262/artifacts/run-full.log
+finished=2027-01-01T17:51:10Z duration=4.0s
+END 2027-01-01T17:51:10Z

@@ -1,4 +1,4 @@
-differenceLive 1,3
+differenceSnapshot 1,2,3
 anySyncThrow false true
 proxyDesc 1001 1000 v:k0 v:k0
 groupByOrig RangeError cb boom

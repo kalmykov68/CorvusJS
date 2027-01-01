@@ -18,13 +18,17 @@ for details.
 
 Test262: ES5.1 — 8087/8087 files (15269/15269 runs); curated ES2015–ES2026
 supported subset — 7321/7321 files (14448/14448 runs on the current checkout, 2026-12-31). Full Test262 with the
-explicit `$262` harness (`run_full.py --include-all`, rep54, 2026-12-28,
-Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
-**86 165 passed / 17 587 failed / 103 752 runs (83.049%)**, timeout 0, crash 0,
-parse-error 581, 294 fixtures excluded (0 non-fixture). This is a whole-corpus
-measurement, not a 100% ES2026 claim; `$262.createRealm` is implemented through `TJSRealm` (2026-12-31, §25);
-rep54 is the historical pre-TJSRealm baseline. Remaining out-of-scope/accepted
-debt — §22 and §24.10.
+explicit `$262` harness (`run_full.py --include-all`, FPC 3.2.2): current run
+after `TJSRealm` and the targeted 2026-12-31/2027-01-01 fixes (artifacts
+`tmp/repro/full_after_fixes.*`) — **87 236 passed / 16 734 failed / 103 970
+runs (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixtures; ES5
+bucket — **100.0% (15246/15246)**. Previous baseline after `TJSRealm`
+(`tmp/repro/full_after_realm.*`, 2026-12-31) — 87 213 / 16 757 / 103 970
+(83.88%). This is a whole-corpus measurement, not a 100% ES2026 claim;
+`$262.createRealm` is implemented through `TJSRealm` (2026-12-31, §25);
+historical baseline before TJSRealm — rep54 (86 165 / 17 587 / 103 752 =
+83.049%, `bugs/rep54.txt`). Remaining out-of-scope/accepted debt — §22 and
+§24.10.
 
 The engine public API is `TJSEngine` (`src/jsengine.pas`); the worker host API
 is `TJSWorker` (`src/jsworker.pas`); the thread host wrapper is
@@ -3512,12 +3516,16 @@ Base: ECMA-262 5.1; ES2015–ES2026 are implemented to the extent described in
   (`tests/test262/report-es5.json`).
 - Curated ES2015–ES2026 supported subset: 7321/7321 files, 14448/14448 runs
   (`tests/test262/report-es2015.json`).
-- Full Test262 with the `$262` harness (`--include-all`, rep54, 2026-12-28,
-  Test262 commit `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2):
-  **86 165 passed / 17 587 failed / 103 752 runs (83.049%)**, timeout 0,
-  crash 0, parse-error 581, 294 fixtures excluded. This is a whole-corpus
-  measurement including out-of-scope tests, not a 100% ES2026 claim; details
-  and limits — §24.10.
+- Full Test262 with the `$262` harness (`--include-all`, FPC 3.2.2): current
+  run after `TJSRealm` and the targeted 2026-12-31/2027-01-01 fixes (artifacts
+  `tmp/repro/full_after_fixes.*`) — **87 236 passed / 16 734 failed / 103 970
+  runs (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixtures excluded;
+  ES5 bucket — **100.0% (15246/15246)**. Previous baseline after `TJSRealm`
+  (`tmp/repro/full_after_realm.*`, 2026-12-31) — 87 213 / 16 757 / 103 970
+  (83.88%). Historical baseline before `TJSRealm` — rep54 (86 165 / 17 587 /
+  103 752 = 83.049%, `bugs/rep54.txt`). This is a whole-corpus measurement
+  including out-of-scope tests, not a 100% ES2026 claim; details and limits —
+  §24.10 and §25.
 
 Limits and accepted debt:
 
@@ -3677,7 +3685,7 @@ supports `--flag module` and the features `dynamic-import`, `import.meta`,
 `nonextensible-applies-to-private` is implemented and included in
 `SUPPORTED_FEATURES`.
 
-**Current baseline (rep54, 2026-12-28).** The full run
+**Historical baseline before TJSRealm (rep54, 2026-12-28).** The full run
 `--include-all --jobs 16 --timeout 300` (Test262 commit
 `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, FPC 3.2.2, 2026-12-28
 12:22→12:31 UTC, 585.7 s): **86 165 passed / 17 587 failed / 103 752 runs =
@@ -3688,6 +3696,15 @@ report: `bugs/rep54.txt`. Rep54 numerical details: `$262.createRealm` —
 createRealm in the full run (394 with feature `cross-realm`); Temporal —
 13 550 failed runs; `intl402` — 3 421 files / 6 842 expected runs in
 normal-mode exclusion.
+
+**Current measurement (2027-01-01).** The full run
+`--include-all --jobs 8 --timeout 300` (Test262 dir without git metadata,
+FPC 3.2.2) after `TJSRealm` and the 2026-12-31/2027-01-01 fixes:
+**87 236 passed / 16 734 failed / 103 970 runs (83.90%)**, timeout 0, crash 0,
+parse-error 553, 295 fixtures; ES5 bucket — **100.0% (15246/15246)**; artifacts
+`tmp/repro/full_after_fixes.*` (§25). Previous baseline after `TJSRealm`
+(2026-12-31, `tmp/repro/full_after_realm.*`): 87 213 / 16 757 / 103 970
+(83.88%); the fixes closed 23 baseline runs with no regressions.
 
 #### 24.10.8. Test262 remediation: results and lessons learned (2026-12-24…26)
 
@@ -3801,8 +3818,12 @@ Verification (2026-12-31): targeted files — 16/16 runs; `./tests/run_tests.sh`
 green; ES5.1 curated — 8087/8087 files (15269/15269 runs); ES2015–ES2026
 curated — 7321/7321 files (14448/14448 runs). Artifacts:
 `tmp/repro/fix_batch_targeted.log`, `tmp/repro/fix_batch_es5.json`, `tmp/repro/fix_batch_es2015_2.json`,
-`tmp/repro/fix_batch_local_tests3.log`. Full Test262 was not rerun; the
-`full_after_realm` baseline remains the latest full-suite measurement.
+`tmp/repro/fix_batch_local_tests3.log`. These fixes closed 14 runs of the
+`full_after_realm` baseline (87 213 / 16 757 / 103 970, 83.88%):
+3 ES5 legacy caller/arguments + 11 UCD/private/TypedArray; ES5 bucket —
+**100.0% (15246/15246)**. The full run after all 2026-12-31/2027-01-01 fixes
+(`tmp/repro/full_after_fixes.*`, 2027-01-01) produced **87 236 passed /
+16 734 failed / 103 970 runs (83.90%)** with no regressions.
 
 #### 24.10.11. Leak, locking and semantics fixes (2027-01-01)
 
@@ -3819,9 +3840,9 @@ curated — 7321/7321 files (14448/14448 runs). Artifacts:
   while in-place updates of existing entries are preserved.
 - **jscollections:** `Map.groupBy` closes the iterator inside `try..except` so
   a failing `return()` does not replace the original exception;
-  `Set.prototype.difference` in the `this.size <= other.size` branch iterates
-  `this` live via `Serial`/`IndexOfSerial`, so an element removed by
-  `other.has()` before it is visited is excluded from the result.
+  `Set.prototype.difference` first snapshots `this`'s `[[SetData]]`
+  (`resultSetData` per spec), so mutations of `this` from `other.has()` or
+  `other.keys()` do not alter the captured key set.
 - **jspromise:** `Promise.any([])` rejects the returned promise on an abrupt
   `AggregateError`/reject-capability failure instead of throwing synchronously
   (matching `AllCallback`/`AllSettledCallback`).
@@ -3830,11 +3851,17 @@ curated — 7321/7321 files (14448/14448 runs). Artifacts:
   `DataViewCallback` uses them under the already-held `Buffer.LockShared`,
   removing the triple critical-section entry.
 
-Regressions: `tests/cases/semantics_fixes_regression.js` (live `difference`
-mutation, overridden `AggregateError` in `Promise.any([])`, 1000 dynamic Proxy
-descriptor reads, `Map.groupBy` error preservation). Verification:
-`./tests/run_tests.sh` (including exttest with heaptrc) is green; full Test262
-was not rerun.
+Regressions: `tests/cases/semantics_fixes_regression.js` (`difference` key
+snapshot under `this` mutation, overridden `AggregateError` in
+`Promise.any([])`, 1000 dynamic Proxy descriptor reads, `Map.groupBy` error
+preservation). Verification: `./tests/run_tests.sh` (including exttest with
+heaptrc) is green; full Test262 was rerun (2027-01-01,
+`tmp/repro/full_after_fixes.*`): **87 236 passed / 16 734 failed / 103 970 runs
+(83.90%)**, ES5 bucket 100.0% (15246/15246), timeout 0, crash 0, parse-error
+553, 295 fixtures, no regressions. The intermediate run exposed 2 regressions
+in `staging/sm/Set/difference.js` caused by live iteration in `difference`;
+fixed by restoring the spec's `[[SetData]]` snapshot (`tmp/repro/fix_setdiff.json`
+— 2/2 passed).
 
 #### 24.10.12. Leaks/iterator exceptions, Intl.NumberFormat and JSON (2027-01-01)
 
@@ -3914,7 +3941,12 @@ Multi-realm support in one `TJSEngine`/heap (plan and summary: `plan/TJSRealm.md
   (83.88%)**, timeout 0, crash 0, parse-error 553, 295 fixtures; artifacts
   `tmp/repro/full_after_realm.*`. On 103 722 runs common with rep54 there are
   0 regressions and 870 fixed; 248 new runs are Test262 drift (40 failed: new
-  RegExp buffer-boundaries/Intl/Temporal tests outside the subset). rep54
-  remains the historical pre-TJSRealm baseline.
+  RegExp buffer-boundaries/Intl/Temporal tests outside the subset). The
+  targeted 2026-12-31 fixes (§24.10.10) close 14 runs of that baseline
+  (including all 3 ES5 legacy caller/arguments): ES5 bucket — **100.0%
+  (15246/15246)**. The full run after all 2026-12-31/2027-01-01 fixes
+  (`tmp/repro/full_after_fixes.*`, 2027-01-01): **87 236 passed / 16 734 failed /
+  103 970 runs (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixtures;
+  no regressions. rep54 remains the historical pre-TJSRealm baseline.
 - Out of scope: `ShadowRealm` and destroying/collecting individual realms while
   the engine lives (realms live until `TJSEngine.Destroy` and are GC roots).

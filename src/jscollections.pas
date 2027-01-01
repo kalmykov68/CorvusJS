@@ -1328,28 +1328,21 @@ begin
         NewSet := NewResult;
         Keys := TJSValueList.Create;
         try
+          // По спецификации difference сначала копирует [[SetData]] this
+          // (resultSetData), поэтому мутация this из other.has()/other.keys()
+          // не меняет уже снятый набор ключей.
+          // EN: Per spec, difference first copies this's [[SetData]]
+          // (resultSetData), so mutations of this from other.has()/other.keys()
+          // do not change the captured key snapshot.
+          CollectOwnKeys(C, Keys);
           if C.EntryCount <= OtherSizeVal then
           begin
-            // Live-обход this: other.has() может удалить ещё не посещённые
-            // элементы, и они не должны попасть в результат.
-            // EN: Live iteration over this: other.has() may delete
-            // not-yet-visited elements, which must not enter the result.
-            I := 0;
-            while I < C.EntryCount do
-            begin
-              E := C.EntryAt(I);
-              Serial := E.Serial;
-              KeyVal := E.Key;
-              if not OtherHas(OtherValue, KeyVal) then
-                AddKey(NewSet, KeyVal);
-              Idx := C.IndexOfSerial(Serial);
-              if Idx >= 0 then
-                I := Idx + 1;
-            end;
+            for I := 0 to Keys.Count - 1 do
+              if not OtherHas(OtherValue, Keys.ValueAt(I)) then
+                AddKey(NewSet, Keys.ValueAt(I));
           end
           else
           begin
-            CollectOwnKeys(C, Keys);
             for I := 0 to Keys.Count - 1 do
               AddKey(NewSet, Keys.ValueAt(I));
             Keys.Clear;

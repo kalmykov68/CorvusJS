@@ -37,22 +37,25 @@ ES2015–ES2026-подмножество. Используется как CLI-и
   индексированные Pascal-свойства (`Page[12]`, getter/setter, составные
   операции) — `BindIndexedProperty`.
 - Курируемый Test262-срез ES2015–ES2026: **7321/7321 файлов, 14448/14448
-  запусков** (текущий checkout Test262, 2026-12-31). Полный Test262 с явной `$262`-обвязкой (`--include-all`, rep54,
-  2026-12-28): **86 165 passed / 17 587 failed / 103 752 run (83.049%)**,
-  timeout 0, crash 0, parse-error 581, исключено 294 fixture. Это измерение
-  всего набора тестов, включая out-of-scope, а не заявление о 100% ES2026;
-  `$262.createRealm` реализован через `TJSRealm` (2026-12-31, см.
-  `docs/ARCHITECTURE.md` §25); полный Test262 после TJSRealm: **87 213 passed /
-  16 757 failed / 103 970 run (83.88%)**, timeout 0, crash 0, parse-error 553,
-  295 fixture, регрессий к rep54 на общих запусках 0. Точечные исправления 2026-12-31 (legacy caller/arguments,
-  UCD-генератор, private extensibility, TypedArray slice) отражены в
-  `docs/ARCHITECTURE.md` §24.10.10; исправления утечек, блокировок и семантики
-  2027-01-01 (очистка regexp-парсера/токенов при ошибках, ограниченный кеш
-  дескрипторов Proxy, живой обход `Set.prototype.difference`, отклонение
-  `Promise.any([])`, сохранение исходной ошибки в `Map.groupBy`, unlocked-
-  проверки DataView) — в §24.10.11. Исправления Intl.NumberFormat,
-  JSON.stringify replacer и значений ошибок модулей 2027-01-01 — в §24.10.12.
-  Полный Test262 после них не перезапускался.
+  запусков** (текущий checkout Test262, 2026-12-31). Полный Test262 с явной
+  `$262`-обвязкой (`--include-all`, FPC 3.2.2): актуальный прогон после
+  `TJSRealm` и исправлений 2026-12-31/2027-01-01 (артефакты
+  `tmp/repro/full_after_fixes.*`): **87 236 passed / 16 734 failed / 103 970
+  run (83.90%)**, timeout 0, crash 0, parse-error 553, 295 fixture, ES5-бакет
+  **100.0% (15246/15246)**, регрессий нет. Предыдущий baseline после `TJSRealm`
+  (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 passed / 16 757 failed /
+  103 970 run (83.88%). Это измерение всего набора тестов, включая out-of-scope,
+  а не заявление о 100% ES2026; `$262.createRealm` реализован через `TJSRealm`
+  (2026-12-31, см. `docs/ARCHITECTURE.md` §25); исторический baseline до
+  `TJSRealm` — rep54 (86 165 / 17 587 / 103 752 = 83.049%). Точечные
+  исправления 2026-12-31 (legacy caller/arguments, UCD-генератор, private
+  extensibility, TypedArray slice) отражены в `docs/ARCHITECTURE.md` §24.10.10;
+  исправления утечек, блокировок и семантики 2027-01-01 (очистка
+  regexp-парсера/токенов при ошибках, ограниченный кеш дескрипторов Proxy,
+  снимок ключей `Set.prototype.difference`, отклонение `Promise.any([])`,
+  сохранение исходной ошибки в `Map.groupBy`, unlocked-проверки DataView) — в
+  §24.10.11. Исправления Intl.NumberFormat, JSON.stringify replacer и значений
+  ошибок модулей 2027-01-01 — в §24.10.12.
 - Не реализовано / вне плана: браузерный `Worker` global/`importScripts`,
   immutable `ArrayBuffer`, полный CLDR/Intl (вне плана: шесть встроенных
   локалей + программные параметры/JSON/default locale), Stage D (`Temporal`,
@@ -266,18 +269,23 @@ python3 tests/test262/run_es2015.py --jobs 8 --fail-samples 3000
 ```sh
 python3 tests/test262/run_full.py --test262 /home/andrey/PROJECTS/Test262 \
   --jobs 16 --timeout 300 --include-all \
-  --out tmp/repro/full_after_rep53.json \
-  --results-out tmp/repro/full_after_rep53.jsonl \
-  --excluded-out tmp/repro/full_after_rep53.excluded.csv \
-  --failures-out tmp/repro/full_after_rep53.failures.csv \
-  --log-out tmp/repro/full_after_rep53.log
+  --out tmp/repro/full_after_fixes.json \
+  --results-out tmp/repro/full_after_fixes.jsonl \
+  --excluded-out tmp/repro/full_after_fixes.excluded.csv \
+  --failures-out tmp/repro/full_after_fixes.failures.csv \
+  --log-out tmp/repro/full_after_fixes.log
 ```
 
-Актуальный baseline (rep54, 2026-12-28): **86 165 passed / 17 587 failed /
-103 752 run = 83.049%**, timeout 0, crash 0, parse-error 581, исключено
-294 fixture. Это полный набор тестов с `--include-all` (включая out-of-scope), а не
-100% ES2026; `$262.createRealm` реализован через `TJSRealm` (2026-12-31, §25 ARCHITECTURE). Артефакты —
-`tmp/repro/full_after_rep53.*`, отчёт — `bugs/rep54.txt`.
+Актуальный baseline после `TJSRealm` и исправлений 2026-12-31/2027-01-01
+(2027-01-01, `--include-all --jobs 8 --timeout 300`): **87 236 passed /
+16 734 failed / 103 970 run = 83.90%**, timeout 0, crash 0, parse-error 553,
+исключено 295 fixture; ES5-бакет **100.0% (15246/15246)**. Это полный набор
+тестов с `--include-all` (включая out-of-scope), а не 100% ES2026;
+`$262.createRealm` реализован через `TJSRealm` (2026-12-31, §25
+ARCHITECTURE). Артефакты — `tmp/repro/full_after_fixes.*`. Предыдущий baseline
+после `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31): 87 213 / 16 757 /
+103 970 (83.88%). Исторический baseline до `TJSRealm` — rep54 (86 165 /
+17 587 / 103 752 = 83.049%, `bugs/rep54.txt`).
 
 Differential-фаззинг против Node (пропускается при отсутствии `node`):
 

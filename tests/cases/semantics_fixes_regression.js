@@ -2,8 +2,9 @@
 // AggregateError rejection, Proxy descriptor cache cap, and Map.groupBy
 // iterator-close exception preservation.
 
-// Set.prototype.difference: other.has() removes an unvisited element from
-// this; the removed element must not enter the result.
+// Set.prototype.difference: the spec snapshots this's [[SetData]] into
+// resultSetData before calling other.has(), so deleting an element of this
+// during has() does not remove it from the already captured snapshot.
 let s = new Set([1, 2, 3]);
 let other = {
   size: 3,
@@ -13,7 +14,7 @@ let other = {
   },
   keys() { throw new Error('unused'); }
 };
-print('differenceLive', Array.from(s.difference(other)).join(','));
+print('differenceSnapshot', Array.from(s.difference(other)).join(','));
 
 // Overridden AggregateError throwing during Promise.any([]) must reject the
 // returned promise instead of throwing synchronously.

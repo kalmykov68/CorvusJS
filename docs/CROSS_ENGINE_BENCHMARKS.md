@@ -10,14 +10,16 @@ application-level сценарий и отношение к BESEN/MuJS/Duktape, 
 микробенчмарков.
 
 Функциональная проверка: ES5.1 full slice — 8087/8087 (15269/15269),
-supported subset ES2015–ES2026 — 7321/7321 (14448/14448). Последний полный
-прогон Test262 с обвязкой `$262` и Multi-Realm (`TJSRealm`) на 2026-12-31:
-**87 213 passed / 16 757 failed / 103 970 run = 83.88%**, timeout 0, crash 0,
-parse-error 553, fixture 295. Это измерение всего набора, а не заявление о
-100% ES2026: Temporal (13 550 failed runs), полный CLDR/Intl, emoji string
-properties и accepted debt остаются вне in-scope-долга. После точечных
-исправлений 2027-01-01 полный Test262 не перезапускался; числа замеров ниже —
-свежий срез на 2027-01-01.
+supported subset ES2015–ES2026 — 7321/7321 (14448/14448). Актуальный полный
+прогон Test262 с обвязкой `$262` и Multi-Realm (`TJSRealm`) после исправлений
+2026-12-31/2027-01-01 (артефакты `tmp/repro/full_after_fixes.*`): **87 236
+passed / 16 734 failed / 103 970 run = 83.90%**, timeout 0, crash 0,
+parse-error 553, fixture 295; ES5-бакет — **100.0% (15246/15246)**. Предыдущий
+baseline после `TJSRealm` (`tmp/repro/full_after_realm.*`, 2026-12-31):
+87 213 passed / 16 757 failed / 103 970 run = 83.88%. Это измерение всего
+набора, а не заявление о 100% ES2026: Temporal (13 568 failed runs), полный
+CLDR/Intl, emoji string properties и accepted debt остаются вне
+in-scope-долга; числа замеров ниже — свежий срез на 2027-01-01.
 
 ## Окружение
 
